@@ -1044,6 +1044,16 @@ class SweepOrchestrator(
                 cleanup.exit_code = 1
                 stop_event.set()
                 registry.cleanup()
+                # Whatever the job started and still runs (Slurm ends every step with the allocation;
+                # on one machine the launcher has to). Before the log spool's last copy, so what
+                # these processes write while they stop is in it.
+                try:
+                    get_launcher().stop_leftovers()
+                except Exception:
+                    logger.exception("Stopping leftover processes failed; some may still be running")
+                if registry.received_signal is not None:
+                    # Also one that arrived during that cleanup, which the handler let finish instead of exiting.
+                    exit_code = 1
                 # After cleanup so the GPUs are idle before node state is reverted.
                 self._run_host_teardown()
                 # Every step writing a spooled log has stopped. Failure details, post-processing and its own

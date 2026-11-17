@@ -358,6 +358,8 @@ class ProcessRegistry:
         # Name of the signal (SIGTERM, SIGINT) whose handler started the shutdown; None when
         # the run ended on its own or on a process failure. Set by setup_signal_handlers().
         self.received_signal: str | None = None
+        # Threads inside cleanup(); a signal handler on one of them must not call it again.
+        self._cleaning_threads: set[int] = set()
 
     def add_process(self, process: ManagedProcess) -> None:
         """Add a process to the registry.
@@ -496,6 +498,18 @@ class ProcessRegistry:
         and a tier is fully stopped before the next is signalled, so nothing is
         left deregistering from a plane that has already gone away.
         """
+        thread = threading.get_ident()
+        self._cleaning_threads.add(thread)
+        try:
+            self._stop_registered()
+        finally:
+            self._cleaning_threads.discard(thread)
+
+    def cleaning_on_this_thread(self) -> bool:
+        """Whether the calling thread is inside ``cleanup`` (a signal handler interrupted it there)."""
+        return threading.get_ident() in self._cleaning_threads
+
+    def _stop_registered(self) -> None:
         with self._lock:
             running = [proc for proc in self._processes.values() if proc.is_running]
             logger.info("Cleaning up %d processes (%d running)...", len(self._processes), len(running))
@@ -605,15 +619,26 @@ def _log_tail(log_file: Path, tail_lines: int) -> list[str]:
     return (lines[1:] if start else lines)[-tail_lines:]
 
 
+# Signals that stop the job with a cleanup: SIGTERM (scancel, walltime, `docker stop`), SIGINT
+# (Ctrl+C), and SIGHUP (the terminal a `launcher: docker` or `host` job runs in was closed;
+# its processes run in sessions of their own, so nothing else would stop them). POSIX only
+# for SIGHUP, hence the lookup by name.
+SHUTDOWN_SIGNALS = tuple(sig for sig in signal.Signals if sig.name in ("SIGTERM", "SIGINT", "SIGHUP"))
+
+
 def setup_signal_handlers(
     stop_event: threading.Event,
     registry: ProcessRegistry,
     on_signal: Callable[[str], None] | None = None,
 ) -> None:
-    """Setup signal handlers for graceful shutdown.
+    """Setup signal handlers for graceful shutdown (``SHUTDOWN_SIGNALS``).
 
     The handler records the signal on ``registry.received_signal`` so the
     cleanup path can tell a walltime or scancel shutdown from a process failure.
+    Only the first signal acts. When it interrupts a cleanup already running on this
+    thread (Ctrl+C during the run's own final cleanup), that cleanup finishes instead of
+    being re-entered; the signal is still recorded and passed to ``on_signal``. A SIGHUP
+    that is ignored (``nohup srtctl apply``) stays ignored.
 
     Args:
         stop_event: Event to signal shutdown
@@ -628,18 +653,27 @@ def setup_signal_handlers(
             logger.warning("Received signal %s again; shutdown already in progress", sig_name)
             return
         registry.received_signal = sig_name
-        logger.warning("Received signal %s, initiating cleanup...", sig_name)
+        cleaning = registry.cleaning_on_this_thread()
+        logger.warning(
+            "Received signal %s%s",
+            sig_name,
+            " during cleanup; letting it finish" if cleaning else ", initiating cleanup...",
+        )
         if on_signal is not None:
             try:
                 on_signal(sig_name)
             except Exception:
                 logger.exception("Failure hook raised; continuing shutdown")
         stop_event.set()
+        if cleaning:
+            return
         registry.cleanup()
         sys.exit(1)
 
-    signal.signal(signal.SIGTERM, signal_handler)
-    signal.signal(signal.SIGINT, signal_handler)
+    for sig in SHUTDOWN_SIGNALS:
+        if sig.name == "SIGHUP" and signal.getsignal(sig) == signal.SIG_IGN:
+            continue
+        signal.signal(sig, signal_handler)
 
 
 def start_process_monitor(
