@@ -71,6 +71,7 @@ nav:
       - Topology and Placement: topology.md
       - Frontends:
           - Frontends and Dynamo: frontends.md
+          - llama.cpp: llamacpp.md
           - SGLang Router: sglang-router.md
           - SGLang Router (sgl-router): sgl-router.md
           - Dynamo Direct-to-Engine: dynamo-direct.md

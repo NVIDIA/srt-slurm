@@ -9,6 +9,7 @@ importing it from here is what makes ``frontend.type: <type>`` resolvable.
 ``list_frontend_types()`` is the registry, ``none`` included.
 
 Supported frontend types:
+- llamacpp: Direct llama-server for one aggregate GGUF worker
 - dynamo: Dynamo frontend with NATS/etcd communication
 - dynamo-direct: Dynamo frontend dialing native SGLang gRPC engines itself (--direct)
 - infera: Infera router discovering self-registering SGLang workers through etcd
@@ -35,6 +36,7 @@ from srtctl.frontends.dynamic_frontend import DynamicFrontend
 from srtctl.frontends.dynamo import DynamoFrontend
 from srtctl.frontends.dynamo_direct import DynamoDirectFrontend
 from srtctl.frontends.infera import InferaFrontend
+from srtctl.frontends.llamacpp import LlamaCppFrontend
 from srtctl.frontends.llm_d import LLMDFrontend
 from srtctl.frontends.sgl_router import SGLRouterFrontend
 from srtctl.frontends.sglang import SGLangRouterFrontend
@@ -54,6 +56,7 @@ __all__ = [
     "Frontend",
     "InferaFrontend",
     "LLMDFrontend",
+    "LlamaCppFrontend",
     "SGLRouterFrontend",
     "SGLangFrontend",
     "SGLangRouterFrontend",
