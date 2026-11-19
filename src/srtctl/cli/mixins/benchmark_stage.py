@@ -20,6 +20,8 @@ from typing import TYPE_CHECKING, cast
 
 from srtctl.backends.base import WorkerMode
 from srtctl.backends.trtllm import TRTLLMBackend
+from srtctl.contract.failures import Cause, FailureCode, SrtFailure
+from srtctl.core.failure_log import FailureLog
 from srtctl.core.fingerprint import format_identity_verification, verify_identity
 from srtctl.core.health import wait_for_model
 from srtctl.core.ip_utils import url_host
@@ -111,6 +113,7 @@ class BenchmarkStageMixin:
     runtime: "RuntimeContext"
     benchmark_child_reaped: bool | None = None
     benchmark_child_allows_window_mutation: bool | None = None
+    failures: FailureLog
 
     @property
     def endpoints(self) -> list["Endpoint"]:
@@ -400,7 +403,9 @@ class BenchmarkStageMixin:
         logger.info("Waiting for workers to be ready...")
 
         if not self._wait_for_service_ready(stop_event):
-            logger.error("Server did not become healthy")
+            message = "Server did not become healthy"
+            logger.error(message)
+            self.failures.write_unless_process_failed(SrtFailure(FailureCode.HEALTH_CHECK_TIMEOUT, message))
             if reporter:
                 stage = JobStage.FRONTEND if serve_only else JobStage.BENCHMARK
                 reporter.report(JobStatus.FAILED, stage, "Workers failed health check")
@@ -462,8 +467,13 @@ class BenchmarkStageMixin:
             while not stop_event.is_set():
                 if terminal and all(not proc.is_running for proc in terminal):
                     exit_code = max((proc.exit_code or 0) for proc in terminal)
+                    worker_failed = exit_code != 0 and self.failures.flush_process_failures()
                     for proc in terminal:
-                        logger.info("Terminal service step %s exited with code %s", proc.name, proc.exit_code)
+                        message = f"Terminal service step {proc.name} exited with code {proc.exit_code}"
+                        logger.info(message)
+                        if proc.exit_code and not worker_failed:
+                            cause = Cause(producer=proc.name, return_code=proc.exit_code)
+                            self.failures.write(SrtFailure(FailureCode.BENCHMARK_FAILED, message, cause=cause))
                     if exit_code:
                         logger.error("Terminal service(s) failed; job exit code %d", exit_code)
                     else:
@@ -471,6 +481,7 @@ class BenchmarkStageMixin:
                     return exit_code
                 if registry.check_failures():
                     logger.error("Worker failure detected while serving")
+                    self.failures.flush_process_failures()
                     return 1
                 time.sleep(MANUAL_POLL_SECONDS)
             # The process monitor ticks faster than this loop and sets stop_event
@@ -480,6 +491,7 @@ class BenchmarkStageMixin:
             # monitor's cleanup has SIGTERMed everything else too.
             if registry.has_failures:
                 logger.error("Worker failure detected while serving")
+                self.failures.flush_process_failures()
                 return 1
             return 0
 
@@ -532,7 +544,10 @@ class BenchmarkStageMixin:
                 cast("TelemetryStageMixin", self).stop_tachometer(tachometer_procs)
 
         if exit_code != 0:
-            logger.error("Benchmark failed with exit code %d", exit_code)
+            message = f"Benchmark failed with exit code {exit_code}"
+            logger.error(message)
+            cause = Cause(producer="benchmark", return_code=exit_code)
+            self.failures.write_unless_process_failed(SrtFailure(FailureCode.BENCHMARK_FAILED, message, cause=cause))
         else:
             logger.info("Benchmark completed successfully")
 

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Failure codes and the structured failure record that ``srtctl apply`` reports."""
+"""Failure codes and the structured failure record shared by ``srtctl apply`` and the in-job coordinator."""
 
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -26,6 +26,12 @@ class FailureCode(str, Enum):
     JOB_PREPARATION_FAILED = "job_preparation_failed"
     METADATA_WRITE_FAILED = "metadata_write_failed"
     SBATCH_ARCHIVE_FAILED = "sbatch_archive_failed"
+    INFRA_SERVICE_FAILED = "infra_service_failed"
+    WORKER_FAILED = "worker_failed"
+    HEALTH_CHECK_TIMEOUT = "health_check_timeout"
+    BENCHMARK_FAILED = "benchmark_failed"
+    TELEMETRY_REQUIRED_FAILED = "telemetry_required_failed"
+    TERMINATED = "terminated"
     UNKNOWN = "unknown"
 
 
