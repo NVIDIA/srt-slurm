@@ -35,8 +35,10 @@ from srtctl.cli.mixins import (
     TelemetryStageMixin,
     WorkerStageMixin,
 )
+from srtctl.contract.events import EventStage
 from srtctl.contract.failures import Cause, FailureCode, SrtFailure, as_failure, reraise_as
 from srtctl.core.config import load_config
+from srtctl.core.event_log import EventLog
 from srtctl.core.failure_log import FailureLog
 from srtctl.core.health import wait_for_port
 from srtctl.core.launcher import get_launcher
@@ -112,6 +114,7 @@ class SweepOrchestrator(
     runtime: RuntimeContext
     serve_only: bool = False
     failures: FailureLog = field(default_factory=FailureLog.disabled)
+    events: EventLog = field(default_factory=EventLog.disabled)
 
     @property
     def backend(self):
@@ -463,6 +466,13 @@ class SweepOrchestrator(
         ]
         return list(dict.fromkeys(nodes))
 
+    def _clock_sync_enabled(self) -> bool:
+        """Whether ``_check_clock_sync`` probes the nodes."""
+        telemetry = self.config.telemetry
+        if not (telemetry.enabled and telemetry.dcgm_exporter is not None and telemetry.clock_sync_check):
+            return False
+        return os.environ.get("EVAL_ONLY", "false").lower() != "true"
+
     def _check_clock_sync(self) -> None:
         """Refuse to start servers for a power run on nodes whose clocks are not NTP-synchronised.
 
@@ -481,9 +491,7 @@ class SweepOrchestrator(
         """
         self._clock_sync_failures: list[str] = []
         telemetry = self.config.telemetry
-        if not (telemetry.enabled and telemetry.dcgm_exporter is not None and telemetry.clock_sync_check):
-            return
-        if os.environ.get("EVAL_ONLY", "false").lower() == "true":
+        if not self._clock_sync_enabled():
             return
 
         nodes = self._clock_sync_nodes()
@@ -860,17 +868,23 @@ class SweepOrchestrator(
         try:
             # Stage 0: Bare-host node setup (GPU clocks, kernel modules). Runs
             # before anything containerized so workers see the prepared node.
-            self._run_host_setup()
+            with self.events.stage(
+                EventStage.PREFLIGHT,
+                when=(self.config.host_setup.enabled and bool(self.config.host_setup.commands))
+                or self._clock_sync_enabled(),
+            ):
+                self._run_host_setup()
 
-            # Stage 0b: power runs compare clocks across nodes; refuse to spend
-            # GPU time if any node is not NTP-synchronised.
-            self._check_clock_sync()
+                # Stage 0b: power runs compare clocks across nodes; refuse to spend
+                # GPU time if any node is not NTP-synchronised.
+                self._check_clock_sync()
 
             # Stage 1: the discovery plane (etcd, NATS) as services. Implied by the
             # dynamo frontend; static/direct frontends imply nothing here.
             if uses_discovery_plane(self.config):
-                reporter.report(JobStatus.STARTING, JobStage.HEAD_INFRASTRUCTURE, "Starting head infrastructure")
-                self.start_head_infrastructure(registry)
+                with self.events.stage(EventStage.HEAD_INFRASTRUCTURE):
+                    reporter.report(JobStatus.STARTING, JobStage.HEAD_INFRASTRUCTURE, "Starting head infrastructure")
+                    self.start_head_infrastructure(registry)
             else:
                 logger.info("No discovery plane for frontend.type=%s", self.config.frontend.type)
 
@@ -879,36 +893,43 @@ class SweepOrchestrator(
             # start: before_workers. The stage registers each process as it
             # launches. See docs/services.md.
             self._write_mooncake_store_config()
-            self.start_services("before_workers", registry)
+            with self.events.stage(EventStage.SERVICES, when=bool(self._services_for_phase("before_workers"))):
+                self.start_services("before_workers", registry)
 
             # Pre-worker: Ensure HF model is cached before starting workers.
             # 1. Clean stale lock files from previous crashed downloads
             # 2. Download model on a single node (blocks until complete)
             # This prevents lock contention when multiple workers start.
-            if self.runtime.is_hf_model:
-                self._clean_stale_hf_locks()
-                self._ensure_model_cached()
+            with self.events.stage(
+                EventStage.MODEL, when=self.runtime.is_hf_model or self.runtime.staged_model_path is not None
+            ):
+                if self.runtime.is_hf_model:
+                    self._clean_stale_hf_locks()
+                    self._ensure_model_cached()
 
-            # Pre-worker: stage the model to node-local storage (if configured).
-            if self.runtime.staged_model_path is not None:
-                self._stage_model()
+                # Pre-worker: stage the model to node-local storage (if configured).
+                if self.runtime.staged_model_path is not None:
+                    self._stage_model()
 
             # Stage 2: Workers
-            reporter.report(JobStatus.WORKERS, JobStage.WORKERS, "Starting workers")
-            worker_procs = self.start_all_workers()
-            registry.add_processes(worker_procs)
-            self.track_workers(supervisor, worker_procs)
+            with self.events.stage(EventStage.WORKERS):
+                reporter.report(JobStatus.WORKERS, JobStage.WORKERS, "Starting workers")
+                worker_procs = self.start_all_workers()
+                registry.add_processes(worker_procs)
+                self.track_workers(supervisor, worker_procs)
 
             # Stage 3: Frontend
-            reporter.report(JobStatus.FRONTEND, JobStage.FRONTEND, "Starting frontend")
-            frontend_procs = self.start_frontend(registry, stop_event)
-            for proc in frontend_procs:
-                registry.add_process(proc)
+            with self.events.stage(EventStage.FRONTEND):
+                reporter.report(JobStatus.FRONTEND, JobStage.FRONTEND, "Starting frontend")
+                frontend_procs = self.start_frontend(registry, stop_event)
+                for proc in frontend_procs:
+                    registry.add_process(proc)
 
             # Stage 3b: sidecar services (start: after_frontend, the default),
             # launched right after the frontend process starts (overlapping model
             # load before the worker-count health gate and telemetry).
-            self.start_services("after_frontend", registry)
+            with self.events.stage(EventStage.SERVICES, when=bool(self._services_for_phase("after_frontend"))):
+                self.start_services("after_frontend", registry)
 
             if self.config.telemetry.enabled:
                 if os.environ.get("EVAL_ONLY", "false").lower() == "true":
@@ -993,28 +1014,32 @@ class SweepOrchestrator(
                 self.failures.write_unless_process_failed(
                     SrtFailure(FailureCode.UNKNOWN, f"Sweep failed with exit code {exit_code}")
                 )
-            stop_event.set()
-            registry.cleanup()
-            # After cleanup so the GPUs are idle before node state is reverted.
-            self._run_host_teardown()
-            if exit_code != 0:
-                registry.print_failure_details()
-            if restart_summary := supervisor.summary_line():
-                logger.warning("%s; details in %s", restart_summary, self.runtime.log_dir / WORKER_RESTARTS_FILENAME)
-            # Deliberately AFTER _run_host_teardown(): the final pass plus its
-            # thread-join can take up to DEFAULT_JOIN_TIMEOUT_SECONDS, and on
-            # the SLURM walltime-kill path this feature exists to survive
-            # there's a fixed grace clock running -- node-state reversion must
-            # not wait behind it. Its own ordering requirement (run after
-            # finalize_power_telemetry / finalize_cpu_power_telemetry so it
-            # reads closed, durable CSVs) is still satisfied since both of
-            # those already ran above. Never rebinds exit_code: incremental
-            # power emission is best-effort.
-            self.finalize_incremental_power_report()
-            # Post-process first: generate rollup, upload logs to S3, eagerly
-            # push logs_url to the status API. Runs before report_completed so
-            # the final PUT can reassert the artifact pointer.
-            self.run_postprocess(exit_code, reporter=reporter, received_signal=registry.received_signal)
+            with self.events.stage(EventStage.CLEANUP, record_failures=False) as cleanup:
+                cleanup.exit_code = exit_code
+                stop_event.set()
+                registry.cleanup()
+                # After cleanup so the GPUs are idle before node state is reverted.
+                self._run_host_teardown()
+                if exit_code != 0:
+                    registry.print_failure_details()
+                if restart_summary := supervisor.summary_line():
+                    logger.warning(
+                        "%s; details in %s", restart_summary, self.runtime.log_dir / WORKER_RESTARTS_FILENAME
+                    )
+                # Deliberately AFTER _run_host_teardown(): the final pass plus its
+                # thread-join can take up to DEFAULT_JOIN_TIMEOUT_SECONDS, and on
+                # the SLURM walltime-kill path this feature exists to survive
+                # there's a fixed grace clock running -- node-state reversion must
+                # not wait behind it. Its own ordering requirement (run after
+                # finalize_power_telemetry / finalize_cpu_power_telemetry so it
+                # reads closed, durable CSVs) is still satisfied since both of
+                # those already ran above. Never rebinds exit_code: incremental
+                # power emission is best-effort.
+                self.finalize_incremental_power_report()
+                # Post-process first: generate rollup, upload logs to S3, eagerly
+                # push logs_url to the status API. Runs before report_completed so
+                # the final PUT can reassert the artifact pointer.
+                self.run_postprocess(exit_code, reporter=reporter, received_signal=registry.received_signal)
             if log_streamer is not None:
                 log_streamer.stop()
             reporter.report_completed(
@@ -1043,8 +1068,11 @@ def main():
     failures = FailureLog.disabled()
     try:
         config_path = Path(args.config)
-        failures = FailureLog.from_env(config_path) or failures
+        job_failures = FailureLog.from_env(config_path)
+        failures = job_failures or failures
+        events = EventLog(job_failures) if job_failures else EventLog.disabled()
         failures.rotate()
+        events.rotate()
         if not config_path.exists():
             message = f"Config file not found: {config_path}"
             logger.error(message)
@@ -1054,6 +1082,7 @@ def main():
         with reraise_as(FailureCode.RECIPE_INVALID, Exception):
             config = load_config(config_path)
         failures.configure(config.reporting)
+        events.configure(config.reporting)
 
         # Check for setup_script override from CLI (passed via env var)
         setup_script_override = os.environ.get("SRTCTL_SETUP_SCRIPT")
@@ -1069,7 +1098,9 @@ def main():
         # Type narrowing: job_id is str after the check above
         assert job_id is not None
         runtime = RuntimeContext.from_config(config, job_id)
-        orchestrator = SweepOrchestrator(config=config, runtime=runtime, serve_only=args.serve_only, failures=failures)
+        orchestrator = SweepOrchestrator(
+            config=config, runtime=runtime, serve_only=args.serve_only, failures=failures, events=events
+        )
         exit_code = orchestrator.run()
 
         sys.exit(exit_code)
