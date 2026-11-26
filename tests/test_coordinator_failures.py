@@ -177,15 +177,11 @@ def test_benchmark_config_rejected_in_job_records_recipe_invalid(tmp_path):
     assert (record["code"], record["error"]) == ("recipe_invalid", "concurrencies must be positive")
 
 
-def test_eval_only_health_timeout_records_health_check_timeout(tmp_path, monkeypatch):
-    monkeypatch.setenv("EVAL_ONLY", "true")
+def test_eval_only_health_timeout_records_health_check_timeout(tmp_path):
     orch = _orchestrator(tmp_path)
 
-    with (
-        patch.object(orch, "_public_api_node", return_value="node0"),
-        patch.object(orch, "_wait_for_service_ready", return_value=False),
-    ):
-        assert orch._run_post_eval(threading.Event()) == 1
+    with patch.object(orch, "_wait_for_service_ready", return_value=False):
+        assert orch._wait_for_eval_ready(threading.Event()) is False
 
     assert _codes(tmp_path) == ["health_check_timeout"]
 

@@ -15,6 +15,7 @@ from srtctl.cli import submit as submit_cli
 from srtctl.cli.do_sweep import SweepOrchestrator
 from srtctl.cli.mixins.benchmark_stage import BenchmarkStageMixin
 from srtctl.core.config import load_config, resolve_config_with_defaults
+from srtctl.core.event_log import EventLog
 from srtctl.core.failure_log import FailureLog
 from srtctl.core.runtime import Nodes, RuntimeContext
 from srtctl.core.schema import SrtConfig
@@ -79,6 +80,7 @@ class _ServeOnlyHarness(BenchmarkStageMixin):
     def __init__(self, log_dir: Path) -> None:
         self.serve_only = True
         self.failures = FailureLog.disabled()
+        self.events = EventLog.disabled()
         # Expand the 2.0 engine:/roles: vocabularies into the internal fields the
         # marshmallow schema reads; the dict is deep-copied, CONFIG is untouched.
         self.config = SrtConfig.Schema().load(resolve_config_with_defaults(CONFIG, None))

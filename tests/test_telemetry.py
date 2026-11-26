@@ -1622,12 +1622,14 @@ class TestBenchmarkWindowTachometerLifecycle:
     @staticmethod
     def _harness(tmp_path, calls):
         from srtctl.cli.mixins.benchmark_stage import BenchmarkStageMixin
+        from srtctl.core.event_log import EventLog
         from srtctl.core.processes import ManagedProcess
 
         class Stage(BenchmarkStageMixin):
             pass
 
         stage = Stage()
+        stage.events = EventLog.disabled()
         stage.config = _make_config(benchmark=BenchmarkConfig(type="custom", command="echo load", concurrencies=[1]))
         stage.runtime = MagicMock()
         stage.runtime.log_dir = tmp_path

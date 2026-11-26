@@ -2144,17 +2144,14 @@ class TestRunPostEval:
         assert result == 1
 
     def test_eval_only_health_check_fails(self):
-        """Returns 1 when health check fails in eval-only mode."""
-        import os
+        """Returns False when health check fails in eval-only mode."""
         import threading
         from unittest.mock import patch
 
         orch = self._make_orchestrator()
         stop = threading.Event()
-        with patch.dict(os.environ, {"EVAL_ONLY": "true"}, clear=False):
-            with patch.object(orch, "_wait_for_service_ready", return_value=False):
-                result = orch._run_post_eval(stop)
-        assert result == 1
+        with patch.object(orch, "_wait_for_service_ready", return_value=False):
+            assert orch._wait_for_eval_ready(stop) is False
 
     def test_runner_not_available(self):
         """Returns 1 when lm-eval runner is not registered."""
@@ -2227,6 +2224,8 @@ class TestRunPostEval:
             patch("srtctl.cli.do_sweep.wait_for_port", return_value=True) as port_ready,
             patch("srtctl.cli.do_sweep.start_srun_process", return_value=proc) as launch,
         ):
+            if eval_only:
+                assert orch._wait_for_eval_ready(threading.Event())
             assert orch._run_post_eval(threading.Event()) == 0
         return model_ready, port_ready, launch.call_args.kwargs
 
@@ -2473,7 +2472,10 @@ class TestSweepRunEvalIntegration:
                 mock_head.return_value = MagicMock()
                 with patch.object(orch, "start_all_workers", return_value={}):
                     with patch.object(orch, "start_frontend", return_value=[]):
-                        with patch.object(orch, "_run_post_eval", return_value=0) as mock_eval:
+                        with (
+                            patch.object(orch, "_wait_for_eval_ready", return_value=True),
+                            patch.object(orch, "_run_post_eval", return_value=0) as mock_eval,
+                        ):
                             with patch.object(orch, "run_benchmark") as mock_bench:
                                 with patch.object(orch, "run_postprocess"):
                                     with patch("srtctl.cli.do_sweep.StatusReporter") as mock_reporter_cls:

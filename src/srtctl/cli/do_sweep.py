@@ -717,6 +717,16 @@ class SweepOrchestrator(
         except Exception:
             logger.warning("Model pre-download failed (workers will retry at startup)", exc_info=True)
 
+    def _wait_for_eval_ready(self, stop_event: threading.Event) -> bool:
+        """Eval-only runs skip the benchmark health check, so do the full model-ready wait."""
+        logger.info("EVAL_ONLY: Waiting for server health before eval...")
+        if not self._wait_for_service_ready(stop_event):
+            message = "Server did not become healthy for eval"
+            logger.error(message)
+            self.failures.write_unless_process_failed(SrtFailure(FailureCode.HEALTH_CHECK_TIMEOUT, message))
+            return False
+        return True
+
     def _run_post_eval(self, stop_event: threading.Event) -> int:
         """Run lm-eval after the main benchmark completes (or directly in eval-only mode)."""
         from srtctl.benchmarks import get_runner
@@ -726,17 +736,10 @@ class SweepOrchestrator(
         eval_node = self._public_api_node()
         bench_runtime = self.benchmark_runtime
 
-        # In eval-only mode the benchmark health check was skipped, so do the
-        # full model-ready wait here.  In post-benchmark mode a quick port
-        # check is sufficient since the server already served traffic.
-        if os.environ.get("EVAL_ONLY", "false").lower() == "true":
-            logger.info("EVAL_ONLY: Waiting for server health before eval...")
-            if not self._wait_for_service_ready(stop_event):
-                message = "Server did not become healthy for eval"
-                logger.error(message)
-                self.failures.write_unless_process_failed(SrtFailure(FailureCode.HEALTH_CHECK_TIMEOUT, message))
-                return 1
-        else:
+        # In post-benchmark mode a quick port check is sufficient since the
+        # server already served traffic; eval-only runs waited in _wait_for_eval_ready.
+        eval_only = os.environ.get("EVAL_ONLY", "false").lower() == "true"
+        if not eval_only:
             probe_host = bench_runtime.benchmark_target_host or eval_node
             probe_port = bench_runtime.benchmark_port
             if not wait_for_port(probe_host, probe_port, timeout=30):
@@ -962,17 +965,24 @@ class SweepOrchestrator(
             elif os.environ.get("EVAL_ONLY", "false").lower() == "true":
                 reporter.report(JobStatus.BENCHMARK, JobStage.BENCHMARK, "Running eval-only evaluation")
                 logger.info("EVAL_ONLY=true: Skipping benchmark stage and running lm-eval evaluation...")
-                exit_code = self._run_post_eval(stop_event)
-                if exit_code != 0:
-                    message = f"Eval-only evaluation failed with exit code {exit_code}"
-                    logger.error(message)
-                    if not self.failures.written:
-                        cause = Cause(producer="eval", return_code=exit_code)
-                        self.failures.write_unless_process_failed(
-                            SrtFailure(FailureCode.BENCHMARK_FAILED, message, cause=cause)
-                        )
+                with self.events.stage(EventStage.READINESS) as readiness:
+                    readiness.failed = not self._wait_for_eval_ready(stop_event)
+                if readiness.failed:
+                    exit_code = 1
                 else:
-                    logger.info("Eval-only evaluation completed successfully")
+                    with self.events.stage(EventStage.EVAL) as evaluation:
+                        exit_code = self._run_post_eval(stop_event)
+                        if exit_code != 0:
+                            message = f"Eval-only evaluation failed with exit code {exit_code}"
+                            logger.error(message)
+                            if not self.failures.written:
+                                cause = Cause(producer="eval", return_code=exit_code)
+                                self.failures.write_unless_process_failed(
+                                    SrtFailure(FailureCode.BENCHMARK_FAILED, message, cause=cause)
+                                )
+                        else:
+                            logger.info("Eval-only evaluation completed successfully")
+                        evaluation.failed = exit_code != 0
             elif self.power_telemetry_blocks_benchmark():
                 message = "Required power telemetry failed startup"
                 logger.error("%s - skipping the formal benchmark", message)
@@ -987,7 +997,9 @@ class SweepOrchestrator(
                 if os.environ.get("RUN_EVAL", "false").lower() == "true" and exit_code == 0:
                     reporter.report(JobStatus.BENCHMARK, JobStage.BENCHMARK, "Running post-benchmark evaluation")
                     logger.info("RUN_EVAL=true: Running post-benchmark lm-eval evaluation...")
-                    eval_exit = self._run_post_eval(stop_event)
+                    with self.events.stage(EventStage.EVAL) as evaluation:
+                        eval_exit = self._run_post_eval(stop_event)
+                        evaluation.failed = eval_exit != 0
                     if eval_exit != 0:
                         logger.warning("Eval failed with exit code %d (benchmark result is still valid)", eval_exit)
                     else:
