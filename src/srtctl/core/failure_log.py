@@ -3,13 +3,13 @@
 
 """Coordinator-side failure records: ``logs/failures.jsonl``, the sweep-log human line and the optional stdout copy."""
 
-import json
 import logging
 import os
 import threading
 from pathlib import Path
 
 from srtctl.contract.failures import Cause, SrtFailure
+from srtctl.core.jsonl_log import JsonlLog
 from srtctl.core.launcher import get_launcher
 from srtctl.core.processes import ProcessRegistry
 from srtctl.core.schema import ReportingConfig, ReportingFailuresConfig
@@ -25,10 +25,8 @@ class FailureLog:
     def __init__(
         self, log_dir: Path, *, slurm_job_id: str, restart_count: int, file: bool = True, stdout: bool = False
     ) -> None:
-        self._path = log_dir / FAILURES_FILE
+        self._sink = JsonlLog(log_dir / FAILURES_FILE, prefix="SRT_FAILURE", file=file, stdout=stdout)
         self._identity = {"slurm_job_id": slurm_job_id, "restart_count": restart_count}
-        self._file = file
-        self._stdout = stdout
         self._written_processes: set[str] = set()
         self._enabled = True
         self.written = False
@@ -55,19 +53,12 @@ class FailureLog:
     def configure(self, reporting: ReportingConfig | None) -> None:
         """Apply the recipe's ``reporting.failures`` toggles; defaults when unset."""
         toggles = (reporting.failures if reporting else None) or ReportingFailuresConfig()
-        self._file, self._stdout = toggles.file, toggles.stdout
+        self._sink.file, self._sink.stdout = toggles.file, toggles.stdout
 
     def rotate(self) -> None:
         """Move a previous attempt's file to the next free ``failures.<N>.jsonl``."""
-        if not self._enabled or not self._path.exists():
-            return
-        n = 1
-        while (rotated := self._path.with_name(f"failures.{n}.jsonl")).exists():
-            n += 1
-        try:
-            self._path.rename(rotated)
-        except OSError as e:
-            logger.warning("Could not rotate %s: %s", self._path, e)
+        if self._enabled:
+            self._sink.rotate()
 
     def write(self, failure: SrtFailure) -> None:
         """Log the human line and append the record; never raises."""
@@ -76,16 +67,7 @@ class FailureLog:
         failure.identity = dict(self._identity)
         logger.error(failure.human_line())
         self.written = True
-        line = json.dumps(failure.record())
-        if self._file:
-            try:
-                self._path.parent.mkdir(parents=True, exist_ok=True)
-                with self._path.open("a") as f:
-                    f.write(line + "\n")
-            except OSError as e:
-                logger.warning("Could not write failure record to %s: %s", self._path, e)
-        if self._stdout:
-            print(f"SRT_FAILURE {line}", flush=True)
+        self._sink.append(failure.record())
 
     def flush_process_failures(self) -> bool:
         """Write a record per newly failed process; return whether any process failed."""
