@@ -161,6 +161,9 @@ model_paths:
 #   failures:
 #     file: true     # write <output_dir>/logs/failures.jsonl (default true)
 #     stdout: false  # also print each record as an SRT_FAILURE line in the sweep log (default false)
+#   events:
+#     file: true     # write <output_dir>/logs/events.jsonl (default true)
+#     stdout: false  # also print each event as an SRT_EVENT line in the sweep log (default false)
 
 # Usage:
 # In your job config, you can now use:

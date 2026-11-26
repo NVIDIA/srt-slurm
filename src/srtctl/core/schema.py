@@ -160,6 +160,18 @@ class ReportingFailuresConfig:
 
 
 @dataclass(frozen=True)
+class ReportingEventsConfig:
+    """Where the coordinator writes runtime events."""
+
+    # Append runtime events to `<job output dir>/logs/events.jsonl`.
+    file: bool = True
+    # Also print each event to the sweep log as a line starting with `SRT_EVENT `.
+    stdout: bool = False
+
+    Schema: ClassVar[type[Schema]] = Schema
+
+
+@dataclass(frozen=True)
 class ReportingConfig:
     """Reporting configuration for status updates, AI analysis, and log exports."""
 
@@ -171,6 +183,8 @@ class ReportingConfig:
     s3: "S3Config | None" = None
     # Structured failure records written by the in-job coordinator. Unset uses the defaults.
     failures: ReportingFailuresConfig | None = None
+    # Runtime events written by the in-job coordinator. Unset uses the defaults.
+    events: ReportingEventsConfig | None = None
 
     Schema: ClassVar[type[Schema]] = Schema
 
