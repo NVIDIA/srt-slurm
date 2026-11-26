@@ -61,6 +61,8 @@ The record explains the cause; Slurm reports the outcome.
    Slurm reports `CANCELLED` or `TIMEOUT` when it signals the job, not when the job exits. The coordinator records the signal when it arrives and then cleans up, which can take up to the cluster's `KillWait`. Read the file once `squeue` no longer shows the job as `CG` (completing).
 3. A failed job with no file is unclassified, not successful. It may be one of the gaps below.
 
+For which stage a job was in and how long each stage took, see [Runtime events](runtime-events.md).
+
 ## Known gaps
 
 - A coordinator that is killed without a chance to run cleanup (SIGKILL, node loss, out-of-memory kill) leaves no record.
