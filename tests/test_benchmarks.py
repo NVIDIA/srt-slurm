@@ -2521,7 +2521,10 @@ class TestSweepRunEvalIntegration:
                 mock_head.return_value = MagicMock()
                 with patch.object(orch, "start_all_workers", return_value={}):
                     with patch.object(orch, "start_frontend", return_value=[]):
-                        with patch.object(orch, "_run_post_eval", return_value=1):
+                        with (
+                            patch.object(orch, "_wait_for_eval_ready", return_value=True),
+                            patch.object(orch, "_run_post_eval", return_value=1),
+                        ):
                             with patch.object(orch, "run_postprocess"):
                                 with patch("srtctl.cli.do_sweep.StatusReporter") as mock_reporter_cls:
                                     mock_reporter_cls.from_config.return_value = MagicMock()

@@ -279,6 +279,30 @@ def test_eval_only_runs_readiness_then_eval_without_nesting(tmp_path, monkeypatc
     assert "benchmark" not in {stage for stage, _, _ in stages}
 
 
+def test_eval_only_eval_failure_finish_carries_the_code(tmp_path, monkeypatch):
+    monkeypatch.setenv("EVAL_ONLY", "true")
+
+    with patch.object(SweepOrchestrator, "_run_post_eval", return_value=1):
+        exit_code, log_dir = _mock_sweep(tmp_path)
+
+    assert exit_code == 1
+    assert _finished(log_dir, "readiness")["outcome"] == "success"
+    finish = _finished(log_dir, "eval")
+    assert (finish["outcome"], finish["code"]) == ("failed", "benchmark_failed")
+
+
+def test_eval_only_readiness_failure_skips_eval(tmp_path, monkeypatch):
+    monkeypatch.setenv("EVAL_ONLY", "true")
+
+    with patch.object(SweepOrchestrator, "_wait_for_service_ready", return_value=False):
+        exit_code, log_dir = _mock_sweep(tmp_path)
+
+    assert exit_code == 1
+    finish = _finished(log_dir, "readiness")
+    assert (finish["outcome"], finish["code"]) == ("failed", "health_check_timeout")
+    assert "eval" not in {e["stage"] for e in _events(log_dir)}
+
+
 def test_run_eval_failure_is_a_failed_eval_without_code(tmp_path, monkeypatch):
     monkeypatch.setenv("RUN_EVAL", "true")
     real_post_eval = SweepOrchestrator._run_post_eval
