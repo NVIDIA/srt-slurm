@@ -77,12 +77,14 @@ Not stages: telemetry start, tachometer start, connection info, and telemetry fi
 
 ### Where the model load lands
 
-Frontends differ in which stage waits for the model to load.
+Frontends differ in which stage waits for the model to load, by `frontend.type`.
 
-| Frontend | `workers` | `frontend` | `readiness` |
+| `frontend.type` | `workers` | `frontend` | `readiness` |
 | --- | --- | --- | --- |
-| `dynamo`, `vllm`, `sglang_direct`, `infera` | seconds | seconds | model load |
-| `static_router`-based, `llm_d`, `trtllm_serve` | seconds | model load (the frontend waits for every worker's `/health`) | seconds |
+| `dynamo`, `vllm`, `sglang`, `infera` | seconds | seconds | model load |
+| `sglang-router`, `smg`, `atomesh`, `tilert-router`, `llm-d` | seconds | model load (the frontend waits for every worker's `/health`) | seconds |
+| `trtllm_serve` | seconds | model load when disaggregated (waits for every worker's `/health`); seconds when aggregate | seconds when disaggregated; model load when aggregate |
+| `vllm-router` | seconds | seconds, or model load when it reads prefill bootstrap answers (Mooncake) | model load, or seconds when `frontend` waited |
 
 The figure comparable across frontends is the time to serve: from the `workers` start to the `readiness` finish.
 
