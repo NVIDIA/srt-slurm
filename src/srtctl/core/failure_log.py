@@ -8,7 +8,7 @@ import os
 import threading
 from pathlib import Path
 
-from srtctl.contract.failures import Cause, SrtFailure
+from srtctl.contract.failures import Cause, SrtFailure, as_failure
 from srtctl.core.jsonl_log import JsonlLog
 from srtctl.core.launcher import get_launcher
 from srtctl.core.processes import ProcessRegistry
@@ -25,11 +25,14 @@ class FailureLog:
     def __init__(
         self, log_dir: Path, *, slurm_job_id: str, restart_count: int, file: bool = True, stdout: bool = False
     ) -> None:
+        self.log_dir = log_dir
         self._sink = JsonlLog(log_dir / FAILURES_FILE, prefix="SRT_FAILURE", file=file, stdout=stdout)
-        self._identity = {"slurm_job_id": slurm_job_id, "restart_count": restart_count}
+        self.identity = {"slurm_job_id": slurm_job_id, "restart_count": restart_count}
         self._written_processes: set[str] = set()
+        self._recorded: list[BaseException] = []
         self._enabled = True
         self.written = False
+        self.primary: SrtFailure | None = None
         self.registry: ProcessRegistry | None = None
         self.stop_event: threading.Event | None = None
 
@@ -64,9 +67,10 @@ class FailureLog:
         """Log the human line and append the record; never raises."""
         if not self._enabled:
             return
-        failure.identity = dict(self._identity)
+        failure.identity = dict(self.identity)
         logger.error(failure.human_line())
         self.written = True
+        self.primary = self.primary or failure
         self._sink.append(failure.record())
 
     def flush_process_failures(self) -> bool:
@@ -87,3 +91,9 @@ class FailureLog:
         """Write ``failure`` only when no process failure explains it."""
         if not self.flush_process_failures():
             self.write(failure)
+
+    def record_exception(self, exc: BaseException) -> None:
+        """Record a raised exception once, however many handlers see it."""
+        if not any(exc is seen for seen in self._recorded):
+            self._recorded.append(exc)
+            self.write_unless_process_failed(as_failure(exc))

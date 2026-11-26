@@ -280,3 +280,29 @@ def test_raising_signal_hook_does_not_skip_cleanup(restore_signal_handlers):
     with pytest.raises(SystemExit):
         signal.raise_signal(signal.SIGTERM)
     assert order == ["cleanup"] and stop.is_set()
+
+
+def test_primary_is_the_first_written_failure(tmp_path):
+    first, second = _failure(), SrtFailure(FailureCode.UNKNOWN, "later")
+    log = FailureLog(tmp_path, slurm_job_id="42", restart_count=0)
+    log.write(first)
+    log.write(second)
+    assert log.primary is first
+
+    quiet = FailureLog(tmp_path, slurm_job_id="42", restart_count=0, file=False)
+    quiet.write(first)
+    assert quiet.primary is first
+    assert FailureLog.disabled().primary is None
+
+
+def test_record_exception_writes_once_per_exception(tmp_path):
+    log = FailureLog(tmp_path, slurm_job_id="42", restart_count=0)
+    exc = SrtFailure(FailureCode.UNKNOWN, "boom")
+    log.record_exception(exc)
+    log.record_exception(exc)
+    assert len(_lines(tmp_path / "failures.jsonl")) == 1
+
+    other = FailureLog(tmp_path / "other", slurm_job_id="42", restart_count=0)
+    other.record_exception(ValueError("x"))
+    (record,) = _lines(tmp_path / "other" / "failures.jsonl")
+    assert (record["code"], record["error"]) == ("unknown", "x")

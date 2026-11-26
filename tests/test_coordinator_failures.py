@@ -377,3 +377,13 @@ def test_failure_before_run_records_unknown(tmp_path, monkeypatch):
 
     (record,) = _records(log_dir)
     assert (record["code"], record["error"]) == ("unknown", "nodelist has 0 nodes")
+
+
+def test_unknown_benchmark_type_records_recipe_invalid(tmp_path):
+    orch = _orchestrator(tmp_path)
+
+    with patch("srtctl.benchmarks.get_runner", side_effect=ValueError("Unknown benchmark type: nope")):
+        assert _run_benchmark(orch) == 1
+
+    (record,) = _records(tmp_path)
+    assert (record["code"], record["error"]) == ("recipe_invalid", "Unknown benchmark type: nope")

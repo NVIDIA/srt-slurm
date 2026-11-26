@@ -975,7 +975,7 @@ class SweepOrchestrator(
         except Exception as e:
             logger.exception("Error during sweep")
             reporter.report(JobStatus.FAILED, JobStage.CLEANUP, str(e))
-            self.failures.write_unless_process_failed(as_failure(e))
+            self.failures.record_exception(e)
             exit_code = 1
 
         finally:
