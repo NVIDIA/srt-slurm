@@ -1,10 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for the runtime events contract and ``reporting.events`` configuration."""
+"""Tests for the runtime events contract, ``reporting.events`` configuration and ``EventLog``."""
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -57,7 +58,7 @@ def test_stage_writes_started_and_finished_pair(tmp_path, failures):
 
 def test_elapsed_ms_is_monotonic_duration(tmp_path, failures, monkeypatch):
     ticks = iter([100.0, 101.0, 103.5])
-    monkeypatch.setattr("srtctl.core.event_log.time.monotonic", lambda: next(ticks))
+    monkeypatch.setattr("srtctl.core.event_log.time", SimpleNamespace(monotonic=lambda: next(ticks)))
     log = EventLog(failures)
     with log.stage(EventStage.WORKERS):
         pass

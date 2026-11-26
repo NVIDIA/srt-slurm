@@ -335,7 +335,22 @@ def test_sigterm_during_readiness_fails_the_stage_and_still_writes_cleanup(tmp_p
     assert (finish["outcome"], finish["code"]) == ("failed", "terminated")
     last = _events(log_dir)[-1]
     assert (last["stage"], last["phase"]) == ("cleanup", "finished")
-    assert "exit_code" in last
+    assert last["exit_code"] == 1
+
+
+def test_sigterm_during_run_eval_reports_exit_code_1(tmp_path, monkeypatch, restore_signal_handlers):
+    monkeypatch.setenv("RUN_EVAL", "true")
+    with (
+        patch.object(SweepOrchestrator, "_run_post_eval", lambda self, stop: signal.raise_signal(signal.SIGTERM) or 0),
+        pytest.raises(SystemExit),
+    ):
+        _mock_sweep(tmp_path)
+
+    log_dir = tmp_path / "outputs" / "4242" / "logs"
+    assert _finished(log_dir, "eval")["outcome"] == "failed"
+    last = _events(log_dir)[-1]
+    assert (last["stage"], last["phase"]) == ("cleanup", "finished")
+    assert last["exit_code"] == 1
 
 
 def test_main_rotates_events_before_the_attempt(tmp_path, monkeypatch):

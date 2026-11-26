@@ -353,6 +353,10 @@ class SweepOrchestrator(
                 failures.append(node)
         return failures
 
+    def _host_setup_has_work(self) -> bool:
+        setup = self.config.host_setup
+        return setup.enabled and bool(setup.commands)
+
     def _run_host_setup(self) -> None:
         """Prepare each node's bare host before any worker starts."""
         setup = self.config.host_setup
@@ -361,7 +365,7 @@ class SweepOrchestrator(
         # Marks that the job reached this stage, which is what arms teardown --
         # including for a teardown-only block, where there is nothing to run here.
         self._host_setup_ran = True
-        if not setup.commands:
+        if not self._host_setup_has_work():
             return
         failures = self._run_host_commands(setup.commands, phase="setup")
         if not failures:
@@ -873,8 +877,7 @@ class SweepOrchestrator(
             # before anything containerized so workers see the prepared node.
             with self.events.stage(
                 EventStage.PREFLIGHT,
-                when=(self.config.host_setup.enabled and bool(self.config.host_setup.commands))
-                or self._clock_sync_enabled(),
+                when=self._host_setup_has_work() or self._clock_sync_enabled(),
             ):
                 self._run_host_setup()
 
@@ -1027,7 +1030,7 @@ class SweepOrchestrator(
                     SrtFailure(FailureCode.UNKNOWN, f"Sweep failed with exit code {exit_code}")
                 )
             with self.events.stage(EventStage.CLEANUP, record_failures=False) as cleanup:
-                cleanup.exit_code = exit_code
+                cleanup.exit_code = 1 if registry.received_signal else exit_code
                 stop_event.set()
                 registry.cleanup()
                 # After cleanup so the GPUs are idle before node state is reverted.

@@ -48,7 +48,7 @@ Values that were not observed are omitted.
 | `stage_start_sequence` | finished | `sequence` of the matching `started` record. |
 | `outcome` | finished | `success`, `failed` or `unknown`. |
 | `code`, `error` | failed finish | Copied from the attempt's primary failure record (the first line of `failures.jsonl`) when one exists at that moment. |
-| `exit_code`, `completed_at` | cleanup finish | The coordinator's exit code and the UTC end of reporting. Neither is the job result nor the Slurm release time. |
+| `exit_code`, `completed_at` | cleanup finish | The coordinator's exit code and the UTC time the cleanup stage finished. Neither is the job result nor the Slurm release time. |
 
 `outcome` is `success` when the stage's work returned normally and reported success, and `failed` when it raised, reported failure, or was ended by a shutdown signal. `unknown` means the outcome was not observed; readers must accept it.
 
@@ -56,7 +56,7 @@ The primary failure is copied because a stage often fails because of an earlier 
 
 ## Stages
 
-A stage is emitted only when its work runs. Stages run one after another today.
+A stage is emitted only when its work runs, except `workers` and `frontend`, which are also emitted in services-only jobs. Stages run one after another today.
 
 | Stage | Covers |
 | --- | --- |
@@ -71,7 +71,7 @@ A stage is emitted only when its work runs. Stages run one after another today.
 | `eval` | A post-benchmark eval (`RUN_EVAL`) or an eval-only run (`EVAL_ONLY`). In eval-only runs `readiness` finishes before `eval` starts, and a readiness failure emits no `eval`. A failed post-benchmark eval is `failed` with no `code` while the job still succeeds. |
 | `cleanup` | Teardown only: process cleanup, host teardown, postprocess and uploads. It starts after telemetry finalization. Its outcome is about teardown, never the job result; its finish carries `exit_code` and `completed_at`. |
 
-A stage's failure record is written before that stage's `finished` record, so the copy of `code` and `error` is always available.
+A stage's failure record is written before that stage's `finished` record, so a failed stage's finish can copy the primary failure when one exists.
 
 Not stages: telemetry start, tachometer start, connection info, and telemetry finalization. They emit no event, and a failure in them is in `failures.jsonl` and in the `cleanup` record's `exit_code`. Stage durations need not add up to the job time.
 
@@ -116,5 +116,6 @@ A requeued job starts with an existing `events.jsonl`. The coordinator first ren
 ## Known gaps
 
 - A coordinator that is killed without a chance to run cleanup (SIGKILL, node loss, out-of-memory kill) leaves a start without a finish and no `cleanup` record.
+- A shutdown signal during telemetry finalization, which runs before the cleanup stage, leaves no `cleanup` record.
 - Nothing is recorded before the recipe loads inside the job.
 - Under `launcher: docker`, or when the coordinator is re-run by hand in one allocation, rotated files can share a `restart_count`.
