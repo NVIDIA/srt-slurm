@@ -5,8 +5,11 @@
 
 Fixed ports are plain constants. Per-process ports are ``PortKind`` ranges at
 the bottom of this module, handed out by ``srtctl.core.topology.NodePortAllocator``.
+A cluster moves the first port of a kind listed in ``CONFIGURABLE_PORT_KINDS`` with
+``port_bases`` in srtslurm.yaml.
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 # Shared infrastructure services.
@@ -21,7 +24,7 @@ FRONTEND_INTERNAL_PORT = 8180
 
 # Shared worker endpoint ports.
 # SGLang uses this for --kv-events-config; vLLM uses it for
-# DYN_VLLM_KV_EVENT_PORT.
+# DYN_VLLM_KV_EVENT_PORT. A cluster moves it with port_bases.kv_events in srtslurm.yaml.
 KV_EVENTS_PORT_BASE = 3000
 
 # SGLang backend ports.
@@ -172,3 +175,27 @@ TOKENSPEED_PORTS = PortKind("tokenspeed", TOKENSPEED_PORT_BASE, TOKENSPEED_PORT_
 # SMG binds one handshake per endpoint on the frontend node, including remote workers.
 TOKENSPEED_ZMQ_PORTS = PortKind("tokenspeed_zmq", TOKENSPEED_ZMQ_PORT_BASE)
 TOKENSPEED_METRICS_PORTS = PortKind("tokenspeed_metrics", TOKENSPEED_METRICS_PORT_BASE, per_node=True)
+
+# Kinds whose first port a cluster may move with ``port_bases`` in srtslurm.yaml, for node
+# images where another service already holds the default. A kind qualifies when the job's
+# allocator hands out every port of it, no consumer reads its base constant directly
+# (tests/test_port_bases.py checks that), and no recipe key already sets its base.
+CONFIGURABLE_PORT_KINDS: tuple[PortKind, ...] = (KV_EVENTS_PORTS,)
+
+
+def validate_port_bases(port_bases: Mapping[str, int]) -> dict[str, int]:
+    """Check srtslurm.yaml ``port_bases`` and return it as ``NodePortAllocator`` bases.
+
+    Only the kind and the port range are checked. Whether the block that grows
+    upward from the base stays clear of other listeners is the cluster's choice.
+    """
+    configurable = sorted(kind.name for kind in CONFIGURABLE_PORT_KINDS)
+    for name, base in port_bases.items():
+        if name not in configurable:
+            raise ValueError(
+                f"port_bases.{name}: not a configurable port kind; srtslurm.yaml port_bases accepts "
+                f"{', '.join(configurable)}"
+            )
+        if not 1024 <= base <= 65535:
+            raise ValueError(f"port_bases.{name}: {base} is outside 1024-65535")
+    return dict(port_bases)

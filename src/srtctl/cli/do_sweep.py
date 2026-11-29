@@ -146,9 +146,14 @@ class SweepOrchestrator(
         """Compute physical process topology from endpoints (cached).
 
         Port defaults come from ``srtctl.ports`` and are allocated
-        deterministically within a job.
+        deterministically within a job; srtslurm.yaml ``port_bases`` moves a
+        kind's first port.
         """
-        allocator = NodePortAllocator(bases={SIDECAR_GRPC_PORTS.name: self.config.dynamo.sidecar_port})
+        if self.runtime.port_bases:
+            logger.info("Port bases from srtslurm.yaml port_bases: %s", self.runtime.port_bases)
+        allocator = NodePortAllocator(
+            bases={**self.runtime.port_bases, SIDECAR_GRPC_PORTS.name: self.config.dynamo.sidecar_port}
+        )
         return self.config.worker_processes(self.endpoints, port_allocator=allocator)
 
     @functools.cached_property
