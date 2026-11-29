@@ -562,7 +562,7 @@ consumer derives one port from another.
 | `sys` | 7500 | 1 | global | every process (`DYN_SYSTEM_PORT`) |
 | `http` | 6100 | 32 | per node | endpoint leaders (a router connects) |
 | `bootstrap` | 7200 | 1 | per node | prefill endpoints |
-| `kv_events` | 5200 | 1 | global | every process (block per DP rank: vLLM local, SGLang the worker's) |
+| `kv_events` | 3000 | 1 | global | every process (block per DP rank: vLLM local, SGLang the worker's; base: `port_bases.kv_events` in `srtslurm.yaml`) |
 | `nixl` | 5400 | 1 | global | every process (block per DP size) |
 | `dp_rpc` | 8400 | 1 | per node | vLLM DP endpoints |
 | `kvbm_zmq` | 5600 | 2 | global | KVBM leaders (pub, ack = pub + 1) |
@@ -575,6 +575,8 @@ consumer derives one port from another.
 | `trtllm_dist_init` | 29500 | 1 | global | TRT-LLM endpoints (leader's `MASTER_PORT`) |
 
 Fixed constants: frontend public port 8000, internal 8180 (behind nginx); etcd 2379, NATS 4222.
+
+A cluster whose nodes already use a default moves a kind's base with [`port_bases`](cluster-config.md#cluster-config-fields) in `srtslurm.yaml`. Only the kinds in `CONFIGURABLE_PORT_KINDS` (`srtctl/ports.py`) can be moved, currently `kv_events`.
 
 ### Process Relationships
 
