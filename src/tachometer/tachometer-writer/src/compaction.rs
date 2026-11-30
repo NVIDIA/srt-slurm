@@ -205,9 +205,15 @@ fn compact_with_polars(
         maintain_order: true,
     };
 
+    // Sink to a temporary name and rename, so neither the compactor nor a reader of the
+    // capture directory ever sees a partially written chunk or final.parquet.
+    let pending = pending_output(output_path)?;
     sorted
-        .sink_parquet(&output_path.to_path_buf(), sink_options, None)
+        .sink_parquet(&pending.path().to_path_buf(), sink_options, None)
         .map_err(|e| crate::NoMoreError::Arrow(format!("Failed to sink parquet: {}", e)))?;
+    pending
+        .persist(output_path)
+        .map_err(|e| crate::NoMoreError::Io(e.error))?;
 
     // Read back row count (sink_parquet doesn't return it).
     //
@@ -233,8 +239,165 @@ fn compact_with_polars(
     Ok(total_rows)
 }
 
-/// Compact current out-*.parquet files into incomplete-N.parquet and upload to remote storage.
+/// Rows per sorted chunk. A chunk takes whole out-*.parquet files until it reaches this size,
+/// so it holds less than this plus one file (rows_per_parquet, 1M by default). One Polars
+/// compaction peaks at about 1 GiB per million rows of typical scrape data, so the peak stays
+/// flat however long the run is. At ~37k rows/s a 120 s sync interval is 4-5 chunks.
+const CHUNK_ROWS: u64 = 1_000_000;
+
+/// A same-directory temporary file that `persist` renames onto `output_path`.
+fn pending_output(output_path: &Path) -> Result<tempfile::NamedTempFile> {
+    let dir = output_path.parent().unwrap_or_else(|| Path::new("."));
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".tachometer-compact-").suffix(".tmp");
+    // Same mode as a directly created file (0666 less the umask), not tempfile's 0600:
+    // other users read final.parquet from shared run directories.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    Ok(builder.tempfile_in(dir)?)
+}
+
+fn parquet_num_rows(path: &Path) -> Option<u64> {
+    let file = File::open(path).ok()?;
+    let metadata = parquet::file::metadata::ParquetMetaDataReader::new()
+        .parse_and_finish(&file)
+        .ok()?;
+    u64::try_from(metadata.file_metadata().num_rows()).ok()
+}
+
+/// Split files, in order, into consecutive groups that each close once they reach `chunk_rows`.
+fn group_by_rows(paths: &[std::path::PathBuf], chunk_rows: u64) -> Vec<Vec<std::path::PathBuf>> {
+    let mut groups: Vec<Vec<std::path::PathBuf>> = Vec::new();
+    let mut group_rows = 0u64;
+    for path in paths {
+        match groups.last_mut() {
+            Some(group) if group_rows < chunk_rows => group.push(path.clone()),
+            _ => {
+                groups.push(vec![path.clone()]);
+                group_rows = 0;
+            }
+        }
+        group_rows += parquet_num_rows(path).unwrap_or(chunk_rows);
+    }
+    groups
+}
+
+fn parse_incomplete_index(name: &str) -> Option<usize> {
+    name.strip_prefix("incomplete-")
+        .and_then(|s| s.strip_suffix(".parquet"))
+        .and_then(|s| s.parse().ok())
+}
+
+/// Reserve the next incomplete-N.parquet name, past any chunk already in the directory.
+fn next_incomplete_filename(existing: &[String]) -> String {
+    if let Some(next_idx) = existing
+        .iter()
+        .filter_map(|name| parse_incomplete_index(name))
+        .max()
+        .map(|max_idx| max_idx + 1)
+    {
+        INCOMPLETE_COUNTER.fetch_max(next_idx, Ordering::SeqCst);
+    }
+    format!(
+        "incomplete-{}.parquet",
+        INCOMPLETE_COUNTER.fetch_add(1, Ordering::SeqCst)
+    )
+}
+
+/// Write `output_path` as the row groups of `chunks`, in order, copied without decoding.
+///
+/// Memory stays at one column chunk's buffered copy regardless of the run length. Each
+/// chunk is sorted by (metric_name, time_since_start) and chunks cover consecutive time
+/// ranges, so the output is sorted within each chunk's row groups, not globally.
+/// Returns the row count, or Ok(None) without writing when the chunks cannot be spliced:
+/// differing schemas or a chunk without metric_name_clean (one this code did not compact).
+fn concat_sorted_chunks(chunks: &[std::path::PathBuf], output_path: &Path) -> Result<Option<u64>> {
+    use parquet::column::writer::ColumnCloseResult;
+    use parquet::file::metadata::ParquetMetaDataReader;
+    use parquet::file::writer::SerializedFileWriter;
+
+    let parquet_err = |e: parquet::errors::ParquetError| crate::NoMoreError::Parquet(e.to_string());
+    let mut inputs = Vec::with_capacity(chunks.len());
+    for path in chunks {
+        let file = File::open(path)?;
+        let metadata = ParquetMetaDataReader::new()
+            .parse_and_finish(&file)
+            .map_err(parquet_err)?;
+        inputs.push((file, metadata));
+    }
+    let Some((_, first)) = inputs.first() else {
+        return Ok(None);
+    };
+    let schema = first.file_metadata().schema();
+    let has_clean = first
+        .file_metadata()
+        .schema_descr()
+        .columns()
+        .iter()
+        .any(|c| c.name() == "metric_name_clean");
+    if !has_clean
+        || inputs
+            .iter()
+            .any(|(_, m)| m.file_metadata().schema() != schema)
+    {
+        return Ok(None);
+    }
+    let root = first.file_metadata().schema_descr().root_schema_ptr();
+    // The Arrow schema (large strings etc.) travels in the key-value metadata.
+    let key_values = first
+        .file_metadata()
+        .key_value_metadata()
+        .cloned()
+        .unwrap_or_default();
+
+    let mut pending = pending_output(output_path)?;
+    {
+        let props = Arc::new(parquet::file::properties::WriterProperties::builder().build());
+        let mut writer =
+            SerializedFileWriter::new(pending.as_file_mut(), root, props).map_err(parquet_err)?;
+        for kv in key_values {
+            writer.append_key_value_metadata(kv);
+        }
+        for (file, metadata) in &inputs {
+            for rg in metadata.row_groups() {
+                let mut rg_out = writer.next_row_group().map_err(parquet_err)?;
+                for column in rg.columns() {
+                    let close = ColumnCloseResult {
+                        bytes_written: column.compressed_size() as _,
+                        rows_written: rg.num_rows() as _,
+                        metadata: column.clone(),
+                        bloom_filter: None,
+                        column_index: None,
+                        offset_index: None,
+                    };
+                    rg_out.append_column(file, close).map_err(parquet_err)?;
+                }
+                rg_out.close().map_err(parquet_err)?;
+            }
+        }
+        writer.close().map_err(parquet_err)?;
+    }
+    pending
+        .persist(output_path)
+        .map_err(|e| crate::NoMoreError::Io(e.error))?;
+    Ok(Some(
+        inputs
+            .iter()
+            .map(|(_, m)| m.file_metadata().num_rows() as u64)
+            .sum(),
+    ))
+}
+
+/// Compact the out-*.parquet files written since the last sync into new sorted
+/// incomplete-N.parquet chunks and upload them to remote storage.
 /// This is for periodic syncs during long-running jobs to provide durability.
+///
+/// Earlier chunks are never re-read: each sync sorts about CHUNK_ROWS rows at a
+/// time, so its memory does not grow with the run. Remote storage holds every chunk until
+/// the shutdown compaction replaces them with final.parquet.
 ///
 /// # Arguments
 /// * `local_dir` - Local directory containing intermediate files
@@ -242,12 +405,21 @@ fn compact_with_polars(
 /// * `remote_path` - Path prefix in the remote store
 ///
 /// # Returns
-/// Ok(number_of_files_compacted) on success, or an error if compaction/upload fails.
+/// Ok(number_of_out_files_compacted) on success, or an error if compaction/upload fails.
 /// Returns Ok(0) if there were no files to compact.
 pub async fn periodic_compact_and_sync(
     local_dir: &Path,
     remote_store: Arc<dyn ObjectStore>,
     remote_path: &str,
+) -> Result<usize> {
+    periodic_compact_and_sync_chunked(local_dir, remote_store, remote_path, CHUNK_ROWS).await
+}
+
+async fn periodic_compact_and_sync_chunked(
+    local_dir: &Path,
+    remote_store: Arc<dyn ObjectStore>,
+    remote_path: &str,
+    chunk_rows: u64,
 ) -> Result<usize> {
     // Find all out-*.parquet files
     let mut parquet_files = Vec::new();
@@ -277,7 +449,7 @@ pub async fn periodic_compact_and_sync(
         }
     }
 
-    if parquet_files.is_empty() && incomplete_parquet_files.len() <= 1 {
+    if parquet_files.is_empty() {
         info!("No new parquet files to sync");
         return Ok(0);
     }
@@ -297,123 +469,72 @@ pub async fn periodic_compact_and_sync(
         a_idx.cmp(&b_idx)
     });
 
-    let parse_incomplete_index = |name: &str| -> Option<usize> {
-        name.strip_prefix("incomplete-")
-            .and_then(|s| s.strip_suffix(".parquet"))
-            .and_then(|s| s.parse().ok())
-    };
-
-    // Sort incomplete-*.parquet files by index
-    incomplete_parquet_files.sort_by(|a, b| {
-        let a_idx = parse_incomplete_index(a).unwrap_or(0);
-        let b_idx = parse_incomplete_index(b).unwrap_or(0);
-        a_idx.cmp(&b_idx)
-    });
-
-    let num_files = parquet_files.len() + incomplete_parquet_files.len();
     info!(
-        "Periodic sync: compacting {} out-*.parquet + {} incomplete-*.parquet files",
+        "Periodic sync: compacting {} new out-*.parquet files ({} earlier chunks left as they are)",
         parquet_files.len(),
         incomplete_parquet_files.len()
     );
 
-    // Validate parquet files and build list for compaction
     // Skip corrupt files (e.g., from interrupted writes)
-    let mut files_to_delete: Vec<String> = Vec::new();
-
-    for filename in &incomplete_parquet_files {
-        let path = local_dir.join(filename);
-        if is_valid_parquet_file(&path).unwrap_or(false) {
-            files_to_delete.push(filename.clone());
-        } else {
-            warn!("Skipping invalid parquet file: {}", filename);
-            let _ = std::fs::remove_file(&path);
-        }
-    }
+    let mut valid_paths: Vec<std::path::PathBuf> = Vec::new();
     for filename in &parquet_files {
         let path = local_dir.join(filename);
         if is_valid_parquet_file(&path).unwrap_or(false) {
-            files_to_delete.push(filename.clone());
+            valid_paths.push(path);
         } else {
             warn!("Skipping invalid parquet file: {}", filename);
             let _ = std::fs::remove_file(&path);
         }
     }
 
-    // Build list of valid parquet paths for Polars compaction
-    let parquet_paths: Vec<std::path::PathBuf> =
-        files_to_delete.iter().map(|f| local_dir.join(f)).collect();
-
-    if parquet_paths.is_empty() {
+    if valid_paths.is_empty() {
         info!("No valid parquet files to compact");
         return Ok(0);
     }
 
-    // Get next incomplete index
-    if let Some(next_idx) = incomplete_parquet_files
-        .iter()
-        .filter_map(|name| parse_incomplete_index(name))
-        .max()
-        .map(|max_idx| max_idx + 1)
-    {
-        let current_idx = INCOMPLETE_COUNTER.load(Ordering::SeqCst);
-        if next_idx > current_idx {
-            INCOMPLETE_COUNTER.store(next_idx, Ordering::SeqCst);
-        }
-    }
-    let incomplete_idx = INCOMPLETE_COUNTER.fetch_add(1, Ordering::SeqCst);
-    let incomplete_filename = format!("incomplete-{}.parquet", incomplete_idx);
+    let mut compacted = 0;
+    for group in group_by_rows(&valid_paths, chunk_rows) {
+        let incomplete_filename = next_incomplete_filename(&incomplete_parquet_files);
+        let local_incomplete_path = local_dir.join(&incomplete_filename);
+        // Use Polars-based compaction (with sorting and metric_name_clean)
+        // This ensures incomplete files are queryable with the same efficiency as final.parquet
+        let total_rows = compact_with_polars(&group, None, &local_incomplete_path)?;
+        info!(
+            "Wrote {} locally with {} rows from {} files",
+            incomplete_filename,
+            total_rows,
+            group.len()
+        );
 
-    // Use Polars-based compaction (with sorting and metric_name_clean)
-    // This ensures incomplete files are queryable with the same efficiency as final.parquet
-    let local_incomplete_path = local_dir.join(&incomplete_filename);
-    let total_rows = compact_with_polars(&parquet_paths, None, &local_incomplete_path)?;
-    info!(
-        "Wrote {} locally with {} rows",
-        incomplete_filename, total_rows
-    );
-
-    // Upload to remote storage
-    info!("Uploading {} to remote storage...", incomplete_filename);
-    upload_file_to_remote(
-        &local_incomplete_path,
-        &remote_store,
-        remote_path,
-        &incomplete_filename,
-    )
-    .await?;
-    info!("Uploaded {} to remote storage", incomplete_filename);
-
-    // Delete the source files that were successfully read and merged
-    // (corrupt files were already removed during reading)
-    let mut deleted_count = 0;
-    for filename in &files_to_delete {
-        if filename == &incomplete_filename {
-            continue; // Don't delete the new incomplete file we just wrote
-        }
-        let path = local_dir.join(filename);
-        if let Err(e) = std::fs::remove_file(&path) {
-            warn!("Failed to delete {}: {}", filename, e);
-        } else {
-            deleted_count += 1;
-        }
-
-        // Also delete from remote if it's an incomplete-* file
-        if filename.starts_with("incomplete-") {
-            let remote_incomplete_path = ObjectPath::from(format!("{}/{}", remote_path, filename));
-            if let Err(e) = remote_store.delete(&remote_incomplete_path).await {
-                warn!("Failed to delete {} from remote: {}", filename, e);
-            } else {
-                info!("Deleted {} from remote storage", filename);
+        // The chunk now holds these rows: delete the sources before uploading, so a failed
+        // upload cannot make the next sync compact the same rows into a second chunk.
+        for path in &group {
+            if let Err(e) = std::fs::remove_file(path) {
+                warn!("Failed to delete {}: {}", path.display(), e);
             }
         }
-    }
-    info!("Deleted {} source parquet files", deleted_count);
+        compacted += group.len();
 
-    Ok(num_files)
+        info!("Uploading {} to remote storage...", incomplete_filename);
+        upload_file_to_remote(
+            &local_incomplete_path,
+            &remote_store,
+            remote_path,
+            &incomplete_filename,
+        )
+        .await?;
+        info!("Uploaded {} to remote storage", incomplete_filename);
+    }
+
+    Ok(compacted)
 }
 
 /// Compact intermediate files from local disk into final.parquet, then upload to remote storage.
+///
+/// Rows since the last periodic sync are sorted into chunks of bounded size first; final.parquet
+/// then splices every chunk's row groups in time order without decoding them. Each row group is
+/// sorted by (metric_name, time_since_start) and carries metric_name_clean; the file as a whole
+/// is sorted only within each chunk.
 ///
 /// # Arguments
 /// * `local_dir` - Local directory containing intermediate files (current.arrow, out-N.parquet, incomplete-N.parquet)
@@ -488,35 +609,23 @@ pub async fn compact_and_upload(
         a_idx.cmp(&b_idx)
     });
 
-    // Collect valid parquet file paths, validating each one
-    let mut parquet_paths: Vec<std::path::PathBuf> = Vec::new();
-    let mut successfully_read_files: Vec<String> = Vec::new();
-
-    // Check incomplete-*.parquet files first
-    for filename in &incomplete_parquet_files {
-        let path = local_dir.join(filename);
-        if is_valid_parquet_file(&path).unwrap_or(false) {
-            parquet_paths.push(path);
-            successfully_read_files.push(filename.clone());
-        } else {
-            warn!("Skipping invalid parquet file: {}", filename);
-            let _ = std::fs::remove_file(&path);
+    // Skip corrupt files (e.g., from interrupted writes)
+    let valid_paths = |filenames: &[String]| -> Vec<std::path::PathBuf> {
+        let mut paths = Vec::new();
+        for filename in filenames {
+            let path = local_dir.join(filename);
+            if is_valid_parquet_file(&path).unwrap_or(false) {
+                paths.push(path);
+            } else {
+                warn!("Skipping invalid parquet file: {}", filename);
+                let _ = std::fs::remove_file(&path);
+            }
         }
-    }
-
-    // Check out-*.parquet files
-    for filename in &out_parquet_files {
-        let path = local_dir.join(filename);
-        if is_valid_parquet_file(&path).unwrap_or(false) {
-            parquet_paths.push(path);
-            successfully_read_files.push(filename.clone());
-        } else {
-            warn!("Skipping invalid parquet file: {}", filename);
-            let _ = std::fs::remove_file(&path);
-        }
-    }
-
-    let all_parquet_files = successfully_read_files;
+        paths
+    };
+    // Sorted chunks from periodic syncs, in time order.
+    let mut chunk_paths = valid_paths(&incomplete_parquet_files);
+    let out_paths = valid_paths(&out_parquet_files);
 
     // Check current.arrow (use as_ref to avoid move)
     let arrow_path = current_arrow_path
@@ -524,21 +633,66 @@ pub async fn compact_and_upload(
         .filter(|p| std::fs::metadata(p).map(|m| m.len() > 0).unwrap_or(false))
         .cloned();
 
-    if parquet_paths.is_empty() && arrow_path.is_none() {
+    if chunk_paths.is_empty() && out_paths.is_empty() && arrow_path.is_none() {
         info!("No data to compact");
         return Ok(());
     }
 
     info!(
-        "Starting compaction with Polars: {} parquet files + {} arrow file",
-        parquet_paths.len(),
+        "Starting compaction: {} sorted chunks + {} out-*.parquet files + {} arrow file",
+        chunk_paths.len(),
+        out_paths.len(),
         if arrow_path.is_some() { 1 } else { 0 }
     );
 
-    // Use Polars for fast parallel sort and compaction
+    // Sort the rows written since the last sync (out-*.parquet, then current.arrow) into
+    // further chunks of bounded size, exactly as a periodic sync would.
+    let mut groups = group_by_rows(&out_paths, CHUNK_ROWS);
+    if arrow_path.is_some() && groups.is_empty() {
+        groups.push(Vec::new());
+    }
+    let last_group = groups.len().saturating_sub(1);
+    for (i, group) in groups.iter().enumerate() {
+        let arrow = if i == last_group {
+            arrow_path.as_deref()
+        } else {
+            None
+        };
+        let chunk_filename = next_incomplete_filename(&incomplete_parquet_files);
+        let chunk_path = local_dir.join(&chunk_filename);
+        match compact_with_polars(group, arrow, &chunk_path) {
+            Ok(rows) => info!("Wrote {} locally with {} rows", chunk_filename, rows),
+            // A corrupt current.arrow alone must not cost the rest of the capture.
+            Err(e) if group.is_empty() => {
+                warn!("Skipping current.arrow: {}", e);
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+        for path in group.iter().map(|p| p.as_path()).chain(arrow) {
+            if let Err(e) = std::fs::remove_file(path) {
+                warn!("Failed to delete {}: {}", path.display(), e);
+            }
+        }
+        chunk_paths.push(chunk_path);
+    }
+
     let local_final_path = local_dir.join("final.parquet");
-    let total_rows = compact_with_polars(&parquet_paths, arrow_path.as_deref(), &local_final_path)?;
-    info!("Wrote final.parquet locally with {} rows", total_rows);
+    match concat_sorted_chunks(&chunk_paths, &local_final_path)? {
+        Some(rows) => info!(
+            "Wrote final.parquet locally with {} rows from {} sorted chunks",
+            rows,
+            chunk_paths.len()
+        ),
+        None => {
+            warn!(
+                "Chunks differ in schema or lack metric_name_clean; sorting all {} files in one pass",
+                chunk_paths.len()
+            );
+            let total_rows = compact_with_polars(&chunk_paths, None, &local_final_path)?;
+            info!("Wrote final.parquet locally with {} rows", total_rows);
+        }
+    }
 
     // Upload final.parquet to remote storage
     info!("Uploading final.parquet to remote storage...");
@@ -552,17 +706,16 @@ pub async fn compact_and_upload(
     info!("Uploaded final.parquet to remote storage");
 
     // Clean up intermediate files from local disk
-    for filename in &all_parquet_files {
-        let path = local_dir.join(filename);
-        if let Err(e) = std::fs::remove_file(&path) {
-            warn!("Failed to delete {}: {}", filename, e);
+    for path in &chunk_paths {
+        if let Err(e) = std::fs::remove_file(path) {
+            warn!("Failed to delete {}: {}", path.display(), e);
         } else {
-            info!("Deleted intermediate file: {}", filename);
+            info!("Deleted intermediate file: {}", path.display());
         }
     }
 
-    // Delete current.arrow
-    if let Some(arrow_path) = current_arrow_path {
+    // Delete a current.arrow that could not be compacted
+    if let Some(arrow_path) = current_arrow_path.filter(|p| p.exists()) {
         if let Err(e) = std::fs::remove_file(&arrow_path) {
             warn!("Failed to delete current.arrow: {}", e);
         } else {
@@ -636,4 +789,263 @@ async fn upload_file_to_remote(
         .map_err(|e| crate::NoMoreError::S3(format!("Failed to upload {}: {}", filename, e)))?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::array::{Array, Float64Array, LargeStringArray, StringArray};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::record_batch::RecordBatch;
+    use object_store::local::LocalFileSystem;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+    /// Rows shaped like the scraper's output, one per metric name, at times t0, t0+1, ...
+    fn part(names: &[&str], t0: f64) -> RecordBatch {
+        let n = names.len();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("scraper_endpoint", DataType::Utf8, false),
+            Field::new("metric_name", DataType::Utf8, false),
+            Field::new("metric_value", DataType::Float64, false),
+            Field::new("histogram_bucket_lower", DataType::Float64, true),
+            Field::new("histogram_bucket_upper", DataType::Float64, true),
+            Field::new("histogram_sum", DataType::Float64, true),
+            Field::new("histogram_count", DataType::Float64, true),
+            Field::new("time_since_start", DataType::Float64, false),
+            Field::new("timestamp_ns", DataType::Int64, false),
+        ]));
+        let times: Vec<f64> = (0..n).map(|i| t0 + i as f64).collect();
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["ep"; n])),
+                Arc::new(StringArray::from(names.to_vec())),
+                Arc::new(Float64Array::from(times.clone())),
+                Arc::new(Float64Array::from(vec![None; n])),
+                Arc::new(Float64Array::from(vec![None; n])),
+                Arc::new(Float64Array::from(vec![None; n])),
+                Arc::new(Float64Array::from(vec![None; n])),
+                Arc::new(Float64Array::from(times.clone())),
+                Arc::new(arrow::array::Int64Array::from(
+                    times
+                        .iter()
+                        .map(|t| 1_700_000_000_000_000_000 + (*t * 1e9) as i64)
+                        .collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .unwrap()
+    }
+
+    fn write_out(dir: &Path, idx: usize, batch: &RecordBatch) {
+        let file = File::create(dir.join(format!("out-{idx}.parquet"))).unwrap();
+        let mut writer = parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+        writer.write(batch).unwrap();
+        writer.close().unwrap();
+    }
+
+    fn write_arrow(dir: &Path, batch: &RecordBatch) {
+        let file = File::create(dir.join("current.arrow")).unwrap();
+        let mut writer = arrow::ipc::writer::StreamWriter::try_new(file, &batch.schema()).unwrap();
+        writer.write(batch).unwrap();
+        writer.finish().unwrap();
+    }
+
+    fn names_in(dir: &Path, prefix: &str) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with(prefix))
+            .collect();
+        names.sort_by_key(|n| parse_incomplete_index(n).unwrap_or(0));
+        names
+    }
+
+    /// Per row group: (metric_name, time_since_start) pairs.
+    fn row_groups(path: &Path) -> Vec<Vec<(String, f64)>> {
+        let groups = parquet_num_row_groups(path);
+        (0..groups)
+            .map(|rg| {
+                let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(path).unwrap())
+                    .unwrap()
+                    .with_row_groups(vec![rg])
+                    .build()
+                    .unwrap();
+                let mut rows = Vec::new();
+                for batch in reader {
+                    let batch = batch.unwrap();
+                    let names = batch
+                        .column_by_name("metric_name")
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<LargeStringArray>()
+                        .expect("Polars large-string schema survives the splice");
+                    let times = batch
+                        .column_by_name("time_since_start")
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<Float64Array>()
+                        .unwrap();
+                    for i in 0..batch.num_rows() {
+                        rows.push((names.value(i).to_string(), times.value(i)));
+                    }
+                }
+                rows
+            })
+            .collect()
+    }
+
+    fn parquet_num_row_groups(path: &Path) -> usize {
+        parquet::file::metadata::ParquetMetaDataReader::new()
+            .parse_and_finish(&File::open(path).unwrap())
+            .unwrap()
+            .num_row_groups()
+    }
+
+    fn setup() -> (tempfile::TempDir, tempfile::TempDir, Arc<dyn ObjectStore>) {
+        let local = tempfile::tempdir().unwrap();
+        let remote = tempfile::tempdir().unwrap();
+        let store: Arc<dyn ObjectStore> =
+            Arc::new(LocalFileSystem::new_with_prefix(remote.path()).unwrap());
+        (local, remote, store)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn periodic_sync_never_rereads_earlier_chunks() {
+        let (local, remote, store) = setup();
+        write_out(local.path(), 1, &part(&["b", "a", "c"], 0.0));
+        assert_eq!(
+            periodic_compact_and_sync(local.path(), store.clone(), "run")
+                .await
+                .unwrap(),
+            1
+        );
+        let first = names_in(local.path(), "incomplete-");
+        assert_eq!(first.len(), 1);
+        let first_bytes = std::fs::read(local.path().join(&first[0])).unwrap();
+
+        write_out(local.path(), 2, &part(&["z", "y"], 10.0));
+        assert_eq!(
+            periodic_compact_and_sync(local.path(), store.clone(), "run")
+                .await
+                .unwrap(),
+            1
+        );
+        let chunks = names_in(local.path(), "incomplete-");
+        assert_eq!(chunks.len(), 2, "each sync adds a chunk");
+        assert_eq!(chunks[0], first[0]);
+        assert_eq!(
+            std::fs::read(local.path().join(&chunks[0])).unwrap(),
+            first_bytes,
+            "the earlier chunk is left as it was"
+        );
+        let second: Vec<_> = row_groups(&local.path().join(&chunks[1]))
+            .concat()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(
+            second,
+            ["y", "z"],
+            "the new chunk holds only the new rows, sorted"
+        );
+        assert_eq!(names_in(local.path(), "out-").len(), 0);
+        assert_eq!(names_in(&remote.path().join("run"), "incomplete-"), chunks);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn periodic_sync_bounds_rows_per_chunk() {
+        let (local, _remote, store) = setup();
+        for idx in 1..=3 {
+            write_out(
+                local.path(),
+                idx,
+                &part(&["m", "n", "o"], idx as f64 * 10.0),
+            );
+        }
+        assert_eq!(
+            periodic_compact_and_sync_chunked(local.path(), store, "run", 6)
+                .await
+                .unwrap(),
+            3
+        );
+        let rows: Vec<u64> = names_in(local.path(), "incomplete-")
+            .iter()
+            .map(|n| parquet_num_rows(&local.path().join(n)).unwrap())
+            .collect();
+        assert_eq!(rows, [6, 3]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutdown_splices_sorted_chunks_into_final() {
+        let (local, remote, store) = setup();
+        write_out(local.path(), 1, &part(&["b", "a"], 0.0));
+        write_out(local.path(), 2, &part(&["a", "c"], 10.0));
+        periodic_compact_and_sync_chunked(local.path(), store.clone(), "run", 2)
+            .await
+            .unwrap();
+        assert_eq!(names_in(local.path(), "incomplete-").len(), 2);
+        // Rows since the last sync: one more part and the arrow tail.
+        write_out(local.path(), 3, &part(&["c", "b"], 20.0));
+        write_arrow(local.path(), &part(&["a"], 30.0));
+
+        compact_and_upload(local.path(), store.clone(), "run")
+            .await
+            .unwrap();
+
+        let entries = |dir: &Path| -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(entries(local.path()), ["final.parquet"]);
+        assert_eq!(entries(&remote.path().join("run")), ["final.parquet"]);
+
+        let final_path = local.path().join("final.parquet");
+        let groups = row_groups(&final_path);
+        for rows in &groups {
+            let mut sorted = rows.clone();
+            sorted.sort_by(|x, y| x.0.cmp(&y.0).then(x.1.total_cmp(&y.1)));
+            assert_eq!(rows, &sorted, "every row group is sorted");
+        }
+        let mut all: Vec<_> = groups.concat();
+        all.sort_by(|x, y| x.1.total_cmp(&y.1));
+        let expected = [
+            ("b", 0.0),
+            ("a", 1.0),
+            ("a", 10.0),
+            ("c", 11.0),
+            ("c", 20.0),
+            ("b", 21.0),
+            ("a", 30.0),
+        ];
+        assert_eq!(
+            all,
+            expected
+                .iter()
+                .map(|(n, t)| (n.to_string(), *t))
+                .collect::<Vec<_>>(),
+            "every row exactly once"
+        );
+        let metadata = parquet::file::metadata::ParquetMetaDataReader::new()
+            .parse_and_finish(&File::open(&final_path).unwrap())
+            .unwrap();
+        assert!(metadata
+            .file_metadata()
+            .schema_descr()
+            .columns()
+            .iter()
+            .any(|c| c.name() == "metric_name_clean"));
+        assert!(
+            metadata
+                .file_metadata()
+                .created_by()
+                .is_some_and(|c| c.starts_with("parquet-rs")),
+            "final.parquet is spliced from the chunks, not re-sorted by Polars"
+        );
+        assert!(groups.len() >= 3, "at least one row group per chunk");
+    }
 }
