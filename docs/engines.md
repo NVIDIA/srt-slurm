@@ -451,9 +451,20 @@ All workers must answer `/health` before router startup. ATOMesh then queries
 Mooncake `/query` and rejects an empty engine-ID map; the worker registry gates
 benchmark readiness and native vLLM `/metrics` are collected.
 
-This mode requires Mooncake on both roles, prefill DP=1, a shared engine config,
-one router, enabled health checks, and `prefill.restart: never`: ATOMesh caches
-engine IDs at startup. NIXL is not supported by this integration.
+This mode requires Mooncake on both roles, a shared engine config, one router,
+enabled health checks, and `prefill.restart: never`: ATOMesh caches engine IDs at
+startup. NIXL is not supported by this integration.
+
+A prefill DP pool (for example DEP4) must set
+`roles.prefill.args.data-parallel-external-lb: true`. srtctl then launches one
+`vllm serve --data-parallel-rank <k>` per rank, each with its own HTTP port and
+`VLLM_MOONCAKE_BOOTSTRAP_PORT`, and passes one `--prefill <url> <port>` per rank.
+vLLM starts a bootstrap server per external-LB rank, so each rank's `/query`
+returns only its own engine and ATOMesh pairs decode with the rank that ran the
+prefill. Prefill DP behind a single internal-LB server is rejected: ATOMesh would
+have to pin the vLLM DP rank (`X-data-parallel-rank`) and discover the DP size,
+which it does not do for vLLM. See the
+[DeepSeek-V4.1-Flash example](https://github.com/NVIDIA/srt-slurm/blob/main/examples/vllm/atomesh-mooncake-dsv41flash-pdep4-ddep8.yaml).
 Decode may use `data-parallel-size` greater than one with vLLM's internal load
 balancing. One API endpoint owns the decode DP pool; ATOMesh does not expand it
 into rank-specific URLs. `data-parallel-external-lb` is rejected. See the

@@ -10,7 +10,7 @@ from marshmallow import ValidationError
 
 from srtctl.backends import AtomBackend, VLLMBackend
 from srtctl.core.schema import FrontendConfig, ResourceConfig, RestartPolicy, RoleConfig, SrtConfig
-from srtctl.core.topology import Process
+from srtctl.core.topology import Endpoint, NodePortAllocator, Process
 from srtctl.frontends import AtomeshFrontend
 
 
@@ -51,7 +51,7 @@ def test_rejects_unsupported_vllm_config(overrides: dict, message: str) -> None:
     ("role", "settings", "message"),
     [
         ("prefill", {"restart": RestartPolicy(policy="on-failure")}, "prefill restart: never"),
-        ("prefill", {"args": {"data-parallel-size": 2}}, "prefill data-parallel-size: 1"),
+        ("prefill", {"args": {"data-parallel-size": 2}}, "data-parallel-external-lb: true"),
         (
             "decode",
             {"args": {"data-parallel-size": 2, "data-parallel-external-lb": True}},
@@ -149,3 +149,57 @@ def test_vllm_bootstrap_health_and_metrics_follow_allocated_workers() -> None:
     assert frontend.worker_metrics_path(backend, "prefill") == "/metrics"
     with pytest.raises(ValueError, match="allocated Mooncake bootstrap port"):
         frontend.worker_bootstrap_port(backend, replace(processes[0], bootstrap_port=None))
+
+
+def test_mooncake_prefill_dp_runs_one_server_and_bootstrap_port_per_rank() -> None:
+    """External-LB prefill ranks each start a bootstrap server, so each gets its own port and router entry."""
+    config = _config(
+        roles={
+            "prefill": RoleConfig(
+                nodes=1,
+                workers=1,
+                gpus=4,
+                args={"data-parallel-size": 4, "data-parallel-external-lb": True, "enable-expert-parallel": True},
+            ),
+            "decode": RoleConfig(nodes=1, workers=1, gpus=8, args={"data-parallel-size": 8}),
+        }
+    )
+    backend = config.backend
+    endpoints = [
+        Endpoint("prefill", 0, ("n0",), gpu_indices=frozenset(range(4))),
+        Endpoint("decode", 0, ("n1",), gpu_indices=frozenset(range(8))),
+    ]
+    allocator = NodePortAllocator(bases={"bootstrap": 7300})
+    processes = backend.endpoints_to_processes(endpoints, port_allocator=allocator, frontend_type="atomesh")
+    prefills = [process for process in processes if process.endpoint_mode == "prefill"]
+    assert [process.dp_rank for process in prefills] == [0, 1, 2, 3]
+    assert [process.bootstrap_port for process in prefills] == [7300, 7301, 7302, 7303]
+    with patch("srtctl.core.slurm.get_hostname_ip", return_value="10.0.0.1"):
+        assert [backend.get_process_environment(p)["VLLM_MOONCAKE_BOOTSTRAP_PORT"] for p in prefills] == [
+            "7300",
+            "7301",
+            "7302",
+            "7303",
+        ]
+    frontend = AtomeshFrontend()
+    with patch("srtctl.frontends.static_router.get_hostname_ip", side_effect=lambda node, *_: node):
+        workers = frontend.collect_workers(backend, processes)
+    command = frontend.build_router_command(workers, "0.0.0.0", 8000, backend)
+    prefill_args = [command[i + 1 : i + 3] for i, arg in enumerate(command) if arg == "--prefill"]
+    assert prefill_args == [[f"http://n0:{p.http_port}", str(p.bootstrap_port)] for p in prefills]
+    assert len({p.http_port for p in prefills}) == 4
+    assert command.count("--decode") == 1
+
+
+def test_internal_lb_prefill_dp_keeps_one_bootstrap_port() -> None:
+    """One internal-LB server runs one bootstrap server on its rank 0 (vLLM ``data_parallel_index == 0``)."""
+    backend = VLLMBackend(
+        connector="mooncake",
+        roles={"prefill": RoleConfig(args={"data-parallel-size": 4}), "decode": RoleConfig(args={})},
+    )
+    endpoints = [Endpoint("prefill", 0, ("n0",), gpu_indices=frozenset(range(4))), Endpoint("decode", 0, ("n1",))]
+    processes = backend.endpoints_to_processes(
+        endpoints, port_allocator=NodePortAllocator(bases={"bootstrap": 7300}), frontend_type="atomesh"
+    )
+    assert [p.bootstrap_port for p in processes if p.endpoint_mode == "prefill"] == [7300]
+

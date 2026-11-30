@@ -1113,14 +1113,20 @@ class VLLMBackend(Backend):
         return [self._with_connector_ports(process, allocator) for process in processes]
 
     def _with_bootstrap_ports(self, processes: list[Process], allocator: NodePortAllocator) -> list[Process]:
-        """Allocate on each prefill engine's leader; its other nodes register at that same port."""
+        """Allocate on each prefill engine's leader; its other nodes register at that same port.
+
+        With ``data-parallel-external-lb`` every DP rank is a server of its own and
+        vLLM starts one bootstrap server per rank (``local_engines_only``), each
+        registering at ``127.0.0.1``, so every rank process gets its own port.
+        """
         if self.bootstrap_port_env("prefill") is None:
             return processes
-        ports: dict[tuple[int, int], int] = {}
+        per_rank = self.is_external_lb("prefill")
+        ports: dict[tuple[int, int, int | None], int] = {}
         result = []
         for process in processes:
             if process.endpoint_mode == "prefill":
-                key = (process.endpoint_index, process.engine_id)
+                key = (process.endpoint_index, process.engine_id, process.dp_rank if per_rank else None)
                 if key not in ports:
                     ports[key] = allocator.next(BOOTSTRAP_PORTS, process.node)
                 process = replace(process, bootstrap_port=ports[key])
