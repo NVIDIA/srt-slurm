@@ -1,25 +1,41 @@
-# GLM-5.3 with Dynamo on Vera Rubin (FP8 KV)
+# GLM-5.3 on Vera Rubin (FP8 KV)
 
-This directory holds the hecate form of the RapLab
-[DEP16 c620 EGM FP8 KV recipe](../vrnvl72-lab-w2-fp8/glm5.3-disagg-5p1d-tp4-dep16-c620-egm-4x256.yaml):
-GLM-5.3 BTK pareto05 with FP8 KV, five TP4 prefill workers, one DEP16 decode
-worker and 620 users. Topology, engine arguments, worker tuning, routing,
-concurrency and the AgentX workload are unchanged. Cluster settings follow the
-[wave 2 recipes](../vrnvl72-w2/README.md) and the
-[EGM recipes](../vrnvl72/README.md#egm-over-nvlink); see
-[Hecate settings](#hecate-settings). Update model, image, cache, Dynamo wheel
-and AgentX checkout paths for your cluster.
+These Hecate recipes serve GLM-5.3 NVFP4 weights with FP8 KV and four GPUs per
+node. Set the account, partition and network interface in `srtslurm.yaml`.
 
-## Recipe
+| Recipe | Source | Frontend | Prefill workers / GPUs each | Decode workers / GPUs each | Concurrency | Nodes |
+| --- | --- | --- | --- | --- | --- | --- |
+| [DEP16 c900 UniPool FP8 KV](glm5.3-disagg-5p1d-tp4-dep16-c900.yaml) | MR !193 `pareto10-fp8` | `trtllm-serve` | 5 / 4 | 1 / 16 | 900 | 9 |
+| [DEP16 c620 EGM FP8 KV](glm5.3-disagg-5p1d-tp4-dep16-c620-egm-4x256.yaml) | pareto05 (FP8 KV) | Dynamo | 5 / 4 | 1 / 16 | 620 | 10 |
 
-Each node has four GPUs. The node count includes the dedicated Dynamo frontend
-and benchmark client, which share one node.
+## Pareto10 with `trtllm-serve` and UniPool
 
-| Recipe | Source | Prefill workers / GPUs each | Decode workers / GPUs each | Concurrency | Nodes |
-| --- | --- | --- | --- | --- | --- |
-| [DEP16 c620 EGM FP8 KV](glm5.3-disagg-5p1d-tp4-dep16-c620-egm-4x256.yaml) | pareto05 (FP8 KV) | 5 / 4 | 1 / 16 | 620 | 10 |
+The first decode node hosts both the `trtllm-serve disaggregated` orchestrator
+and the AgentX client. The first worker rank to claim `/logs/kv_pool.addr`
+starts the UniPool master. Each prefill rank lends 240 GiB to the pool. Decode
+ranks 0–3 lend 180 GiB each and ranks 4–15 lend 264 GiB each.
+
+The recipe expects the Hecate SM107 image built from TRT-LLM `96ed7a7b` with
+AgentX `b7b16cf8` baked in, plus the offline Hugging Face and dataset caches
+listed in the YAML. Set `default_partition: batch-xdr`,
+`use_segment_sbatch_directive: true`, and `use_gpus_per_node_directive: false`
+in the Hecate `srtslurm.yaml`. `UCX_CUDA_IPC_ENABLE_MNNVL` requires a single
+NVLink domain. The three-hour job limit preserves the source budget for startup,
+warmup, the one-hour measured window and drain. AgentX exports to
+`logs/agentx/aiperf_results` within the run directory. The benchmark wrapper
+preserves the source recipe's request-error and metric-coverage checks.
+
+```bash
+srtctl dry-run -f recipes/trtllm/glm5.3/vrnvl72-fp8/glm5.3-disagg-5p1d-tp4-dep16-c900.yaml
+```
 
 ## EGM over NVLink
+
+The c620 recipe brings the RapLab
+[DEP16 c620 EGM FP8 KV load point](../vrnvl72-lab-w2-fp8/glm5.3-disagg-5p1d-tp4-dep16-c620-egm-4x256.yaml)
+to Hecate. The Dynamo frontend and benchmark client share a dedicated tenth
+node. Cluster settings follow the [wave 2 recipes](../vrnvl72-w2/README.md) and
+the [EGM recipes](../vrnvl72/README.md#egm-over-nvlink).
 
 The recipe keeps BTK's pool size but serves the pool from native EGM providers
 over NVLink instead of RDMA. Each prefill rank's 256GiB BTK segment becomes one of
