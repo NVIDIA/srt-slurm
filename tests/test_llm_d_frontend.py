@@ -229,6 +229,7 @@ def test_without_epp_config_srtctl_runs_the_guide_scorers(path: Path, tmp_path: 
         environment={},
         srun_options={},
         nodes=SimpleNamespace(het_group_for=lambda node: None),
+        port_bases={},
     )
     processes = [Process("node0", frozenset({0}), 7500, 6100, "agg", 0)]
     with (
@@ -361,6 +362,7 @@ def test_start_frontends_writes_the_router_files_and_starts_epp_then_envoy(tmp_p
         environment={},
         srun_options={},
         nodes=SimpleNamespace(het_group_for=lambda node: None),
+        port_bases={},
     )
     processes = [
         Process("node0", frozenset({0}), 7500, 6100, "prefill", 0),
@@ -649,6 +651,7 @@ def test_sglang_dp_prefill_ranks_are_endpoints_behind_a_proxy_on_their_node(tmp_
         srun_options={},
         nodes=SimpleNamespace(het_group_for=lambda node: None),
         model_path=Path("/model"),
+        port_bases={},
     )
     processes = [
         Process("node0", frozenset(range(4)), 7500, 6100, "prefill", 0),
@@ -858,6 +861,7 @@ def test_start_frontends_points_the_token_producer_at_the_prefill_worker(tmp_pat
         srun_options={},
         model_path=Path("/models/qwen"),
         nodes=SimpleNamespace(het_group_for=lambda node: None),
+        port_bases={},
     )
     processes = [
         Process("node1", frozenset({0}), 7501, 6100, "decode", 0, proxy_port=9600),

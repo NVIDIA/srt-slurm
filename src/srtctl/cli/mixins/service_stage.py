@@ -524,6 +524,7 @@ class ServiceStageMixin:
                         nodes=tuple(nodes),
                         node_ips=node_ips,
                         process=process,
+                        processes=tuple(self.backend_processes),
                         config=self.config,
                         frontend_node=frontend_node,
                         frontend_ip=frontend_ip,

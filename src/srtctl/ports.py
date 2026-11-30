@@ -178,9 +178,30 @@ TOKENSPEED_METRICS_PORTS = PortKind("tokenspeed_metrics", TOKENSPEED_METRICS_POR
 
 # Kinds whose first port a cluster may move with ``port_bases`` in srtslurm.yaml, for node
 # images where another service already holds the default. A kind qualifies when the job's
-# allocator hands out every port of it, no consumer reads its base constant directly
-# (tests/test_port_bases.py checks that), and no recipe key already sets its base.
-CONFIGURABLE_PORT_KINDS: tuple[PortKind, ...] = (KV_EVENTS_PORTS,)
+# allocator hands out every port of it, no consumer reads its base constant directly, and
+# no recipe key already sets its base (tests/test_port_bases.py checks the list). Left out:
+# ``sys`` (a recipe validator recomputes the system ports from the default base), ``dp_rpc``
+# (a vLLM DP worker whose topology allocates no RPC port falls back to the constant) and
+# ``sidecar_grpc`` (``dynamo.sidecar_port`` sets it).
+CONFIGURABLE_PORT_KINDS: tuple[PortKind, ...] = (
+    HTTP_PORTS,
+    BOOTSTRAP_PORTS,
+    KV_EVENTS_PORTS,
+    NIXL_PORTS,
+    KVBM_ZMQ_PORTS,
+    PROXY_PORTS,
+    LLM_D_DP_RANK_PORTS,
+    NCCL_PORTS,
+    DIST_INIT_PORTS,
+    GRPC_HTTP_PORTS,
+    VLLM_SCAN_PORTS,
+    MORIIO_HANDSHAKE_PORTS,
+    MORIIO_NOTIFY_PORTS,
+    TRTLLM_DIST_INIT_PORTS,
+    TOKENSPEED_PORTS,
+    TOKENSPEED_ZMQ_PORTS,
+    TOKENSPEED_METRICS_PORTS,
+)
 
 
 def validate_port_bases(port_bases: Mapping[str, int]) -> dict[str, int]:

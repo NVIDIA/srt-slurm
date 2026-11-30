@@ -22,7 +22,6 @@ from typing import TYPE_CHECKING, Any
 
 from marshmallow import ValidationError
 
-from srtctl.ports import SGLANG_BOOTSTRAP_PORT_BASE
 from srtctl.services.config import HttpProbe, ServiceReadinessConfig
 from srtctl.services.registry import ServiceKind, ServiceLaunchContext, register_service
 
@@ -125,7 +124,14 @@ class LLMDSidecarService(ServiceKind):
             and ctx.config.topology.num_prefill > 0
             and isinstance(ctx.config.backend_for_role("prefill"), SGLangBackend)
         ):
-            return {"SGLANG_BOOTSTRAP_PORT": str(SGLANG_BOOTSTRAP_PORT_BASE)}
+            # One value for every prefill the EPP may pick: the port of the first prefill on its node.
+            bootstrap_ports = [
+                process.bootstrap_port
+                for process in ctx.processes
+                if process.endpoint_mode == "prefill" and process.bootstrap_port is not None
+            ]
+            if bootstrap_ports:
+                return {"SGLANG_BOOTSTRAP_PORT": str(min(bootstrap_ports))}
         return {}
 
     def attaches_to(self, process: Process) -> bool:

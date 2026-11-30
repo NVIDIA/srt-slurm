@@ -3,10 +3,12 @@
 
 """srtslurm.yaml ``port_bases`` moves the first port of a port kind for the whole job.
 
-The validation tests pin what a cluster may set. The launch tests run example
-recipes through the mock orchestrator with the setting on and check that every
-place that carries the KV-events port (the engine's publisher endpoint and the
-Dynamo worker's ``DYN_VLLM_KV_EVENT_PORT``) moved together, and nothing else moved.
+The validation tests pin what a cluster may set. The list tests keep
+``CONFIGURABLE_PORT_KINDS`` honest: a kind may be listed only while nothing reads
+its base constant, and every kind is either listed or left out for a stated reason.
+The launch tests run every example recipe through the mock orchestrator with all
+listed kinds moved at once: every place that carries one of those ports has to
+move with it, and nothing else may change.
 """
 
 from __future__ import annotations
@@ -25,15 +27,23 @@ from srtctl.core.schema import ClusterConfig
 from srtctl.core.topology import NodePortAllocator
 from srtctl.ports import (
     CONFIGURABLE_PORT_KINDS,
-    HTTP_PORTS,
+    DP_RPC_PORTS,
     KV_EVENTS_PORTS,
+    SIDECAR_GRPC_PORTS,
     SYS_PORTS,
     PortKind,
     validate_port_bases,
 )
-from tests.launch_snapshots import REPO_ROOT, render_launch_plan, snapshot_path
+from tests.launch_snapshots import REPO_ROOT, example_recipes, render_launch_plan, snapshot_path
 
 MOVED = {"port_bases": {"kv_events": 3100}}
+
+# Why a kind is not in CONFIGURABLE_PORT_KINDS. A new PortKind must be added to one of the two.
+NOT_CONFIGURABLE = {
+    SYS_PORTS.name: "a recipe validator recomputes the system ports from the default base",
+    DP_RPC_PORTS.name: "a vLLM DP worker whose topology allocates no RPC port falls back to the constant",
+    SIDECAR_GRPC_PORTS.name: "dynamo.sidecar_port sets it",
+}
 
 
 class TestValidatePortBases:
@@ -44,7 +54,11 @@ class TestValidatePortBases:
         bases = validate_port_bases({"kv_events": 3100})
         assert NodePortAllocator(bases=bases).next(KV_EVENTS_PORTS) == 3100
 
-    @pytest.mark.parametrize("name", ["kv-events", "http", SYS_PORTS.name, "etcd"])
+    @pytest.mark.parametrize("kind", CONFIGURABLE_PORT_KINDS, ids=lambda kind: kind.name)
+    def test_every_listed_kind_is_accepted(self, kind: PortKind):
+        assert validate_port_bases({kind.name: 40000}) == {kind.name: 40000}
+
+    @pytest.mark.parametrize("name", ["kv-events", "etcd", *NOT_CONFIGURABLE])
     def test_a_kind_that_is_not_configurable_is_rejected(self, name):
         with pytest.raises(ValueError, match=rf"port_bases\.{name}: not a configurable port kind.*kv_events"):
             validate_port_bases({name: 3100})
@@ -53,6 +67,10 @@ class TestValidatePortBases:
     def test_a_port_outside_the_allowed_range_is_rejected(self, port):
         with pytest.raises(ValueError, match=rf"port_bases\.kv_events: {port} is outside 1024-65535"):
             validate_port_bases({"kv_events": port})
+
+
+def _all_kinds() -> dict[str, PortKind]:
+    return {value.name: value for value in vars(ports).values() if isinstance(value, PortKind)}
 
 
 def _base_constant(kind: PortKind) -> str:
@@ -66,23 +84,33 @@ def _base_constant(kind: PortKind) -> str:
 
 
 def _readers(constant: str) -> list[str]:
-    """Source files other than ports.py that mention ``constant``."""
+    """Source files other than ports.py whose code uses ``constant`` (comments and imports do not count)."""
     source = Path(ports.__file__).parent
-    return sorted(
-        path.relative_to(source).as_posix()
-        for path in source.rglob("*.py")
-        if path.name != "ports.py" and re.search(rf"\b{constant}\b", path.read_text())
-    )
+    found = []
+    for path in sorted(source.rglob("*.py")):
+        if path.name == "ports.py":
+            continue
+        for node in ast.walk(ast.parse(path.read_text())):
+            used = isinstance(node, ast.Name) and node.id == constant and isinstance(node.ctx, ast.Load)
+            if used or (isinstance(node, ast.Attribute) and node.attr == constant):
+                found.append(path.relative_to(source).as_posix())
+                break
+    return found
 
 
-@pytest.mark.parametrize("kind", CONFIGURABLE_PORT_KINDS, ids=lambda kind: kind.name)
-def test_nothing_reads_the_base_constant_of_a_configurable_kind(kind: PortKind):
-    """A moved base reaches every consumer only while they all read the allocated port."""
-    assert _readers(_base_constant(kind)) == []
+class TestConfigurableKinds:
+    @pytest.mark.parametrize("kind", CONFIGURABLE_PORT_KINDS, ids=lambda kind: kind.name)
+    def test_nothing_reads_the_base_constant_of_a_listed_kind(self, kind: PortKind):
+        """A moved base reaches every consumer only while they all read the allocated port."""
+        assert _readers(_base_constant(kind)) == []
 
+    def test_the_reader_check_finds_a_kind_that_does_not_qualify(self):
+        assert "backends/vllm.py" in _readers(_base_constant(DP_RPC_PORTS))
 
-def test_the_reader_check_finds_a_kind_that_does_not_qualify():
-    assert "cli/mixins/benchmark_stage.py" in _readers(_base_constant(HTTP_PORTS))
+    def test_every_kind_is_listed_or_left_out_for_a_reason(self):
+        listed = {kind.name for kind in CONFIGURABLE_PORT_KINDS}
+        assert listed.isdisjoint(NOT_CONFIGURABLE)
+        assert listed | set(NOT_CONFIGURABLE) == set(_all_kinds())
 
 
 class TestClusterSetting:
@@ -109,36 +137,72 @@ class TestClusterSetting:
             cluster_port_bases()
 
 
-def _moved_lines(default: str, moved: str) -> list[tuple[str, str]]:
-    return [(a, b) for a, b in zip(default.splitlines(), moved.splitlines(), strict=True) if a != b]
+# Every listed kind moved to a block of its own above anything srtctl assigns by default. A block
+# holds 40 allocations of the kind (8 for TokenSpeed, whose ports sit 1024 apart).
+_WIDTHS = {
+    kind.name: kind.stride * 8 if kind is ports.TOKENSPEED_PORTS else max(600, kind.stride * 40)
+    for kind in CONFIGURABLE_PORT_KINDS
+}
+_NEW_BASES: dict[str, int] = {}
+_next_base = 40000
+for _kind in CONFIGURABLE_PORT_KINDS:
+    _NEW_BASES[_kind.name] = _next_base
+    _next_base += _WIDTHS[_kind.name]
+assert _next_base <= 65536
+_PORT = re.compile(r"(?<![0-9A-Za-z])(\d{4,5})(?![0-9A-Za-z])")
+
+# Listed kinds whose ports no example recipe puts into a launch plan; the list tests still cover them.
+UNSEEN_IN_EXAMPLES = {ports.KVBM_ZMQ_PORTS.name, ports.GRPC_HTTP_PORTS.name}
 
 
-@pytest.mark.parametrize(
-    ("recipe", "carriers"),
-    [
-        # SGLang inside the Dynamo worker: one publisher endpoint per worker.
-        (
-            "examples/features/dynamo-fault-tolerance.yaml",
-            ['"endpoint": "tcp://*:3100"', '"endpoint": "tcp://*:3101"'],
-        ),
-        # vLLM next to a Dynamo sidecar: the engine's endpoint and the sidecar's subscriber port.
-        (
-            "examples/vllm/dynamo-sidecar-agg.yaml",
-            ['"endpoint": "tcp://127.0.0.1:3100"', "DYN_VLLM_KV_EVENT_PORT: 3100"],
-        ),
-    ],
-)
-def test_port_bases_moves_only_the_kv_events_port(recipe: str, carriers: list[str]):
-    path = REPO_ROOT / recipe
-    default = snapshot_path(path).read_text()
-    moved = render_launch_plan(path, cluster_config=MOVED)
+def _kind_of(port: int) -> PortKind | None:
+    """The moved kind whose block holds ``port``."""
+    for kind in CONFIGURABLE_PORT_KINDS:
+        base = _NEW_BASES[kind.name]
+        if base <= port < base + _WIDTHS[kind.name]:
+            return kind
+    return None
 
-    for carrier in carriers:
-        assert carrier in moved
-    changed = _moved_lines(default, moved)
-    assert changed
-    for before, after in changed:
-        assert re.sub(r"\b30(\d\d)\b", r"31\1", before) == after
+
+def _moved_back(plan: str) -> tuple[str, set[str]]:
+    """``plan`` with every moved port put back on its default, and the names of the kinds found in it."""
+    seen: set[str] = set()
+
+    def restore(match: re.Match[str]) -> str:
+        port = int(match.group(1))
+        kind = _kind_of(port)
+        if kind is None:
+            return match.group(1)
+        seen.add(kind.name)
+        return str(port - _NEW_BASES[kind.name] + kind.base)
+
+    return _PORT.sub(restore, plan), seen
+
+
+@pytest.mark.parametrize("recipe", example_recipes(), ids=lambda path: path.relative_to(REPO_ROOT).as_posix())
+def test_every_consumer_follows_a_moved_base(recipe: Path):
+    """With every listed kind moved, an example's launch plan differs from the default one only in those ports."""
+    moved = render_launch_plan(recipe, cluster_config={"port_bases": _NEW_BASES})
+    restored, seen = _moved_back(moved)
+
+    default = snapshot_path(recipe).read_text()
+    if restored != default:
+        # A snapshot that depends on the checkout's path: compare with a fresh default render.
+        default = render_launch_plan(recipe)
+    assert restored == default
+
+    # A consumer that still read a default would leave the kind's first default port in the plan.
+    numbers = set(_PORT.findall(moved))
+    for name in seen:
+        assert str(_all_kinds()[name].base) not in numbers, f"{name}: the default port is still in the launch plan"
+
+
+def test_the_examples_exercise_the_listed_kinds():
+    """The launch test above means something only for kinds whose ports show up in some example's plan."""
+    seen: set[str] = set()
+    for recipe in example_recipes():
+        seen |= _moved_back(render_launch_plan(recipe, cluster_config={"port_bases": _NEW_BASES}))[1]
+    assert seen == {kind.name for kind in CONFIGURABLE_PORT_KINDS} - UNSEEN_IN_EXAMPLES
 
 
 def test_vllm_publisher_and_dynamo_subscriber_move_together(tmp_path: Path, monkeypatch):
@@ -167,5 +231,6 @@ def test_vllm_publisher_and_dynamo_subscriber_move_together(tmp_path: Path, monk
             assert f'"endpoint": "tcp://*:{port}"' in plan
             assert f"DYN_VLLM_KV_EVENT_PORT: {port}" in plan
     assert f":{KV_EVENTS_PORTS.base}" not in moved
-    for before, after in _moved_lines(default, moved):
+    changed = [(a, b) for a, b in zip(default.splitlines(), moved.splitlines(), strict=True) if a != b]
+    for before, after in changed:
         assert re.sub(r"\b30(\d\d)\b", r"31\1", before) == after
