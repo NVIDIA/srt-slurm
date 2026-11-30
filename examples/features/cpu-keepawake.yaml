@@ -1,0 +1,67 @@
+# Keep the CPUs out of deep idle states for the run, without root.
+#
+# A host thread that waits on the GPU is woken through an interrupt and other threads,
+# each landing on an idle CPU; a CPU in a deep (power-gated) idle state adds its exit
+# latency to that wake-up. configs/cpu-keepawake.py forks one SCHED_IDLE process per CPU
+# that wakes every 4 ms, so the cpuidle governor stops picking states with a longer target
+# residency. Each node's log, logs/service_cpu-keepawake*.out, lists the node's idle states
+# and how often each was entered per second. With passwordless sudo, disabling the states in
+# host_setup (cpupower idle-set) does the same without the service. See docs/cpu-idle.md.
+#
+# Aliases (`qwen3-0.6b`, `sglang`) resolve through srtslurm.yaml; see examples/README.md.
+
+schema: 2
+name: "qwen3-0.6b-cpu-keepawake"
+
+slurm:
+  time_limit: "00:30:00"
+
+model:
+  path: "qwen3-0.6b"
+  container: "sglang"
+  precision: "bf16"
+
+resources:
+  gpu_type: "h100"
+  gpus_per_node: 8
+
+frontend:
+  type: sglang-router
+  enable_multiple_frontends: false
+
+engine: sglang
+roles:
+  agg:
+    nodes: 1
+    workers: 2
+    gpus: 1
+    args:
+      served-model-name: "Qwen/Qwen3-0.6B"
+      tensor-parallel-size: 1
+      mem-fraction-static: 0.5
+      context-length: 4096
+
+services:
+  - name: cpu-keepawake
+    command:
+      - python3
+      - /configs/cpu-keepawake.py
+      - --period-ms
+      - "4"
+    placement:
+      node: compute         # every engine worker node
+    start: before_workers   # active before the engines start
+    srun_options:
+      whole: ""             # srun --whole: every CPU of the node's allocation, not one task's
+    readiness:
+      log:
+        pattern: 'waking \d+ CPUs'
+      timeout_seconds: 300  # includes the container start
+    inherit_discovery_env: false
+    # critical: false (default). If it dies, the run goes on with deep idle allowed.
+
+benchmark:
+  type: "sa-bench"
+  isl: 128
+  osl: 128
+  concurrencies: "4x8"

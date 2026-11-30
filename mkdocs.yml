@@ -97,6 +97,7 @@ nav:
   - Run and Operate:
       - Monitoring: monitoring.md
       - SLURM FAQ: slurm-faq.md
+      - CPU Idle States: cpu-idle.md
       - Status API: status-api-spec.md
   - Analyze:
       - Observability and Telemetry: observability.md
