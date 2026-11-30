@@ -109,11 +109,27 @@ def test_launch_plan_starts_the_router_after_the_workers() -> None:
 
 def test_preamble_exposes_configs_dir_and_optional_setup_script() -> None:
     frontend = SGLRouterFrontend()
-    assert frontend.build_bash_preamble(SimpleNamespace(setup_script=None)) == 'export PATH="$PATH:/configs"'
+    assert frontend.build_bash_preamble(SimpleNamespace(setup_script=None)) == 'export PATH="/configs:$PATH"'
     with_setup = frontend.build_bash_preamble(SimpleNamespace(setup_script="install.sh"))
     assert with_setup is not None
-    assert with_setup.startswith('export PATH="$PATH:/configs" && ')
+    assert with_setup.startswith('export PATH="/configs:$PATH" && ')
     assert "install.sh" in with_setup
+
+
+def test_metrics_fallback_parses_worker_counts_and_health() -> None:
+    frontend = SGLRouterFrontend()
+    healthy_metrics = (
+        'sgl_router_workers{mode="plain"} 0\n'
+        'sgl_router_workers{mode="prefill"} 2\n'
+        'sgl_router_workers{mode="decode"} 1\n'
+        'sgl_router_worker_health{worker_url="http://a:6100"} 1\n'
+        'sgl_router_worker_health{worker_url="http://b:6100"} 1\n'
+        'sgl_router_worker_health{worker_url="http://c:6100"} 1\n'
+    )
+    assert frontend.parse_metrics_health(healthy_metrics, 2, 1).ready
+    assert not frontend.parse_metrics_health(healthy_metrics, 3, 1).ready
+    unhealthy = healthy_metrics.replace('worker_url="http://c:6100"} 1', 'worker_url="http://c:6100"} 0')
+    assert not frontend.parse_metrics_health(unhealthy, 2, 1).ready
 
 
 def test_only_sglang_http_workers_are_accepted() -> None:

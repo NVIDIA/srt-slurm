@@ -13,18 +13,23 @@ workers are the same direct ``sglang.launch_server`` processes as for the other
 static routers.
 """
 
+import re
 from typing import TYPE_CHECKING, Any, ClassVar
 
+import requests
+
+from srtctl.core.health import WorkerHealthResult
 from srtctl.frontends.base import frontend_arg_names, register_frontend
 from srtctl.frontends.static_router import RouterWorker, StaticRouterFrontend, setup_script_preamble
 
 if TYPE_CHECKING:
-    from srtctl.core.health import WorkerHealthResult
     from srtctl.core.runtime import RuntimeContext
     from srtctl.core.topology import Process
 
 # sgl-router's WorkerMode (``src/discovery/types.rs``) to the static-router stats key.
 _MODE_STATS = {"prefill": "prefill_count", "decode": "decode_count", "plain": "regular_count"}
+_WORKERS_METRIC_RE = re.compile(r'^sgl_router_workers\{[^}]*mode="(prefill|decode|plain)"[^}]*\}\s+([0-9.eE+-]+)\s*$')
+_WORKER_HEALTH_RE = re.compile(r"^sgl_router_worker_health\{[^}]*\}\s+([0-9.eE+-]+)\s*$")
 
 
 @register_frontend("sgl-router")
@@ -83,7 +88,7 @@ class SGLRouterFrontend(StaticRouterFrontend):
             managed.extend(["--tokenizer-path", model if runtime.is_hf_model else f"{model}/tokenizer.json"])
         return managed
 
-    def parse_health(self, response_json: Any, expected_prefill: int, expected_decode: int) -> "WorkerHealthResult":
+    def parse_health(self, response_json: Any, expected_prefill: int, expected_decode: int) -> WorkerHealthResult:
         """``GET /workers`` lists ``WorkerView`` records; count the registered, healthy ones that resolved a model."""
         stats = dict.fromkeys(_MODE_STATS.values(), 0)
         for worker in response_json if isinstance(response_json, list) else []:
@@ -92,15 +97,60 @@ class SGLRouterFrontend(StaticRouterFrontend):
                 stats[_MODE_STATS[state.get("mode", "plain")]] += 1
         return super().parse_health({"stats": stats}, expected_prefill, expected_decode)
 
+    def parse_metrics_health(
+        self, metrics_text: str, expected_prefill: int, expected_decode: int
+    ) -> WorkerHealthResult:
+        """Fallback readiness parser for ``sgl-router`` builds whose ``/workers`` route is not mounted."""
+        stats = dict.fromkeys(_MODE_STATS.values(), 0)
+        health_values: list[float] = []
+        for line in metrics_text.splitlines():
+            if m := _WORKERS_METRIC_RE.match(line):
+                stats[_MODE_STATS[m.group(1)]] += int(float(m.group(2)))
+            elif m := _WORKER_HEALTH_RE.match(line):
+                health_values.append(float(m.group(1)))
+        if not health_values or any(val < 1.0 for val in health_values):
+            healthy = sum(1 for val in health_values if val >= 1.0)
+            return WorkerHealthResult(
+                ready=False,
+                message=f"sgl-router /metrics reports {healthy}/{len(health_values)} healthy workers",
+                prefill_expected=expected_prefill,
+                decode_expected=expected_decode,
+            )
+        return super().parse_health({"stats": stats}, expected_prefill, expected_decode)
+
+    def probe_ready(
+        self, host: str, port: int, expected_prefill: int, expected_decode: int, config: Any
+    ) -> WorkerHealthResult:
+        """Probe ``GET /workers`` and fall back to ``GET /metrics`` when ``/workers`` returns 404."""
+        resp = requests.get(f"http://{host}:{port}{self.health_endpoint}", timeout=5)
+        if resp.status_code == 200:
+            return self.parse_health(resp.json(), expected_prefill, expected_decode)
+        if resp.status_code == 404:
+            metrics_resp = requests.get(f"http://{host}:{port}/metrics", timeout=5)
+            if metrics_resp.status_code == 200:
+                return self.parse_metrics_health(metrics_resp.text, expected_prefill, expected_decode)
+            return WorkerHealthResult(
+                ready=False,
+                message=f"/workers returned HTTP 404 and /metrics returned HTTP {metrics_resp.status_code}",
+                prefill_expected=expected_prefill,
+                decode_expected=expected_decode,
+            )
+        return WorkerHealthResult(
+            ready=False,
+            message=f"{self.health_endpoint} returned HTTP {resp.status_code}",
+            prefill_expected=expected_prefill,
+            decode_expected=expected_decode,
+        )
+
     def build_bash_preamble(self, config: Any) -> str | None:
         """Expose a ``configs/sgl-router`` binary on ``PATH`` and run any recipe ``setup_script``.
 
         Upstream ``lmsysorg/sgl-router`` is distroless (no ``/bin/sh``), so Pyxis/Enroot cannot
-        boot it directly. Extracting the binary into ``configs/sgl-router`` lets it run in the
-        model container without a custom image, while an image-installed binary on ``PATH`` still
-        wins.
+        boot it directly. Prepending ``/configs`` to ``PATH`` lets a user-staged
+        ``configs/sgl-router`` binary run in the model container (and override an older bundled
+        binary when present), while falling back to the image's own ``sgl-router`` otherwise.
         """
-        parts = ['export PATH="$PATH:/configs"']
+        parts = ['export PATH="/configs:$PATH"']
         setup = setup_script_preamble(config)
         if setup:
             parts.append(setup)

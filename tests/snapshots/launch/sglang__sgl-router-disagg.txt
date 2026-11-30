@@ -58,7 +58,7 @@ container_mounts:
     <model>: /model
     <output>/logs: /logs
 bash_preamble: |
-    export PATH="$PATH:/configs"
+    export PATH="/configs:$PATH"
 command: |
     sgl-router --worker-urls http://127.0.0.1:6100 http://127.0.0.1:6100 --host 0.0.0.0 --port 8000 --model-id Qwen/Qwen3-0.6B --tokenizer-path /model/tokenizer.json --chat-routing reorg
 
