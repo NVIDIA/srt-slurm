@@ -20,6 +20,17 @@ if TYPE_CHECKING:
     from srtctl.core.topology import Process
 
 
+#: Router arguments srtctl derives from the worker topology.
+MANAGED_ARGS = frozenset({"backend", "vllm-kv-connector", "vllm-moriio-peers"})
+#: Router features that query ATOM-only worker endpoints and fail worker registration on vLLM:
+#: DP discovery reads ``/server_info`` (then ``/kv_transfer_info``) for ``dp_size``, and KV-event
+#: following reads ``/kv_event_sources`` (ROCm/ATOM zwan/e2e-v41-pd-test 6764acd55,
+#: ``discover_dp.rs`` and ``follow_kv_events.rs``).
+VLLM_UNSUPPORTED_ARGS = frozenset({"dp-aware", "dp-aware-prefill-only", "kv-events"})
+#: ``atomesh launch --prometheus-port`` default.
+ATOMESH_METRICS_PORT = 29000
+
+
 @register_frontend("atomesh")
 class AtomeshFrontend(StaticRouterFrontend):
     """Route ATOM traffic or vLLM Mooncake / MoRI-IO READ or WRITE prefill/decode traffic."""
@@ -52,12 +63,27 @@ class AtomeshFrontend(StaticRouterFrontend):
                 raise ValueError("ATOMesh Mooncake requires decode internal load balancing")
         if config.frontend.enable_multiple_frontends:
             raise ValueError("ATOMesh vLLM requires frontend.enable_multiple_frontends: false")
-        if {"backend", "vllm-kv-connector", "vllm-moriio-peers"} & {
-            str(key).replace("_", "-") for key in (config.frontend.args or {})
-        }:
+        if MANAGED_ARGS & {str(key).replace("_", "-") for key in (config.frontend.args or {})}:
             raise ValueError(
                 "frontend.args.backend, vllm-kv-connector and vllm-moriio-peers are managed by srtctl for atomesh"
             )
+        enabled_args = {
+            str(key).replace("_", "-")
+            for key, value in (config.frontend.args or {}).items()
+            if value is not False and value is not None
+        }
+        if unsupported := sorted(VLLM_UNSUPPORTED_ARGS & enabled_args):
+            raise ValueError(
+                f"frontend.args {', '.join(unsupported)} need ATOM worker endpoints (/server_info dp_size, "
+                "/kv_event_sources) that native vLLM does not serve; ATOMesh fails to register the vLLM workers. "
+                "Serve a prefill DP pool as one server per rank (data-parallel-external-lb) instead"
+            )
+        for mode in ("prefill", "decode"):
+            if backend.get_kv_events_config_for_mode(mode) is not None:
+                raise ValueError(
+                    "ATOMesh reads KV-event sources from ATOM's /kv_event_sources, which native vLLM does not "
+                    f"serve; drop roles.{mode}.kv_events"
+                )
 
     def _validate_moriio_workers(self, config: Any) -> None:
         backend = config.backend
@@ -97,6 +123,14 @@ class AtomeshFrontend(StaticRouterFrontend):
         if config.health_check is None:
             raise ValueError("ATOMesh MoRI-IO requires health_check for every static worker")
 
+    def frontend_metrics_port(self, frontend_args: dict[str, Any] | None) -> int | None:
+        """ATOMesh serves Prometheus on ``--prometheus-port``, not on the routing port."""
+        args = frontend_args or {}
+        for key in ("prometheus-port", "prometheus_port"):
+            if args.get(key) is not None:
+                return int(args[key])
+        return ATOMESH_METRICS_PORT
+
     def worker_metrics_path(self, backend: Any, mode: WorkerMode) -> str | None:
         """ATOM has no worker metrics endpoint; vLLM serves its native metrics."""
         if isinstance(backend, AtomBackend):
@@ -133,7 +167,7 @@ class AtomeshFrontend(StaticRouterFrontend):
         runtime: RuntimeContext | None = None,
     ) -> list[str]:
         normalized = {str(key).replace("_", "-") for key in (config.frontend.args or {})}
-        if {"backend", "vllm-kv-connector", "vllm-moriio-peers"} & normalized:
+        if MANAGED_ARGS & normalized:
             raise ValueError(
                 "frontend.args.backend, vllm-kv-connector and vllm-moriio-peers are managed by srtctl for atomesh"
             )

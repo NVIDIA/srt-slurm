@@ -476,6 +476,13 @@ and connector support that combination; ATOMesh forwards bootstrap metadata
 and does not repartition KV itself. MoRI-IO READ retains its equal-TP constraint.
 Native ATOM routing retains its own transfer discovery and has no worker metrics.
 
+Other router flags pass through `frontend.args`. srtctl rejects those that read
+ATOM-only worker endpoints and would make ATOMesh fail to register vLLM workers:
+`dp-aware` and `dp-aware-prefill-only` (DP size from `/server_info`) and
+`kv-events` (sources from `/kv_event_sources`), as well as `roles.<role>.kv_events`.
+ATOMesh serves Prometheus on `--prometheus-port`
+(default 29000), which srtctl scrapes as the frontend metrics target.
+
 For session affinity use `frontend.args.policy: dp_sticky` and send `X-Session-ID`.
 AgentX can derive it from correlation IDs with
 `AIPERF_HTTP_X_SESSION_ID_FROM_CORRELATION_ID=true`; preserve the correlation

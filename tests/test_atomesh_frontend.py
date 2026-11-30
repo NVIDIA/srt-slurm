@@ -203,3 +203,31 @@ def test_internal_lb_prefill_dp_keeps_one_bootstrap_port() -> None:
     )
     assert [p.bootstrap_port for p in processes if p.endpoint_mode == "prefill"] == [7300]
 
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        ({"dp-aware": True}, "dp-aware need ATOM worker endpoints"),
+        ({"dp_aware_prefill_only": True}, "dp-aware-prefill-only"),
+        ({"kv-events": True}, "kv-events"),
+    ],
+)
+def test_rejects_router_features_that_need_atom_worker_endpoints(args: dict, message: str) -> None:
+    with pytest.raises(ValidationError, match=message):
+        _config(frontend=FrontendConfig(type="atomesh", enable_multiple_frontends=False, args=args))
+
+
+def test_disabled_atom_only_router_flag_is_accepted() -> None:
+    _config(frontend=FrontendConfig(type="atomesh", enable_multiple_frontends=False, args={"dp-aware": False}))
+
+
+def test_rejects_vllm_kv_events() -> None:
+    roles = {mode: RoleConfig(nodes=1, workers=1, gpus=1) for mode in ("prefill", "decode")}
+    roles["prefill"] = replace(roles["prefill"], kv_events=True)
+    with pytest.raises(ValidationError, match="drop roles.prefill.kv_events"):
+        _config(roles=roles)
+
+
+@pytest.mark.parametrize(("args", "port"), [(None, 29000), ({"prometheus-port": 29100}, 29100)])
+def test_router_metrics_are_scraped_on_the_prometheus_listener(args: dict | None, port: int) -> None:
+    assert AtomeshFrontend().frontend_metrics_port(args) == port
