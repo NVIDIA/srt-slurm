@@ -2536,7 +2536,7 @@ class DynamoConfig:
     """
 
     # PyPI release installed when a recipe names no source and does not ask for top_of_tree.
-    DEFAULT_PYPI_VERSION: ClassVar[str] = "0.8.0"
+    DEFAULT_PYPI_VERSION: ClassVar[str] = "1.7.0"
     _VALID_REQUEST_PLANES: ClassVar[tuple[str, ...]] = get_args(RequestPlane)
     _VALID_EVENT_PLANES: ClassVar[tuple[str, ...]] = get_args(EventPlane)
 
