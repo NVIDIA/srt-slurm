@@ -14,6 +14,7 @@ move with it, and nothing else may change.
 from __future__ import annotations
 
 import ast
+import functools
 import re
 from pathlib import Path
 
@@ -179,10 +180,16 @@ def _moved_back(plan: str) -> tuple[str, set[str]]:
     return _PORT.sub(restore, plan), seen
 
 
+@functools.cache
+def _moved_plan(recipe: Path) -> str:
+    """An example's launch plan with every listed kind moved; rendered once for the tests below."""
+    return render_launch_plan(recipe, cluster_config={"port_bases": _NEW_BASES})
+
+
 @pytest.mark.parametrize("recipe", example_recipes(), ids=lambda path: path.relative_to(REPO_ROOT).as_posix())
 def test_every_consumer_follows_a_moved_base(recipe: Path):
     """With every listed kind moved, an example's launch plan differs from the default one only in those ports."""
-    moved = render_launch_plan(recipe, cluster_config={"port_bases": _NEW_BASES})
+    moved = _moved_plan(recipe)
     restored, seen = _moved_back(moved)
 
     default = snapshot_path(recipe).read_text()
@@ -201,7 +208,7 @@ def test_the_examples_exercise_the_listed_kinds():
     """The launch test above means something only for kinds whose ports show up in some example's plan."""
     seen: set[str] = set()
     for recipe in example_recipes():
-        seen |= _moved_back(render_launch_plan(recipe, cluster_config={"port_bases": _NEW_BASES}))[1]
+        seen |= _moved_back(_moved_plan(recipe))[1]
     assert seen == {kind.name for kind in CONFIGURABLE_PORT_KINDS} - UNSEEN_IN_EXAMPLES
 
 

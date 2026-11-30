@@ -124,7 +124,9 @@ class LLMDSidecarService(ServiceKind):
             and ctx.config.topology.num_prefill > 0
             and isinstance(ctx.config.backend_for_role("prefill"), SGLangBackend)
         ):
-            # One value for every prefill the EPP may pick: the port of the first prefill on its node.
+            # One value for every sidecar: the lowest prefill bootstrap port in the job, which is
+            # the port of the first prefill on a node. A second prefill on the same node listens
+            # one port higher, and the sidecars still get this one value.
             bootstrap_ports = [
                 process.bootstrap_port
                 for process in ctx.processes
