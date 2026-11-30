@@ -999,6 +999,7 @@ def main():
     args = parser.parse_args()
 
     setup_logging()
+    os.environ.pop("UCX_TLS", None)
 
     try:
         config_path = Path(args.config)
