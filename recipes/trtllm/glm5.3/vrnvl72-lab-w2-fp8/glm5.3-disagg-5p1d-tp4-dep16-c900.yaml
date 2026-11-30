@@ -12,9 +12,9 @@ name: glm5.3-disagg-5p1d-tp4-dep16-c900-fp8kv
 slurm:
   time_limit: 03:00:00
 model:
-  path: /home/_shared/models/GLM-5.3-NVFP4
-  # Stage the UniPool-capable SM107 image built from TRT-LLM 96ed7a7b at this RapLab path.
-  container: /home/_shared/trtllm_96ed7a7b37d70b400b09527d9f1397c5a6d3134c_nsys-2025.5.1_btk-539ef38a_agentx-b7b16cf8_sm107.sqsh
+  path: /raid/common-models/glm-5.3-nvfp4
+  # RapLab image with UniPool support from TRT-LLM 96ed7a7b.
+  container: /home/rihuo/tensorrt-llm-release-sbsa-ngc-release-torch_skip-96ed7a7-feat_glm-rubin-dec-30503.sqsh
   precision: nvfp4
 resources:
   gpu_type: vrnvl72
