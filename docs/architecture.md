@@ -557,26 +557,32 @@ a `PortKind` in the same module and is handed out by `NodePortAllocator.next(kin
 node, size)` once, in `endpoints_to_processes`; the value rides on `Process` and no
 consumer derives one port from another.
 
-| PortKind | Base | Stride | Counter | Bound by |
-| --- | --- | --- | --- | --- |
-| `sys` | 7500 | 1 | global | every process (`DYN_SYSTEM_PORT`) |
-| `http` | 6100 | 32 | per node | endpoint leaders (a router connects) |
-| `bootstrap` | 7200 | 1 | per node | prefill endpoints |
-| `kv_events` | 3000 | 1 | global | every process (block per DP rank: vLLM local, SGLang the worker's; base: `port_bases.kv_events` in `srtslurm.yaml`) |
-| `nixl` | 5400 | 1 | global | every process (block per DP size) |
-| `dp_rpc` | 8400 | 1 | per node | vLLM DP endpoints |
-| `kvbm_zmq` | 5600 | 2 | global | KVBM leaders (pub, ack = pub + 1) |
-| `sidecar_grpc` | 19000 | 1 | global | Dynamo sidecars (base: `sidecar_port`) |
-| `nccl` | 17500 | 1 | global | SGLang servers |
-| `dist_init` | 8300 | 1 | per node | SGLang multi-node endpoints (leader) |
-| `vllm_scan` | 20000 | 50 | global | vLLM `get_open_port()` scan range |
-| `moriio_handshake` | 40000 | 1 | global | vLLM MoRI-IO workers (peer handshake) |
-| `moriio_notify` | 41000 | 1 | global | vLLM MoRI-IO workers (block per rank) |
-| `trtllm_dist_init` | 29500 | 1 | global | TRT-LLM endpoints (leader's `MASTER_PORT`) |
+| PortKind | Base | Stride | Counter | Bound by | `port_bases` |
+| --- | --- | --- | --- | --- | --- |
+| `sys` | 7500 | 1 | global | every process (`DYN_SYSTEM_PORT`) | no: a recipe validator recomputes these ports from the default |
+| `http` | 6100 | 32 | per node | endpoint leaders (a router connects) | yes |
+| `bootstrap` | 7200 | 1 | per node | prefill endpoints | yes |
+| `kv_events` | 3000 | 1 | global | every process (block per DP rank: vLLM local, SGLang the worker's) | yes |
+| `nixl` | 5400 | 1 | global | every process (block per DP size) | yes |
+| `dp_rpc` | 8400 | 1 | per node | vLLM DP endpoints | no: some vLLM DP topologies take the port from the default |
+| `kvbm_zmq` | 5600 | 2 | global | KVBM leaders (pub, ack = pub + 1) | yes |
+| `sidecar_grpc` | 19000 | 1 | global | Dynamo sidecars | no: set `dynamo.sidecar_port` in the recipe |
+| `proxy` | 9600 | 1 | per node | per-worker proxy listeners (llm-d decode sidecars) | yes |
+| `llm_d_dp_rank` | 9700 | 1 | per node | llm-d listeners, one per SGLang DP rank the EPP routes to | yes |
+| `nccl` | 17500 | 1 | global | SGLang servers | yes |
+| `dist_init` | 8300 | 1 | per node | SGLang multi-node endpoints (leader) | yes |
+| `grpc_http` | 6700 | 1 | per node | HTTP sidecar of an SGLang gRPC-mode leader (`/metrics`, profiler routes) | yes |
+| `vllm_scan` | 20000 | 50 | global | vLLM `get_open_port()` scan range | yes |
+| `moriio_handshake` | 26000 | 1 | global | vLLM MoRI-IO workers (peer handshake) | yes |
+| `moriio_notify` | 27000 | 1 | global | vLLM MoRI-IO workers (block per rank) | yes |
+| `trtllm_dist_init` | 29500 | 1 | global | TRT-LLM endpoints (leader's `MASTER_PORT`) | yes |
+| `tokenspeed` | 10000 | 1024 | per node | TokenSpeed `--port`, the base of the engine's own free-port scan | yes |
+| `tokenspeed_zmq` | 31000 | 1 | global | SMG's handshake listener, one per TokenSpeed endpoint | yes |
+| `tokenspeed_metrics` | 6800 | 1 | per node | TokenSpeed Prometheus listener, one per node | yes |
 
 Fixed constants: frontend public port 8000, internal 8180 (behind nginx); etcd 2379, NATS 4222.
 
-A cluster whose nodes already use a default moves a kind's base with [`port_bases`](cluster-config.md#cluster-config-fields) in `srtslurm.yaml`. Only the kinds in `CONFIGURABLE_PORT_KINDS` (`srtctl/ports.py`) can be moved, currently `kv_events`.
+A cluster whose nodes already use a default moves a kind's base with [`port_bases`](cluster-config.md#cluster-config-fields) in `srtslurm.yaml`. The last column says which kinds can be moved (`CONFIGURABLE_PORT_KINDS` in `srtctl/ports.py`). The fixed constants cannot.
 
 ### Process Relationships
 
