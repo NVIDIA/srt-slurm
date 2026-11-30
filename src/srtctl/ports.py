@@ -207,16 +207,35 @@ CONFIGURABLE_PORT_KINDS: tuple[PortKind, ...] = (
 def validate_port_bases(port_bases: Mapping[str, int]) -> dict[str, int]:
     """Check srtslurm.yaml ``port_bases`` and return it as ``NodePortAllocator`` bases.
 
-    Only the kind and the port range are checked. Whether the block that grows
-    upward from the base stays clear of other listeners is the cluster's choice.
+    A base must name a configurable kind, lie in 1024-65535, and not be a port this
+    module assigns by default to something else: a fixed port, or the first port of
+    another kind. Two kinds may not be given the same base. A kind may keep its own
+    default.
+
+    This is a guard against an obvious mistake, not an overlap check. It does not look
+    at how far a block grows from its base, at ports defined outside this module, or
+    at what the node already uses; keeping blocks apart is the allocator's job.
     """
-    configurable = sorted(kind.name for kind in CONFIGURABLE_PORT_KINDS)
+    configurable = {kind.name: kind for kind in CONFIGURABLE_PORT_KINDS}
+    assigned = {
+        value: constant
+        for constant, value in globals().items()
+        if constant.endswith(("_PORT", "_PORT_BASE")) and isinstance(value, int)
+    }
     for name, base in port_bases.items():
-        if name not in configurable:
+        kind = configurable.get(name)
+        if kind is None:
             raise ValueError(
                 f"port_bases.{name}: not a configurable port kind; srtslurm.yaml port_bases accepts "
-                f"{', '.join(configurable)}"
+                f"{', '.join(sorted(configurable))}"
             )
         if not 1024 <= base <= 65535:
             raise ValueError(f"port_bases.{name}: {base} is outside 1024-65535")
+        if base != kind.base and base in assigned:
+            raise ValueError(
+                f"port_bases.{name}: {base} is {assigned[base]} in srtctl.ports; "
+                "choose a port srtctl does not assign by default"
+            )
+    if len(set(port_bases.values())) != len(port_bases):
+        raise ValueError(f"port_bases: two kinds share a first port: {dict(port_bases)}")
     return dict(port_bases)

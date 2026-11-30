@@ -69,6 +69,33 @@ class TestValidatePortBases:
         with pytest.raises(ValueError, match=rf"port_bases\.kv_events: {port} is outside 1024-65535"):
             validate_port_bases({"kv_events": port})
 
+    @pytest.mark.parametrize(
+        ("name", "port", "owner"),
+        [
+            ("kv_events", ports.NATS_PORT, "NATS_PORT"),
+            ("nixl", SYS_PORTS.base, "DYN_SYSTEM_PORT_BASE"),
+            ("kv_events", ports.NIXL_PORTS.base, "VLLM_NIXL_PORT_BASE"),
+        ],
+    )
+    def test_a_port_srtctl_assigns_to_something_else_is_rejected(self, name, port, owner):
+        """A fixed port, or the first port of another kind, listed or not."""
+        with pytest.raises(ValueError, match=rf"port_bases\.{name}: {port} is {owner} in srtctl\.ports"):
+            validate_port_bases({name: port})
+
+    @pytest.mark.parametrize("kind", CONFIGURABLE_PORT_KINDS, ids=lambda kind: kind.name)
+    def test_a_kind_may_keep_its_own_default(self, kind: PortKind):
+        """Also when another constant has the same value (29500 is the vLLM master port too)."""
+        assert validate_port_bases({kind.name: kind.base}) == {kind.name: kind.base}
+
+    def test_two_kinds_cannot_share_a_first_port(self):
+        with pytest.raises(ValueError, match="two kinds share a first port"):
+            validate_port_bases({"kv_events": 40000, "nixl": 40000})
+
+    def test_only_an_exact_match_is_caught(self):
+        """One below another kind's first port passes: the check does not look at how far a block grows."""
+        near_miss = ports.NIXL_PORTS.base - 1
+        assert validate_port_bases({"kv_events": near_miss}) == {"kv_events": near_miss}
+
 
 def _all_kinds() -> dict[str, PortKind]:
     return {value.name: value for value in vars(ports).values() if isinstance(value, PortKind)}
