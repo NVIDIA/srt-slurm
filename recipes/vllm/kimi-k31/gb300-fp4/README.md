@@ -18,11 +18,11 @@ the unchanged DEP16 c352 point and inactive historical overrides are excluded.
 
 The c960 benchmark also reserves a dedicated client node.
 
-All points record the `kimi-k31-mc-f4c9618` image digest and pin the released
-`Inferact/Kimi-K3.1-Pro-DSpark` draft at revision
-`e4e6e6261e9f8b6d5f249f9627eb6b109d762d5f`. Role arguments,
-EPLB settings, graph sizes, cache budgets and Mooncake eviction settings are
-preserved from the expanded source variants.
+All points record the `kimi-k31-mc-f4c9618` image digest. They load DSpark from
+the shared checkpoint directory. The InferenceX source recipes used
+`Inferact/Kimi-K3.1-Pro-DSpark` at revision
+`e4e6e6261e9f8b6d5f249f9627eb6b109d762d5f`. EPLB settings, graph sizes, cache
+budgets and Mooncake eviction settings come from the expanded source variants.
 
 Dynamo uses TCP for requests, Velo for responses, direct ZMQ for events, and
 etcd for discovery. This setup runs without NATS.
@@ -42,18 +42,18 @@ wheels built from Dynamo `ec06c09e7232e24f6faeec4069acdc61e4379916` for the
 container's Python and CPU architecture. The installed version comes from the
 mounted wheels.
 
-The recipes use the shared `Kimi-K3.1-Pro` checkpoint,
+The recipes use the shared `Kimi-K3.1-Pro` and `Kimi-K3.1-Pro-DSpark` checkpoints,
 `vllm-openai-kimi-k31-mc-f4c9618.sqsh` image, `dynamo_wheels` directory,
 and `agentx-harness` checkout under
 `/scratch/fsw/portfolios/coreai/projects/coreai_comparch_inferencex/users/rihuo`.
-srtctl mounts the checkpoint at `/model` for vLLM and the benchmark tokenizer.
-Configure Hugging Face cache settings and access through your cluster setup.
+srtctl mounts the target checkpoint at `/model` for vLLM and the benchmark
+tokenizer. It mounts the draft checkpoint read-only at `/Kimi-K3.1-Pro-DSpark`.
 
 InferenceX's `@fabric.rdma-devices` placeholder is replaced with an empty
 Mooncake `device_name` for automatic device selection. Set an explicit device
 list in `options.store_config.device_name` on the `mooncake-master` service for
 your fabric when needed.
-The DSpark draft and the AgentX client may require network access.
+The AgentX client may require network access.
 
 ## Run
 

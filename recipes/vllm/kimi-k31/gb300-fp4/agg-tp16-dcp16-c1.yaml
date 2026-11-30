@@ -134,7 +134,7 @@ roles:
       use-replayssm: true
       max-num-batched-tokens: 16384
       long-prefill-token-threshold: 4096
-      speculative-config: '{"model":"Inferact/Kimi-K3.1-Pro-DSpark","revision":"e4e6e6261e9f8b6d5f249f9627eb6b109d762d5f","method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
+      speculative-config: '{"model":"/Kimi-K3.1-Pro-DSpark","method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
       max-num-seqs: 1
       max-cudagraph-capture-size: 2048
       compilation-config: '{"cudagraph_mode":"FULL_AND_PIECEWISE","cudagraph_capture_sizes":[7,8,14,16,28,32,56,64,128,256,512,1024,2048]}'
@@ -205,5 +205,6 @@ model:
   container: /scratch/fsw/portfolios/coreai/projects/coreai_comparch_inferencex/users/rihuo/vllm-openai-kimi-k31-mc-f4c9618.sqsh
   precision: fp4
 extra_mount:
+  - /scratch/fsw/portfolios/coreai/projects/coreai_comparch_inferencex/users/rihuo/Kimi-K3.1-Pro-DSpark:/Kimi-K3.1-Pro-DSpark:ro
   - /scratch/fsw/portfolios/coreai/projects/coreai_comparch_inferencex/users/rihuo/dynamo_wheels:/dynamo_wheels:ro
   - /scratch/fsw/portfolios/coreai/projects/coreai_comparch_inferencex/users/rihuo/agentx-harness:/agentx-harness:ro

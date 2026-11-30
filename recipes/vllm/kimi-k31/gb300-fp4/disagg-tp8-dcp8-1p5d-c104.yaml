@@ -125,7 +125,7 @@ roles:
       enable-expert-parallel: true
       moe-backend: deep_gemm_mega_moe
       max-num-seqs: 32
-      speculative-config: '{"model":"Inferact/Kimi-K3.1-Pro-DSpark","revision":"e4e6e6261e9f8b6d5f249f9627eb6b109d762d5f","method":"dspark","num_speculative_tokens":4,"draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
+      speculative-config: '{"model":"/Kimi-K3.1-Pro-DSpark","method":"dspark","num_speculative_tokens":4,"draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
       long-prefill-token-threshold: 4096
       long-prefill-token-threshold-adaptive: true
     workers: 1
@@ -229,7 +229,7 @@ roles:
       max-num-seqs: 64
       max-cudagraph-capture-size: 320
       compilation-config: '{"cudagraph_capture_sizes":[5,10,15,20,25,30,35,40,45,50,55,60,65,70,75,80,85,90,95,100,105,110,115,120,125,130,135,140,145,150,155,160,165,170,175,180,185,190,195,200,205,210,215,220,225,230,235,240,245,250,255,260,265,270,275,280,285,290,295,300,305,310,315,320]}'
-      speculative-config: '{"model":"Inferact/Kimi-K3.1-Pro-DSpark","revision":"e4e6e6261e9f8b6d5f249f9627eb6b109d762d5f","method":"dspark","num_speculative_tokens":4,"draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
+      speculative-config: '{"model":"/Kimi-K3.1-Pro-DSpark","method":"dspark","num_speculative_tokens":4,"draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
     workers: 5
     gpus: 8
 sbatch_directives:
@@ -297,5 +297,6 @@ model:
   container: /scratch/fsw/portfolios/coreai/projects/coreai_comparch_inferencex/users/rihuo/vllm-openai-kimi-k31-mc-f4c9618.sqsh
   precision: fp4
 extra_mount:
+  - /scratch/fsw/portfolios/coreai/projects/coreai_comparch_inferencex/users/rihuo/Kimi-K3.1-Pro-DSpark:/Kimi-K3.1-Pro-DSpark:ro
   - /scratch/fsw/portfolios/coreai/projects/coreai_comparch_inferencex/users/rihuo/dynamo_wheels:/dynamo_wheels:ro
   - /scratch/fsw/portfolios/coreai/projects/coreai_comparch_inferencex/users/rihuo/agentx-harness:/agentx-harness:ro
