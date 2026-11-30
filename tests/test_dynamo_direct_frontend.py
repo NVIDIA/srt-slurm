@@ -69,8 +69,14 @@ def test_launch_plan_runs_bare_engines_and_a_direct_frontend() -> None:
     launch = next(line.strip() for line in frontend.splitlines() if "dynamo.frontend" in line)
     assert launch == (
         "python3 -m dynamo.frontend --http-port=8000 --direct --direct-backend sglang "
-        f"--engine-url grpc://node-01:{grpc_ports[0]} --engine-url grpc://node-02:{grpc_ports[1]} --router-mode kv"
+        f"--engine-url grpc://127.0.0.1:{grpc_ports[0]} --engine-url grpc://127.0.0.1:{grpc_ports[1]} --router-mode kv"
     )
+
+
+def test_nats_is_implied_when_plane_uses_nats() -> None:
+    cfg = _srt_config(dynamo=DynamoConfig(request_plane="nats"))
+    names = [svc.service.name for svc in DynamoDirectFrontend().implied_services(cfg)]
+    assert "nats" in names and "etcd" not in names
 
 
 def test_readiness_counts_one_registration_per_dialed_engine() -> None:

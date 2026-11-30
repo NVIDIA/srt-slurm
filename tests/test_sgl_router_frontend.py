@@ -81,6 +81,24 @@ def test_model_id_and_tokenizer_are_managed_unless_the_recipe_sets_them(hf: bool
     ]
     config.frontend.args = {"model_id": "other", "no-tokenizer": True}
     assert frontend.get_managed_frontend_args(config, None, [], runtime) == []
+    # Cleared overrides (None / False) still receive managed defaults.
+    config.frontend.args = {"model-id": None, "no-tokenizer": False}
+    assert frontend.get_managed_frontend_args(config, None, [], runtime) == [
+        "--model-id",
+        "served",
+        "--tokenizer-path",
+        tokenizer,
+    ]
+    # Symlinked model paths use the resolved runtime.model_path.name when no served-model-name is set.
+    from pathlib import Path
+
+    symlink_runtime = SimpleNamespace(shared_model_arg="/model", is_hf_model=False, model_path=Path("/models/target"))
+    assert frontend.get_managed_frontend_args(config, SGLangBackend(), [], symlink_runtime) == [
+        "--model-id",
+        "target",
+        "--tokenizer-path",
+        "/model/tokenizer.json",
+    ]
 
 
 def test_readiness_counts_registered_healthy_workers_by_disclosed_role() -> None:
@@ -109,11 +127,17 @@ def test_launch_plan_starts_the_router_after_the_workers() -> None:
 
 def test_preamble_exposes_configs_dir_and_optional_setup_script() -> None:
     frontend = SGLRouterFrontend()
-    assert frontend.build_bash_preamble(SimpleNamespace(setup_script=None)) == 'export PATH="/configs:$PATH"'
-    with_setup = frontend.build_bash_preamble(SimpleNamespace(setup_script="install.sh"))
+    no_img = SimpleNamespace(setup_script=None, frontend=SimpleNamespace(container_image=None))
+    assert frontend.build_bash_preamble(no_img) == 'export PATH="/configs:$PATH"'
+    with_setup = frontend.build_bash_preamble(
+        SimpleNamespace(setup_script="install.sh", frontend=SimpleNamespace(container_image=None))
+    )
     assert with_setup is not None
     assert with_setup.startswith('export PATH="/configs:$PATH" && ')
     assert "install.sh" in with_setup
+    # Explicit frontend.container_image keeps the image's own PATH untouched.
+    with_img = SimpleNamespace(setup_script=None, frontend=SimpleNamespace(container_image="sgl-router"))
+    assert frontend.build_bash_preamble(with_img) is None
 
 
 def test_metrics_fallback_parses_worker_counts_and_health() -> None:
@@ -135,5 +159,6 @@ def test_metrics_fallback_parses_worker_counts_and_health() -> None:
 def test_only_sglang_http_workers_are_accepted() -> None:
     with pytest.raises(ValidationError, match="sgl-router"):
         _srt_config(VLLMBackend(), {"agg": RoleConfig(nodes=1, workers=1, gpus=1)})
-    with pytest.raises(ValidationError, match="needs HTTP workers"):
-        _srt_config(SGLangBackend(), {"agg": RoleConfig(nodes=1, workers=1, gpus=1, args={"grpc-mode": True})})
+    for key in ("grpc-mode", "grpc_mode", "smg-grpc-mode", "smg_grpc_mode"):
+        with pytest.raises(ValidationError, match="needs HTTP workers"):
+            _srt_config(SGLangBackend(), {"agg": RoleConfig(nodes=1, workers=1, gpus=1, args={key: True})})

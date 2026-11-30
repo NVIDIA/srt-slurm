@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 import requests
 
 from srtctl.core.health import WorkerHealthResult
-from srtctl.frontends.base import frontend_arg_names, register_frontend
+from srtctl.frontends.base import register_frontend
 from srtctl.frontends.static_router import RouterWorker, StaticRouterFrontend, setup_script_preamble
 
 if TYPE_CHECKING:
@@ -79,11 +79,20 @@ class SGLRouterFrontend(StaticRouterFrontend):
         ``--tokenizer-path`` takes a ``tokenizer.json`` file or a HuggingFace repo id;
         without it the router downloads the tokenizer for ``--model-id``.
         """
-        normalized = frontend_arg_names(config.frontend.args)
+        active = {
+            str(key).replace("_", "-")
+            for key, value in (config.frontend.args or {}).items()
+            if value is not None and value is not False
+        }
         managed: list[str] = []
-        if "model-id" not in normalized:
-            managed.extend(["--model-id", config.served_model_name])
-        if not normalized.intersection({"tokenizer-path", "no-tokenizer"}) and runtime is not None:
+        if "model-id" not in active:
+            served = (
+                backend.get_served_model_name(runtime.model_path.name)
+                if runtime is not None and backend is not None
+                else config.served_model_name
+            )
+            managed.extend(["--model-id", served])
+        if not active.intersection({"tokenizer-path", "no-tokenizer"}) and runtime is not None:
             model = runtime.shared_model_arg
             managed.extend(["--tokenizer-path", model if runtime.is_hf_model else f"{model}/tokenizer.json"])
         return managed
@@ -121,12 +130,30 @@ class SGLRouterFrontend(StaticRouterFrontend):
     def probe_ready(
         self, host: str, port: int, expected_prefill: int, expected_decode: int, config: Any
     ) -> WorkerHealthResult:
-        """Probe ``GET /workers`` and fall back to ``GET /metrics`` when ``/workers`` returns 404."""
-        resp = requests.get(f"http://{host}:{port}{self.health_endpoint}", timeout=5)
+        """Probe ``GET /workers`` and fall back to ``/readyz``, ``/v1/models``, and ``/metrics`` on 404."""
+        base = f"http://{host}:{port}"
+        resp = requests.get(f"{base}{self.health_endpoint}", timeout=5)
         if resp.status_code == 200:
             return self.parse_health(resp.json(), expected_prefill, expected_decode)
         if resp.status_code == 404:
-            metrics_resp = requests.get(f"http://{host}:{port}/metrics", timeout=5)
+            readyz = requests.get(f"{base}/readyz", timeout=5)
+            if readyz.status_code != 200:
+                return WorkerHealthResult(
+                    ready=False,
+                    message=f"/workers returned HTTP 404 and /readyz returned HTTP {readyz.status_code}",
+                    prefill_expected=expected_prefill,
+                    decode_expected=expected_decode,
+                )
+            models = requests.get(f"{base}/v1/models", timeout=5)
+            model_data = models.json().get("data") if models.status_code == 200 else None
+            if not model_data:
+                return WorkerHealthResult(
+                    ready=False,
+                    message="/v1/models reports no routable models yet",
+                    prefill_expected=expected_prefill,
+                    decode_expected=expected_decode,
+                )
+            metrics_resp = requests.get(f"{base}/metrics", timeout=5)
             if metrics_resp.status_code == 200:
                 return self.parse_metrics_health(metrics_resp.text, expected_prefill, expected_decode)
             return WorkerHealthResult(
@@ -143,15 +170,18 @@ class SGLRouterFrontend(StaticRouterFrontend):
         )
 
     def build_bash_preamble(self, config: Any) -> str | None:
-        """Expose a ``configs/sgl-router`` binary on ``PATH`` and run any recipe ``setup_script``.
+        """Expose a ``configs/sgl-router`` binary when reusing the model container, plus any ``setup_script``.
 
         Upstream ``lmsysorg/sgl-router`` is distroless (no ``/bin/sh``), so Pyxis/Enroot cannot
-        boot it directly. Prepending ``/configs`` to ``PATH`` lets a user-staged
-        ``configs/sgl-router`` binary run in the model container (and override an older bundled
-        binary when present), while falling back to the image's own ``sgl-router`` otherwise.
+        boot it directly. When ``frontend.container_image`` is unset, prepending ``/configs`` to
+        ``PATH`` lets a staged ``configs/sgl-router`` binary run in the model container (and
+        override an older bundled binary) without a custom image. When ``frontend.container_image``
+        is explicitly set, that image's own ``PATH`` takes precedence.
         """
-        parts = ['export PATH="/configs:$PATH"']
+        parts: list[str] = []
+        if not getattr(getattr(config, "frontend", None), "container_image", None):
+            parts.append('export PATH="/configs:$PATH"')
         setup = setup_script_preamble(config)
         if setup:
             parts.append(setup)
-        return " && ".join(parts)
+        return " && ".join(parts) if parts else None

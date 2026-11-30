@@ -175,8 +175,8 @@ class SGLangBackend(Backend):
 
     def is_grpc_mode(self, mode: WorkerMode) -> bool:
         """Check if gRPC mode is enabled for a worker mode."""
-        config = self.get_config_for_mode(mode)
-        return config.get("grpc-mode", False)
+        config = {key.replace("_", "-"): value for key, value in self.get_config_for_mode(mode).items()}
+        return bool(config.get("grpc-mode") or config.get("smg-grpc-mode"))
 
     def num_dp_ranks(self, mode: WorkerMode) -> int:
         """DP ranks (one scheduler and KV cache each) a worker of ``mode`` runs: replicas x attention-DP width.

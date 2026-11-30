@@ -195,17 +195,17 @@ class DynamoFrontend(DynamicFrontend):
             implicit=True,
             reason="Dynamo lifecycle tracing (independent of observability.enabled)",
         )
-        if not self.uses_discovery_plane:
-            return [collector]
         placement = infra_placement(config)
-        implied = [
-            EffectiveService(
-                ServiceConfig(name=ETCD_SERVICE_NAME, type="etcd", placement=placement),
-                implicit=True,
-                reason="frontend.type dynamo",
-            ),
-            collector,
-        ]
+        implied: list[EffectiveService] = []
+        if self.uses_discovery_plane:
+            implied.append(
+                EffectiveService(
+                    ServiceConfig(name=ETCD_SERVICE_NAME, type="etcd", placement=placement),
+                    implicit=True,
+                    reason="frontend.type dynamo",
+                )
+            )
+        implied.append(collector)
         nats_reasons = nats_implied_reasons(config)
         if nats_reasons:
             nats_options = {}
