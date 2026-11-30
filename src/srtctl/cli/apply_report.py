@@ -3,7 +3,9 @@
 
 """Structured per-submission reporting for ``srtctl apply``."""
 
+import contextlib
 import json
+import os
 import sys
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -122,6 +124,12 @@ class ApplyReport:
                 self.json_out.flush()
             except OSError as e:
                 print(f"Could not write record to stdout: {e}", file=sys.stderr)
+                # The unwritten record stays buffered; send it to /dev/null so the flush at exit cannot fail
+                # and replace the exit code.
+                with contextlib.suppress(OSError, ValueError):
+                    devnull = os.open(os.devnull, os.O_WRONLY)
+                    os.dup2(devnull, self.json_out.fileno())
+                    os.close(devnull)
         if failure and self.failures_file is not None:
             try:
                 self.failures_file.parent.mkdir(parents=True, exist_ok=True)

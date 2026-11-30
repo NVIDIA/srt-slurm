@@ -1594,12 +1594,16 @@ def submit_sweep(
         enforce_preflight: When False, skip the pre-submit model/container/telemetry
             FS checks for every variant (propagated to submit_single).
     """
-    from srtctl.core.sweep import generate_sweep_configs
+    from srtctl.core.sweep import SweepPointError, generate_sweep_configs
 
     with reraise_as(FailureCode.RECIPE_INVALID, *_RECIPE_ERRORS):
         with open(config_path) as f:
             sweep_config = yaml.safe_load(f)
-        configs = generate_sweep_configs(sweep_config)
+        try:
+            configs = generate_sweep_configs(sweep_config)
+        except SweepPointError as e:
+            with _report.item(parameters=e.params):
+                raise SrtFailure(FailureCode.RECIPE_INVALID, str(e)) from e
 
     # Display sweep table
     table = Table(title=f"Sweep: {sweep_config.get('name', 'unnamed')} ({len(configs)} jobs)")
@@ -1962,7 +1966,7 @@ def submit_override(
             raw_config = yaml.safe_load(f)
         override_configs = generate_override_configs(raw_config, selector=selector)
     if render_dir is not None and len(override_configs) != 1:
-        raise ValueError(
+        raise InvocationError(
             "render needs exactly one variant: pass a selector (-f config.yaml:base or -f config.yaml:override_name) "
             f"instead of rendering {len(override_configs)} variants into one directory"
         )
@@ -2929,9 +2933,9 @@ def _run():
             # Handle directory input
             if effective_config_path.is_dir():
                 if serve_only:
-                    raise ValueError("--serve-only expects a single config file, not a directory")
+                    raise InvocationError("--serve-only expects a single config file, not a directory")
                 if render_dir is not None:
-                    raise ValueError("render expects a single config file, not a directory")
+                    raise InvocationError("render expects a single config file, not a directory")
                 if selector:
                     logger.warning(f"Selector ':{selector}' ignored for directory input")
                 submit_directory(
@@ -2963,7 +2967,7 @@ def _run():
                     if serve_only:
                         raise InvocationError("--serve-only does not support sweep configs")
                     if render_dir is not None:
-                        raise ValueError("render does not support sweep configs; render one variant at a time")
+                        raise InvocationError("render does not support sweep configs; render one variant at a time")
                     submit_sweep(
                         effective_config_path,
                         dry_run=is_dry_run,
@@ -2983,13 +2987,13 @@ def _run():
                         serve_only=serve_only,
                         render_dir=render_dir,
                     )
+        # Mock-mode post-submit: spawn the detached orchestrator worker so the
+        # real SweepOrchestrator runs against the output_dir that submit just
+        # wrote to (Popen itself isn't patched).
+        if mock_mode:
+            for submission in _report.submissions:
+                _spawn_mock_worker(submission, tick_s=float(args.mock_tick_s))
     except Exception as e:
-        # Restore subprocess.run etc. before we exit so in-process test
-        # invocations don't leak patches across runs.
-        for patcher in _mock_patch_teardowns:
-            with contextlib.suppress(Exception):
-                patcher.stop()
-        _mock_patch_teardowns = []
         logger.debug("Full traceback:", exc_info=True)
         if _report.active:
             console.print(_report.fail(e).human_line(), markup=False, highlight=False, soft_wrap=True)
@@ -3000,18 +3004,11 @@ def _run():
         else:
             console.print(f"[bold red]Error:[/] {e}")
         sys.exit(1)
-
-    # Mock-mode post-submit: spawn the detached orchestrator worker so the
-    # real SweepOrchestrator runs against the output_dir that submit just
-    # wrote to. Tear down sbatch patches AFTER the spawn so the spawned
-    # subprocess inherits a clean environment (Popen itself isn't patched).
-    if mock_mode:
-        for submission in _report.submissions:
-            _spawn_mock_worker(submission, tick_s=float(args.mock_tick_s))
+    finally:
+        # Restore subprocess.run etc. so in-process test invocations don't leak patches across runs.
         for patcher in _mock_patch_teardowns:
             with contextlib.suppress(Exception):
                 patcher.stop()
-        _mock_patch_teardowns = []
 
     _report.finish()
 

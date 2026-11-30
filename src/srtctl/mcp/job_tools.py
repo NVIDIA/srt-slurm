@@ -65,6 +65,23 @@ def _job_dir(job_id: str, output_dir: str | None) -> Path:
     return outputs_dir(output_dir) / str(job_id)
 
 
+def _apply_records(stdout: str) -> list[dict[str, Any]]:
+    """The JSON records among the lines ``srtctl apply --json`` printed."""
+    records = []
+    for line in stdout.splitlines():
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                records.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+    return records
+
+
+def _accepted_ids(records: list[dict[str, Any]]) -> list[str]:
+    return [r["slurm_job_id"] for r in records if r.get("status") == "accepted"]
+
+
 def submit_job(
     config_path: str,
     *,
@@ -96,27 +113,28 @@ def submit_job(
         command += ["-o", output_dir]
     try:
         result = _run(command, timeout=SUBMIT_TIMEOUT_SECONDS)
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
+        # On POSIX the output captured before the timeout arrives as bytes even with text=True.
+        stdout = exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else exc.stdout or ""
+        records = _apply_records(stdout)
         return {
             "ok": False,
-            "error": f"srtctl apply did not return within {SUBMIT_TIMEOUT_SECONDS}s",
+            "error": (
+                f"srtctl apply did not return within {SUBMIT_TIMEOUT_SECONDS}s and was stopped; "
+                "`accepted` lists the job IDs it printed, and a job accepted after the last one may be missing"
+            ),
+            "errors": [r for r in records if r.get("status") == "error"],
+            "accepted": _accepted_ids(records),
             "command": command,
         }
-    records = []
-    for line in result.stdout.splitlines():
-        line = line.strip()
-        if line.startswith("{"):
-            try:
-                records.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
+    records = _apply_records(result.stdout)
     if result.returncode != 0 or not records:
         return {
             "ok": False,
             "error": "srtctl apply failed" if result.returncode != 0 else "srtctl apply printed no submission record",
             "exit_code": result.returncode,
             "errors": [r for r in records if r.get("status") == "error"],
-            "accepted": [r["slurm_job_id"] for r in records if r.get("status") == "accepted"],
+            "accepted": _accepted_ids(records),
             "stdout": result.stdout[-4000:],
             "stderr": result.stderr[-4000:],
             "command": command,

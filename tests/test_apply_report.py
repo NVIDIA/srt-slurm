@@ -5,6 +5,9 @@
 
 import io
 import json
+import os
+import subprocess
+import sys
 
 import pytest
 
@@ -127,3 +130,20 @@ def test_closed_stdout_never_interrupts_the_run(tmp_path, capsys):
     assert json.loads(failures_file.read_text())["slurm_job_id"] == "42"
     assert report.exit_code == 3
     assert "Could not write record to stdout" in capsys.readouterr().err
+
+
+def test_unwritable_stdout_keeps_the_exit_code(tmp_path):
+    read_end, write_end = os.pipe()
+    os.close(read_end)
+    try:
+        result = subprocess.run(
+            [sys.executable, "-m", "srtctl.cli.submit", "apply", "-f", str(tmp_path / "missing.yaml"), "--json"],
+            stdout=write_end,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+    finally:
+        os.close(write_end)
+    assert result.returncode == 2, result.stderr
+    assert "Exception ignored" not in result.stderr

@@ -394,14 +394,13 @@ class SlurmLauncher(Launcher):
 
     def submit(self, script_path: Path) -> str:
         try:
-            result = subprocess.run(["sbatch", str(script_path)], capture_output=True, text=True, check=True)
-        except subprocess.CalledProcessError as exc:
-            raise sbatch_failure(exc.returncode, exc.stdout or "", exc.stderr or "") from exc
+            result = subprocess.run(["sbatch", str(script_path)], capture_output=True, text=True, check=False)
         except OSError as exc:
             raise sbatch_failure(None, "", str(exc)) from exc
+        # A printed ID means Slurm accepted the job, even if sbatch then exits nonzero (`--wait`, SBATCH_WAIT).
         match = _SBATCH_JOB_ID.search(result.stdout)
         if match is None:
-            raise sbatch_failure(0, result.stdout, result.stderr)
+            raise sbatch_failure(result.returncode, result.stdout, result.stderr)
         return match.group(1)
 
     def shell_command(

@@ -374,8 +374,8 @@ def test_subprocess_is_not_left_running(docker, cluster, tmp_path):
 REFUSAL_CONTEXT = "sbatch: error: CPU count per node can not be satisfied\n"
 
 
-def _sbatch_error(stderr: str, returncode: int = 1) -> subprocess.CalledProcessError:
-    return subprocess.CalledProcessError(returncode, ["sbatch"], output="", stderr=stderr)
+def _sbatch_error(stderr: str, returncode: int = 1, stdout: str = "") -> subprocess.CompletedProcess:
+    return subprocess.CompletedProcess(["sbatch"], returncode, stdout=stdout, stderr=stderr)
 
 
 @pytest.mark.parametrize(
@@ -394,7 +394,7 @@ def _sbatch_error(stderr: str, returncode: int = 1) -> subprocess.CalledProcessE
 )
 def test_sbatch_refusal_is_rejected_with_subcode(message, subcode):
     stderr = f"{REFUSAL_CONTEXT}sbatch: error: Batch job submission failed: {message}\n"
-    with patch("subprocess.run", side_effect=_sbatch_error(stderr)), pytest.raises(SrtFailure) as excinfo:
+    with patch("subprocess.run", return_value=_sbatch_error(stderr)), pytest.raises(SrtFailure) as excinfo:
         SlurmLauncher().submit(Path("job.sh"))
     failure = excinfo.value
     assert failure.code is FailureCode.SBATCH_REJECTED
@@ -417,7 +417,7 @@ def test_sbatch_refusal_is_rejected_with_subcode(message, subcode):
     ],
 )
 def test_unlisted_or_communication_error_is_submission_failed(stderr):
-    with patch("subprocess.run", side_effect=_sbatch_error(stderr)), pytest.raises(SrtFailure) as excinfo:
+    with patch("subprocess.run", return_value=_sbatch_error(stderr)), pytest.raises(SrtFailure) as excinfo:
         SlurmLauncher().submit(Path("job.sh"))
     assert excinfo.value.code is FailureCode.SUBMISSION_FAILED
     assert excinfo.value.subcode is None
@@ -433,8 +433,14 @@ def test_sbatch_job_id_from_every_output_format(stdout):
         assert SlurmLauncher().submit(Path("job.sh")) == "42"
 
 
+def test_sbatch_job_id_is_kept_when_sbatch_exits_nonzero():
+    result = _sbatch_error("sbatch: error: job 42 failed\n", stdout="Submitted batch job 42\n")
+    with patch("subprocess.run", return_value=result):
+        assert SlurmLauncher().submit(Path("job.sh")) == "42"
+
+
 def test_sbatch_without_job_id_is_submission_failed_with_stdout():
-    result = MagicMock(stdout="weird", stderr="")
+    result = _sbatch_error("", returncode=0, stdout="weird")
     with patch("subprocess.run", return_value=result), pytest.raises(SrtFailure) as excinfo:
         SlurmLauncher().submit(Path("job.sh"))
     assert excinfo.value.code is FailureCode.SUBMISSION_FAILED

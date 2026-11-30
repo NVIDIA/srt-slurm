@@ -13,6 +13,8 @@ import copy
 import itertools
 from typing import Any
 
+from marshmallow import ValidationError
+
 
 def expand_template(template: Any, values: dict[str, Any]) -> Any:
     """Recursively expand template strings with values.
@@ -46,6 +48,14 @@ def expand_template(template: Any, values: dict[str, Any]) -> Any:
         return result
     else:
         return template
+
+
+class SweepPointError(ValueError):
+    """One sweep point failed validation; ``params`` names the point."""
+
+    def __init__(self, params: dict[str, Any], error: Exception) -> None:
+        super().__init__(f"sweep point {params}: {error}")
+        self.params = params
 
 
 def generate_sweep_configs(sweep_config: dict) -> list[tuple[dict, dict]]:
@@ -82,6 +92,8 @@ def generate_sweep_configs(sweep_config: dict) -> list[tuple[dict, dict]]:
 
     # Extract sweep parameters
     sweep_params = sweep_config["sweep"]
+    if not isinstance(sweep_params, dict):
+        raise TypeError(f"sweep: expected a mapping of parameter name to values, got {type(sweep_params).__name__}")
 
     # Generate all combinations
     param_names = list(sweep_params.keys())
@@ -104,9 +116,12 @@ def generate_sweep_configs(sweep_config: dict) -> list[tuple[dict, dict]]:
         config["name"] = f"{sweep_config['name']}_{param_str}"
 
         # Validate the point exactly as load_config will when it is submitted.
-        resolved = resolve_config_with_defaults(config, cluster_config)
-        expand_engine_config_defaults(resolved)
-        schema.load(resolved)
+        try:
+            resolved = resolve_config_with_defaults(config, cluster_config)
+            expand_engine_config_defaults(resolved)
+            schema.load(resolved)
+        except (ValueError, TypeError, ValidationError) as e:
+            raise SweepPointError(params, e) from e
 
         configs.append((config, params))
 

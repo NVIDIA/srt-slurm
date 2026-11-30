@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+import pytest
 import yaml
 
 from srtctl.cli import submit as submit_cli
@@ -201,3 +202,29 @@ def test_apply_records_the_job_when_the_output_directory_refuses_mode_changes(
     output_dir = Path(record["output_dir"])
     assert yaml.safe_load((output_dir / "config.yaml").read_text())["name"] == "apply-mock-smoke"
     assert (output_dir / "sbatch_script.sh").read_text().startswith("#!")
+
+
+def test_apply_mock_worker_spawn_failure_is_reported_and_unpatches(monkeypatch, tmp_path: Path, capsys: Any) -> None:
+    import subprocess
+
+    cfg = _write_config(tmp_path)
+    failures = tmp_path / "failures.jsonl"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["srtctl", "apply", "-f", str(cfg), "-o", str(tmp_path), "--mock", "--json", "--failures-file", str(failures)],
+    )
+    real_run = subprocess.run
+    with (
+        patch("srtctl.cli.submit.get_srtslurm_setting", return_value=None),
+        patch("srtctl.cli.submit._assert_preflight_passed"),
+        patch("srtctl.cli.submit._spawn_mock_worker", side_effect=OSError("no fork")),
+        pytest.raises(SystemExit) as excinfo,
+    ):
+        submit_cli.main()
+
+    records = [json.loads(line) for line in capsys.readouterr().out.strip().splitlines()]
+    assert excinfo.value.code == 3
+    assert [r["status"] for r in records] == ["accepted", "submitted", "error"]
+    assert json.loads(failures.read_text()) == records[-1]
+    assert subprocess.run is real_run

@@ -22,7 +22,7 @@ from typing import Any
 import yaml
 from ruamel.yaml.comments import CommentedMap
 
-from srtctl.contract.failures import UnsupportedRecipeSchemaError
+from srtctl.contract.failures import InvocationError, UnsupportedRecipeSchemaError
 
 from .lockfile import verify_lock_integrity
 from .roles import ROLE_NAMES
@@ -458,7 +458,7 @@ def _expand_wildcard(
     matched = [k for k in all_keys if fnmatch.fnmatch(k, pattern)]
     if not matched:
         available = ", ".join([*override_keys, *[f"{k}[i]" for k in zip_keys]]) or "(none)"
-        raise ValueError(f"No variants match '{pattern}'. Available: {available}")
+        raise InvocationError(f"No variants match '{pattern}'. Available: {available}")
 
     configs: list[tuple[str, dict[str, Any]]] = []
     for key in matched:
@@ -516,11 +516,15 @@ def _expand_override_variants(
         List of (suffix, config_dict) tuples.
 
     Raises:
-        ValueError: If selector specifies a non-existent key or out-of-range index.
+        InvocationError: If selector specifies a non-existent key or out-of-range index.
+        TypeError: If ``base`` or an override section is not a mapping.
     """
     base = raw_config["base"]
     override_keys = sorted(k for k in raw_config if k.startswith("override_"))
     zip_keys = sorted(k for k in raw_config if k.startswith("zip_override_"))
+    for key in ("base", *override_keys, *zip_keys):
+        if not isinstance(raw_config[key], dict):
+            raise TypeError(f"{key}: expected a mapping, got {type(raw_config[key]).__name__}")
 
     if selector is not None:
         # zip_override_foo[N] — single variant by index
@@ -529,11 +533,11 @@ def _expand_override_variants(
             zip_key, idx = m.group(1), int(m.group(2))
             if zip_key not in raw_config:
                 available = ", ".join(f"{k}[i]" for k in zip_keys) or "(none)"
-                raise ValueError(f"'{zip_key}' not found in config. Available zip groups: {available}")
+                raise InvocationError(f"'{zip_key}' not found in config. Available zip groups: {available}")
             group_name = zip_key[len("zip_override_") :]
             variants = expand_zip_override(group_name, raw_config[zip_key], base)
             if idx >= len(variants):
-                raise ValueError(
+                raise InvocationError(
                     f"Index [{idx}] out of range for '{zip_key}' "
                     f"(has {len(variants)} variants, valid: 0–{len(variants) - 1})"
                 )
@@ -550,14 +554,14 @@ def _expand_override_variants(
         if selector.startswith("zip_override_"):
             if selector not in raw_config:
                 available = ", ".join(zip_keys) or "(none)"
-                raise ValueError(f"'{selector}' not found in config. Available: {available}")
+                raise InvocationError(f"'{selector}' not found in config. Available: {available}")
             group_name = selector[len("zip_override_") :]
             return expand_zip_override(group_name, raw_config[selector], base)
 
         # override_foo — single override variant
         if selector not in raw_config:
             all_selectors = ", ".join([*override_keys, *[f"{k}[i]" for k in zip_keys]]) or "(none)"
-            raise ValueError(f"Override '{selector}' not found in config. Available: {all_selectors}")
+            raise InvocationError(f"Override '{selector}' not found in config. Available: {all_selectors}")
         suffix = selector[len("override_") :]
         override_dict = raw_config[selector]
         merged = deep_merge(base, override_dict)

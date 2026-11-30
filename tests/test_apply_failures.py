@@ -102,15 +102,19 @@ def test_federated_sbatch_output_parses_job_id(monkeypatch, tmp_path, capsys):
 def test_sbatch_rejection_record(monkeypatch, tmp_path, capsys):
     stderr = "sbatch: error: Batch job submission failed: Invalid account or account/partition combination specified"
 
-    def run(*args, **kwargs):
-        raise subprocess.CalledProcessError(1, ["sbatch"], output="", stderr=stderr)
-
-    code = _apply(monkeypatch, tmp_path, run=run)
+    code = _apply(monkeypatch, tmp_path, run=lambda *a, **k: subprocess.CompletedProcess([], 1, "", stderr))
     (record,) = _records(capsys)
     assert code == 1
     assert record["code"] == "sbatch_rejected"
     assert record["subcode"] == "ESLURM_INVALID_ACCOUNT"
     assert record["cause"]["producer"] == "sbatch"
+
+
+def test_job_id_printed_by_a_failing_sbatch_is_submitted(monkeypatch, tmp_path, capsys):
+    result = subprocess.CompletedProcess([], 1, "Submitted batch job 42\n", "sbatch: error: job 42 failed\n")
+    code = _apply(monkeypatch, tmp_path, run=lambda *a, **k: result)
+    assert code == 0
+    assert [(r["status"], r["slurm_job_id"]) for r in _records(capsys)] == [("accepted", "42"), ("submitted", "42")]
 
 
 def _fail_copy(name: str):
@@ -438,6 +442,9 @@ def test_dry_run_bad_set_still_exits_2_with_usage(monkeypatch, capsys):
         (None, SWEEP_CONFIG, ("--serve-only",)),
         (None, None, ("--serve-only", "--mock")),
         (None, None, ("--serve-only", "--sweep")),
+        ("dir", None, ("--serve-only",)),
+        (":override_nope", TWO_VARIANTS, ()),
+        (":override_z*", TWO_VARIANTS, ()),
     ],
     ids=[
         "empty-path",
@@ -446,11 +453,16 @@ def test_dry_run_bad_set_still_exits_2_with_usage(monkeypatch, capsys):
         "serve-only-sweep",
         "serve-only-mock",
         "serve-only-force-sweep",
+        "serve-only-dir",
+        "unknown-selector",
+        "unmatched-selector-glob",
     ],
 )
 def test_unsupported_invocation_shapes_exit_2(monkeypatch, tmp_path, capsys, target, config, args):
     if target == "dir":
         target = _recipes(tmp_path, a=MINIMAL_CONFIG)
+    elif target and config:
+        target = f"{tmp_path / 'cfg.yaml'}{target}"
     assert _apply(monkeypatch, tmp_path, config=config, target=target, args=args) == 2
     assert _records(capsys)[-1]["code"] == "invocation_invalid"
 
@@ -462,6 +474,30 @@ def test_empty_recipe_file_is_recipe_invalid(monkeypatch, tmp_path, capsys):
     (record,) = _records(capsys)
     assert record["code"] == "recipe_invalid"
     assert record["recipe_path"] == str(empty)
+
+
+@pytest.mark.parametrize(
+    "config",
+    [{**MINIMAL_CONFIG, "sweep": [1, 2]}, {"base": MINIMAL_CONFIG, "override_x": "x-job"}],
+    ids=["sweep-list", "override-string"],
+)
+def test_wrong_shape_recipe_is_recipe_invalid(monkeypatch, tmp_path, capsys, config):
+    assert _apply(monkeypatch, tmp_path, config=config) == 1
+    (record,) = _records(capsys)
+    assert record["code"] == "recipe_invalid"
+    assert "expected a mapping" in record["error"]
+
+
+def test_invalid_sweep_point_names_its_parameters(monkeypatch, tmp_path, capsys):
+    sweep = {
+        **SWEEP_CONFIG,
+        "sweep": {"gpus": [8, "many"]},
+        "resources": {"gpu_type": "h100", "gpus_per_node": "{gpus}"},
+    }
+    assert _apply(monkeypatch, tmp_path, config=sweep) == 1
+    (record,) = _records(capsys)
+    assert record["code"] == "recipe_invalid"
+    assert record["parameters"] == {"gpus": "many"}
 
 
 def test_directory_submits_override_and_sweep_files(monkeypatch, tmp_path, capsys):
