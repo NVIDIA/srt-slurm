@@ -250,6 +250,27 @@ Fields: [DynamoConfig](schema-reference.md#dynamoconfig), [DynamoSourceConfig](s
 - `srtctl apply` resolves a non-commit `rev` with `git ls-remote`, writes the commit as `source.sha` into the submitted `config.yaml` (comments preserved, the recipe on disk is untouched), and echoes it as `pinned_sources` in `--json` output. The job builds that commit and the `/configs/dynamo-wheels` cache is keyed by it, so two runs of one recipe cannot silently build different code because the PR moved. If the login node cannot reach the remote, the submit continues with a warning and the compute node fetches the ref by name.
 - `srtctl dry-run` prints the resolved Dynamo source.
 
+### Response transport
+
+`dynamo.response_plane` selects the transport Dynamo uses to stream responses
+from workers to frontends. srtctl sets `DYN_RESPONSE_PLANE` on the frontend and
+workers, including Dynamo sidecars. Omit the field to use the installed build's
+default. Configure the transport in one place so all Dynamo processes agree.
+
+```yaml
+dynamo:
+  request_plane: tcp
+  response_plane: velo
+  event_plane: zmq
+```
+
+Velo requires a Dynamo build containing
+[Velo response transport support](https://github.com/ai-dynamo/dynamo/pull/15231).
+Velo uses TCP by default. A Linux build with the `velo-ucx` feature can use UCX
+by setting `DYN_VELO_RESPONSE_TRANSPORT: ucx` in the recipe's global
+`environment`. See the [Velo example](https://github.com/NVIDIA/srt-slurm/blob/main/examples/vllm/dynamo-velo.yaml)
+for a pinned build.
+
 ### Custom routing strategies
 
 Dynamo's frontend picks a worker for each request with a worker-selection policy: a filter, one or more scorers, and a picker, written in Rust against `dynamo_kv_router::plugins` ([Write Custom Routing Strategies](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/developer-guide/knowledge-base/modular-components/router/custom-worker-selection.mdx)). A policy is compiled into the frontend, so trying one normally means a private Dynamo build. `dynamo.source.router_plugin_crate` does that build inside the job:

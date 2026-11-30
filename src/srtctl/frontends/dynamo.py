@@ -309,6 +309,8 @@ class DynamoFrontend(DynamicFrontend):
                 "DYN_REQUEST_PLANE": config.dynamo.request_plane,
                 "DYN_SKIP_SGLANG_LOG_FORMATTING": "1",
             }
+            if config.dynamo.response_plane is not None:
+                env_to_set["DYN_RESPONSE_PLANE"] = config.dynamo.response_plane
             if config.dynamo.event_plane:
                 env_to_set["DYN_EVENT_PLANE"] = config.dynamo.event_plane
 

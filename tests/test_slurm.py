@@ -602,6 +602,7 @@ def _remap_worker_mixin(tmp_path: Path, *, frontend_type: str, dynamo_install: b
             sidecar=False,
             get_install_commands=lambda: "echo install-dynamo",
             request_plane="nats",
+            response_plane=None,
             event_plane="zmq",
         ),
         observability=ObservabilityConfig(),

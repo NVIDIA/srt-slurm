@@ -2819,10 +2819,11 @@ def _serialize_node_install(install_cmd: str) -> str:
 
 
 RequestPlane = Literal["nats", "tcp", "http"]
+ResponsePlane = Literal["tcp", "quic", "velo"]
 EventPlane = Literal["nats", "zmq"]
 
 
-@dataclass
+@dataclass(frozen=True)
 class DynamoConfig:
     """Dynamo installation configuration.
 
@@ -2842,6 +2843,8 @@ class DynamoConfig:
                ``refs/pull/<n>/head``; ``srtctl apply`` pins it to ``sha``),
                ``pypi``, or ``wheel``. Cannot be combined with ``top_of_tree``.
         request_plane: Request plane to use (default: "tcp"). Valid values: "nats", "tcp", "http"
+        response_plane: Response transport override, sets DYN_RESPONSE_PLANE on the frontend
+                        and workers. Unset follows the Dynamo build's default.
         event_plane: Event plane override, sets DYN_EVENT_PLANE (default: None — follow
                      the Dynamo image's own default). Valid values: "nats", "zmq"
         sidecar: Replace the Python workers with native engines and Dynamo sidecars.
@@ -2850,6 +2853,7 @@ class DynamoConfig:
     # PyPI release installed when a recipe names no source and does not ask for top_of_tree.
     DEFAULT_PYPI_VERSION: ClassVar[str] = "0.8.0"
     _VALID_REQUEST_PLANES: ClassVar[tuple[str, ...]] = get_args(RequestPlane)
+    _VALID_RESPONSE_PLANES: ClassVar[tuple[str, ...]] = get_args(ResponsePlane)
     _VALID_EVENT_PLANES: ClassVar[tuple[str, ...]] = get_args(EventPlane)
 
     # Install Dynamo into the container before workers start; false when the image already has it.
@@ -2861,6 +2865,8 @@ class DynamoConfig:
     source: DynamoSourceConfig | None = None
     # Transport frontends use to send requests to workers.
     request_plane: RequestPlane = "tcp"
+    # Transport workers use to return responses to frontends; unset follows the Dynamo build's default.
+    response_plane: ResponsePlane | None = None
     # Sets DYN_EVENT_PLANE for KV and worker events; unset follows the Dynamo image's default.
     event_plane: EventPlane | None = None
     # Job-wide native sidecar mode; prefer `roles.<role>.sidecar: true`.
@@ -2885,6 +2891,12 @@ class DynamoConfig:
         if self.request_plane not in self._VALID_REQUEST_PLANES:
             raise ValueError(
                 f"Invalid request_plane '{self.request_plane}', must be one of: {', '.join(self._VALID_REQUEST_PLANES)}"
+            )
+
+        if self.response_plane is not None and self.response_plane not in self._VALID_RESPONSE_PLANES:
+            raise ValueError(
+                f"Invalid dynamo.response_plane '{self.response_plane}', "
+                f"must be one of: {', '.join(self._VALID_RESPONSE_PLANES)}"
             )
 
         if self.event_plane is not None and self.event_plane not in self._VALID_EVENT_PLANES:

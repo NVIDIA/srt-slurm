@@ -292,10 +292,13 @@ def show_config_details(config: SrtConfig) -> None:
         for role, backend in config.active_role_backends():
             console.print(f"{role}: engine={backend.type}, container={config.worker_container_for_role(role)}")
 
-    if config.frontend.type == "dynamo" and not config.dynamo.sidecar:
+    if config.frontend.type == "dynamo":
+        if config.dynamo.response_plane is not None:
+            console.print(f"Dynamo response plane: {config.dynamo.response_plane} (DYN_RESPONSE_PLANE)")
+
         from srtctl.backends.trtllm import TRTLLMBackend
 
-        if isinstance(config.backend, TRTLLMBackend):
+        if not config.dynamo.sidecar and isinstance(config.backend, TRTLLMBackend):
             descriptions = {
                 "--publish-metrics": "metrics only",
                 "--publish-events-and-metrics": "metrics and KV events",

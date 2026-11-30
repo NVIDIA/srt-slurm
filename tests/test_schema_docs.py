@@ -400,6 +400,8 @@ def test_json_schema_rejects_what_the_loader_rejects() -> None:
     assert not validator.is_valid({**base, "bogus": 1})
     assert not validator.is_valid({**base, "model": {**base["model"], "bogus": 1}})
     assert not validator.is_valid({**base, "dynamo": {"request_plane": "udp"}})
+    assert validator.is_valid({**base, "dynamo": {"response_plane": "velo"}})
+    assert not validator.is_valid({**base, "dynamo": {"response_plane": "udp"}})
     assert not validator.is_valid({**base, "engine": "nope"})
     assert not validator.is_valid({key: value for key, value in base.items() if key != "name"})
     assert validator.is_valid({**base, "engine": {"type": "vllm", "connector": "nixl"}})

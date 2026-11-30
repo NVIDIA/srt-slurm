@@ -1079,6 +1079,22 @@
           "description": "Transport frontends use to send requests to workers.",
           "default": "tcp"
         },
+        "response_plane": {
+          "anyOf": [
+            {
+              "enum": [
+                "tcp",
+                "quic",
+                "velo"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Transport workers use to return responses to frontends; unset follows the Dynamo build's default.",
+          "default": null
+        },
         "event_plane": {
           "anyOf": [
             {

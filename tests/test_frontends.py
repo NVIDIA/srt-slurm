@@ -978,7 +978,11 @@ class TestNumaBind:
             observability=ObservabilityConfig(),
             services=[],
             dynamo=SimpleNamespace(
-                install=False, get_install_commands=lambda: "", request_plane="tcp", event_plane=None
+                install=False,
+                get_install_commands=lambda: "",
+                request_plane="tcp",
+                response_plane=None,
+                event_plane=None,
             ),
             setup_script=None,
         )
@@ -1017,7 +1021,9 @@ def test_dynamo_frontend_is_a_named_step_with_a_drain_timeout():
         frontend=SimpleNamespace(type="dynamo", args=None, env=None, router_policy_config=None),
         observability=ObservabilityConfig(),
         services=[],
-        dynamo=SimpleNamespace(install=False, get_install_commands=lambda: "", request_plane="tcp", event_plane=None),
+        dynamo=SimpleNamespace(
+            install=False, get_install_commands=lambda: "", request_plane="tcp", response_plane=None, event_plane=None
+        ),
         setup_script=None,
     )
     with patch("srtctl.frontends.dynamo.start_srun_process") as mock_srun:
@@ -1052,6 +1058,7 @@ def _dynamo_frontend_call(*, dynamo_install: bool, event_plane: str | None = "zm
             install=dynamo_install,
             get_install_commands=lambda: "echo install-dynamo",
             request_plane="nats",
+            response_plane=None,
             event_plane=event_plane,
         ),
         setup_script=None,
@@ -1126,6 +1133,7 @@ def test_dynamo_frontend_materializes_inline_router_policy_config(tmp_path):
             install=False,
             get_install_commands=lambda: "",
             request_plane="nats",
+            response_plane=None,
             event_plane=None,
         ),
         setup_script=None,
@@ -1178,7 +1186,9 @@ def test_dynamo_frontend_passes_a_router_policy_config_path(tmp_path):
         ),
         observability=ObservabilityConfig(),
         services=[],
-        dynamo=SimpleNamespace(install=False, get_install_commands=lambda: "", request_plane="tcp", event_plane=None),
+        dynamo=SimpleNamespace(
+            install=False, get_install_commands=lambda: "", request_plane="tcp", response_plane=None, event_plane=None
+        ),
         setup_script=None,
     )
 

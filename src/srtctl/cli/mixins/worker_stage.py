@@ -232,6 +232,8 @@ class WorkerStageMixin:
                 DYN_SKIP_SGLANG_LOG_FORMATTING="1",
                 DYN_LOG=_DEFAULT_WORKER_DYN_LOG,
             )
+            if self.config.dynamo.response_plane is not None:
+                env["DYN_RESPONSE_PLANE"] = self.config.dynamo.response_plane
             if self.config.dynamo.event_plane:
                 env["DYN_EVENT_PLANE"] = self.config.dynamo.event_plane
         return env

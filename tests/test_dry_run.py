@@ -81,6 +81,12 @@ def test_cluster_gpu_visibility_is_visible(tmp_path, monkeypatch, capsys):
     assert "GPU subset visibility variable: ROCR_VISIBLE_DEVICES" in capsys.readouterr().out
 
 
+def test_dynamo_response_plane_is_visible(capsys):
+    config = _make_config({"frontend": {"type": "dynamo"}, "dynamo": {"response_plane": "velo"}})
+    show_config_details(config)
+    assert "Dynamo response plane: velo (DYN_RESPONSE_PLANE)" in capsys.readouterr().out
+
+
 # "release ... post-process" on one logical line, or the srtslurm.yaml key itself.
 _NODE_RELEASE_LINE = re.compile(r"releas\w*[^\n]{0,160}post-?process|release_nodes_before_postprocess")
 

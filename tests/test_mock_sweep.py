@@ -82,6 +82,39 @@ def _write_config(tmp_path: Path) -> Path:
     return cfg
 
 
+@pytest.mark.parametrize("sidecar", [False, True], ids=["worker", "sidecar"])
+def test_velo_response_plane_reaches_dynamo_frontend_and_worker(tmp_path: Path, monkeypatch, sidecar: bool):
+    monkeypatch.setenv("SRTSLURM_CONFIG", str(tmp_path / "no-cluster.yaml"))
+    config = deepcopy(MINIMAL_CONFIG)
+    config["engine"] = "vllm"
+    config["roles"]["agg"]["sidecar"] = sidecar
+    config["dynamo"] = {"install": False, "response_plane": "velo"}
+    path = tmp_path / "velo.yaml"
+    path.write_text(yaml.safe_dump(config))
+    launches = []
+
+    assert (
+        run_mock_sweep(
+            config_path=path,
+            output_dir=tmp_path / "output",
+            job_id="42042",
+            options=MockOptions(child_duration_s=0, phase_pause_s=0, on_srun=launches.append),
+        )
+        == 0
+    )
+
+    dynamo_steps = {
+        call["step_name"].split("_", 1)[0]: call["env_to_set"]
+        for call in launches
+        if call.get("step_name", "").startswith(("frontend_", "agg_"))
+    }
+    assert set(dynamo_steps) == {"frontend", "agg"}
+    for env in dynamo_steps.values():
+        assert env["DYN_REQUEST_PLANE"] == "tcp"
+        assert env["DYN_RESPONSE_PLANE"] == "velo"
+        assert "NATS_SERVER" not in env
+
+
 @pytest.mark.parametrize("reuse", [False, True])
 @pytest.mark.parametrize(
     ("cluster_budget", "recipe_budget", "expected"),
