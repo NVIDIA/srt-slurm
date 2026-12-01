@@ -123,7 +123,7 @@ class TestLocalDockerCommand:
         assert cmd[image_at - 2 : image_at] == ["--user", "1000:1000"]
         assert cmd[image_at + 1 : image_at + 3] == ["bash", "-c"]
         assert cmd[-1] == (
-            "ulimit -n 4096 && export CUDA_VISIBLE_DEVICES=2,3 && unset UCX_TLS && unset -- NCCL_DEBUG"
+            "ulimit -n 4096 && export CUDA_VISIBLE_DEVICES=2,3 && unset UCX_TLS UCX_NET_DEVICES && unset -- NCCL_DEBUG"
             " && exec vllm serve /model"
         )
 
@@ -183,7 +183,9 @@ class TestLocalDockerCommand:
         assert f"-v {real_hub}:{real_hub}" in joined
         assert f"-v {snapshot}:/model" not in joined
         assert f"-v {plain}:/logs" in joined
-        assert cmd[-1] == f"ln -sfnT {os.path.realpath(snapshot)} /model && unset UCX_TLS && exec serve /model"
+        assert cmd[-1] == (
+            f"ln -sfnT {os.path.realpath(snapshot)} /model && unset UCX_TLS UCX_NET_DEVICES && exec serve /model"
+        )
 
     def test_plain_directory_mounts_are_untouched(self, docker, cluster, tmp_path):
         cluster(launcher="docker")
@@ -194,7 +196,7 @@ class TestLocalDockerCommand:
         spec = LaunchSpec(command=["true"], container_image="img:1", container_mounts={data: Path("/data")})
         cmd = docker.docker_command(spec, "c")
         assert f"-v {data}:/data" in " ".join(cmd)
-        assert cmd[-1] == "unset UCX_TLS && exec true"
+        assert cmd[-1] == "unset UCX_TLS UCX_NET_DEVICES && exec true"
 
     def test_bash_wrapper_matches_slurm(self, cluster):
         cluster(default_bash_preamble="ulimit -n 4096")

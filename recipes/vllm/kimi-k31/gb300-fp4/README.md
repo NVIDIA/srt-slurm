@@ -64,8 +64,9 @@ srtctl dry-run -f recipes/vllm/kimi-k31/gb300-fp4/disagg-tp8-dcp8-1p5d-c44.yaml
 srtctl apply -f recipes/vllm/kimi-k31/gb300-fp4/disagg-tp8-dcp8-1p5d-c44.yaml
 ```
 
-The orchestrator clears inherited `UCX_TLS`. For tasks launched through Bash,
-the launch shell also clears it inside the container before setup and execution.
+The orchestrator clears inherited `UCX_TLS` and `UCX_NET_DEVICES`. For tasks
+launched through Bash, the launch shell also clears both inside the container
+before setup and execution.
 
 The benchmark mounts the shared `agentx-harness` checkout at `/agentx-harness`,
 installs it into a temporary venv, and runs `aiperf profile` directly. Update

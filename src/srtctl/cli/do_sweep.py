@@ -1000,6 +1000,7 @@ def main():
 
     setup_logging()
     os.environ.pop("UCX_TLS", None)
+    os.environ.pop("UCX_NET_DEVICES", None)
 
     try:
         config_path = Path(args.config)
