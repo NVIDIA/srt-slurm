@@ -56,6 +56,7 @@ frontend:
     DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS: '3600'
     DYN_TOKENIZER_CACHE_BYTES: '8589934592'
     DYN_TCP_REQUEST_TIMEOUT: '120'
+    DYN_VELO_RESPONSE_HEARTBEAT_MS: '5000'   # velo's own default; ~15–20 s before a stream is dropped
     DYN_DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION: '1'
 engine:
   type: vllm
