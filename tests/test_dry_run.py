@@ -1188,6 +1188,45 @@ class TestDryRunServices:
         assert "critical=true" in output
         assert "100gb" in output
 
+    def test_decode_dram_egm_store_and_hicache_client_config(self, capsys, monkeypatch):
+        """An EGM store on the decode nodes, and the HiCache client config the prefill role reads."""
+        # Wide enough that rich keeps the service command and the env path on one line each.
+        monkeypatch.setenv("COLUMNS", "250")
+        mooncake = {"disaggregation-transfer-backend": "mooncake"}
+        config = _make_config(
+            {
+                "engine": "sglang",
+                "roles": {
+                    "prefill": {"args": {**mooncake, "hicache-storage-backend": "mooncake"}},
+                    "decode": {"args": mooncake},
+                },
+                "services": [
+                    {
+                        "name": "mooncake-master",
+                        "type": "mooncake-master",
+                        "args": ["--allocation_strategy=free_ratio_first"],
+                        "options": {"store_config": {"metadata_server": "P2PHANDSHAKE", "protocol": "nvlink"}},
+                    },
+                    {
+                        "name": "decode-dram",
+                        "type": "mooncake-store",
+                        "placement": {"node": "decode"},
+                        "options": {"egm": {"lend_gib_per_socket": 400}},
+                    },
+                ],
+            }
+        )
+        show_config_details(config)
+        output = capsys.readouterr().out
+        assert "--allocation_strategy=free_ratio_first" in output
+        assert "decode-dram type=mooncake-store placement=decode start=before_workers critical=true" in output
+        assert "python3 /srtctl-runtime/mooncake_egm_store.py supervise --lend-gib-per-socket=400" in output
+        assert "SGLANG_HICACHE_MOONCAKE_CONFIG_PATH (prefill)" in output
+        assert "/logs/mooncake_store_config.json (auto)" in output
+        assert '"protocol": "nvlink"' in output
+        assert '"master_server_address": "<infra_ip>:8700"' in output
+        assert "SGLANG_HICACHE_MOONCAKE_CONFIG_PATH (decode)" not in output
+
     def test_no_services_omits_the_panel(self, capsys):
         # No discovery plane (static frontend), no tachometer: nothing declared, nothing implied.
         config = _make_config(

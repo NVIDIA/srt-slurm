@@ -1,0 +1,83 @@
+# Decode-node DRAM as the prefill workers' HiCache L3, through Mooncake EGM segments over NVLink.
+#
+# The `decode-dram` service runs on every decode node before the workers start. Each NUMA
+# socket lends up to `lend_gib_per_socket` GiB of host DRAM (less `reserve_gib_per_socket`)
+# as an EGM segment registered with the job's Mooncake master; the launch fails when a
+# socket cannot lend `min_lend_gib`. The prefill HiCache reaches those segments over NVLink:
+# srtctl renders the master's `options.store_config` into /logs/mooncake_store_config.json
+# and points SGLANG_HICACHE_MOONCAKE_CONFIG_PATH at it on roles with
+# `hicache-storage-backend: mooncake`. PD KV transfer keeps SGLang's default Mooncake
+# transport. `global_segment_size: 0gb` makes the prefill workers pure clients.
+#
+# Needs GB200/GB300-class nodes with EGM enabled and an SGLang image whose Mooncake mounts
+# EGM store pools (v0.3.14 or later, built with MNNVL) and ships numactl. See
+# docs/mooncake-kv-store.md#decode-dram-store-egm.
+#
+# Aliases (`qwen3-0.6b`, `sglang`) resolve through srtslurm.yaml; see examples/README.md.
+
+schema: 2
+name: "qwen3-0.6b-sglang-mooncake-egm-store"
+
+slurm:
+  time_limit: "00:30:00"
+
+model:
+  path: "qwen3-0.6b"
+  container: "sglang"
+  precision: "bf16"
+
+resources:
+  gpu_type: "gb300"
+  gpus_per_node: 4
+frontend:
+  type: sglang-router
+  enable_multiple_frontends: false
+
+engine: sglang
+roles:
+  prefill:
+    nodes: 1
+    workers: 1
+    gpus: 1
+    args:
+      served-model-name: "Qwen/Qwen3-0.6B"
+      tensor-parallel-size: 1
+      context-length: 4096
+      disaggregation-transfer-backend: mooncake
+      enable-hierarchical-cache: true
+      hicache-storage-backend: mooncake
+  decode:
+    nodes: 1
+    workers: 1
+    gpus: 1
+    args:
+      served-model-name: "Qwen/Qwen3-0.6B"
+      tensor-parallel-size: 1
+      context-length: 4096
+      disaggregation-transfer-backend: mooncake
+
+services:
+  - name: mooncake-master
+    type: mooncake-master
+    args: ["--allocation_strategy=free_ratio_first"]   # place puts on the emptiest segment
+    options:
+      store_config:                                     # the HiCache client config, every reader
+        metadata_server: P2PHANDSHAKE
+        protocol: nvlink
+        global_segment_size: "0gb"
+        device_name: ""
+  - name: decode-dram
+    type: mooncake-store
+    placement:
+      node: decode
+    options:
+      egm:
+        lend_gib_per_socket: 400
+        reserve_gib_per_socket: 64
+        min_lend_gib: 32
+
+benchmark:
+  type: "sa-bench"
+  isl: 1024
+  osl: 128
+  concurrencies: "8"
