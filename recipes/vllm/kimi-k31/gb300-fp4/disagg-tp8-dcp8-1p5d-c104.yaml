@@ -89,6 +89,8 @@ roles:
       MC_ENABLE_DEST_DEVICE_AFFINITY: '1'
       WITH_NVIDIA_PEERMEM: '0'
       NCCL_NET_PLUGIN: none
+      UCX_TLS: rc,cuda,tcp
+      UCX_NET_DEVICES: rdma_vf_rail0:1,rdma_vf_rail1:1,rdma_vf_rail2:1,rdma_vf_rail3:1,eth0
       UCX_MEMTYPE_REG_WHOLE: n
       UCX_TCP_AF_PRIO: inet
       VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '1800'
@@ -157,6 +159,8 @@ roles:
       MC_ENABLE_DEST_DEVICE_AFFINITY: '1'
       WITH_NVIDIA_PEERMEM: '0'
       NCCL_NET_PLUGIN: none
+      UCX_TLS: rc,cuda,tcp
+      UCX_NET_DEVICES: rdma_vf_rail0:1,rdma_vf_rail1:1,rdma_vf_rail2:1,rdma_vf_rail3:1,eth0
       UCX_MEMTYPE_REG_WHOLE: n
       UCX_TCP_AF_PRIO: inet
       VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '1800'

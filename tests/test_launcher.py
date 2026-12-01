@@ -98,7 +98,7 @@ class TestLocalDockerCommand:
             command=["vllm", "serve", "/model"],
             container_image="nvcr.io#nvidia/vllm:25.01",
             container_mounts={Path("/data/model"): Path("/model")},
-            env_to_set={"CUDA_VISIBLE_DEVICES": "2,3"},
+            env_to_set={"CUDA_VISIBLE_DEVICES": "2,3", "UCX_TLS": "rc,cuda", "UCX_NET_DEVICES": "rdma_vf_rail0:1"},
             env_to_unset=["NCCL_DEBUG"],
             srun_export_env={"ENROOT_REMAP_ROOT": "yes"},
             step_name="worker_prefill_0",
@@ -123,8 +123,9 @@ class TestLocalDockerCommand:
         assert cmd[image_at - 2 : image_at] == ["--user", "1000:1000"]
         assert cmd[image_at + 1 : image_at + 3] == ["bash", "-c"]
         assert cmd[-1] == (
-            "ulimit -n 4096 && export CUDA_VISIBLE_DEVICES=2,3 && unset UCX_TLS UCX_NET_DEVICES && unset -- NCCL_DEBUG"
-            " && exec vllm serve /model"
+            "ulimit -n 4096 && unset UCX_TLS UCX_NET_DEVICES && export CUDA_VISIBLE_DEVICES=2,3"
+            " && export UCX_TLS=rc,cuda && export UCX_NET_DEVICES=rdma_vf_rail0:1"
+            " && unset -- NCCL_DEBUG && exec vllm serve /model"
         )
 
     def test_docker_gpus_setting_replaces_all(self, docker, cluster):

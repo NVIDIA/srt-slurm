@@ -64,9 +64,13 @@ srtctl dry-run -f recipes/vllm/kimi-k31/gb300-fp4/disagg-tp8-dcp8-1p5d-c44.yaml
 srtctl apply -f recipes/vllm/kimi-k31/gb300-fp4/disagg-tp8-dcp8-1p5d-c44.yaml
 ```
 
-The orchestrator clears inherited `UCX_TLS` and `UCX_NET_DEVICES`. For tasks
-launched through Bash, the launch shell also clears both inside the container
-before setup and execution.
+The disaggregated recipes enable RC and CUDA on `rdma_vf_rail0:1` through
+`rdma_vf_rail3:1` for NIXL KV transfer on prefill and decode. They also allow
+TCP on `eth0`, with `UCX_TCP_AF_PRIO: inet`. The c960 decode role names
+`cuda_copy` and `cuda_ipc` explicitly. The separate VF and TCP probes
+initialized NIXL in the GB300 container. Verify the combined settings with
+a GPU transfer between nodes before relying on them for performance runs.
+The launcher clears inherited UCX settings before exporting the recipe values.
 
 The benchmark mounts the shared `agentx-harness` checkout at `/agentx-harness`,
 installs it into a temporary venv, and runs `aiperf profile` directly. Update

@@ -79,10 +79,10 @@ class Launcher(ABC):
     def build_task_command(self, spec: LaunchSpec) -> list[str]:
         """The command the task runs: the bash wrapper around ``spec.command``, or the command itself.
 
-        The wrapper exports ``env_to_set``, runs the cluster ``default_bash_preamble``,
-        unsets ``UCX_TLS``, ``UCX_NET_DEVICES``, and ``env_to_unset``, runs the per-call preamble,
-        then ``exec``s the command
-        so it replaces bash and receives SIGTERM directly: a ``bash -c`` parent would
+        The wrapper runs the cluster ``default_bash_preamble``, clears inherited
+        ``UCX_TLS`` and ``UCX_NET_DEVICES``, exports ``env_to_set``, unsets ``env_to_unset``,
+        runs the per-call preamble, and then ``exec``s the command so it replaces
+        bash and receives SIGTERM directly: a ``bash -c`` parent would
         hold the signal until its child exited, so the child was only ever SIGKILLed
         at the cleanup timeout.
         """
@@ -99,10 +99,10 @@ class Launcher(ABC):
         bash_parts = []
         if cluster_preamble:
             bash_parts.append(cluster_preamble)
+        bash_parts.append("unset UCX_TLS UCX_NET_DEVICES")
         if spec.env_to_set:
             for name, value in spec.env_to_set.items():
                 bash_parts.append(f"export {name}={shlex.quote(value)}")
-        bash_parts.append("unset UCX_TLS UCX_NET_DEVICES")
         if spec.env_to_unset:
             for name in spec.env_to_unset:
                 bash_parts.append(f"unset -- {shlex.quote(name)}")
