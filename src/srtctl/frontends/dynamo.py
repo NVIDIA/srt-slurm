@@ -47,6 +47,20 @@ ROUTER_POLICY_CONFIG_CONTAINER_PATH = f"/logs/{ROUTER_POLICY_CONFIG_FILENAME}"
 HEALTH_INSTANCES_ENDPOINT = "/health?instances=true"
 
 
+def router_policy_config_path(router_policy_config: dict[str, Any] | str | None) -> str | None:
+    """Container path passed as ``--router-policy-config`` for ``frontend.router_policy_config``.
+
+    An inline mapping is the file srtctl writes into the log directory. A string is the
+    user's own file: relative to ``/configs`` (srtctl's ``configs/`` directory), or absolute.
+    """
+    if router_policy_config is None:
+        return None
+    if isinstance(router_policy_config, dict):
+        return ROUTER_POLICY_CONFIG_CONTAINER_PATH
+    path = router_policy_config.strip()
+    return path if path.startswith("/") else f"/configs/{path}"
+
+
 def _vllm_mode_config(backend: VLLMBackend, mode: str) -> dict[str, Any]:
     """The recipe's vLLM args (``roles.<role>.args``) for a health mode name (prefill, decode, aggregated)."""
     return backend.get_config_for_mode(cast("WorkerMode", "agg" if mode == "aggregated" else mode))
@@ -97,13 +111,34 @@ def vllm_health_entries(
     return logical_workers * dp_size
 
 
+def dynamo_sidecar_health_entries(config: Any, processes: list["Process"]) -> tuple[int, int]:
+    """Return expected Dynamo generate registrations, as (prefill, decode), in sidecar mode.
+
+    Each sidecar registers its own generate instance, so a worker counts once for
+    every process its backend runs a sidecar on: every node that hosts SGLang Rust
+    listeners, or a TensorRT-LLM worker's leader. Aggregate workers count as decode.
+    """
+    endpoints: dict[tuple[str, int], list[Process]] = {}
+    for process in processes:
+        endpoints.setdefault((process.endpoint_mode, process.endpoint_index), []).append(process)
+    n_prefill = n_decode = 0
+    for (mode, _index), endpoint_processes in endpoints.items():
+        backend = config.backend_for_role(mode)
+        sidecars = sum(backend.runs_dynamo_sidecar(process, endpoint_processes) for process in endpoint_processes)
+        if mode == "prefill":
+            n_prefill += sidecars
+        else:
+            n_decode += sidecars
+    return n_prefill, n_decode
+
+
 @register_frontend("dynamo")
 class DynamoFrontend(DynamicFrontend):
     """Dynamo frontend implementation.
 
     Uses dynamo.frontend module with NATS/etcd for worker discovery.
     Health checks via /health endpoint. The dynamo.* recipe rules (sidecar,
-    failover, worker_selection) are dynamo-config validations and stay in the
+    failover, router_policy_config) are dynamo-config validations and stay in the
     schema.
     """
 
@@ -203,12 +238,16 @@ class DynamoFrontend(DynamicFrontend):
         """Dynamo's /health counts registered generate instances.
 
         A vLLM worker registers one per DP rank (per_gpu launch) or one per
-        node-local process (per_node launch); every other engine registers one per
-        logical worker.
+        node-local process (per_node launch). With native-gRPC sidecars, another
+        engine registers one per sidecar (``dynamo_sidecar_health_entries``);
+        otherwise it registers one per logical worker.
         """
         logical_prefill, logical_decode, worker_desc = logical_health_expectations(config)
         if not isinstance(config.backend, VLLMBackend):
-            return logical_prefill, logical_decode, worker_desc
+            if processes is None or not config.dynamo.sidecar:
+                return logical_prefill, logical_decode, worker_desc
+            n_prefill, n_decode = dynamo_sidecar_health_entries(config, processes)
+            return n_prefill, n_decode, f"{n_prefill}P + {n_decode}D Dynamo sidecars; logical workers: {worker_desc}"
         if config.topology.num_agg > 0:
             n_prefill = 0
             n_decode = vllm_health_entries(config, "aggregated", logical_decode, processes)
@@ -235,12 +274,14 @@ class DynamoFrontend(DynamicFrontend):
 
         processes: list[ManagedProcess] = []
         frontend_args = dict(config.frontend.args or {})
-        worker_selection = getattr(config.frontend, "worker_selection", None)
-        if worker_selection is not None:
+        router_policy_config = config.frontend.router_policy_config
+        if isinstance(router_policy_config, dict):
             policy_path = runtime.log_dir / ROUTER_POLICY_CONFIG_FILENAME
-            policy_path.write_text(yaml.safe_dump({"worker_selection": worker_selection}, sort_keys=False))
-            frontend_args["router-policy-config"] = ROUTER_POLICY_CONFIG_CONTAINER_PATH
+            policy_path.write_text(yaml.safe_dump(router_policy_config, sort_keys=False))
             logger.info("Dynamo router policy config written to %s", policy_path)
+        policy_container_path = router_policy_config_path(router_policy_config)
+        if policy_container_path is not None:
+            frontend_args["router-policy-config"] = policy_container_path
 
         for idx, node in enumerate(topology.frontend_nodes):
             logger.info("Starting dynamo frontend %d on %s", idx, node)

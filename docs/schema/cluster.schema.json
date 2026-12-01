@@ -93,6 +93,21 @@
       "description": "GPU-subset mask passed to workers; ROCm clusters use ROCR_VISIBLE_DEVICES.",
       "default": "CUDA_VISIBLE_DEVICES"
     },
+    "port_bases": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer"
+          }
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "First port of a per-process port block, by port kind, for clusters whose nodes already run a service on the default (e.g. `{kv_events: 3100}`). Kinds and rules: docs/cluster-config.md.",
+      "default": null
+    },
     "default_gpu_exporter": {
       "anyOf": [
         {

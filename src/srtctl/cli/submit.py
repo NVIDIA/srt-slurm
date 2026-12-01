@@ -44,6 +44,7 @@ from srtctl.backends.base import WorkerMode
 from srtctl.cli.apply_report import ApplyReport
 from srtctl.contract.failures import FailureCode, InvocationError, SrtFailure, reraise_as
 from srtctl.core.config import (
+    cluster_port_bases,
     expand_engine_config_defaults,
     generate_override_configs,
     get_srtslurm_setting,
@@ -82,7 +83,7 @@ from srtctl.core.runtime import Nodes, resolve_local_model_mount, resolve_model_
 from srtctl.core.schema import SrtConfig, installs_dynamo
 from srtctl.core.status import create_job_record
 from srtctl.core.validation import preflight_config_variants
-from srtctl.frontends.dynamo import ROUTER_POLICY_CONFIG_CONTAINER_PATH
+from srtctl.frontends.dynamo import router_policy_config_path
 from srtctl.ports import FRONTEND_PUBLIC_PORT, MOONCAKE_MASTER_PORT
 from srtctl.runtime_scripts.dynamo_wheels import arch_from_binary, detect_target_arch
 from srtctl.status_server.server import add_arguments as add_status_server_arguments
@@ -572,6 +573,74 @@ def show_config_details(config: SrtConfig) -> None:
                 "outlives this allocation and is inherited by the next job on these nodes."
             )
 
+    # --- Chaos fault injection (runs concurrently alongside the benchmark) ---
+    if config.chaos.enabled:
+        chaos_table = Table(title="Chaos Fault Injection", show_lines=False, pad_edge=False)
+        chaos_table.add_column("#", style="dim", width=5, justify="right")
+        chaos_table.add_column("After", style="cyan", width=10, justify="right")
+        chaos_table.add_column("Type", style="yellow", width=16)
+        chaos_table.add_column("Role", style="white", width=8)
+        chaos_table.add_column("Target / Options", style="white")
+        for idx, ev in enumerate(config.chaos.events):
+            if ev.type == "rolling_restart":
+                detail = (
+                    f"max_unavailable={ev.max_unavailable} "
+                    f"{'graceful' if ev.graceful else 'force'} timeout={ev.timeout_seconds:g}s"
+                )
+            else:
+                parts = [f"workers={ev.workers}"]
+                proc = ev.effective_process
+                if proc is not None:
+                    parts.append(f"process={proc} rank={ev.rank}")
+                if ev.type == "kill":
+                    parts.append(f"SIG{ev.normalized_signal}")
+                    if ev.respawn:
+                        parts.append("respawn")
+                    if ev.wait_ready:
+                        parts.append("wait_ready")
+                elif ev.type == "freeze":
+                    parts.append(
+                        f"duration={ev.duration_seconds:g}s" if ev.duration_seconds is not None else "hold-until-end"
+                    )
+                detail = " ".join(parts)
+            label = f" [{ev.name}]" if ev.name else ""
+            chaos_table.add_row(str(idx), f"+{ev.after_seconds:g}s", ev.type, ev.role, detail + label)
+        if config.chaos.schedule is not None:
+            sched = config.chaos.schedule
+            sched_parts = [
+                f"mean={sched.mean_interval_seconds:g}s",
+                f"min={sched.min_interval_seconds:g}s",
+                f"workers={sched.workers}",
+            ]
+            if sched.max_events is not None:
+                sched_parts.append(f"max={sched.max_events}")
+            if sched.respawn and sched.type == "kill":
+                sched_parts.append("respawn")
+            if sched.wait_ready and sched.type == "kill":
+                sched_parts.append("wait_ready")
+            chaos_table.add_row(
+                "soak",
+                f"+{sched.initial_delay_seconds:g}s",
+                sched.type,
+                sched.role,
+                " ".join(sched_parts),
+            )
+        console.print(Panel(chaos_table, border_style="yellow" if config.chaos.leashed else "red"))
+        meta_parts = [f"hot_metric={config.chaos.hot_metric}"]
+        if config.chaos.leashed:
+            meta_parts.append("leashed=true (observe only; no signals sent)")
+        if config.chaos.min_healthy > 0:
+            meta_parts.append(f"min_healthy={config.chaos.min_healthy}")
+        if config.chaos.seed is not None:
+            meta_parts.append(f"seed={config.chaos.seed}")
+        console.print(f"[dim]chaos:[/] -> chaos_events.json ({' '.join(meta_parts)})")
+
+    # --- Port bases (srtslurm.yaml) ---
+    port_bases = cluster_port_bases()
+    if port_bases:
+        moved = ", ".join(f"{kind} ports start at {base}" for kind, base in port_bases.items())
+        console.print(f"[bold cyan]Port bases:[/] {moved} [dim]source: srtslurm.yaml port_bases[/]")
+
     # --- Node release before post-processing (srtslurm.yaml) ---
     if get_srtslurm_setting("release_nodes_before_postprocess", False):
         console.print(
@@ -668,6 +737,12 @@ def show_config_details(config: SrtConfig) -> None:
                 console.print(f"[dim]dynamo source sha:[/] {source.sha}", crop=False)
             else:
                 console.print("[dim]dynamo source sha:[/] resolved from rev at submit (srtctl apply)")
+            if config.dynamo.router_plugin_crate is not None:
+                console.print(
+                    f"[dim]dynamo router plugin crate:[/] {config.dynamo.router_plugin_crate} "
+                    "[dim](linked into the frontend build; cache keyed by its contents)[/]",
+                    crop=False,
+                )
         elif source is not None and source.pypi:
             console.print(f"[dim]dynamo source:[/] PyPI ai-dynamo=={source.pypi}")
         elif source is not None and source.wheel:
@@ -684,12 +759,13 @@ def show_config_details(config: SrtConfig) -> None:
     show_extensions = (
         config.benchmark.type == "custom"
         or config.benchmark.container_image
+        or config.benchmark.target_service is not None
         or config.observability.enabled
         or config.observability.tachometer.enabled
         or config.telemetry.enabled
         or mooncake_cfg is not None
         or config.profiling.enabled
-        or config.frontend.worker_selection is not None
+        or config.frontend.router_policy_config is not None
     )
     if show_extensions:
         details = Table(title="Execution Extensions", show_lines=False, pad_edge=False)
@@ -701,6 +777,11 @@ def show_config_details(config: SrtConfig) -> None:
             details.add_row("benchmark", "type", config.benchmark.type)
             if config.benchmark.command:
                 details.add_row("benchmark", "command", config.benchmark.command)
+
+        resolved_target = config.resolve_benchmark_target_service()
+        if resolved_target is not None:
+            target_svc, target_port = resolved_target
+            details.add_row("benchmark", "target_service", f"{target_svc.name} (:{target_port})")
 
         # Surface a non-default benchmark container regardless of type — accuracy
         # benchmarks like AIME (run via type: custom + the NeMo Skills container)
@@ -828,13 +909,12 @@ def show_config_details(config: SrtConfig) -> None:
                     f"{', required' if cpu_power.required else ''})",
                 )
 
-        if config.frontend.worker_selection is not None:
-            details.add_row("frontend", "router_policy_config", f"{ROUTER_POLICY_CONFIG_CONTAINER_PATH} (auto)")
-            details.add_row(
-                "frontend",
-                "worker_selection",
-                yaml.safe_dump(config.frontend.worker_selection, sort_keys=False).rstrip(),
-            )
+        policy_config = config.frontend.router_policy_config
+        if isinstance(policy_config, dict):
+            details.add_row("frontend", "router_policy_config", f"{router_policy_config_path(policy_config)} (auto)")
+            details.add_row("frontend", "policy (inline)", yaml.safe_dump(policy_config, sort_keys=False).rstrip())
+        elif policy_config is not None:
+            details.add_row("frontend", "router_policy_config", router_policy_config_path(policy_config))
 
         if mooncake_cfg is not None:
             details.add_row("mooncake", "container", mooncake_cfg.container or "<job container>")
@@ -1274,6 +1354,8 @@ def submit_with_orchestrator(
 
     if config is None:
         config = load_config(config_path)
+    # An invalid srtslurm.yaml port_bases stops dry-run and apply here, not the job after it has queued.
+    cluster_port_bases()
 
     runtime_config_filename = "config.yaml"
     resolved_runtime_config_text: str | None = None

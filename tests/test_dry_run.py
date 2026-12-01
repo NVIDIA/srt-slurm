@@ -96,6 +96,26 @@ def test_node_release_before_postprocess_is_visible_only_when_on(tmp_path, monke
     assert bool(_NODE_RELEASE_LINE.search(output)) is shown, output
 
 
+@pytest.mark.parametrize(("port_bases", "shown"), [({"kv_events": 3100}, True), (None, False)])
+def test_cluster_port_bases_are_visible_only_when_set(tmp_path, monkeypatch, capsys, port_bases, shown):
+    cluster = {} if port_bases is None else {"port_bases": port_bases}
+    cluster_config = tmp_path / "srtslurm.yaml"
+    cluster_config.write_text(yaml.safe_dump(cluster))
+    monkeypatch.setenv("SRTSLURM_CONFIG", str(cluster_config))
+    show_config_details(_make_config())
+    output = " ".join(capsys.readouterr().out.split())
+    assert ("kv_events ports start at 3100" in output) is shown, output
+    assert ("srtslurm.yaml port_bases" in output) is shown, output
+
+
+def test_invalid_cluster_port_bases_stop_dry_run(tmp_path, monkeypatch):
+    cluster_config = tmp_path / "srtslurm.yaml"
+    cluster_config.write_text(yaml.safe_dump({"port_bases": {"kv_events": 80}}))
+    monkeypatch.setenv("SRTSLURM_CONFIG", str(cluster_config))
+    with pytest.raises(ValueError, match=r"port_bases\.kv_events: 80 is outside 1024-65535"):
+        show_config_details(_make_config())
+
+
 def test_pinned_hf_snapshot_is_visible_and_validated(capsys):
     revision = "a" * 40
     snapshot = f"/hf/hub/models--org--name/snapshots/{revision}"
@@ -704,20 +724,45 @@ class TestDryRunExecutionExtensions:
         assert "Execution Extensions" in output
         assert "profiling" in output
 
-    def test_inline_worker_selection_translation_shown(self, capsys):
+    def test_router_plugin_crate_shown(self, capsys):
+        config = _make_config(
+            {
+                "dynamo": {
+                    "source": {
+                        "git": "https://github.com/ai-dynamo/dynamo",
+                        "rev": "08cfa4ff200168975ddb902f2d25ceb02be888fa",
+                        "router_plugin_crate": "router-plugins/least-active",
+                    }
+                },
+                "frontend": {"type": "dynamo"},
+            }
+        )
+
+        show_config_details(config)
+        output = capsys.readouterr().out
+        assert "dynamo router plugin crate:" in output
+        assert "/configs/router-plugins/least-active" in output
+
+    def test_router_policy_config_path_shown(self, capsys):
+        config = _make_config({"frontend": {"type": "dynamo", "router_policy_config": "policy.yaml"}})
+
+        show_config_details(config)
+        output = capsys.readouterr().out
+        assert "router_policy_config" in output
+        assert "/configs/policy.yaml" in output
+        assert "(auto)" not in output
+
+    def test_inline_router_policy_config_shown(self, capsys):
         config = _make_config(
             {
                 "frontend": {
                     "type": "dynamo",
-                    "worker_selection": {
-                        "prefill": "max-kv-overlap",
-                        "decode": "default",
-                        "instances": [
-                            {
-                                "name": "max-kv-overlap",
-                                "type": "dynamo-two-tier-cost-fn",
-                            }
-                        ],
+                    "router_policy_config": {
+                        "worker_selection": {
+                            "prefill": {"type": "dynamo-two-tier-cost-fn", "parameters": {"cache_threshold": 0.0}},
+                            "decode": "default",
+                        },
+                        "default_policy_class": "standard",
                     },
                 }
             }
@@ -729,7 +774,8 @@ class TestDryRunExecutionExtensions:
         assert "/logs/router_policy_config.yaml" in output
         assert "(auto)" in output
         assert "worker_selection" in output
-        assert "max-kv-overlap" in output
+        assert "dynamo-two-tier-cost-fn" in output
+        assert "default_policy_class" in output
 
     def test_custom_benchmark_details_shown(self, capsys):
         config = _make_config(
@@ -1194,6 +1240,33 @@ class TestDryRunServices:
         assert "external: http://etcd.shared:2379 (not launched)" in output
         assert "implied by: frontend.type dynamo" not in output.split("nats")[0]
 
+    def test_host_native_service_and_benchmark_target_service_shown(self, capsys):
+        config = _make_config(
+            {
+                "frontend": {"type": "sglang-router"},
+                "services": [
+                    {"name": "sandbox-service", "command": ["/usr/bin/sandbox-service"], "host_native": True},
+                    {
+                        "name": "gateway",
+                        "command": ["gateway", "--upstream", "http://{frontend_ip}:{frontend_port}"],
+                        "readiness": {"http": {"port": 18400, "path": "/healthz"}},
+                    },
+                ],
+                "benchmark": {
+                    "type": "sa-bench",
+                    "target_service": "gateway",
+                    "isl": 128,
+                    "osl": 128,
+                    "concurrencies": "4",
+                },
+            }
+        )
+        show_config_details(config)
+        output = capsys.readouterr().out
+        assert "container: <host-native>" in output
+        assert "target_service" in output
+        assert "gateway (:18400)" in output
+
 
 class TestDryRunPostEval:
     def test_post_eval_dispatch_shown(self, capsys):
@@ -1553,3 +1626,60 @@ class TestRoleGpuIndices:
         show_config_details(config)
         output = " ".join(capsys.readouterr().out.split())
         assert "agg: gpu_indices=0,2 | 1,3 (CUDA_VISIBLE_DEVICES per worker; 2 worker(s) per node)" in output
+
+
+class TestChaosDryRun:
+    def test_chaos_events_appear_in_dry_run(self, capsys):
+        config = _make_config(
+            {
+                "engine": {"type": "mocker"},
+                "frontend": {"type": "dynamo", "enable_multiple_frontends": False},
+                "roles": {"agg": {"nodes": 1, "workers": 2}},
+                "chaos": {
+                    "leashed": True,
+                    "min_healthy": 1,
+                    "seed": 7,
+                    "events": [
+                        {
+                            "name": "kill-hot",
+                            "after_seconds": 30,
+                            "type": "kill",
+                            "role": "agg",
+                            "workers": "hottest",
+                            "respawn": True,
+                            "wait_ready": True,
+                        },
+                        {
+                            "after_seconds": 15,
+                            "type": "rolling_restart",
+                            "role": "agg",
+                            "max_unavailable": 1,
+                        },
+                    ],
+                    "schedule": {
+                        "mean_interval_seconds": 180,
+                        "min_interval_seconds": 90,
+                        "max_events": 4,
+                        "role": "agg",
+                    },
+                },
+            }
+        )
+        show_config_details(config)
+        output = capsys.readouterr().out
+        assert "Chaos Fault Injection" in output
+        assert "kill" in output
+        assert "workers=hottest" in output
+        assert "wait_ready" in output
+        assert "rolling_restart" in output
+        assert "soak" in output
+        assert "mean=180s" in output
+        assert "leashed=true" in output
+        assert "min_healthy=1" in output
+        assert "chaos_events.json" in output
+        assert "seed=7" in output
+
+    def test_chaos_panel_omitted_when_empty(self, capsys):
+        config = _make_config()
+        show_config_details(config)
+        assert "Chaos Fault Injection" not in capsys.readouterr().out
