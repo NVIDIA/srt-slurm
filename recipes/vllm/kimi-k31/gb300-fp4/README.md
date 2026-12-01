@@ -49,10 +49,8 @@ and `agentx-harness` checkout under
 srtctl mounts the target checkpoint at `/model` for vLLM and the benchmark
 tokenizer. It mounts the draft checkpoint read-only at `/Kimi-K3.1-Pro-DSpark`.
 
-InferenceX's `@fabric.rdma-devices` placeholder is replaced with an empty
-Mooncake `device_name` for automatic device selection. Set an explicit device
-list in `options.store_config.device_name` on the `mooncake-master` service for
-your fabric when needed.
+Mooncake uses `rdma_vf_rail0,rdma_vf_rail1,rdma_vf_rail2,rdma_vf_rail3` from
+`options.store_config.device_name` on the `mooncake-master` service.
 The AgentX client may require network access.
 
 ## Run
@@ -81,7 +79,9 @@ endpoints provided in `AIPERF_SERVER_METRICS_URLS`. The tokenizer loads from
 the mounted checkpoint at `/model`.
 
 The source's four-hour allocation and readiness budgets cover model loading,
-compilation, warmup, measurement and drain. DSpark uses real acceptance, and
+compilation, warmup, measurement and drain. DSpark uses synthetic rejection
+sampling with the InferenceX golden acceptance lengths for the released draft.
+The target lengths are 3.46 for 4 draft tokens, 3.81 for 5, and 4.16 for 7.
 AIPerf writes its artifacts under `<run_dir>/logs/agentic/aiperf_artifacts`.
 
 For every actual Slurm run, write
