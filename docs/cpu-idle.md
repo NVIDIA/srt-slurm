@@ -78,11 +78,17 @@ cluster's machines need it for every job.
 
 `configs/cpu-keepawake.py` keeps the CPUs out of the deep states with no privilege. It forks one
 process per CPU, pinned to that CPU at the `SCHED_IDLE` policy, which sleeps and wakes every
-`--period-ms` milliseconds (default 4). The governors (`menu` and `teo`) do not pick a state whose
-target residency is longer than the time to the next timer on that CPU, so a CPU with a timer at
-most 4 ms away no longer enters a state whose residency is longer than that. Check the result in the
-service's log, which reports how often each state is still entered. A `SCHED_IDLE` task
-yields to every normal task, and one wake-up costs a few microseconds of CPU time.
+`--period-ms` milliseconds (default 4). The `menu` and `teo` governors do not pick a state whose
+target residency is longer than the time to the next timer on that CPU (the *sleep length*): `menu`
+takes it as the upper bound of its predicted idle duration and skips states whose target residency
+exceeds the prediction, and `teo` starts from the deepest state whose target residency fits in it
+(the [kernel's cpuidle guide](https://www.kernel.org/doc/html/v6.12/admin-guide/pm/cpuidle.html#the-menu-governor),
+[`menu.c`](https://github.com/torvalds/linux/blob/v6.12/drivers/cpuidle/governors/menu.c#L273-L294),
+[`teo.c`](https://github.com/torvalds/linux/blob/v6.12/drivers/cpuidle/governors/teo.c#L453-L462),
+Linux v6.12). So a CPU with a timer at most 4 ms away no longer enters a state whose residency is
+longer than that. Check the result in the service's log, which reports how often each state is
+still entered. A `SCHED_IDLE` task yields to every normal task, and one wake-up costs a few
+microseconds of CPU time.
 
 Run it as a `generic` [service](services.md) on every compute node, started before the workers:
 
@@ -126,16 +132,28 @@ The service runs until the job stops it. Its options:
 
 The script covers only the CPUs in its own affinity mask. On a cluster that confines each job step
 to the CPUs it asked for (`TaskPlugin=task/cgroup` with `ConstrainCores=yes`), a service step gets
-only the CPUs it requests, one task's worth by default, so the example passes `--whole`. When the script covers fewer CPUs
-than are online it logs a `WARNING` with the counts.
+only the CPUs it requests, one task's worth by default, so the example passes `--whole`. Without
+`--cpus`, when the script covers fewer CPUs than are online it logs a `WARNING` with the counts; with
+`--cpus`, it warns only about listed CPUs outside its affinity mask.
+
+On a node that exposes no cpuidle states (some virtual machines and containers), it logs that, starts
+no wakers and waits to be stopped; its `waking 0 CPUs` line still satisfies the readiness pattern.
 
 ## Limitations
 
 - Only states whose target residency is longer than `--period-ms` are avoided; shallower states are
   still entered.
-- It relies on the governor honoring the next timer (`menu` and `teo` do). Check the state counts in
-  its log rather than assuming it worked.
+- It relies on the governor honoring the next timer (`menu` and `teo` do). The other two governors
+  do not: `ladder` moves a CPU to a deeper state after idle periods longer than the current state's
+  exit latency, without looking at timers
+  ([`ladder.c`](https://github.com/torvalds/linux/blob/v6.12/drivers/cpuidle/governors/ladder.c#L87-L99),
+  threshold set at [line 155](https://github.com/torvalds/linux/blob/v6.12/drivers/cpuidle/governors/ladder.c#L155)),
+  and `haltpoll`, used in KVM guests, only chooses between polling and halting
+  ([`haltpoll.c`](https://github.com/torvalds/linux/blob/v6.12/drivers/cpuidle/governors/haltpoll.c#L49-L77)).
+  Under them the service has no effect. Check `current_governor_ro` and the state counts in its log
+  rather than assuming it worked.
 - The CPUs stay in shallow idle states for the whole run, which draws more power than deep idle. The
-  script does not measure it.
+  script does not measure it. Where the CPU and the GPU share one power budget, that power can come
+  out of the GPU's headroom: compare GPU clocks and power with and without the service.
 - A node shared with other jobs is covered only on the CPUs of this job's allocation.
 - It needs `python3` in the job container and does not need `/sys` to be writable.

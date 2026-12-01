@@ -28,6 +28,7 @@ import sys
 import time
 
 SYS_CPU = "/sys/devices/system/cpu"
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT)
 _stop = False
 
 
@@ -55,7 +56,8 @@ def plan_cpus(
     """The CPUs to cover and the warnings to log.
 
     ``requested`` None means every CPU this process may use. CPUs outside the process's affinity cannot be
-    covered (a Slurm step confined to part of the node, for example) and are reported.
+    covered (a Slurm step confined to part of the node, for example) and are reported. An explicit
+    ``requested`` list is taken as the intended coverage, so the rest of the online CPUs are not reported.
     """
     want = (set(allowed) if requested is None else set(requested)) - excluded
     blocked = sorted(want - allowed)
@@ -64,7 +66,7 @@ def plan_cpus(
     if blocked:
         warnings.append(f"{len(blocked)} requested CPUs are outside this process's affinity and stay uncovered")
     uncovered = len(online - set(cpus) - excluded)
-    if uncovered:
+    if requested is None and uncovered:
         warnings.append(
             f"covering {len(cpus)} of {len(online)} online CPUs ({uncovered} uncovered besides --exclude-cpus); "
             "run it with every CPU of the node, e.g. as a srt-slurm service with srun_options: {whole: ''}"
@@ -105,9 +107,14 @@ def idle_entries(cpus: list[int], n_states: int) -> list[int]:
 
 
 def keep_awake(cpu: int, period_s: float, parent: int) -> None:
-    """Child process: wake on ``cpu`` every ``period_s`` until the parent is gone or a signal ends it."""
-    signal.signal(signal.SIGTERM, signal.SIG_DFL)
-    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    """Child process: wake on ``cpu`` every ``period_s`` until the parent is gone or a signal ends it.
+
+    The parent forks with the stop signals blocked; a stop signal sent before the handlers are reset here
+    stays pending and ends the child when they are unblocked.
+    """
+    for sig in STOP_SIGNALS:
+        signal.signal(sig, signal.SIG_DFL)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, STOP_SIGNALS)
     os.sched_setaffinity(0, {cpu})
     try:
         os.sched_setscheduler(0, os.SCHED_IDLE, os.sched_param(0))
@@ -154,20 +161,30 @@ def main(argv: list[str] | None = None) -> int:
     else:
         log("no cpuidle states exposed; nothing to keep out of")
 
-    signal.signal(signal.SIGTERM, _on_signal)
-    signal.signal(signal.SIGINT, _on_signal)
+    for sig in STOP_SIGNALS:
+        signal.signal(sig, _on_signal)
     parent = os.getpid()
     period_s = args.period_ms / 1000.0
     children = []
-    for cpu in cpus:
-        pid = os.fork()
-        if pid == 0:
-            try:
-                keep_awake(cpu, period_s, parent)
-            finally:
-                os._exit(0)
-        children.append(pid)
-    log(f"waking {len(cpus)} CPUs every {args.period_ms:g} ms at SCHED_IDLE")
+    # Fork with the stop signals blocked: a child inherits the mask and leaves it only after resetting
+    # the handlers, and a signal sent to the parent meanwhile is handled once the loop is done.
+    old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+    try:
+        for cpu in cpus if states else []:
+            pid = os.fork()
+            if pid == 0:
+                try:
+                    keep_awake(cpu, period_s, parent)
+                finally:
+                    os._exit(0)
+            children.append(pid)
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+    if children:
+        log(f"waking {len(children)} CPUs every {args.period_ms:g} ms at SCHED_IDLE")
+    else:
+        # Still logged so the service's readiness gate passes; it then idles until it is stopped.
+        log("waking 0 CPUs: no idle state to keep them out of; waiting to be stopped")
 
     last_t, last = time.monotonic(), idle_entries(cpus, len(states))
     next_report = last_t + args.report_s if args.report_s > 0 and states else float("inf")
