@@ -22,6 +22,7 @@ from typing import Any
 import yaml
 from ruamel.yaml.comments import CommentedMap
 
+from srtctl.contract.failures import InvocationError, RecipeInvalidError, UnsupportedRecipeSchemaError
 from srtctl.ports import validate_port_bases
 
 from .lockfile import verify_lock_integrity
@@ -178,18 +179,18 @@ def require_current_schema(config: Mapping[str, Any]) -> None:
 
     version = config.get("schema")
     if version is None:
-        raise ValueError(
+        raise UnsupportedRecipeSchemaError(
             "recipe has no `schema:` key, which marks the pre-2.0 layout; schema 1 recipes no longer load. "
             f"Declare `schema: {CURRENT_SCHEMA_VERSION}` or {MIGRATE_HINT}"
         )
     if isinstance(version, bool) or not isinstance(version, int) or version not in SUPPORTED_SCHEMA_VERSIONS:
-        raise ValueError(
+        raise UnsupportedRecipeSchemaError(
             f"schema {version!r} is not supported; this srtctl loads schema {CURRENT_SCHEMA_VERSION} only. "
             f"For an older recipe, {MIGRATE_HINT}"
         )
     legacy = legacy_keys_present(config)
     if legacy:
-        raise ValueError(
+        raise UnsupportedRecipeSchemaError(
             f"recipe uses the pre-2.0 (v1) layout: {', '.join(legacy)}. These keys no longer load; {MIGRATE_HINT}"
         )
 
@@ -458,7 +459,7 @@ def _expand_wildcard(
     matched = [k for k in all_keys if fnmatch.fnmatch(k, pattern)]
     if not matched:
         available = ", ".join([*override_keys, *[f"{k}[i]" for k in zip_keys]]) or "(none)"
-        raise ValueError(f"No variants match '{pattern}'. Available: {available}")
+        raise InvocationError(f"No variants match '{pattern}'. Available: {available}")
 
     configs: list[tuple[str, dict[str, Any]]] = []
     for key in matched:
@@ -516,11 +517,15 @@ def _expand_override_variants(
         List of (suffix, config_dict) tuples.
 
     Raises:
-        ValueError: If selector specifies a non-existent key or out-of-range index.
+        InvocationError: If selector specifies a non-existent key or out-of-range index.
+        RecipeInvalidError: If ``base`` or an override section is not a mapping.
     """
     base = raw_config["base"]
     override_keys = sorted(k for k in raw_config if k.startswith("override_"))
     zip_keys = sorted(k for k in raw_config if k.startswith("zip_override_"))
+    for key in ("base", *override_keys, *zip_keys):
+        if not isinstance(raw_config[key], dict):
+            raise RecipeInvalidError(f"{key}: expected a mapping, got {type(raw_config[key]).__name__}")
 
     if selector is not None:
         # zip_override_foo[N] — single variant by index
@@ -529,11 +534,11 @@ def _expand_override_variants(
             zip_key, idx = m.group(1), int(m.group(2))
             if zip_key not in raw_config:
                 available = ", ".join(f"{k}[i]" for k in zip_keys) or "(none)"
-                raise ValueError(f"'{zip_key}' not found in config. Available zip groups: {available}")
+                raise InvocationError(f"'{zip_key}' not found in config. Available zip groups: {available}")
             group_name = zip_key[len("zip_override_") :]
             variants = expand_zip_override(group_name, raw_config[zip_key], base)
             if idx >= len(variants):
-                raise ValueError(
+                raise InvocationError(
                     f"Index [{idx}] out of range for '{zip_key}' "
                     f"(has {len(variants)} variants, valid: 0–{len(variants) - 1})"
                 )
@@ -550,14 +555,14 @@ def _expand_override_variants(
         if selector.startswith("zip_override_"):
             if selector not in raw_config:
                 available = ", ".join(zip_keys) or "(none)"
-                raise ValueError(f"'{selector}' not found in config. Available: {available}")
+                raise InvocationError(f"'{selector}' not found in config. Available: {available}")
             group_name = selector[len("zip_override_") :]
             return expand_zip_override(group_name, raw_config[selector], base)
 
         # override_foo — single override variant
         if selector not in raw_config:
             all_selectors = ", ".join([*override_keys, *[f"{k}[i]" for k in zip_keys]]) or "(none)"
-            raise ValueError(f"Override '{selector}' not found in config. Available: {all_selectors}")
+            raise InvocationError(f"Override '{selector}' not found in config. Available: {all_selectors}")
         suffix = selector[len("override_") :]
         override_dict = raw_config[selector]
         merged = deep_merge(base, override_dict)
@@ -1018,7 +1023,7 @@ def load_config(path: Path | str) -> SrtConfig:
     if user_config is None:
         raise ValueError(f"Invalid config in {path}: YAML file is empty")
     if not isinstance(user_config, dict):
-        raise TypeError(f"Invalid config in {path}: top-level YAML must be a mapping")
+        raise RecipeInvalidError(f"Invalid config in {path}: top-level YAML must be a mapping")
 
     # Strip lock: section if present (lockfiles are valid recipes)
     # Preserved for comparison after the new run completes
