@@ -707,6 +707,9 @@ class ClusterConfig:
     network_interface: str | None = None
     # GPU-subset mask passed to workers; ROCm clusters use ROCR_VISIBLE_DEVICES.
     visible_devices_env: str = "CUDA_VISIBLE_DEVICES"
+    # First port of a per-process port block, by port kind, for clusters whose nodes already run a
+    # service on the default (e.g. `{kv_events: 3100}`). Kinds and rules: docs/cluster-config.md.
+    port_bases: dict[str, int] | None = None
     # Recipe exporter settings win. Explicit null disables the GPU default only.
     default_gpu_exporter: "TelemetryExporterConfig | None" = field(default_factory=lambda: DEFAULT_DCGM_EXPORTER)
     # Emit `#SBATCH --gpus-per-node`. Set false on clusters that reject or ignore it.

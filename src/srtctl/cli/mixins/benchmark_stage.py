@@ -35,7 +35,7 @@ from srtctl.core.slurm import get_hostname_ip, start_srun_process
 from srtctl.core.status import JobStage, JobStatus, StatusReporter
 from srtctl.core.telemetry import sidecar_logical_worker_metrics_target, sidecar_worker_metrics_targets
 from srtctl.frontends import FRONTEND_NONE, get_frontend
-from srtctl.ports import FRONTEND_PUBLIC_PORT, SGLANG_HTTP_PORT_BASE
+from srtctl.ports import FRONTEND_PUBLIC_PORT
 from srtctl.runtime_scripts.nsys_window import finish as finish_nsys_windows
 
 _BENCHMARK_TERMINATE_TIMEOUT = 15.0
@@ -745,7 +745,10 @@ class BenchmarkStageMixin:
             env["BENCH_MODEL_NAME"] = self.config.served_model_name
             env["HEAD_NODE"] = self.runtime.nodes.head
             env["HEAD_PORT"] = str(self.runtime.frontend_port)
-            env["PROFILE_WORKER_PORT"] = str(SGLANG_HTTP_PORT_BASE)
+            # The IP lists share one port: the HTTP port of the first leader on each node.
+            http_ports = [process.http_port for process in self.backend_processes if process.http_port > 0]
+            if http_ports:
+                env["PROFILE_WORKER_PORT"] = str(min(http_ports))
 
         # Let benchmark scripts know the backend type so they can select the right profiling lib
         if self.config.backend_type == "trtllm":

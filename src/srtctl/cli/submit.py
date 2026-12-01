@@ -40,6 +40,7 @@ from rich.text import Text
 from srtctl.backends import VLLMBackend, VLLMMooncakeKVStoreConfig
 from srtctl.backends.base import WorkerMode
 from srtctl.core.config import (
+    cluster_port_bases,
     expand_engine_config_defaults,
     generate_override_configs,
     get_srtslurm_setting,
@@ -621,6 +622,12 @@ def show_config_details(config: SrtConfig) -> None:
         if config.chaos.seed is not None:
             meta_parts.append(f"seed={config.chaos.seed}")
         console.print(f"[dim]chaos:[/] -> chaos_events.json ({' '.join(meta_parts)})")
+
+    # --- Port bases (srtslurm.yaml) ---
+    port_bases = cluster_port_bases()
+    if port_bases:
+        moved = ", ".join(f"{kind} ports start at {base}" for kind, base in port_bases.items())
+        console.print(f"[bold cyan]Port bases:[/] {moved} [dim]source: srtslurm.yaml port_bases[/]")
 
     # --- Node release before post-processing (srtslurm.yaml) ---
     if get_srtslurm_setting("release_nodes_before_postprocess", False):
@@ -1332,6 +1339,8 @@ def submit_with_orchestrator(
 
     if config is None:
         config = load_config(config_path)
+    # An invalid srtslurm.yaml port_bases stops dry-run and apply here, not the job after it has queued.
+    cluster_port_bases()
 
     runtime_config_filename = "config.yaml"
     resolved_runtime_config_text: str | None = None

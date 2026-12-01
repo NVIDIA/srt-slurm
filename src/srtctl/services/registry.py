@@ -41,6 +41,9 @@ class ServiceLaunchContext:
     # The worker this instance is attached to under ``placement.per: worker`` (engine 0 of one
     # endpoint on this node); None for per-node instances and for previews.
     process: Process | None = None
+    # Every worker process of the job, for a kind that needs another worker's port (the llm-d
+    # sidecar reads the prefill bootstrap port); empty in previews.
+    processes: tuple[Process, ...] = ()
     # The whole recipe, for kinds whose launch depends on facts outside their own block
     # (the GMS kind reads ``engine.failover``); None in previews.
     config: SrtConfig | None = None

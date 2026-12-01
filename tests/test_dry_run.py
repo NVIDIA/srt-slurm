@@ -96,6 +96,26 @@ def test_node_release_before_postprocess_is_visible_only_when_on(tmp_path, monke
     assert bool(_NODE_RELEASE_LINE.search(output)) is shown, output
 
 
+@pytest.mark.parametrize(("port_bases", "shown"), [({"kv_events": 3100}, True), (None, False)])
+def test_cluster_port_bases_are_visible_only_when_set(tmp_path, monkeypatch, capsys, port_bases, shown):
+    cluster = {} if port_bases is None else {"port_bases": port_bases}
+    cluster_config = tmp_path / "srtslurm.yaml"
+    cluster_config.write_text(yaml.safe_dump(cluster))
+    monkeypatch.setenv("SRTSLURM_CONFIG", str(cluster_config))
+    show_config_details(_make_config())
+    output = " ".join(capsys.readouterr().out.split())
+    assert ("kv_events ports start at 3100" in output) is shown, output
+    assert ("srtslurm.yaml port_bases" in output) is shown, output
+
+
+def test_invalid_cluster_port_bases_stop_dry_run(tmp_path, monkeypatch):
+    cluster_config = tmp_path / "srtslurm.yaml"
+    cluster_config.write_text(yaml.safe_dump({"port_bases": {"kv_events": 80}}))
+    monkeypatch.setenv("SRTSLURM_CONFIG", str(cluster_config))
+    with pytest.raises(ValueError, match=r"port_bases\.kv_events: 80 is outside 1024-65535"):
+        show_config_details(_make_config())
+
+
 def test_pinned_hf_snapshot_is_visible_and_validated(capsys):
     revision = "a" * 40
     snapshot = f"/hf/hub/models--org--name/snapshots/{revision}"

@@ -22,6 +22,8 @@ from typing import Any
 import yaml
 from ruamel.yaml.comments import CommentedMap
 
+from srtctl.ports import validate_port_bases
+
 from .lockfile import verify_lock_integrity
 from .roles import ROLE_NAMES
 from .schema import ClusterConfig, SrtConfig
@@ -725,6 +727,11 @@ def get_srtslurm_setting(key: str, default: Any = None) -> Any:
     if cluster_config and key in cluster_config:
         return cluster_config[key]
     return default
+
+
+def cluster_port_bases() -> dict[str, int]:
+    """srtslurm.yaml ``port_bases`` as ``NodePortAllocator`` bases; empty when unset, ``ValueError`` when invalid."""
+    return validate_port_bases(get_srtslurm_setting("port_bases") or {})
 
 
 def git_clone_command_prefix() -> list[str]:
