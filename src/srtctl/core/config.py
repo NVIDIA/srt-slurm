@@ -22,7 +22,7 @@ from typing import Any
 import yaml
 from ruamel.yaml.comments import CommentedMap
 
-from srtctl.contract.failures import InvocationError, UnsupportedRecipeSchemaError
+from srtctl.contract.failures import InvocationError, RecipeInvalidError, UnsupportedRecipeSchemaError
 
 from .lockfile import verify_lock_integrity
 from .roles import ROLE_NAMES
@@ -517,14 +517,14 @@ def _expand_override_variants(
 
     Raises:
         InvocationError: If selector specifies a non-existent key or out-of-range index.
-        TypeError: If ``base`` or an override section is not a mapping.
+        RecipeInvalidError: If ``base`` or an override section is not a mapping.
     """
     base = raw_config["base"]
     override_keys = sorted(k for k in raw_config if k.startswith("override_"))
     zip_keys = sorted(k for k in raw_config if k.startswith("zip_override_"))
     for key in ("base", *override_keys, *zip_keys):
         if not isinstance(raw_config[key], dict):
-            raise TypeError(f"{key}: expected a mapping, got {type(raw_config[key]).__name__}")
+            raise RecipeInvalidError(f"{key}: expected a mapping, got {type(raw_config[key]).__name__}")
 
     if selector is not None:
         # zip_override_foo[N] — single variant by index
@@ -1017,7 +1017,7 @@ def load_config(path: Path | str) -> SrtConfig:
     if user_config is None:
         raise ValueError(f"Invalid config in {path}: YAML file is empty")
     if not isinstance(user_config, dict):
-        raise TypeError(f"Invalid config in {path}: top-level YAML must be a mapping")
+        raise RecipeInvalidError(f"Invalid config in {path}: top-level YAML must be a mapping")
 
     # Strip lock: section if present (lockfiles are valid recipes)
     # Preserved for comparison after the new run completes

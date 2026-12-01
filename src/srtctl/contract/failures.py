@@ -35,7 +35,6 @@ class Cause(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     producer: str | None = None
-    code: str | None = None
     return_code: int | None = None
     message: str | None = None
 
@@ -110,6 +109,13 @@ class InvocationError(SrtFailure, ValueError):
 
     def __init__(self, message: str) -> None:
         super().__init__(FailureCode.INVOCATION_INVALID, message)
+
+
+class RecipeInvalidError(SrtFailure, ValueError):
+    """The recipe is malformed."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(FailureCode.RECIPE_INVALID, message)
 
 
 class UnsupportedRecipeSchemaError(SrtFailure, ValueError):

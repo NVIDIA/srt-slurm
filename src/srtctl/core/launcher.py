@@ -442,7 +442,7 @@ def get_launcher() -> Launcher:
 
 
 # sbatch.c prints `Submitted batch job <id>[ on cluster <name>]`, or `<id>[;<name>]` with --parsable.
-_SBATCH_JOB_ID = re.compile(r"^(?:Submitted batch job )?(\d+)(?: on cluster \S+|;\S+)?$", re.MULTILINE)
+_SBATCH_JOB_ID = re.compile(r"^(?:Submitted batch job )?(\d+)(?: on cluster \S+|;\S+)?\s*$", re.MULTILINE)
 _SBATCH_REFUSAL_PREFIX = "sbatch: error: Batch job submission failed: "
 # Slurm error constant -> message; slurm_errno.c, Slurm 23.02 through master.
 SBATCH_REFUSALS: dict[str, str] = {

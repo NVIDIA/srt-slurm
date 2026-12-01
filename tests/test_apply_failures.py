@@ -371,6 +371,25 @@ def test_override_variant_identity(monkeypatch, tmp_path, capsys):
     assert record["variant"] == "override_x"
 
 
+def test_selected_variant_recipe_path_has_no_selector(monkeypatch, tmp_path, capsys):
+    code = _apply(
+        monkeypatch,
+        tmp_path,
+        config=TWO_VARIANTS,
+        target=f"{tmp_path / 'cfg.yaml'}:override_x",
+        extra_patches=(_fail_preflight_on_call(1),),
+    )
+    (record,) = _records(capsys)
+    assert code == 1
+    assert (record["recipe_path"], record["variant"]) == (str(tmp_path / "cfg.yaml"), "override_x")
+
+
+def test_unexpected_type_error_is_unknown(monkeypatch, tmp_path, capsys):
+    bug = patch("srtctl.cli.submit.generate_minimal_sbatch_script", side_effect=TypeError("bug"))
+    assert _apply(monkeypatch, tmp_path, extra_patches=(bug,)) == 1
+    assert _records(capsys)[-1]["code"] == "unknown"
+
+
 def test_empty_directory_no_submissions(monkeypatch, tmp_path, capsys):
     directory = _recipes(tmp_path)
     assert _apply(monkeypatch, tmp_path, target=directory) == 0
@@ -478,14 +497,18 @@ def test_empty_recipe_file_is_recipe_invalid(monkeypatch, tmp_path, capsys):
 
 @pytest.mark.parametrize(
     "config",
-    [{**MINIMAL_CONFIG, "sweep": [1, 2]}, {"base": MINIMAL_CONFIG, "override_x": "x-job"}],
-    ids=["sweep-list", "override-string"],
+    [
+        {**MINIMAL_CONFIG, "sweep": [1, 2]},
+        {**MINIMAL_CONFIG, "sweep": {"tokens": 5}},
+        {"base": MINIMAL_CONFIG, "override_x": "x-job"},
+    ],
+    ids=["sweep-list", "sweep-scalar-values", "override-string"],
 )
 def test_wrong_shape_recipe_is_recipe_invalid(monkeypatch, tmp_path, capsys, config):
     assert _apply(monkeypatch, tmp_path, config=config) == 1
     (record,) = _records(capsys)
     assert record["code"] == "recipe_invalid"
-    assert "expected a mapping" in record["error"]
+    assert "expected a" in record["error"]
 
 
 def test_invalid_sweep_point_names_its_parameters(monkeypatch, tmp_path, capsys):

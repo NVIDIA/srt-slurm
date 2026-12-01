@@ -403,7 +403,6 @@ def test_sbatch_refusal_is_rejected_with_subcode(message, subcode):
     assert failure.cause.message == stderr.strip()
     assert failure.cause.return_code == 1
     assert failure.cause.producer == "sbatch"
-    assert failure.cause.code is None
 
 
 @pytest.mark.parametrize(
@@ -426,7 +425,14 @@ def test_unlisted_or_communication_error_is_submission_failed(stderr):
 
 @pytest.mark.parametrize(
     "stdout",
-    ["Submitted batch job 42\n", "Submitted batch job 42 on cluster west\n", "42\n", "42;west\n"],
+    [
+        "Submitted batch job 42\n",
+        "Submitted batch job 42\r\n",
+        "Submitted batch job 42 \n",
+        "Submitted batch job 42 on cluster west\n",
+        "42\n",
+        "42;west\r\n",
+    ],
 )
 def test_sbatch_job_id_from_every_output_format(stdout):
     with patch("subprocess.run", return_value=MagicMock(stdout=stdout, stderr="")):

@@ -15,6 +15,8 @@ from typing import Any
 
 from marshmallow import ValidationError
 
+from srtctl.contract.failures import RecipeInvalidError
+
 
 def expand_template(template: Any, values: dict[str, Any]) -> Any:
     """Recursively expand template strings with values.
@@ -93,7 +95,12 @@ def generate_sweep_configs(sweep_config: dict) -> list[tuple[dict, dict]]:
     # Extract sweep parameters
     sweep_params = sweep_config["sweep"]
     if not isinstance(sweep_params, dict):
-        raise TypeError(f"sweep: expected a mapping of parameter name to values, got {type(sweep_params).__name__}")
+        raise RecipeInvalidError(
+            f"sweep: expected a mapping of parameter name to values, got {type(sweep_params).__name__}"
+        )
+    for name, values in sweep_params.items():
+        if not isinstance(values, list):
+            raise RecipeInvalidError(f"sweep.{name}: expected a list of values, got {type(values).__name__}")
 
     # Generate all combinations
     param_names = list(sweep_params.keys())
@@ -120,7 +127,7 @@ def generate_sweep_configs(sweep_config: dict) -> list[tuple[dict, dict]]:
             resolved = resolve_config_with_defaults(config, cluster_config)
             expand_engine_config_defaults(resolved)
             schema.load(resolved)
-        except (ValueError, TypeError, ValidationError) as e:
+        except (ValueError, ValidationError) as e:
             raise SweepPointError(params, e) from e
 
         configs.append((config, params))

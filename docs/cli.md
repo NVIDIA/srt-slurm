@@ -579,7 +579,7 @@ The MCP server (`srtctl-mcp`, stdio by default, `SRTCTL_MCP_TRANSPORT=streamable
 
 Without `--json` the same facts are printed to stdout as prose, one `Error [code]: message` line per failure (a multi-line message, such as a YAML parse error, continues on the following lines), so the information shown and the exit code never depend on the flag. Other commands that load recipes, such as `dry-run` and `render`, print the same `Error [code]: message` line but write no records and keep their exit codes.
 
-Every record about a submission carries `submission_index` (1-based) and its identity: `recipe_path` for a file, `parameters` for a sweep point, `variant` for an override variant. A directory run continues past a failing file, except that `setup_incomplete` aborts it; a sweep or an override file stops at its first failing submission.
+Every record about a submission carries `submission_index` (1-based) and its identity: `recipe_path` for a file (without any `:selector`; the selected variant is in `variant`), `parameters` for a sweep point, `variant` for an override variant. A directory run continues past a failing file, except that `setup_incomplete` aborts it; a sweep or an override file stops at its first failing submission.
 
 ### Failure records
 
@@ -589,7 +589,7 @@ Every record about a submission carries `submission_index` (1-based) and its ide
 | `code` | Stable failure category (table below). |
 | `subcode` | Finer detail when known, for example the Slurm error name for `sbatch_rejected`. |
 | `error` | Human-readable message. |
-| `cause` | The underlying failure, with the observed subset of `producer`, `code`, `return_code` and `message`. |
+| `cause` | The underlying failure, with the observed subset of `producer`, `return_code` and `message`. |
 | `issues` | List of `{code, field, message}` for `preflight_failed`: the structured form of the issues `error` lists. |
 | `slurm_job_id`, `output_dir` | Present when Slurm had already accepted the job. |
 | `schema_version`, `submission_index`, and `recipe_path`, `parameters` or `variant` | The record format version, and the submission the record belongs to (see above). |

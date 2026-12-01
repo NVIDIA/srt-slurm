@@ -93,7 +93,7 @@ logger = logging.getLogger(__name__)
 
 # Rebound by main() for `apply`; collects accepted submissions and failures.
 _report: ApplyReport = ApplyReport()
-_RECIPE_ERRORS = (ValueError, TypeError, yaml.YAMLError, RuamelYAMLError, ValidationError)
+_RECIPE_ERRORS = (ValueError, yaml.YAMLError, RuamelYAMLError, ValidationError)
 
 # Rendered --set/--unset overrides for the current invocation; echoed into every
 # submission record so a caller can see exactly what was applied.
@@ -1283,7 +1283,7 @@ def submit_with_orchestrator(
         resolved_runtime_config_text = runtime_config_text
         runtime_config_filename = f"config_{variant_suffix}.yaml" if variant_suffix else "config_resolved.yaml"
 
-    with reraise_as(FailureCode.RECIPE_INVALID, ValueError, TypeError):
+    with reraise_as(FailureCode.RECIPE_INVALID, ValueError):
         script_content = generate_minimal_sbatch_script(
             config=config,
             config_path=config_path,
@@ -2850,7 +2850,7 @@ def _run():
         # Supports path:selector format for overrides
         config_path, selector = parse_config_arg(args.config)
         with (
-            contextlib.nullcontext() if config_path.is_dir() else _report.item(recipe_path=args.config),
+            contextlib.nullcontext() if config_path.is_dir() else _report.item(recipe_path=str(config_path)),
             materialize_config_path(
                 config_path, overrides, pin_sources=args.command == "apply"
             ) as effective_config_path,
