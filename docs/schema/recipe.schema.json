@@ -3041,7 +3041,7 @@
         },
         "options": {
           "type": "object",
-          "description": "Kind-specific settings (``nats``: ``max_payload_mb``; ``mooncake-master``: ``store_config`` for vLLM and TRT-LLM, ``device_names_by_gpu`` for vLLM). Unknown keys are rejected by the kind.",
+          "description": "Kind-specific settings (``nats``: ``max_payload_mb``; ``mooncake-master``: ``store_config`` for vLLM, TRT-LLM and SGLang HiCache, ``device_names_by_gpu`` for vLLM; ``mooncake-store``: ``egm``). Unknown keys are rejected by the kind.",
           "default": {}
         },
         "metrics": {

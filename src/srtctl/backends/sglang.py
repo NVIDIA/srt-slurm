@@ -24,6 +24,7 @@ from marshmallow import Schema
 from marshmallow_dataclass import dataclass
 
 from srtctl.backends.base import (
+    MOONCAKE_STORE_CONFIG_FILENAME,
     Backend,
     BoundRolesField,
     ProcessGroup,
@@ -39,6 +40,8 @@ from srtctl.ports import (
     GRPC_HTTP_PORTS,
     HTTP_PORTS,
     LMCACHE_SERVER_PORT,
+    MOONCAKE_HTTP_METADATA_PORT,
+    MOONCAKE_MASTER_PORT,
     NCCL_PORTS,
     SIDECAR_GRPC_PORTS,
 )
@@ -88,6 +91,11 @@ class MooncakeKVStoreConfig:
     (`lib/llm/src/kv_router/shared_cache.rs`), so enabling it here is what
     lets `--shared-cache-type hicache` actually return non-zero hits.
 
+    With ``store_config``, workers of a role that sets ``hicache-storage-backend:
+    mooncake`` also get ``SGLANG_HICACHE_MOONCAKE_CONFIG_PATH``: a client config
+    srtslurm renders from it into ``/logs``, which SGLang's HiCache Mooncake
+    client reads instead of the ``MOONCAKE_*`` environment.
+
     Example YAML:
         backend:
           type: sglang
@@ -97,11 +105,20 @@ class MooncakeKVStoreConfig:
               MOONCAKE_PROTOCOL: rdma
               MOONCAKE_GLOBAL_SEGMENT_SIZE: "4gb"
               MOONCAKE_DEVICE: mlx5_0
+
+    Attributes:
+        container: Container image for the master; defaults to the job container.
+        env: Environment injected on every worker, e.g. ``MOONCAKE_PROTOCOL``.
+        master_extra_args: Extra arguments appended to the ``mooncake_master`` command.
+        store_config: Keys of SGLang's HiCache Mooncake client config (``metadata_server``,
+            ``protocol``, ``global_segment_size``, ``device_name``, ...), rendered with
+            ``master_server_address`` for roles with ``hicache-storage-backend: mooncake``.
     """
 
     container: str | None = None
     env: dict[str, str] = field(default_factory=dict)
     master_extra_args: list[str] = field(default_factory=list)
+    store_config: dict[str, Any] | None = None
 
     Schema: ClassVar[type[Schema]] = Schema
 
@@ -203,6 +220,69 @@ class SGLangBackend(Backend):
     def get_kv_events_config_for_mode(self, mode: WorkerMode) -> dict[str, str] | None:
         """``roles.<role>.kv_events`` for a worker mode over the ZMQ defaults; None when it publishes none."""
         return role_kv_events(self.roles, mode, {"publisher": "zmq", "topic": "kv-events"})
+
+    def hicache_mooncake_modes(self) -> tuple[WorkerMode, ...]:
+        """The worker modes whose role runs HiCache with the Mooncake storage backend (L3)."""
+        modes: tuple[WorkerMode, ...] = ("prefill", "decode", "agg")
+        return tuple(
+            mode
+            for mode in modes
+            if any(
+                key.replace("_", "-") == "hicache-storage-backend" and value == "mooncake"
+                for key, value in role_args(self.roles, mode).items()
+            )
+        )
+
+    def renders_hicache_mooncake_config(self, mode: WorkerMode | None) -> bool:
+        """Whether a ``mode`` worker reads the HiCache client config srtslurm renders from ``store_config``."""
+        store = self.mooncake_kv_store
+        return (
+            store is not None
+            and bool(store.store_config)
+            and mode is not None
+            and mode in self.hicache_mooncake_modes()
+        )
+
+    def build_mooncake_store_config(self, infra_node_ip: str) -> dict[str, Any]:
+        """The HiCache Mooncake client config: ``store_config`` with the master srtslurm launches.
+
+        SGLang loads it with ``MooncakeStoreConfig.from_file`` when
+        ``SGLANG_HICACHE_MOONCAKE_CONFIG_PATH`` is set and the role's
+        ``hicache-storage-backend-extra-config`` names no ``master_server_address``
+        (``python/sglang/srt/mem_cache/storage/mooncake_store/mooncake_store.py``,
+        ``MooncakeBaseStore._load_config``). The worker's ``MOONCAKE_LOCAL_HOSTNAME``,
+        which srtslurm stamps, wins over a ``local_hostname`` in the file. Other keys
+        the file omits take SGLang's defaults, not the role env (only ``protocol``
+        falls back to ``MOONCAKE_PROTOCOL``). SGLang's ``metadata_server`` default is
+        the P2P handshake, which cannot find segments a plain ``mooncake-store``
+        registers with the master's HTTP metadata server, so an omitted one is that
+        server, the same one the environment path points at.
+        """
+        store = self.mooncake_kv_store
+        payload = dict(store.store_config or {}) if store is not None else {}
+        payload.setdefault("metadata_server", f"http://{infra_node_ip}:{MOONCAKE_HTTP_METADATA_PORT}/metadata")
+        payload["master_server_address"] = f"{infra_node_ip}:{MOONCAKE_MASTER_PORT}"
+        return payload
+
+    def mooncake_store_configs(self, infra_node_ip: str, served_model_name: str) -> dict[str, dict[str, Any]]:
+        """One shared HiCache client config when ``store_config`` is set and a role reads it."""
+        if not any(self.renders_hicache_mooncake_config(mode) for mode in self.hicache_mooncake_modes()):
+            return {}
+        return {MOONCAKE_STORE_CONFIG_FILENAME: self.build_mooncake_store_config(infra_node_ip)}
+
+    def get_mooncake_worker_env(
+        self, infra_node_ip: str, local_hostname: str, mode: WorkerMode | None = None
+    ) -> dict[str, str]:
+        """The shared MOONCAKE_* environment plus, for HiCache Mooncake roles, the rendered client config.
+
+        Only the HiCache client reads the file. SGLang's PD transfer engine reads
+        ``MOONCAKE_PROTOCOL`` from the environment, so the HiCache transport
+        (``protocol: nvlink`` for an EGM store) goes in the file, not the role env.
+        """
+        env = super().get_mooncake_worker_env(infra_node_ip, local_hostname, mode)
+        if env and self.renders_hicache_mooncake_config(mode):
+            env["SGLANG_HICACHE_MOONCAKE_CONFIG_PATH"] = f"/logs/{MOONCAKE_STORE_CONFIG_FILENAME}"
+        return env
 
     def allocate_endpoints(
         self,

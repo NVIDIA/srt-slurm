@@ -8,20 +8,134 @@ Lets inference workers run embedded Mooncake clients with
 segments (decode nodes contribute host memory without an in-process HiCache
 pool). Requires ``engine.mooncake_kv_store``, which is what launches the master
 the store registers with. Starts before workers and is critical by default.
+
+``options.egm`` lends each NUMA socket's host DRAM as an EGM segment that
+clients reach over NVLink, through ``runtime_scripts/mooncake_egm_store.py``
+instead of ``mooncake.mooncake_store_service`` (which cannot mount EGM; see the
+script). Starting before the workers matters here: the stores size their
+segments from free memory before the workers load weights.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import re
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
 from marshmallow import ValidationError
 
 from srtctl.ports import MOONCAKE_HTTP_METADATA_PORT, MOONCAKE_MASTER_PORT
+from srtctl.runtime_scripts.mooncake_egm_store import P2P_HANDSHAKE, READY_MARKER
+from srtctl.services.config import LogProbe, ServiceReadinessConfig
 from srtctl.services.registry import ServiceKind, ServiceLaunchContext, register_service
 
 if TYPE_CHECKING:
     from srtctl.core.schema import SrtConfig
     from srtctl.services.config import ServiceConfig
+
+# runtime_scripts/ is mounted at /srtctl-runtime in every container.
+EGM_LAUNCHER = "/srtctl-runtime/mooncake_egm_store.py"
+# What an EGM store's clients must agree on (the mooncake-master service's options.store_config):
+# Mooncake mounts an EGM pool only over NVLink, and the stores register through the P2P handshake.
+EGM_CLIENT_CONFIG = {"protocol": "nvlink", "metadata_server": P2P_HANDSHAKE}
+# Seconds the launcher gives every socket to mount when the recipe sets no readiness timeout.
+EGM_STARTUP_TIMEOUT_SECONDS = 600
+_EGM_KEYS = (
+    "lend_gib_per_socket",
+    "reserve_gib_per_socket",
+    "min_lend_gib",
+    "sockets",
+    "reclaim_page_cache",
+    "local_buffer_size",
+)
+
+
+def _int(raw: dict[str, Any], key: str, default: int | None, minimum: int, label: str) -> int:
+    value = raw.get(key, default)
+    if value is None:
+        raise ValidationError(f"{label}.{key} is required")
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise ValidationError(f"{label}.{key} must be an integer >= {minimum}; got {value!r}")
+    return value
+
+
+@dataclass(frozen=True)
+class MooncakeEgmOptions:
+    """``options.egm`` of a ``mooncake-store`` service: what each NUMA socket of a node lends.
+
+    Attributes:
+        lend_gib_per_socket: GiB each socket lends at most.
+        reserve_gib_per_socket: GiB each socket keeps for the node's own processes.
+        min_lend_gib: The launch fails when a socket can lend less.
+        sockets: NUMA nodes that lend; None means every node with CPUs.
+        reclaim_page_cache: Touch and free a socket-bound buffer before mounting, which evicts page cache.
+        local_buffer_size: Bytes of each store process's Mooncake local buffer.
+    """
+
+    lend_gib_per_socket: int
+    reserve_gib_per_socket: int = 64
+    min_lend_gib: int = 32
+    sockets: tuple[int, ...] | None = None
+    reclaim_page_cache: bool = True
+    local_buffer_size: int = 16 << 20
+
+    @classmethod
+    def from_service(cls, service: ServiceConfig) -> MooncakeEgmOptions | None:
+        """The service's ``options.egm``, validated; None when the service has none."""
+        raw = service.options.get("egm")
+        if raw is None:
+            return None
+        label = f"services[{service.name}].options.egm"
+        if not isinstance(raw, dict):
+            raise ValidationError(f"{label} must be a mapping with at least lend_gib_per_socket")
+        unknown = sorted(set(raw) - set(_EGM_KEYS))
+        if unknown:
+            raise ValidationError(f"{label} has unknown keys {unknown}; known: {', '.join(_EGM_KEYS)}")
+        lend = _int(raw, "lend_gib_per_socket", None, 1, label)
+        minimum = _int(raw, "min_lend_gib", cls.min_lend_gib, 1, label)
+        if lend < minimum:
+            raise ValidationError(f"{label}.lend_gib_per_socket ({lend}) is below min_lend_gib ({minimum})")
+        sockets_raw = raw.get("sockets", "auto")
+        sockets: tuple[int, ...] | None = None
+        if sockets_raw != "auto":
+            if (
+                not isinstance(sockets_raw, list)
+                or not sockets_raw
+                or any(isinstance(s, bool) or not isinstance(s, int) or s < 0 for s in sockets_raw)
+                or len(set(sockets_raw)) != len(sockets_raw)
+            ):
+                raise ValidationError(
+                    f"{label}.sockets must be 'auto' or a list of distinct NUMA node ids; got {sockets_raw!r}"
+                )
+            sockets = tuple(sockets_raw)
+        reclaim = raw.get("reclaim_page_cache", cls.reclaim_page_cache)
+        if not isinstance(reclaim, bool):
+            raise ValidationError(f"{label}.reclaim_page_cache must be true or false; got {reclaim!r}")
+        return cls(
+            lend_gib_per_socket=lend,
+            reserve_gib_per_socket=_int(raw, "reserve_gib_per_socket", cls.reserve_gib_per_socket, 0, label),
+            min_lend_gib=minimum,
+            sockets=sockets,
+            reclaim_page_cache=reclaim,
+            local_buffer_size=_int(raw, "local_buffer_size", cls.local_buffer_size, 0, label),
+        )
+
+    def launcher_command(self, startup_timeout_seconds: int) -> list[str]:
+        """The ``supervise`` argv of ``runtime_scripts/mooncake_egm_store.py``."""
+        command = [
+            "python3",
+            EGM_LAUNCHER,
+            "supervise",
+            f"--lend-gib-per-socket={self.lend_gib_per_socket}",
+            f"--reserve-gib-per-socket={self.reserve_gib_per_socket}",
+            f"--min-lend-gib={self.min_lend_gib}",
+            f"--sockets={'auto' if self.sockets is None else ','.join(map(str, self.sockets))}",
+            f"--local-buffer-size={self.local_buffer_size}",
+            f"--startup-timeout={startup_timeout_seconds}",
+        ]
+        if not self.reclaim_page_cache:
+            command.append("--no-reclaim-page-cache")
+        return command
 
 
 @register_service("mooncake-store")
@@ -31,17 +145,46 @@ class MooncakeStoreService(ServiceKind):
     default_command = ("python", "-m", "mooncake.mooncake_store_service")
     default_start = "before_workers"
     default_critical = True
+    # egm: lend each NUMA socket's DRAM as an EGM segment (MooncakeEgmOptions).
+    option_keys = ("egm",)
 
     def validate(self, service: ServiceConfig, config: SrtConfig) -> None:
-        if config.backend.mooncake_kv_store is None:
+        store = config.backend.mooncake_kv_store
+        if store is None:
             raise ValidationError(
                 f"services[{service.name}] (type mooncake-store) requires engine.mooncake_kv_store, "
                 "which launches the master the store registers with"
+            )
+        if MooncakeEgmOptions.from_service(service) is None:
+            return
+        label = f"services[{service.name}]"
+        if service.command is not None or service.args:
+            raise ValidationError(f"{label}: options.egm runs srtctl's EGM store launcher; drop command and args")
+        if service.effective_per != "node":
+            raise ValidationError(f"{label}: options.egm lends a whole node's sockets; drop placement.per: worker")
+        client = store.store_config or {}
+        mismatched = {key: client.get(key) for key, value in EGM_CLIENT_CONFIG.items() if client.get(key) != value}
+        if mismatched:
+            raise ValidationError(
+                f"{label}.options.egm: the workers reach EGM segments over NVLink and find them through the P2P "
+                "handshake, so the mooncake-master service's options.store_config must set "
+                + ", ".join(f"{key}: {value}" for key, value in EGM_CLIENT_CONFIG.items())
+                + f" (got {mismatched})"
             )
 
     def container_fallback(self, config: SrtConfig) -> str | None:
         mooncake_cfg = config.backend.mooncake_kv_store
         return mooncake_cfg.container if mooncake_cfg is not None else None
+
+    @staticmethod
+    def _startup_timeout(service: ServiceConfig) -> int:
+        return service.readiness.timeout_seconds if service.readiness is not None else EGM_STARTUP_TIMEOUT_SECONDS
+
+    def build_command(self, service: ServiceConfig, ctx: ServiceLaunchContext) -> list[str]:
+        egm = MooncakeEgmOptions.from_service(service)
+        if egm is None:
+            return list(service.effective_command)
+        return egm.launcher_command(self._startup_timeout(service))
 
     def default_environment(self, service: ServiceConfig, ctx: ServiceLaunchContext) -> dict[str, str]:
         # The recipe may pin a specific NIC identity by setting this itself.
@@ -49,7 +192,15 @@ class MooncakeStoreService(ServiceKind):
 
     def forced_environment(self, service: ServiceConfig, ctx: ServiceLaunchContext) -> dict[str, str]:
         infra_ip = ctx.runtime.infra_node_ip
-        return {
-            "MOONCAKE_MASTER": f"{infra_ip}:{MOONCAKE_MASTER_PORT}",
-            "MOONCAKE_TE_META_DATA_SERVER": f"http://{infra_ip}:{MOONCAKE_HTTP_METADATA_PORT}/metadata",
-        }
+        metadata = f"http://{infra_ip}:{MOONCAKE_HTTP_METADATA_PORT}/metadata"
+        if MooncakeEgmOptions.from_service(service) is not None:
+            metadata = P2P_HANDSHAKE
+        return {"MOONCAKE_MASTER": f"{infra_ip}:{MOONCAKE_MASTER_PORT}", "MOONCAKE_TE_META_DATA_SERVER": metadata}
+
+    def readiness(self, service: ServiceConfig, ctx: ServiceLaunchContext) -> ServiceReadinessConfig | None:
+        if MooncakeEgmOptions.from_service(service) is None:
+            return None
+        return ServiceReadinessConfig(
+            log=LogProbe(pattern=re.escape(READY_MARKER)),
+            timeout_seconds=EGM_STARTUP_TIMEOUT_SECONDS + 60,  # the launcher's own timeout fires first
+        )
