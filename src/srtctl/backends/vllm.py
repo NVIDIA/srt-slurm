@@ -1086,11 +1086,17 @@ class VLLMBackend(Backend):
                         )
                     )
                 else:
-                    processes.extend(
-                        endpoints_to_processes(
-                            [endpoint], port_allocator=allocator, sidecar_grpc=dynamo_sidecar, bootstrap_ports=False
-                        )
+                    endpoint_processes = endpoints_to_processes(
+                        [endpoint], port_allocator=allocator, sidecar_grpc=dynamo_sidecar, bootstrap_ports=False
                     )
+                    if self.is_dp_mode(endpoint.mode) and len(endpoint.nodes) > 1:
+                        # vLLM's fixed RPC port (29550) is only used when the DP pool has remote engines;
+                        # two pools spanning nodes from the same leader would both bind it.
+                        dp_rpc_port = allocator.next(DP_RPC_PORTS, endpoint.leader_node)
+                        endpoint_processes = [
+                            replace(process, dp_rpc_port=dp_rpc_port) for process in endpoint_processes
+                        ]
+                    processes.extend(endpoint_processes)
         elif not any(self.is_dp_mode(ep.mode) for ep in endpoints):
             # Standard TP mode: one process per node, or one per engine of the
             # worker under backend.failover (engine 0 plus its shadows).
@@ -1414,6 +1420,20 @@ class VLLMBackend(Backend):
 
             # Behind a router, an external-LB rank is a `vllm serve` of its own (endpoints_to_processes).
             is_rank_server = self.is_external_lb(mode) and not binds_public_port and not frontend.expands_node_local_dp
+
+            if (
+                is_dp_mode
+                and is_multi_node
+                and not frontend.expands_node_local_dp
+                and not is_rank_server
+                and not any(normalize_vllm_config_key(key) == "data-parallel-rpc-port" for key in config)
+            ):
+                # One `vllm serve` whose DP pool spans nodes: its engines handshake over the fixed
+                # --data-parallel-rpc-port on the leader, so pools that share a leader node need distinct
+                # ports. The DP address already follows --master-addr. A recipe value is kept.
+                if process.dp_rpc_port is None:
+                    raise ValueError(f"{mode} endpoint {process.endpoint_index} is missing its allocated DP RPC port")
+                cmd.extend(["--data-parallel-rpc-port", str(process.dp_rpc_port)])
 
             if frontend.expands_node_local_dp and is_dp_mode and self.dp_launch_mode != "per_node":
                 raise ValueError(
