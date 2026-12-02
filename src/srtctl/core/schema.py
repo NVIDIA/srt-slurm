@@ -4027,6 +4027,7 @@ class SrtConfig:
             return
         if isinstance(self.backend, VLLMBackend):
             self._validate_vllm_role_mooncake_store(self.backend)
+            self._validate_vllm_store_connector_has_master(self.backend)
         mooncake_cfg = self.backend.mooncake_kv_store
         if mooncake_cfg is None:
             return
@@ -4098,6 +4099,27 @@ class SrtConfig:
                     f"roles.{role}.mooncake_store_config is read by TRT-LLM and vLLM only. For SGLang, set "
                     "per-role Mooncake settings as MOONCAKE_* variables in roles.<role>.env."
                 )
+
+    def _validate_vllm_store_connector_has_master(self, backend: VLLMBackend) -> None:
+        """vLLM's ``MooncakeStoreConnector`` loads ``MOONCAKE_CONFIG_PATH``, which srtslurm writes only for its master.
+
+        Without ``engine.mooncake_kv_store`` (a managed ``mooncake-master``) no config file
+        or master exists and the worker fails at startup; a recipe pointing at its own
+        master sets ``MOONCAKE_CONFIG_PATH`` itself.
+        """
+        if backend.mooncake_kv_store is not None:
+            return
+        modes: tuple[WorkerMode, ...] = ("prefill", "decode") if self.topology.is_disaggregated else ("agg",)
+        for mode in modes:
+            if not backend.uses_mooncake_store(mode):
+                continue
+            if "MOONCAKE_CONFIG_PATH" in {**self.environment, **backend.get_environment_for_mode(mode)}:
+                continue
+            raise ValidationError(
+                f"roles.{mode}.args.kv-transfer-config uses MooncakeStoreConnector, which needs a Mooncake master: "
+                "set engine.mooncake_kv_store (srtslurm launches mooncake-master and sets MOONCAKE_CONFIG_PATH) "
+                "or set MOONCAKE_CONFIG_PATH for your own master"
+            )
 
     def _validate_vllm_role_mooncake_store(self, backend: VLLMBackend) -> None:
         """A vLLM role's ``mooncake_store_config`` against the master srtslurm launches.
