@@ -26,6 +26,10 @@ def _config(**overrides) -> SrtConfig:
     return SrtConfig(**(fields | overrides))
 
 
+def _runtime() -> SimpleNamespace:
+    return SimpleNamespace(shared_model_arg="/models/qwen", network_interface=None)
+
+
 @pytest.mark.parametrize(
     ("overrides", "message"),
     [
@@ -127,7 +131,7 @@ def test_vllm_bootstrap_health_and_metrics_follow_allocated_workers() -> None:
         workers = frontend.collect_workers(backend, processes)
         health = frontend.get_backend_health_urls(backend, processes)
     command = frontend.build_router_command(workers, "0.0.0.0", 8000, backend)
-    command.extend(frontend.get_managed_frontend_args(config, backend, processes))
+    command.extend(frontend.get_managed_frontend_args(config, backend, processes, _runtime()))
     assert command == [
         "atomesh",
         "launch",
@@ -143,12 +147,21 @@ def test_vllm_bootstrap_health_and_metrics_follow_allocated_workers() -> None:
         "8000",
         "--backend",
         "vllm",
+        "--model-path",
+        "/models/qwen",
     ]
     assert health == ["http://10.0.0.1:6100/health", "http://10.0.0.1:6101/health"]
     assert frontend.worker_metrics_port(processes[0], SimpleNamespace()) == 6100
     assert frontend.worker_metrics_path(backend, "prefill") == "/metrics"
     with pytest.raises(ValueError, match="allocated Mooncake bootstrap port"):
         frontend.worker_bootstrap_port(backend, replace(processes[0], bootstrap_port=None))
+
+
+@pytest.mark.parametrize("key", ["model-path", "tokenizer-path"])
+def test_recipe_tokenizer_source_replaces_the_managed_model_path(key: str) -> None:
+    config = _config(frontend=FrontendConfig(type="atomesh", enable_multiple_frontends=False, args={key: "/tok"}))
+    args = AtomeshFrontend().get_managed_frontend_args(config, config.backend, [], _runtime())
+    assert args == ["--backend", "vllm"]
 
 
 def test_mooncake_prefill_dp_runs_one_server_and_bootstrap_port_per_rank() -> None:

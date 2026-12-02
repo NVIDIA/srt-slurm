@@ -186,4 +186,11 @@ class AtomeshFrontend(StaticRouterFrontend):
                         raise ValueError("Expected one static MoRIIO peer per API process")
                     peers.append({"url": workers[0].url, **backend.moriio_peer(process, runtime)})
                 args.extend(["--vllm-moriio-peers", json.dumps(peers, separators=(",", ":"))])
+        if isinstance(backend, VLLMBackend) and not {"model-path", "tokenizer-path"} & normalized:
+            # The router loads its tokenizer from --model-path, else from the model name a worker's /v1/models
+            # reports (the served name, often a hub ID). Point it at the weights the workers load, wherever
+            # the launcher mounts them; a recipe's frontend.args value wins.
+            if runtime is None:
+                raise ValueError("ATOMesh vLLM tokenizer path requires the resolved runtime model path")
+            args.extend(["--model-path", runtime.shared_model_arg])
         return args

@@ -32,7 +32,6 @@ frontend:
     prefill-policy: cache_aware
     decode-policy: least_load
     request-timeout-secs: 1800
-    model-path: /model
 engine:
   type: vllm
   connector: mooncake

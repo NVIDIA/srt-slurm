@@ -476,6 +476,11 @@ and connector support that combination; ATOMesh forwards bootstrap metadata
 and does not repartition KV itself. MoRI-IO READ retains its equal-TP constraint.
 Native ATOM routing retains its own transfer discovery and has no worker metrics.
 
+srtctl passes the model path the workers load as `--model-path`, from which
+ATOMesh loads its tokenizer; without it the router uses the model name the
+workers report on `/v1/models`. A `frontend.args` `model-path` or
+`tokenizer-path` replaces it.
+
 Other router flags pass through `frontend.args`. srtctl rejects those that read
 ATOM-only worker endpoints and would make ATOMesh fail to register vLLM workers:
 `dp-aware` and `dp-aware-prefill-only` (DP size from `/server_info`) and

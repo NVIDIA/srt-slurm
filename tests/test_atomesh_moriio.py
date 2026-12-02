@@ -43,9 +43,11 @@ def test_static_worker_urls_have_no_bootstrap_or_discovery_port():
         endpoints = frontend.collect_workers(config.backend, workers)
         health = frontend.get_backend_health_urls(config.backend, workers)
     cmd = frontend.build_router_command(endpoints, "0.0.0.0", 8000, config.backend)
-    cmd += frontend.get_managed_frontend_args(config, config.backend, workers)
+    cmd += frontend.get_managed_frontend_args(
+        config, config.backend, workers, SimpleNamespace(shared_model_arg="/model", network_interface=None)
+    )
     assert cmd[cmd.index("--prefill") + 1 : cmd.index("--decode")] == ["http://10.0.0.1:6100"]
-    assert cmd[-4:] == ["--backend", "vllm", "--vllm-kv-connector", "moriio-read"]
+    assert cmd[-6:] == ["--backend", "vllm", "--vllm-kv-connector", "moriio-read", "--model-path", "/model"]
     assert health == ["http://10.0.0.1:6100/health", "http://10.0.0.1:6101/health"]
 
 
@@ -215,7 +217,7 @@ def test_static_write_pp4_dep4_uses_allocated_peer_ports_without_discovery():
         )
         for i, mode in enumerate(("prefill", "decode"))
     ]
-    runtime = SimpleNamespace(head_node_ip="10.0.0.1", network_interface="ib0")
+    runtime = SimpleNamespace(head_node_ip="10.0.0.1", network_interface="ib0", shared_model_arg="/model")
     with (
         patch("srtctl.frontends.static_router.get_hostname_ip", return_value="10.0.0.1"),
         patch("srtctl.core.slurm.get_hostname_ip", return_value="10.0.0.2"),
