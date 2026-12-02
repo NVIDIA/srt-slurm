@@ -369,7 +369,10 @@ def test_per_role_kv_events_and_sidecar() -> None:
     [
         ("vllm", "dynamo", None, True),
         ("trtllm", "dynamo", None, True),
+        ("sglang", "dynamo", None, True),
+        ("tokenspeed", "dynamo", None, False),
         ("vllm", "dynamo", True, False),
+        ("trtllm", "dynamo", True, False),
         ("vllm", "vllm", None, False),
     ],
 )
