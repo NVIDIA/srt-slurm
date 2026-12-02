@@ -848,6 +848,9 @@ class TRTLLMBackend(Backend):
             if config.get(key) is not None:
                 engine.extend([flag, str(config[key])])
         metrics_port = self.sidecar_engine_metrics_port(process, endpoint_processes)
+        if metrics_port is not None or self.get_kv_events_config_for_mode(process.endpoint_mode) is not None:
+            # Expose per-rank KV occupancy via OpenEngine GetLoad independently of enable_iter_perf_stats.
+            engine.append("--openengine-enable-load-metrics")
         if metrics_port is not None:
             # The listener defaults to --host (loopback here) and port 8001. Bind it on
             # every interface at the allocated HTTP port so Tachometer and AIPerf reach

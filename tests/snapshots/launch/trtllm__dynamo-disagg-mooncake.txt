@@ -118,7 +118,7 @@ command: |
         exit "${status}"
     }
     trap cleanup EXIT INT TERM
-    trtllm-llmapi-launch python3 -m tensorrt_llm.commands.serve /model --grpc --grpc-protocol openengine --host 127.0.0.1 --port 19000 --extra_llm_api_options /logs/trtllm_config_prefill.yaml --served_model_name Qwen/Qwen3-0.6B --tensor_parallel_size 1 &
+    trtllm-llmapi-launch python3 -m tensorrt_llm.commands.serve /model --grpc --grpc-protocol openengine --host 127.0.0.1 --port 19000 --extra_llm_api_options /logs/trtllm_config_prefill.yaml --served_model_name Qwen/Qwen3-0.6B --tensor_parallel_size 1 --openengine-enable-load-metrics --openengine-metrics-host 0.0.0.0 --openengine-metrics-port 6100 &
     ENGINE_PID=$!
     if [[ "${SLURM_PROCID:-0}" != "0" ]]; then
         set +e
@@ -232,7 +232,7 @@ command: |
         exit "${status}"
     }
     trap cleanup EXIT INT TERM
-    trtllm-llmapi-launch python3 -m tensorrt_llm.commands.serve /model --grpc --grpc-protocol openengine --host 127.0.0.1 --port 19001 --extra_llm_api_options /logs/trtllm_config_decode.yaml --served_model_name Qwen/Qwen3-0.6B --tensor_parallel_size 1 &
+    trtllm-llmapi-launch python3 -m tensorrt_llm.commands.serve /model --grpc --grpc-protocol openengine --host 127.0.0.1 --port 19001 --extra_llm_api_options /logs/trtllm_config_decode.yaml --served_model_name Qwen/Qwen3-0.6B --tensor_parallel_size 1 --openengine-enable-load-metrics --openengine-metrics-host 0.0.0.0 --openengine-metrics-port 6100 &
     ENGINE_PID=$!
     if [[ "${SLURM_PROCID:-0}" != "0" ]]; then
         set +e

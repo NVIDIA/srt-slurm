@@ -17,7 +17,7 @@ model:
   # REPLACE: DeepSeek-R1 NVFP4 checkpoint.
   path: "/path/to/models/deepseek-r1-nvfp4"
   # REPLACE: serving image with Dynamo + TensorRT-LLM. The workers run sidecars, so it needs
-  # Dynamo 1.7.0 and TensorRT-LLM 1.4.0rc0 or later (docs/sidecars.md).
+  # Dynamo 1.7.0 and TensorRT-LLM 1.4.0rc3 or later (docs/sidecars.md).
   container: "/path/to/images/dynamo-trtllm.sqsh"
   precision: "fp4"
 
