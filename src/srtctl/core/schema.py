@@ -3857,7 +3857,7 @@ class SrtConfig:
             return
         warning_targets = {
             VLLMBackend: ("vLLM", "Julien Darve"),
-            TRTLLMBackend: ("TRT-LLM", "Julien Darve"),
+            TRTLLMBackend: ("TRT-LLM", "Tanmay Verma"),
             SGLangBackend: ("SGLang", "Ria Jain"),
         }
         target = warning_targets.get(type(self.backend))
