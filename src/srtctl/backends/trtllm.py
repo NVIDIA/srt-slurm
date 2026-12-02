@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 import builtins
+import copy
 import math
 import re
 import uuid
@@ -21,6 +22,7 @@ from srtctl.backends.base import (
     WorkerMode,
     role_env,
     role_for_mode,
+    role_kv_events,
     role_mooncake_store_config,
 )
 from srtctl.backends.sidecar import build_sidecar_launch_command, get_dynamo_sidecar_config, sidecar_grpc_port
@@ -433,6 +435,17 @@ class TRTLLMBackend(Backend):
         """Get the configured served model name, or return default."""
         return self.served_model_name or default
 
+    def get_kv_events_config_for_mode(self, mode: WorkerMode) -> dict[str, Any] | None:
+        """``roles.<role>.kv_events`` for a worker mode over TRT-LLM's ZMQ defaults; None when it publishes none."""
+        return role_kv_events(self.roles, mode, {"enable_kv_cache_events": True, "publisher": "zmq"})
+
+    def num_kv_events_publishers(self, mode: WorkerMode) -> int:
+        """Consecutive KV-event ZMQ ports an endpoint reserves (one per attention-DP rank, else one)."""
+        config = self.get_config_for_mode(mode)
+        if not config.get("enable_attention_dp"):
+            return 1
+        return max(1, int(config.get("tensor_parallel_size") or 1))
+
     def dwdp_size(self, mode: WorkerMode) -> int:
         """``dwdp_config.dwdp_size`` of a role's engine args; 0 when the role is not a DWDP group."""
         dwdp = self.get_config_for_mode(mode).get("dwdp_config")
@@ -581,7 +594,15 @@ class TRTLLMBackend(Backend):
         from srtctl.core.topology import endpoints_to_processes, port_allocator_for
 
         allocator = port_allocator_for(port_allocator, base_sys_port)
-        processes = endpoints_to_processes(endpoints, port_allocator=allocator, sidecar_grpc=dynamo_sidecar)
+        # TensorRT-LLM attention-DP ranks bind base_port + rank (openengine/kv_events.py:data_parallel_size),
+        # so reserve one port per rank to keep co-located workers disjoint.
+        kv_events_port_sizes = {endpoint.mode: self.num_kv_events_publishers(endpoint.mode) for endpoint in endpoints}
+        processes = endpoints_to_processes(
+            endpoints,
+            port_allocator=allocator,
+            sidecar_grpc=dynamo_sidecar,
+            kv_events_port_sizes=kv_events_port_sizes,
+        )
         # MASTER_PORT for the endpoint is the leader's; every process gets one so
         # the allocation is uniform and any rank could lead.
         return [replace(p, trtllm_dist_init_port=allocator.next(TRTLLM_DIST_INIT_PORTS)) for p in processes]
@@ -626,8 +647,21 @@ class TRTLLMBackend(Backend):
         if sidecar_config is not None and frontend.worker_launch != "dynamo":
             raise ValueError("TensorRT-LLM sidecar mode requires frontend.type: dynamo")
 
+        kv_cfg = self.get_kv_events_config_for_mode(mode) if sidecar_config is not None else None
+        if kv_cfg is not None:
+            if process.kv_events_port is None:
+                raise ValueError(f"roles.{mode}.kv_events requires an allocated kv_events_port")
+            config = copy.deepcopy(config)
+            kv_cache = dict(config.get("kv_cache_config") or {})
+            kv_cache.setdefault("use_kv_cache_manager_v2", True)
+            kv_cache.setdefault("enable_block_reuse", True)
+            kv_cache["kv_events_config"] = {**kv_cfg, "endpoint": f"tcp://127.0.0.1:{process.kv_events_port}"}
+            config["kv_cache_config"] = kv_cache
+            config_filename = f"trtllm_config_{mode}_w{process.endpoint_index}.yaml"
+        else:
+            config_filename = f"trtllm_config_{mode}.yaml"
+
         # Write config to host path (log_dir)
-        config_filename = f"trtllm_config_{mode}.yaml"
         host_config_path = runtime.log_dir / config_filename
         host_config_path.write_text(yaml.safe_dump(config))
 
