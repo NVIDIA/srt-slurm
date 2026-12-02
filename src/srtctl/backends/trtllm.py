@@ -763,11 +763,11 @@ class TRTLLMBackend(Backend):
         return self._wrap_with_numa_cpu_bind(cmd)
 
     def runs_dynamo_sidecar(self, process: "Process", endpoint_processes: list["Process"]) -> bool:
-        """One sidecar per endpoint, on global MPI rank zero, which lands on the leader node.
+        """One serving sidecar per endpoint, on global MPI rank zero (the leader node).
 
-        The endpoint's srun lists the leader's tasks first and ``_build_sidecar_command``
-        starts the sidecar only where ``SLURM_PROCID`` is 0 (``rank_zero_only``), with the
-        leader's ``DYN_SYSTEM_PORT``.
+        Multi-node attention DP with ``kv_events`` also spawns a relay-only follower
+        sidecar on each follower node's ``SLURM_LOCALID == 0``; follower sidecars do
+        not register a ``generate`` endpoint, so this stays leader-only.
 
         The engine's own metrics are a separate listener on the same node
         (``sidecar_engine_metrics_port``); the sidecar bridges neither them nor the
@@ -876,11 +876,21 @@ class TRTLLMBackend(Backend):
             sidecar.extend(["--context-length", str(context_length)])
         sidecar.extend(sidecar_config.sidecar_args)
 
+        # Multi-node attention DP publishes each node's KV events locally and exposes a
+        # follower NodeMetadataServer on the same gRPC port, so every node's local rank 0
+        # runs the sidecar (leader serves; followers auto-enter headless KV relay).
+        kv_events_enabled = self.get_kv_events_config_for_mode(process.endpoint_mode) is not None
+        sidecar_ranks: Literal["global_zero", "local_zero"] = (
+            "local_zero"
+            if kv_events_enabled and config.get("enable_attention_dp") and len(endpoint_processes) > 1
+            else "global_zero"
+        )
+
         return build_sidecar_launch_command(
             engine=engine,
             sidecar=sidecar,
             grpc_port=grpc_port,
             engine_name="TensorRT-LLM",
             startup_timeout=sidecar_config.sidecar_startup_timeout,
-            rank_zero_only=True,
+            sidecar_ranks=sidecar_ranks,
         )

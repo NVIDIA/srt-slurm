@@ -17,6 +17,7 @@ from srtctl.backends import TRTLLMBackend
 from srtctl.core.config import resolve_config_with_defaults
 from srtctl.core.schema import SrtConfig
 from srtctl.core.topology import NodePortAllocator
+from srtctl.frontends.dynamo import dynamo_sidecar_health_entries
 from srtctl.mock import MockOptions, run_mock_sweep
 from srtctl.ports import KV_EVENTS_PORTS
 
@@ -33,7 +34,9 @@ def _load(recipe: dict[str, Any]) -> SrtConfig:
     return SrtConfig.Schema().load(resolve_config_with_defaults(recipe, None))
 
 
-def _sweep(recipe: dict[str, Any], tmp_path: Path) -> tuple[list[dict[str, Any]], Path]:
+def _sweep(
+    recipe: dict[str, Any], tmp_path: Path, nodelist: tuple[str, ...] = ("node-01",)
+) -> tuple[list[dict[str, Any]], Path]:
     path = tmp_path / "recipe.yaml"
     path.write_text(yaml.safe_dump(recipe))
     launches: list[dict[str, Any]] = []
@@ -41,7 +44,7 @@ def _sweep(recipe: dict[str, Any], tmp_path: Path) -> tuple[list[dict[str, Any]]
         config_path=path,
         output_dir=tmp_path / "outputs" / "4401",
         job_id="4401",
-        options=MockOptions(child_duration_s=0.05, phase_pause_s=0.01, nodelist=("node-01",), on_srun=launches.append),
+        options=MockOptions(child_duration_s=0.05, phase_pause_s=0.01, nodelist=nodelist, on_srun=launches.append),
     )
     assert exit_code == 0
     return launches, tmp_path / "outputs"
@@ -110,6 +113,26 @@ def test_attention_dp_workers_reserve_disjoint_kv_events_port_blocks() -> None:
     assert processes[1].kv_events_port == processes[0].kv_events_port + 4
 
 
+@pytest.mark.parametrize(("attention_dp", "expected_guard"), [(True, "SLURM_LOCALID"), (False, "SLURM_PROCID")])
+def test_multinode_kv_events_selects_sidecar_rank_guard(tmp_path: Path, attention_dp: bool, expected_guard: str) -> None:
+    recipe = _agg_recipe()
+    recipe["roles"]["agg"].update(nodes=2, workers=1, gpus=16)
+    recipe["roles"]["agg"]["args"].update(tensor_parallel_size=16, enable_attention_dp=attention_dp)
+
+    launches, _ = _sweep(recipe, tmp_path, nodelist=("node-01", "node-02"))
+    (worker,) = [launch for launch in launches if launch.get("step_name", "").startswith("agg_")]
+    command = " ".join(worker["command"])
+    assert f'if [[ "${{{expected_guard}:-0}}" != "0" ]]' in command
+
+    config = _load(recipe)
+    backend = config.backend
+    assert isinstance(backend, TRTLLMBackend)
+    endpoints = backend.allocate_endpoints(0, 0, 1, 0, 0, 16, 8, ("node-01", "node-02"))
+    processes = backend.endpoints_to_processes(endpoints, port_allocator=NodePortAllocator(), dynamo_sidecar=True)
+    # Follower sidecars relay local KV events without registering an extra generate endpoint.
+    assert dynamo_sidecar_health_entries(config, processes) == (0, 1)
+
+
 @pytest.mark.parametrize(
     ("mutate", "message"),
     [
@@ -131,13 +154,6 @@ def test_attention_dp_workers_reserve_disjoint_kv_events_port_blocks() -> None:
         (
             lambda r: r["roles"]["agg"]["args"]["kv_cache_config"].update(enable_block_reuse=False),
             "requires block reuse",
-        ),
-        (
-            lambda r: (
-                r["roles"]["agg"].update(nodes=2, workers=1, gpus=16),
-                r["roles"]["agg"]["args"].update(tensor_parallel_size=16, enable_attention_dp=True),
-            ),
-            "multi-node TRT-LLM attention DP is unsupported",
         ),
         (
             lambda r: (
