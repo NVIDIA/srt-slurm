@@ -19,7 +19,7 @@ from srtctl.contract.failures import FailureCode, SrtFailure
 from srtctl.core import launcher as launcher_mod
 from srtctl.core.docker import DockerLauncher
 from srtctl.core.launcher import LaunchSpec, SlurmLauncher, get_launcher
-from srtctl.core.runtime import Nodes
+from srtctl.core.runtime import Nodes, RuntimeContext
 from srtctl.core.schema import SrtConfig
 from srtctl.core.slurm import get_hostname_ip, start_srun_process
 from srtctl.mock import MockOptions, run_mock_sweep
@@ -143,6 +143,27 @@ class TestLocalDockerCommand:
         assert requested == capabilities
         assert "PERFMON" not in cmd
 
+    def test_model_symlinks_need_no_root_owned_alias(self, docker, cluster, tmp_path, monkeypatch):
+        cluster(launcher="docker", docker_args=["--user", "1000:1000"])
+        snapshot = tmp_path / "cache" / "snapshots" / "revision"
+        snapshot.mkdir(parents=True)
+        blob = tmp_path / "shared-blobs" / "weights"
+        blob.parent.mkdir()
+        blob.write_text("weights")
+        (snapshot / "model.safetensors").symlink_to(blob)
+        host, target, model_arg = docker.model_mount(snapshot)
+        assert host == target == model_arg == snapshot.resolve()
+        spec = LaunchSpec(command=["serve", str(model_arg)], container_image="img:1", container_mounts={host: target})
+        cmd = docker.docker_command(spec, "c")
+        assert f"{tmp_path}:{tmp_path}" in cmd
+        assert "ln -s" not in cmd[-1]
+        assert cmd[-1].endswith(str(model_arg))
+        monkeypatch.setenv("SRTCTL_OUTPUT_DIR", str(tmp_path / "out"))
+        data = {**SINGLE_NODE_DISAGG, "model": {**SINGLE_NODE_DISAGG["model"], "path": str(snapshot)}}
+        runtime = RuntimeContext.from_config(_config(tmp_path, data), "docker-test")
+        assert runtime.shared_model_arg == str(snapshot.resolve())
+        assert runtime.container_mounts[snapshot.resolve()] == snapshot.resolve()
+
     def test_explicit_devices_can_replace_gpu_runtime_request(self, docker, cluster):
         cluster(
             launcher="docker",
@@ -160,6 +181,19 @@ class TestLocalDockerCommand:
         with pytest.raises(ValueError, match="docker_gpus: none"):
             docker.docker_command(LaunchSpec(command=["true"], container_image="img:1"), "c")
         assert any("docker_gpus: none" in error for error in docker.validate(_config(tmp_path, SINGLE_NODE_DISAGG)))
+
+    def test_model_without_escaping_symlinks_keeps_the_model_alias(self, docker, cluster, tmp_path):
+        cluster(launcher="docker", docker_args=["--user", "1000:1000"])
+        model = tmp_path / "models" / "plain"
+        model.mkdir(parents=True)
+        (model / "model.safetensors").write_text("weights")
+        assert docker.model_mount(model) == (model, Path("/model"), Path("/model"))
+        spec = LaunchSpec(
+            command=["serve", "/model"], container_image="img:1", container_mounts={model: Path("/model")}
+        )
+        cmd = docker.docker_command(spec, "c")
+        assert f"{model}:/model" in cmd
+        assert cmd[-1] == "exec serve /model"
 
     def test_docker_gpus_single_device_or_all_is_not_quoted(self, docker, cluster):
         cluster(launcher="docker", docker_gpus="device=3")

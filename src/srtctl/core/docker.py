@@ -81,6 +81,19 @@ class DockerLauncher(Launcher):
         self._counter = 0
         self._warned_srun_options: set[str] = set()
 
+    def model_mount(self, model_path: Path, hf_cache_mount: Path | None = None) -> tuple[Path, Path, Path]:
+        """The Slurm layout (``/model`` or the HF cache mount), except for a model whose symlinks leave it.
+
+        Such a model is mounted at its real host path. ``_mounts`` then binds the common root of the model
+        and its link targets at the same host path, so the links resolve without the ``/model`` alias
+        that a non-root container user cannot create under ``/``.
+        """
+        host, target, model_arg = super().model_mount(model_path, hf_cache_mount)
+        if self._escape_root(host) is None:
+            return host, target, model_arg
+        path = model_path.resolve()
+        return path, path, path
+
     # -- launching -----------------------------------------------------------
 
     def _job_label(self) -> str:
@@ -201,8 +214,8 @@ class DockerLauncher(Launcher):
         exactly that: every weight file is a relative symlink into the hub's blob store.
         Mounted at ``/model`` on its own, the files resolve to nothing. For such a
         directory the launcher mounts the common root of the directory and its link
-        targets at its own host path and creates the recipe's container path as a
-        symlink to the directory, so the relative links resolve exactly as on the host.
+        targets at its own host path. A distinct container alias also needs a
+        symlink; model mounts retain their host path and require no alias.
         """
         mounts: list[tuple[str, str]] = []
         pre_commands: list[str] = []
@@ -215,6 +228,8 @@ class DockerLauncher(Launcher):
             if root not in roots:
                 roots.add(root)
                 mounts.append((root, root))
+            if str(container) == os.path.realpath(host):
+                continue
             parent = os.path.dirname(str(container))
             if parent not in ("", "/"):
                 pre_commands.append(f"mkdir -p {shlex.quote(parent)}")
