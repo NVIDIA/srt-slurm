@@ -9,13 +9,18 @@
 schema: 2
 name: glm5.3-disagg-1p1d-tp4-tp16-c1
 model:
-  path: /home/rihuo/GLM-5.3-NVFP4
+  path: /raid/common-models/glm-5.3-nvfp4
   container: /home/rihuo/tensorrt-llm-arm64-rubin-glm5-4bad965-feat_rubin-glm5-mega-30454-mooncake-cuda13-0.3.14.dev20261021-glm53mk.sqsh
   precision: nvfp4
 resources:
   gpu_type: vrnvl72
   gpus_per_node: 4
   het_jobs: false
+# The job and every step get all host memory on their nodes, for the native host KV cache.
+sbatch_directives:
+  mem: '0'
+srun_options:
+  mem: '0'
 environment:
   # The image's /etc/environment points pip at urm.nvidia.com, which RapLab cannot resolve.
   PIP_CONFIG_FILE: /dev/null

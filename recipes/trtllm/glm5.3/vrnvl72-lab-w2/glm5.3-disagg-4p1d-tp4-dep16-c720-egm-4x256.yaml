@@ -4,10 +4,11 @@
 # GLM-5.3 Vera Rubin pareto06; adapted from the GLM-5.2 BTK e2e_pareto recipe (wave 2).
 # Dynamo from local wheels on the GLM-5.3 Rubin image and the local AgentX client.
 # Model, image and wheel paths are explicit; configure cluster settings in srtslurm.yaml.
-# EGM/NVLink four-provider variant of the BTK Mooncake pool; preserves paths and tuning.
-# Requires an ARM64 CUDA 13 Mooncake wheel containing
-# db195f7f7cad61a0a3c3141b8ecf6ca399a54fca or its upstream equivalent,
-# built with USE_VRAM_SEGMENT=OFF (the default); see README.md#egm-over-nvlink.
+# EGM/NVLink four-provider variant of the BTK Mooncake pool; preserves topology and
+# engine tuning with four async-load workers, a 300s object lease and native direct
+# NVLink copies, grouped transfers, two copy streams per load and a private loop stream.
+# Requires native tekit EGM support (bcc8ec9e65), the ARM64 CUDA 13 Mooncake 0.3.14rc3
+# client and Release sf4 master supplied by the optimized image; see README.md#egm-over-nvlink.
 # Preserve 8296GiB capacity: 4 x (4 x 256GiB) prefill + 4 x 1050GiB decode.
 # Sixteen prefill owners plus 4 decode owners; 9 nodes including frontend/client.
 # Pin whole pools: donors 0/1 on host NUMA 0, donors 2/3 on host NUMA 1.
@@ -17,8 +18,8 @@
 schema: 2
 name: glm5.3-disagg-4p1d-tp4-dep16-c720-egm-4x256
 model:
-  path: /home/rihuo/GLM-5.3-NVFP4
-  container: /home/rihuo/tensorrt-llm-arm64-rubin-glm5-4bad965-feat_rubin-glm5-mega-30454-mooncake-cuda13-0.3.14.dev20261021-glm53mk.sqsh
+  path: /raid/common-models/glm-5.3-nvfp4
+  container: /home/rihuo/tensorrt-llm-arm64-feat_rubin-glm5-mega-30454-mooncake-egm-optimization.sqsh
   precision: nvfp4
 resources:
   gpu_type: vrnvl72
@@ -26,6 +27,9 @@ resources:
   het_jobs: false
 sbatch_directives:
   exclusive: ''
+  mem: '0'
+# Every step, including the EGM providers, gets all of the job's memory on its nodes.
+srun_options:
   mem: '0'
 environment:
   ENROOT_MAX_PROCESSORS: '8'
@@ -69,6 +73,14 @@ roles:
       MC_USE_TENT: '0'
       MC_USE_TEV1: '0'
       MOONCAKE_STORE_BACKEND: cpp
+      # Select the native EGM path and pin its transfer/stream optimizations.
+      TRTLLM_M31_STORE_EGM: '1'
+      TRTLLM_M31_DISABLE_EGM_DIRECT: '0'
+      TRTLLM_M31_EGM_DIRECT_SAVE: '1'
+      TRTLLM_M31_EGM_GROUPED_LOADS: '1'
+      TRTLLM_M31_EGM_GROUPED_SAVES: '1'
+      TRTLLM_M31_EGM_LOAD_STREAMS: '2'
+      TRTLLM_M31_EGM_PRIVATE_LOOP_STREAM: '1'
       FLASHINFER_CACHE_DIR: /home/rihuo/flashinfer-1016
       FLASHINFER_WORKSPACE_BASE: /home/rihuo/flashinfer-1016
       MC_ENABLE_PARALLEL_REG_MR: '0'
@@ -287,13 +299,14 @@ services:
   start: infra
   placement:
     node: head
+  # Use the optimized image's Release sf4 master, selected by its PATH symlink.
   command:
-  - python3
-  - -m
-  - mooncake.cli
+  - mooncake_master
   - --rpc_port={master_port}
   - --metrics_port=8702
-  - --default_kv_lease_ttl=60000
+  # Lookups renew the lease and leased objects are never evicted. AgentX sessions idle up
+  # to 300s; with BTK's 60s, eviction swept idle sessions' prefixes and they recomputed them.
+  - --default_kv_lease_ttl=300000
   - --eviction_ratio=0.02
   - --allocation_strategy=random
   env:
@@ -313,13 +326,16 @@ services:
       global_segment_size: 0
       local_buffer_size: 64MiB
       transfer_batch_size: 512
-      # Only pinned CPU staging slots are registered with Mooncake. NVLink
-      # copies these host payloads directly to/from the providers' host DRAM;
-      # TRT-LLM still copies active inference KV between GPU and local slots.
-      stage_through_host: true
-      staging_buffer_bytes: 2GiB
+      # Native EGM copies use raw KV device pointers without registration or a
+      # host bounce. Fixed external providers own all capacity; the clients lend zero.
+      stage_through_host: false
+      # Fallback per-direction budget when TRTLLM_M31_DISABLE_EGM_DIRECT=1 stages both directions,
+      # or TRTLLM_M31_EGM_DIRECT_SAVE=0 stages saves only.
+      staging_buffer_bytes: 4GiB
       async_load: true
-      async_load_workers: 2
+      # BTK runs two async-load workers. In the FP8 KV variant, loads (p50 4.7GiB, p90 14.7GiB)
+      # queued 1.5-2.6s behind them, so run four here as well.
+      async_load_workers: 4
       role: both
       model_key: GLM-5.3
   readiness:

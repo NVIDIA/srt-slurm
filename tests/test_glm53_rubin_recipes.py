@@ -15,6 +15,8 @@ import yaml
 from srtctl.cli.submit import generate_minimal_sbatch_script, planned_total_nodes
 from srtctl.core.schema import SrtConfig
 from srtctl.mock import MockOptions, run_mock_sweep
+from tests.test_glm53_fp8_egm_recipe import IMAGE as OPTIMIZED_EGM_IMAGE
+from tests.test_glm53_fp8_egm_recipe import NATIVE_EGM_ENV
 
 ROOT = Path(__file__).resolve().parents[1]
 RECIPES = ROOT / "recipes/trtllm/glm5.3"
@@ -51,6 +53,11 @@ LAB_W2_CASES = W2_CASES[:4] + (
     ("5p1d-tp4-dep16-c920-egm-4x256", 5, 1, 16, 920, 4, "256GiB", "1050GiB"),
 )
 CASES_BY_DIR = {"vrnvl72": CASES, "vrnvl72-lab": CASES, "vrnvl72-w2": W2_CASES, "vrnvl72-lab-w2": LAB_W2_CASES}
+# EGM recipes on the optimized image: native direct NVLink transport, the Release sf4 master,
+# a 300s lease and four async-load workers. Other EGM recipes stage through 2GiB of pinned host memory.
+OPTIMIZED_EGM_DIRS = {"vrnvl72-lab-w2"}
+# Recipes whose job and every step take all host memory on their nodes (sbatch and srun --mem=0).
+ALL_HOST_MEMORY_DIRS = {"vrnvl72-lab-w2"}
 # BTK's conversation generation router: both tiers inherit the frontend's conversation routing.
 CONVERSATION_DECODE = {("vrnvl72-w2", "1p1d-tp4-tp16-c1"), ("vrnvl72-lab-w2", "1p1d-tp4-tp16-c1")}
 
@@ -88,6 +95,9 @@ def test_recipe_config_and_mock_launch(
     prefill_pool, decode_pool = POOL_OVERRIDES.get(recipe_dir, {}).get(variant, (prefill_pool, decode_pool))
     source = RECIPES / recipe_dir / f"glm5.3-disagg-{variant}.yaml"
     recipe = yaml.safe_load(source.read_text())
+    optimized_egm = pools > 0 and recipe_dir in OPTIMIZED_EGM_DIRS
+    if optimized_egm:
+        assert recipe["model"]["container"] == OPTIMIZED_EGM_IMAGE
     model = tmp_path / "model"
     model.mkdir()
     recipe["model"].update(path=str(model), container="trtllm-glm53.sqsh")
@@ -140,6 +150,10 @@ def test_recipe_config_and_mock_launch(
     assert len(workers) == prefill_workers + decode_workers
     for call in workers:
         assert "install_dynamo_wheel.sh" in call["bash_preamble"]
+    if recipe_dir in ALL_HOST_MEMORY_DIRS:
+        assert "#SBATCH --mem=0\n" in script
+        steps = [call for call in calls if call.get("step_name", "").startswith(("prefill_", "decode_", "service_"))]
+        assert all((call.get("srun_options") or {}).get("mem") == "0" for call in steps)
     assert all("setup_mooncake_egm.sh" not in (call.get("bash_preamble") or "") for call in calls)
 
     if variant == "3p1d-tp4-dep8-c560-egm-4x260":
@@ -183,8 +197,9 @@ def test_recipe_config_and_mock_launch(
     assert len(generated) == 1
     payload = json.loads(generated[0].read_text())
     assert generated[0].name == "mooncake_store_config_prefill.json"
-    assert payload["stage_through_host"] is True
-    assert payload["staging_buffer_bytes"] == "2GiB"
+    assert payload["stage_through_host"] is not optimized_egm
+    assert payload["staging_buffer_bytes"] == ("4GiB" if optimized_egm else "2GiB")
+    assert payload["async_load_workers"] == (4 if optimized_egm else 2)
     if not pools:
         assert payload["protocol"] == "rdma"
         assert payload["global_segment_size"] == prefill_pool
@@ -204,7 +219,15 @@ def test_recipe_config_and_mock_launch(
     services = {service.name: service for service in config.services if service.enabled}
     assert services.pop("mooncake-master").effective_start == "infra"
     master = next(call for call in calls if call.get("step_name") == "service_mooncake-master")
-    assert "mooncake.cli" in master["command"]
+    if optimized_egm:
+        assert master["command"][0] == "mooncake_master"
+        assert "--default_kv_lease_ttl=300000" in master["command"]
+        for call in workers:
+            native = {name: call["env_to_set"].get(name) for name in NATIVE_EGM_ENV}
+            assert native == (NATIVE_EGM_ENV if call["step_name"].startswith("prefill_") else dict.fromkeys(native))
+    else:
+        assert "mooncake.cli" in master["command"]
+        assert "--default_kv_lease_ttl=60000" in master["command"]
     donors = []
     for name, service in services.items():
         assert service.effective_start == "before_workers"
