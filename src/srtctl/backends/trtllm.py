@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple
 import yaml
 from marshmallow import Schema
 from marshmallow_dataclass import dataclass
+from pydantic import TypeAdapter
 
 from srtctl.backends.base import (
     Backend,
@@ -34,6 +35,9 @@ if TYPE_CHECKING:
     from srtctl.core.schema import DynamoConfig, ProfilingConfig
     from srtctl.core.topology import Endpoint, NodePortAllocator, Process
 
+
+# Match the boolean coercion in TRT-LLM's Pydantic engine config.
+_TRTLLM_BOOL = TypeAdapter(bool)
 
 # TRT-LLM's Mooncake Store KV connector: the preset name and the module it resolves to.
 # TRT-LLM recognizes the connector by the resolved module (``registry.uses_connector``);
@@ -442,7 +446,7 @@ class TRTLLMBackend(Backend):
     def num_kv_events_publishers(self, mode: WorkerMode) -> int:
         """Consecutive KV-event ZMQ ports an endpoint reserves (one per attention-DP rank, else one)."""
         config = self.get_config_for_mode(mode)
-        if not config.get("enable_attention_dp"):
+        if not _TRTLLM_BOOL.validate_python(config.get("enable_attention_dp", False)):
             return 1
         return max(1, int(config.get("tensor_parallel_size") or 1))
 
@@ -773,7 +777,8 @@ class TRTLLMBackend(Backend):
         if events is None:
             cache = self.get_config_for_mode(mode).get("kv_cache_config") or {}
             events = cache.get("kv_events_config") or {}
-        return bool(events.get("enable_kv_cache_events")) and events.get("publisher") in (None, "zmq")
+        enabled = _TRTLLM_BOOL.validate_python(events.get("enable_kv_cache_events", False))
+        return enabled and events.get("publisher") in (None, "zmq")
 
     def serving_sidecars(self, endpoint_processes: list["Process"]) -> int:
         return sum(p.is_leader for p in endpoint_processes)

@@ -87,6 +87,24 @@ def test_kv_events_dict_overrides_merge_over_defaults(tmp_path: Path) -> None:
     }
 
 
+@pytest.mark.parametrize(
+    ("attention_dp", "events_enabled"),
+    [("false", True), (True, "false")],
+)
+def test_disabled_engine_option_skips_follower_relay(attention_dp: bool | str, events_enabled: bool | str) -> None:
+    recipe = _agg_recipe()
+    recipe["resources"]["gpus_per_node"] = 2
+    role = recipe["roles"]["agg"]
+    role.update(nodes=2, workers=1, gpus=4, kv_events={"enable_kv_cache_events": events_enabled})
+    role["args"].update(tensor_parallel_size=4, enable_attention_dp=attention_dp)
+    backend = _load(recipe).backend
+    assert isinstance(backend, TRTLLMBackend)
+    endpoints = backend.allocate_endpoints(0, 0, 1, 0, 0, 4, 2, ("node-01", "node-02"))
+    processes = backend.endpoints_to_processes(endpoints, dynamo_sidecar=True)
+
+    assert [p.node for p in processes if backend.runs_dynamo_sidecar(p, processes)] == ["node-01"]
+
+
 def test_attention_dp_workers_reserve_disjoint_kv_events_port_blocks() -> None:
     recipe = _agg_recipe()
     recipe["roles"]["agg"]["gpus"] = 4
