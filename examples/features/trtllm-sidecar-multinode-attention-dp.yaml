@@ -1,0 +1,58 @@
+# One OpenEngine worker with four attention-DP ranks across two nodes.
+# The first rank on each node runs a sidecar. Only the leader serves requests.
+# Use a model with untied embeddings for TRT-LLM attention DP.
+
+schema: 2
+name: "trtllm-multinode-attention-dp"
+
+slurm:
+  time_limit: "00:30:00"
+
+model:
+  path: "hf:TinyLlama/TinyLlama-1.1B-Chat-v1.0"
+  container: "trtllm"
+  precision: "bf16"
+
+resources:
+  gpu_type: "h100"
+  gpus_per_node: 2
+
+dynamo:
+  source:
+    pypi: "1.7.0"
+
+frontend:
+  type: dynamo
+  enable_multiple_frontends: false
+  args:
+    router-mode: "kv"
+
+engine:
+  type: trtllm
+  served_model_name: "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
+roles:
+  agg:
+    nodes: 2
+    workers: 1
+    gpus: 4
+    sidecar: true
+    kv_events: true
+    env:
+      PYTHONUNBUFFERED: "1"
+      TLLM_LOG_LEVEL: "INFO"
+    args:
+      backend: "pytorch"
+      tensor_parallel_size: 4
+      enable_attention_dp: true
+      max_batch_size: 64
+      max_num_tokens: 8192
+      max_seq_len: 4096
+      trust_remote_code: true
+      kv_cache_config:
+        free_gpu_memory_fraction: 0.5
+
+benchmark:
+  type: "sa-bench"
+  isl: 128
+  osl: 128
+  concurrencies: "4x8"

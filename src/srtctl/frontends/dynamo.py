@@ -114,9 +114,8 @@ def vllm_health_entries(
 def dynamo_sidecar_health_entries(config: Any, processes: list["Process"]) -> tuple[int, int]:
     """Return expected Dynamo generate registrations, as (prefill, decode), in sidecar mode.
 
-    Each sidecar registers its own generate instance, so a worker counts once for
-    every process its backend runs a sidecar on: every node that hosts SGLang Rust
-    listeners, or a TensorRT-LLM worker's leader. Aggregate workers count as decode.
+    Count serving sidecars: each SGLang listener node or one TRT-LLM leader.
+    A TRT-LLM follower relay shares its leader's worker identity. Aggregate workers count as decode.
     """
     endpoints: dict[tuple[str, int], list[Process]] = {}
     for process in processes:
@@ -124,7 +123,7 @@ def dynamo_sidecar_health_entries(config: Any, processes: list["Process"]) -> tu
     n_prefill = n_decode = 0
     for (mode, _index), endpoint_processes in endpoints.items():
         backend = config.backend_for_role(mode)
-        sidecars = sum(backend.runs_dynamo_sidecar(process, endpoint_processes) for process in endpoint_processes)
+        sidecars = backend.serving_sidecars(endpoint_processes)
         if mode == "prefill":
             n_prefill += sidecars
         else:
@@ -239,7 +238,7 @@ class DynamoFrontend(DynamicFrontend):
 
         A vLLM worker registers one per DP rank (per_gpu launch) or one per
         node-local process (per_node launch). With native-gRPC sidecars, another
-        engine registers one per sidecar (``dynamo_sidecar_health_entries``);
+        engine registers one per serving sidecar (``dynamo_sidecar_health_entries``);
         otherwise it registers one per logical worker.
         """
         logical_prefill, logical_decode, worker_desc = logical_health_expectations(config)

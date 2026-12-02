@@ -763,17 +763,20 @@ class TRTLLMBackend(Backend):
         return self._wrap_with_numa_cpu_bind(cmd)
 
     def runs_dynamo_sidecar(self, process: "Process", endpoint_processes: list["Process"]) -> bool:
-        """One sidecar per endpoint, on global MPI rank zero, which lands on the leader node.
+        """The leader serves inference. Follower nodes relay their local attention-DP events."""
+        if process.is_leader:
+            return True
+        mode = process.endpoint_mode
+        if self.num_kv_events_publishers(mode) <= 1:
+            return False
+        events = self.get_kv_events_config_for_mode(mode)
+        if events is None:
+            cache = self.get_config_for_mode(mode).get("kv_cache_config") or {}
+            events = cache.get("kv_events_config") or {}
+        return bool(events.get("enable_kv_cache_events")) and events.get("publisher") in (None, "zmq")
 
-        The endpoint's srun lists the leader's tasks first and ``_build_sidecar_command``
-        starts the sidecar only where ``SLURM_PROCID`` is 0 (``rank_zero_only``), with the
-        leader's ``DYN_SYSTEM_PORT``.
-
-        The engine's own metrics are a separate listener on the same node
-        (``sidecar_engine_metrics_port``); the sidecar bridges neither them nor the
-        OpenEngine ``GetLoad`` RPC.
-        """
-        return process.is_leader
+    def serving_sidecars(self, endpoint_processes: list["Process"]) -> int:
+        return sum(p.is_leader for p in endpoint_processes)
 
     @staticmethod
     def _collects_perf_metrics(config: dict[str, Any]) -> bool:
@@ -799,7 +802,7 @@ class TRTLLMBackend(Backend):
         only the endpoint leader's node serves. A container older than that commit rejects
         the flags, so a recipe for it must leave the opt-in off.
         """
-        if not self.runs_dynamo_sidecar(process, endpoint_processes) or process.http_port <= 0:
+        if not process.is_leader or process.http_port <= 0:
             return None
         if not self._collects_perf_metrics(self.get_config_for_mode(process.endpoint_mode)):
             return None
@@ -876,11 +879,21 @@ class TRTLLMBackend(Backend):
             sidecar.extend(["--context-length", str(context_length)])
         sidecar.extend(sidecar_config.sidecar_args)
 
+        # The MPI step lists every GPU on a node before the next node's GPUs.
+        # All local OpenEngine listeners bind the leader's gRPC port; system
+        # metrics use each sidecar process's allocated port.
+        follower_ports: dict[int, int] = {}
+        rank = 0
+        for member in endpoint_processes:
+            if not member.is_leader and self.runs_dynamo_sidecar(member, endpoint_processes):
+                follower_ports[rank] = member.sys_port
+            rank += len(member.gpu_indices)
+
         return build_sidecar_launch_command(
             engine=engine,
             sidecar=sidecar,
             grpc_port=grpc_port,
             engine_name="TensorRT-LLM",
             startup_timeout=sidecar_config.sidecar_startup_timeout,
-            rank_zero_only=True,
+            mpi_follower_ports=follower_ports,
         )

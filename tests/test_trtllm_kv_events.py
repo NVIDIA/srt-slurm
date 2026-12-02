@@ -134,13 +134,6 @@ def test_attention_dp_workers_reserve_disjoint_kv_events_port_blocks() -> None:
         ),
         (
             lambda r: (
-                r["roles"]["agg"].update(nodes=2, workers=1, gpus=16),
-                r["roles"]["agg"]["args"].update(tensor_parallel_size=16, enable_attention_dp=True),
-            ),
-            "multi-node TRT-LLM attention DP is unsupported",
-        ),
-        (
-            lambda r: (
                 r["roles"]["agg"].pop("kv_events", None),
                 r["roles"]["agg"]["env"].update(DYN_TRTLLM_PUBLISH_KV_EVENTS="true"),
             ),
