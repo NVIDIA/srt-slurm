@@ -41,7 +41,8 @@ environment:
   VLLM_ROCM_USE_AITER_MOE: "1"
   VLLM_USE_RUST_FRONTEND: "0"
   PYTHONHASHSEED: "0"
-  VLLM_ENGINE_READY_TIMEOUT_S: "7200"
+  # Two hours for loading the weights and compiling, with margin.
+  VLLM_ENGINE_READY_TIMEOUT_S: "7260"
   VLLM_MOONCAKE_CONNECTOR_TIMEOUT: "600"
 roles:
   prefill:
