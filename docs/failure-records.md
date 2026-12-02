@@ -14,7 +14,7 @@ Writing never raises: if the file cannot be written or rotated, a warning is log
 
 Each record has `schema_version`, `status` (`error`), `code`, optional `subcode`, `error`, and optional `cause` and `issues`, as described in the CLI guide. The coordinator identifies the job attempt with `slurm_job_id` and `restart_count` (`SLURM_RESTART_COUNT`) instead of `output_dir`. Values that were not observed are omitted.
 
-For a process failure, `cause.producer` is the process name as it appears in the sweep log; a worker's name includes its node, such as `agg_0_<node>`. `cause.message` is the fatal line the process logged or, failing that, the last 50 lines of its log. It is copied from the log without redaction, so handle `failures.jsonl` like the job's logs.
+For a process failure, `cause.producer` is the process name as it appears in the sweep log; a worker's name includes its node, such as `agg_0_<node>`. `cause.message` is the fatal line the process logged or, failing that, the last 50 lines of its log. In a tail, the last lines are usually the most specific, such as an exception or an argument error after a usage message. It is copied from the log without redaction, so handle `failures.jsonl` like the job's logs.
 
 ## Ordering
 
@@ -58,6 +58,7 @@ The record explains the cause; Slurm reports the outcome.
 
 1. Take the job state from `sacct` (under `launcher: docker`, from the exit code of `srtctl apply`).
 2. If the job failed, read `logs/failures.jsonl` for the cause; the first line is the primary one.
+   Slurm reports `CANCELLED` or `TIMEOUT` when it signals the job, not when the job exits. The coordinator records the signal when it arrives and then cleans up, which can take up to the cluster's `KillWait`. Read the file once `squeue` no longer shows the job as `CG` (completing).
 3. A failed job with no file is unclassified, not successful. It may be one of the gaps below.
 
 ## Known gaps
