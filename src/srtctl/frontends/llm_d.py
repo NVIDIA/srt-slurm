@@ -493,7 +493,11 @@ class LLMDFrontend(StaticRouterFrontend):
         return {"endpoints": endpoints}
 
     def pin_dp_ranks(
-        self, config: Any, endpoints: list[dict[str, Any]], backend_processes: list[Process]
+        self,
+        config: Any,
+        endpoints: list[dict[str, Any]],
+        backend_processes: list[Process],
+        port_bases: dict[str, int] | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, list[str]]]:
         """Give the EPP one endpoint per DP rank of every SGLang agg/prefill server.
 
@@ -508,7 +512,7 @@ class LLMDFrontend(StaticRouterFrontend):
         from srtctl.core.topology import NodePortAllocator
         from srtctl.ports import LLM_D_DP_RANK_PORTS
 
-        allocator = NodePortAllocator()
+        allocator = NodePortAllocator(bases=dict(port_bases or {}))
         routable = [process for process in backend_processes if process.http_port > 0]
         pinned: list[dict[str, Any]] = []
         routes: dict[str, list[str]] = {}
@@ -600,7 +604,9 @@ class LLMDFrontend(StaticRouterFrontend):
         )
 
         endpoints = self.endpoints_document(backend_processes, runtime.network_interface, backend.type)
-        endpoints["endpoints"], rank_routes = self.pin_dp_ranks(config, endpoints["endpoints"], backend_processes)
+        endpoints["endpoints"], rank_routes = self.pin_dp_ranks(
+            config, endpoints["endpoints"], backend_processes, runtime.port_bases
+        )
         (runtime.log_dir / ENDPOINTS_FILE).write_text(yaml.safe_dump(endpoints, sort_keys=False))
         epp_config = config.frontend.epp_config
         epp_document = epp_config_document(

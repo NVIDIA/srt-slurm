@@ -96,9 +96,11 @@ def _example_environment(recipe: Path, passthrough_env: list[str]) -> Iterator[N
 
 
 @contextmanager
-def _isolated_cluster(model_dir: Path, container_file: Path) -> Iterator[None]:
-    """No srtslurm.yaml and no `make setup` binaries; the recipe's model and container-file paths resolve to
-    existing placeholders.
+def _isolated_cluster(
+    model_dir: Path, container_file: Path, cluster_config: dict[str, Any] | None = None
+) -> Iterator[None]:
+    """No srtslurm.yaml (or only ``cluster_config``) and no `make setup` binaries; the recipe's model and
+    container-file paths resolve to existing placeholders.
 
     Snapshots describe a clean checkout, so a locally installed ``configs/process-exporter`` or
     ``bin/tachometer-scraper`` must not add or rewrite srun calls.
@@ -119,7 +121,7 @@ def _isolated_cluster(model_dir: Path, container_file: Path) -> Iterator[None]:
         return dataclasses.replace(cfg, model=dataclasses.replace(cfg.model, path=model_path, container=container))
 
     with (
-        patch.object(config_module, "load_cluster_config", lambda: None),
+        patch.object(config_module, "load_cluster_config", lambda: cluster_config),
         patch.object(config_module, "load_config", _load_with_fake_model),
         patch("srtctl.services.exporters.resolve_host_binary", lambda binary: None),
         patch.object(TelemetryStageMixin, "_resolve_bundled_binary", lambda self, name: name),
@@ -166,8 +168,11 @@ def _normalize(text: str, replacements: dict[str, str]) -> str:
     return text
 
 
-def render_launch_plan(recipe: Path) -> str:
-    """Run ``recipe`` through the mock orchestrator and render its srun calls."""
+def render_launch_plan(recipe: Path, cluster_config: dict[str, Any] | None = None) -> str:
+    """Run ``recipe`` through the mock orchestrator and render its srun calls.
+
+    ``cluster_config`` stands in for a loaded srtslurm.yaml; snapshots use none.
+    """
     from srtctl.core.config import load_config
     from srtctl.mock import MockOptions, run_mock_sweep
 
@@ -184,7 +189,7 @@ def render_launch_plan(recipe: Path) -> str:
         try:
             # Capture exporter launches without polling metrics from nonexistent containers.
             with (
-                _isolated_cluster(model_dir, container_file),
+                _isolated_cluster(model_dir, container_file, cluster_config),
                 patch(
                     "srtctl.core.power.session.PowerTelemetrySession.start_and_wait_for_readiness", return_value=True
                 ),

@@ -79,6 +79,16 @@ default_time_limit: "04:00:00"
 # skipped. The outcome is written to <log_dir>/allocation-release.json.
 # release_nodes_before_postprocess: true   # Default: false
 
+# First port of a per-process port block, by port kind, for nodes that already
+# run a service on srtctl's default. Example: KV-events publishers start at
+# 3000; a node agent that listens there (a Teleport agent, for example) makes
+# the engine fail with "Address already in use" after it has loaded the model.
+# A kind takes one port per allocation upward from this one, so pick a number
+# with free ports above it. Kinds that can be moved: docs/architecture.md, Port
+# Allocation Strategy. See docs/cluster-config.md.
+# port_bases:
+#   kv_events: 3100
+
 # Where jobs run. `slurm` (default): srun steps inside an sbatch allocation.
 # `docker`: the whole job on this machine (a single GPU VM without Slurm), each
 # container under `docker run --gpus all --network host`. See docs/cluster-config.md#launcher.
