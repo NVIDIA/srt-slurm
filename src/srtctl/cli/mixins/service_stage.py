@@ -439,7 +439,7 @@ class ServiceStageMixin:
                 FailureCode.HEALTH_CHECK_TIMEOUT,
                 f"services[{service.name}] on {proc.node} was not ready within {readiness.timeout_seconds}s "
                 f"({readiness.describe()}); see {proc.log_file}",
-                cause=Cause(producer=service.name),
+                cause=Cause(producer=proc.name),
             )
 
     def _wait_service_ready(self, proc: ManagedProcess, service: ServiceConfig, ctx: ServiceLaunchContext) -> None:
@@ -566,7 +566,9 @@ class ServiceStageMixin:
             # Belt and braces: the registry already tracks these, but terminate
             # here too so a failure inside this stage never depends on the caller.
             for proc in started:
-                proc.critical = False  # its exit is this failure's consequence, not a cause
+                # Its exit is this failure's consequence, not a cause.
+                if registry is None or not registry.set_critical(proc.name, False):
+                    proc.critical = False
                 proc.terminate()
             raise
         return started

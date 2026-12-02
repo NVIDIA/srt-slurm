@@ -101,10 +101,11 @@ def test_rotate_never_raises(tmp_path, monkeypatch, caplog):
     assert "Could not rotate" in caplog.text
 
 
-def _registry() -> ProcessRegistry:
+def _registry(exit_code: int | None = None) -> ProcessRegistry:
     registry = ProcessRegistry("1")
     for name in ("decode_0", "prefill_0"):
-        registry.add_process(ManagedProcess(name=name, popen=SimpleNamespace(pid=1, poll=lambda: 1), log_file=None))
+        popen = SimpleNamespace(pid=1, poll=lambda: exit_code)
+        registry.add_process(ManagedProcess(name=name, popen=popen, log_file=None))
     return registry
 
 
@@ -149,6 +150,43 @@ def test_process_failures_written_once_in_detection_order(tmp_path):
 
     log.write_unless_process_failed(timeout)
     assert len(_lines(tmp_path / "failures.jsonl")) == 2
+
+
+def test_flush_finds_a_process_that_died_since_the_last_monitor_tick(tmp_path):
+    log = FailureLog(tmp_path, slurm_job_id="42", restart_count=0)
+    log.registry = _registry(exit_code=1)
+
+    log.write_unless_process_failed(SrtFailure(FailureCode.BENCHMARK_FAILED, "benchmark exited 1"))
+
+    assert [r["code"] for r in _lines(tmp_path / "failures.jsonl")] == ["worker_failed", "worker_failed"]
+
+
+@pytest.mark.parametrize("shutdown", ["signal", "stop_event"])
+def test_flush_does_not_scan_once_shutdown_started(tmp_path, shutdown):
+    log = FailureLog(tmp_path, slurm_job_id="42", restart_count=0)
+    log.registry = _registry(exit_code=143)  # stopped by the shutdown, not failed
+    log.stop_event = threading.Event()
+    if shutdown == "signal":
+        log.registry.received_signal = "SIGTERM"
+    else:
+        log.stop_event.set()
+
+    assert log.flush_process_failures() is False
+    assert not (tmp_path / "failures.jsonl").exists()
+
+
+def test_registry_failures_tail_reads_only_the_end_of_a_large_log(tmp_path):
+    registry = ProcessRegistry("1")
+    log_file = tmp_path / "w.log"
+    log_file.write_text("".join(f"line {i:06d} {'x' * 80}\n" for i in range(5000)))  # ~450 KiB
+    registry.add_process(ManagedProcess(name="w", popen=SimpleNamespace(pid=1, poll=lambda: 1), log_file=log_file))
+    registry.record_failure("w")
+
+    ((_, _, _, last_two),) = registry.failures(tail_lines=2)
+    ((_, _, _, window),) = registry.failures(tail_lines=100_000)
+
+    assert last_two.splitlines() == [f"line 004998 {'x' * 80}", f"line 004999 {'x' * 80}"]
+    assert all(line.startswith("line ") and len(line) == 92 for line in window.splitlines())  # no partial line
 
 
 def test_registry_failures_detail_prefers_fatal_line_then_tail(tmp_path):

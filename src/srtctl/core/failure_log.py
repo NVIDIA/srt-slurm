@@ -6,6 +6,7 @@
 import json
 import logging
 import os
+import threading
 from pathlib import Path
 
 from srtctl.contract.failures import Cause, SrtFailure
@@ -32,6 +33,7 @@ class FailureLog:
         self._enabled = True
         self.written = False
         self.registry: ProcessRegistry | None = None
+        self.stop_event: threading.Event | None = None
 
     @classmethod
     def disabled(cls) -> "FailureLog":
@@ -89,6 +91,10 @@ class FailureLog:
         """Write a record per newly failed process; return whether any process failed."""
         if not self._enabled or self.registry is None:
             return False
+        stopping = self.stop_event is not None and self.stop_event.is_set()
+        if self.registry.received_signal is None and not stopping:
+            # A process can die between monitor ticks; once shutdown starts, exits are cleanup's.
+            self.registry.check_failures()
         for name, code, exit_code, detail in self.registry.failures(skip=self._written_processes):
             self._written_processes.add(name)
             cause = Cause(producer=name, return_code=exit_code, message=detail or None)

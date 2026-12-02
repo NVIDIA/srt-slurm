@@ -14,7 +14,7 @@ Writing never raises: if the file cannot be written or rotated, a warning is log
 
 Each record has `schema_version`, `status` (`error`), `code`, optional `subcode`, `error`, and optional `cause` and `issues`, as described in the CLI guide. The coordinator identifies the job attempt with `slurm_job_id` and `restart_count` (`SLURM_RESTART_COUNT`) instead of `output_dir`. Values that were not observed are omitted.
 
-For a process failure, `cause.producer` is the process name as it appears in the sweep log; a worker's name includes its node, such as `agg_0_<node>`. `cause.message` is the fatal line the process logged or, failing that, the last 50 lines of its log.
+For a process failure, `cause.producer` is the process name as it appears in the sweep log; a worker's name includes its node, such as `agg_0_<node>`. `cause.message` is the fatal line the process logged or, failing that, the last 50 lines of its log. It is copied from the log without redaction, so handle `failures.jsonl` like the job's logs.
 
 ## Ordering
 
@@ -25,9 +25,9 @@ Records are appended in the order the failures were observed, so the first recor
 | Code | Written when |
 | --- | --- |
 | `job_preparation_failed` | The recipe file passed to the coordinator does not exist. |
-| `recipe_invalid` | The recipe fails to load or validate inside the job. |
+| `recipe_invalid` | The recipe fails to load or validate inside the job, including the benchmark's own config checks. |
 | `recipe_schema_unsupported` | The srtctl inside the job does not load the recipe's schema version. |
-| `infra_service_failed` | Something that supports the inference stack failed: a `host_setup` command, model staging, a service's clone or build step, or a `services[]` process (including the implicit etcd and NATS) that exits, during startup or later. `cause.producer` is `host_setup`, `stage_model`, or the step or process name. |
+| `infra_service_failed` | Something that supports the inference stack failed: a `host_setup` command, model staging, a service's clone or build step, a `services[]` process (including the implicit etcd and NATS) that exits, during startup or later, or a service's host binary that is missing. `cause.producer` is `host_setup`, `stage_model`, or the step or process name. |
 | `telemetry_required_failed` | `telemetry.required` is set and clock-sync, power telemetry or its finalization fails. |
 | `worker_failed` | A process of the inference stack under test (a worker, or the frontend or router) exits abnormally or logs a fatal error, one record per process (`cause.producer` is the process name, `cause.return_code` its exit code); or a DWDP worker finds no rank-0 endpoint to rendezvous with, which has no process cause. |
 | `health_check_timeout` | Server, frontend, worker or `services[]` readiness did not pass in time. Skipped when a process failure explains it. |

@@ -839,6 +839,7 @@ class SweepOrchestrator(
         registry = ProcessRegistry(job_id=self.runtime.job_id)
         stop_event = threading.Event()
         self.failures.registry = registry
+        self.failures.stop_event = stop_event
         setup_signal_handlers(stop_event, registry, on_signal=self._record_signal)
         # The supervisor relaunches workers whose role has a restart policy; it
         # runs inside the monitor tick, ahead of the critical-failure check.

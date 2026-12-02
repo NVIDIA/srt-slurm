@@ -33,6 +33,8 @@ FRONTEND_TERMINATE_TIMEOUT_SECONDS = 20.0
 
 # Bytes read per step while scanning a worker log for fatal markers.
 _LOG_SCAN_CHUNK_BYTES = 65536
+# Bytes read from the end of a failed process's log for its last lines.
+_LOG_TAIL_BYTES = 65536
 
 
 @dataclass(frozen=True)
@@ -346,7 +348,8 @@ class ProcessRegistry:
         """
         self.job_id = job_id
         self._processes: dict[str, ManagedProcess] = {}
-        self._lock = threading.Lock()
+        # Reentrant: the signal handler cleans up on the main thread, which may already hold it.
+        self._lock = threading.RLock()
         self._failed_processes: list[str] = []
         # name -> the log line that failed a process whose step was still running
         self._failure_reasons: dict[str, str] = {}
@@ -536,19 +539,21 @@ class ProcessRegistry:
     ) -> list[tuple[str, FailureCode, int | None, str]]:
         """Recorded failed processes not in ``skip``, in detection order, as ``(name, code, exit_code, detail)``."""
         with self._lock:
-            details = []
-            for name in self._failed_processes:
-                proc = self._processes.get(name)
-                if not proc or name in skip:
-                    continue
-                detail = self._failure_reasons.get(name, "")
-                if not detail and proc.log_file and proc.log_file.exists():
-                    with contextlib.suppress(OSError):
-                        detail = "\n".join(_log_tail(proc.log_file, tail_lines))
-                # A log-line failure was detected while the step ran; its exit code is cleanup's.
-                exit_code = None if name in self._failure_reasons else proc.exit_code
-                details.append((name, proc.failure_code, exit_code, detail))
-            return details
+            failed = [
+                (name, proc, self._failure_reasons.get(name))
+                for name in self._failed_processes
+                if (proc := self._processes.get(name)) and name not in skip
+            ]
+        details = []
+        for name, proc, reason in failed:
+            detail = reason or ""
+            if not detail and proc.log_file and proc.log_file.exists():
+                with contextlib.suppress(OSError):
+                    detail = "\n".join(_log_tail(proc.log_file, tail_lines))
+            # A log-line failure was detected while the step ran; its exit code is cleanup's.
+            exit_code = None if reason is not None else proc.exit_code
+            details.append((name, proc.failure_code, exit_code, detail))
+        return details
 
     def get_process(self, name: str) -> ManagedProcess | None:
         """Get a process by name."""
@@ -573,8 +578,12 @@ class ProcessRegistry:
 
 
 def _log_tail(log_file: Path, tail_lines: int) -> list[str]:
-    # Invalid UTF-8 must not hide worker failure diagnostics.
-    return log_file.read_text(errors="replace").splitlines()[-tail_lines:]
+    # Read only the end: worker logs reach gigabytes. Invalid UTF-8 must not hide worker failure diagnostics.
+    with log_file.open("rb") as log:
+        start = max(0, log.seek(0, os.SEEK_END) - _LOG_TAIL_BYTES)
+        log.seek(start)
+        lines = log.read().decode(errors="replace").splitlines()
+    return (lines[1:] if start else lines)[-tail_lines:]
 
 
 def setup_signal_handlers(

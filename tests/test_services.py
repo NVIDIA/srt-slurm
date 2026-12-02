@@ -411,7 +411,7 @@ def test_readiness_gate_blocks_and_failure_terminates_started(tmp_path: Path) ->
     (registered,) = [call.args[0] for call in registry.add_process.call_args_list]
     assert registered.popen is popen
     # The monitor must not record the stage's own teardown as the failure.
-    assert registered.critical is False
+    registry.set_critical.assert_called_once_with(registered.name, False)
 
 
 WORKERS_PROBED = (
@@ -797,8 +797,9 @@ def test_otel_collector_launch_writes_dsight_input_and_survives_worker_shutdown(
 
 def test_otel_collector_missing_binary_fails_with_setup_hint(tmp_path):
     with patch("srtctl.services.otel.resolve_host_binary", return_value=None):
-        with pytest.raises(RuntimeError, match="make setup ARCH"):
+        with pytest.raises(SrtFailure, match="make setup ARCH") as raised:
             _orchestrator(_load(""), tmp_path).start_services("before_workers")
+    assert raised.value.code is FailureCode.INFRA_SERVICE_FAILED
 
 
 def test_explicit_otel_service_opt_out_removes_default_environment():

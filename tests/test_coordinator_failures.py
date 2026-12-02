@@ -84,6 +84,13 @@ def _failed_registry() -> ProcessRegistry:
     return registry
 
 
+def _exited_registry() -> ProcessRegistry:
+    """A worker that exited non-zero before the monitor's next tick recorded it."""
+    registry = ProcessRegistry("12345")
+    registry.add_process(ManagedProcess(name="decode_0", popen=SimpleNamespace(pid=1, poll=lambda: 1), log_file=None))
+    return registry
+
+
 def _records(log_dir: Path) -> list[dict]:
     path = log_dir / "failures.jsonl"
     return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
@@ -140,14 +147,34 @@ def test_benchmark_stopped_by_worker_death_records_worker_failed(tmp_path):
     assert _codes(tmp_path) == ["worker_failed"]
 
 
-def test_terminal_service_failure_after_worker_death_records_worker_failed(tmp_path):
-    orch = _orchestrator(tmp_path, _config(benchmark=BenchmarkConfig(type="manual")), registry=_failed_registry())
+def test_benchmark_exit_before_monitor_tick_records_worker_failed(tmp_path):
+    orch = _orchestrator(tmp_path, registry=_exited_registry())
+
+    assert _run_benchmark(orch, script_exit=1) == 1
+
+    assert _codes(tmp_path) == ["worker_failed"]
+
+
+@pytest.mark.parametrize("registry", [_failed_registry, _exited_registry], ids=["recorded", "before_monitor_tick"])
+def test_terminal_service_failure_after_worker_death_records_worker_failed(tmp_path, registry):
+    orch = _orchestrator(tmp_path, _config(benchmark=BenchmarkConfig(type="manual")), registry=registry())
     orch.terminal_processes["client"] = [SimpleNamespace(name="client", is_running=False, exit_code=2)]
 
     with patch.object(orch, "_public_api_node", return_value="node0"):
         assert _run_benchmark(orch) == 2
 
     assert _codes(tmp_path) == ["worker_failed"]
+
+
+def test_benchmark_config_rejected_in_job_records_recipe_invalid(tmp_path):
+    orch = _orchestrator(tmp_path)
+    runner = MagicMock(validate_config=MagicMock(return_value=["concurrencies must be positive"]))
+
+    with patch("srtctl.benchmarks.get_runner", return_value=runner):
+        assert _run_benchmark(orch) == 1
+
+    (record,) = _records(tmp_path)
+    assert (record["code"], record["error"]) == ("recipe_invalid", "concurrencies must be positive")
 
 
 def test_eval_only_health_timeout_records_health_check_timeout(tmp_path, monkeypatch):

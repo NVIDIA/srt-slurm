@@ -21,7 +21,6 @@ from typing import TYPE_CHECKING, cast
 from srtctl.backends.base import WorkerMode
 from srtctl.backends.trtllm import TRTLLMBackend
 from srtctl.contract.failures import Cause, FailureCode, SrtFailure
-from srtctl.core.failure_log import FailureLog
 from srtctl.core.fingerprint import format_identity_verification, verify_identity
 from srtctl.core.health import wait_for_model
 from srtctl.core.ip_utils import url_host
@@ -52,6 +51,7 @@ if TYPE_CHECKING:
     from srtctl.cli.mixins.frontend_stage import FrontendTopology
     from srtctl.cli.mixins.telemetry_stage import TelemetryStageMixin
     from srtctl.cli.mixins.worker_stage import WorkerStageMixin
+    from srtctl.core.failure_log import FailureLog
     from srtctl.core.processes import ManagedProcess, ProcessRegistry
     from srtctl.core.runtime import RuntimeContext
     from srtctl.core.schema import SrtConfig
@@ -113,7 +113,7 @@ class BenchmarkStageMixin:
     runtime: "RuntimeContext"
     benchmark_child_reaped: bool | None = None
     benchmark_child_allows_window_mutation: bool | None = None
-    failures: FailureLog
+    failures: "FailureLog"
 
     @property
     def endpoints(self) -> list["Endpoint"]:
@@ -467,11 +467,11 @@ class BenchmarkStageMixin:
             while not stop_event.is_set():
                 if terminal and all(not proc.is_running for proc in terminal):
                     exit_code = max((proc.exit_code or 0) for proc in terminal)
-                    worker_failed = exit_code != 0 and self.failures.flush_process_failures()
+                    process_failed = exit_code != 0 and self.failures.flush_process_failures()
                     for proc in terminal:
                         message = f"Terminal service step {proc.name} exited with code {proc.exit_code}"
                         logger.info(message)
-                        if proc.exit_code and not worker_failed:
+                        if proc.exit_code and not process_failed:
                             cause = Cause(producer=proc.name, return_code=proc.exit_code)
                             self.failures.write(SrtFailure(FailureCode.BENCHMARK_FAILED, message, cause=cause))
                     if exit_code:
@@ -506,6 +506,7 @@ class BenchmarkStageMixin:
             runner = get_runner(benchmark_type)
         except ValueError as e:
             logger.error("%s", e)
+            self.failures.write(SrtFailure(FailureCode.RECIPE_INVALID, str(e)))
             return 1
 
         # Validate config
@@ -513,6 +514,7 @@ class BenchmarkStageMixin:
         if errors:
             for error in errors:
                 logger.error("Config error: %s", error)
+            self.failures.write(SrtFailure(FailureCode.RECIPE_INVALID, "; ".join(errors)))
             return 1
 
         logger.info("Running %s benchmark", runner.name)
