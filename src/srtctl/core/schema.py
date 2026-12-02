@@ -3849,24 +3849,29 @@ class SrtConfig:
             raise ValidationError("vLLM sidecar mode requires engine.dp_launch_mode: per_node; per_gpu is unsupported")
 
     def _warn_python_worker(self) -> None:
-        """Steer vLLM and SGLang jobs behind the Dynamo frontend to native sidecars.
+        """Steer vLLM, TRT-LLM, and SGLang jobs behind the Dynamo frontend to native sidecars.
 
         Skipped for engine.failover, which needs the Python worker (see _validate_vllm_failover).
         """
         if self.dynamo.sidecar or self.frontend.type != "dynamo" or self.backend.failover is not None:
             return
-        if isinstance(self.backend, VLLMBackend):
-            logger.warning(
-                "vLLM workers run the Python dynamo.vllm worker. Sidecar mode is recommended: set `sidecar: true` on "
-                "every role to run the native engine beside a Dynamo sidecar (docs/sidecars.md). Sidecar mode will "
-                "become the default soon. Reach out to Julien Darve with any sidecar issues."
-            )
-        if isinstance(self.backend, SGLangBackend):
-            logger.warning(
-                "SGLang workers run the Python dynamo.sglang worker. Sidecar mode is recommended: set `sidecar: true` on "
-                "every role to run the native engine beside a Dynamo sidecar (docs/sidecars.md). Sidecar mode will "
-                "become the default soon. Reach out to Ria Jain with any sidecar issues."
-            )
+        warning_targets = {
+            VLLMBackend: ("vLLM", "Julien Darve"),
+            TRTLLMBackend: ("TRT-LLM", "Tanmay Verma"),
+            SGLangBackend: ("SGLang", "Ria Jain"),
+        }
+        target = warning_targets.get(type(self.backend))
+        if target is None:
+            return
+        display_name, contact = target
+        logger.warning(
+            "%s workers run the Python dynamo.%s worker. Sidecar mode is recommended: set `sidecar: true` on every "
+            "role to run the native engine beside a Dynamo sidecar (docs/sidecars.md). Sidecar mode will become "
+            "the default soon. Reach out to %s with any sidecar issues.",
+            display_name,
+            self.backend.type,
+            contact,
+        )
 
     def _warn_dp_launch_mode(self):
         """Warn when a vLLM DP recipe selects the deprecated per-GPU layout.
