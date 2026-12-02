@@ -137,9 +137,9 @@ services:
 ### HiCache client config (SGLang)
 
 SGLang's HiCache uses Mooncake as its storage tier (L3) with `hicache-storage-backend: mooncake`. That
-client reads the `MOONCAKE_*` environment by default, the same variables PD transfer reads. To give the
-HiCache client different settings, such as the `nvlink` transport of an
-[EGM store](#decode-dram-store-egm) while PD transfer keeps RDMA, set the master's
+client reads the `MOONCAKE_*` environment by default, where srtslurm always sets `MOONCAKE_TE_META_DATA_SERVER`
+to the master's HTTP metadata server, so it cannot find segments registered through the P2P handshake, such as
+those of an [EGM store](#decode-dram-store-egm). To give the HiCache client its own settings, set the master's
 `options.store_config`:
 
 ```yaml
@@ -170,9 +170,8 @@ srtslurm writes `store_config` plus `master_server_address: <infra_node_ip>:8700
 `hicache-storage-backend: mooncake` (here prefill only). SGLang then loads the HiCache client from that
 file instead of the environment. Notes:
 
-- The file applies only to the HiCache client. Keep PD transfer settings such as `MOONCAKE_PROTOCOL` in
-  the role `env`: SGLang's PD transfer engine reads them from there, and setting a different transport
-  there would change PD KV transfer too.
+- The file applies only to the HiCache client. SGLang's PD transfer engine does not read it: it always uses
+  the P2P handshake and takes its transport from `MOONCAKE_PROTOCOL` in the role `env` (or `MC_FORCE_MNNVL`).
 - A `hicache-storage-backend-extra-config` that names `master_server_address` takes precedence over the
   file in SGLang; leave it out.
 - `MOONCAKE_LOCAL_HOSTNAME`, which srtslurm stamps on every worker, wins over a `local_hostname` in the

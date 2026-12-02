@@ -60,7 +60,7 @@ def test_hicache_roles_read_the_rendered_client_config() -> None:
     }
     prefill = backend.get_mooncake_worker_env("10.0.0.10", "10.0.0.11", "prefill")
     assert prefill["SGLANG_HICACHE_MOONCAKE_CONFIG_PATH"] == "/logs/mooncake_store_config.json"
-    # The shared PD-side env is unchanged, and nothing sets the transport PD transfer reads.
+    # The rest of the worker env is unchanged: the file adds no MOONCAKE_PROTOCOL, which PD transfer also reads.
     assert prefill["MOONCAKE_LOCAL_HOSTNAME"] == "10.0.0.11"
     assert prefill["MOONCAKE_MASTER"] == "10.0.0.10:8700"
     assert "MOONCAKE_PROTOCOL" not in prefill

@@ -6,8 +6,8 @@
 # socket cannot lend `min_lend_gib`. The prefill HiCache reaches those segments over NVLink:
 # srtctl renders the master's `options.store_config` into /logs/mooncake_store_config.json
 # and points SGLANG_HICACHE_MOONCAKE_CONFIG_PATH at it on roles with
-# `hicache-storage-backend: mooncake`. PD KV transfer keeps SGLang's default Mooncake
-# transport. `global_segment_size: 0gb` makes the prefill workers pure clients.
+# `hicache-storage-backend: mooncake`. PD KV transfer does not read that file.
+# `global_segment_size: 0gb` makes the prefill workers pure clients.
 #
 # Needs GB200/GB300-class nodes with EGM enabled and an SGLang image whose Mooncake mounts
 # EGM store pools (v0.3.14 or later, built with MNNVL) and ships numactl. See

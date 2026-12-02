@@ -275,9 +275,10 @@ class SGLangBackend(Backend):
     ) -> dict[str, str]:
         """The shared MOONCAKE_* environment plus, for HiCache Mooncake roles, the rendered client config.
 
-        Only the HiCache client reads the file. SGLang's PD transfer engine reads
-        ``MOONCAKE_PROTOCOL`` from the environment, so the HiCache transport
-        (``protocol: nvlink`` for an EGM store) goes in the file, not the role env.
+        Only the HiCache client reads the file. The environment's ``MOONCAKE_TE_META_DATA_SERVER``
+        is always the master's HTTP metadata server, so a HiCache client that must use the P2P
+        handshake (an EGM store) gets it from the file. SGLang's PD transfer engine reads neither:
+        it always uses the P2P handshake and takes its transport from ``MOONCAKE_PROTOCOL``.
         """
         env = super().get_mooncake_worker_env(infra_node_ip, local_hostname, mode)
         if env and self.renders_hicache_mooncake_config(mode):
