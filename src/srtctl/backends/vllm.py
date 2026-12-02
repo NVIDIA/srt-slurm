@@ -965,6 +965,30 @@ class VLLMBackend(Backend):
             )
         return local_gpu_count // model_parallel_size
 
+    def parallel_size(self, mode: WorkerMode, name: str) -> int:
+        """A role's vLLM parallel dimension (``tensor-parallel-size``, ``data-parallel-size``, ...), default one."""
+        return self._get_parallel_size(mode, name)
+
+    def local_dp_size(self, mode: WorkerMode, local_gpu_count: int) -> int:
+        """The complete DP replicas ``local_gpu_count`` GPUs of one node hold for a role."""
+        return self._get_local_dp_size(mode, local_gpu_count)
+
+    def moriio_peer(self, process: Process, runtime: RuntimeContext) -> dict[str, Any]:
+        """MoRI-IO listener metadata of one API process, for a router that addresses peers statically.
+
+        The values are the ones the worker's ``--kv-transfer-config`` carries when it does not
+        register with a router (``register_with_router=False``).
+        """
+        extra = self._discovery_extra_config(process, runtime, register_with_router=False)
+        mode = process.endpoint_mode
+        return {
+            "host": extra["host_ip"],
+            "handshake_port": int(extra["handshake_port"]),
+            "notify_port": int(extra["notify_port"]),
+            "tp_size": self.parallel_size(mode, "tensor-parallel-size"),
+            "dp_size": self.parallel_size(mode, "data-parallel-size"),
+        }
+
     def _validate_endpoint_parallelism(self, endpoint: Endpoint) -> tuple[int, int]:
         """Validate vLLM's configured world size against an endpoint allocation."""
         configured_dp_size = self._get_dp_size(endpoint.mode)

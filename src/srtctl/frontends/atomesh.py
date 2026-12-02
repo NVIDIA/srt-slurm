@@ -87,7 +87,7 @@ class AtomeshFrontend(StaticRouterFrontend):
 
     def _validate_moriio_workers(self, config: Any) -> None:
         backend = config.backend
-        if backend._get_parallel_size("prefill", "tensor-parallel-size") != backend._get_parallel_size(
+        if backend.parallel_size("prefill", "tensor-parallel-size") != backend.parallel_size(
             "decode", "tensor-parallel-size"
         ):
             raise ValueError("ATOMesh MoRI-IO requires the same tensor-parallel-size on prefill and decode")
@@ -106,16 +106,15 @@ class AtomeshFrontend(StaticRouterFrontend):
             raise ValueError("ATOMesh MoRI-IO requires matching read_mode on both roles")
         read_mode = modes["prefill"]
         for mode in ("prefill", "decode"):
-            if (read_mode or mode == "prefill") and backend._get_parallel_size(mode, "data-parallel-size") != 1:
+            if (read_mode or mode == "prefill") and backend.parallel_size(mode, "data-parallel-size") != 1:
                 raise ValueError(f"ATOMesh MoRI-IO requires {mode} data-parallel-size: 1")
             if not read_mode:
                 gpus = config.topology.gpus_per_prefill if mode == "prefill" else config.topology.gpus_per_decode
-                if gpus > config.resources.gpus_per_node or backend._get_local_dp_size(
-                    mode, gpus
-                ) != backend._get_parallel_size(mode, "data-parallel-size"):
+                dp_size = backend.parallel_size(mode, "data-parallel-size")
+                if gpus > config.resources.gpus_per_node or backend.local_dp_size(mode, gpus) != dp_size:
                     raise ValueError("ATOMesh MoRIIO WRITE requires each worker's DP pool to fit on one node")
         if not read_mode and (
-            backend._get_parallel_size("decode", "pipeline-parallel-size") != 1 or backend.is_external_lb("decode")
+            backend.parallel_size("decode", "pipeline-parallel-size") != 1 or backend.is_external_lb("decode")
         ):
             raise ValueError("ATOMesh MoRIIO WRITE requires decode PP=1 and internal DP load balancing")
         if config.topology.num_agg:
@@ -185,16 +184,6 @@ class AtomeshFrontend(StaticRouterFrontend):
                     workers = self.collect_workers(backend, [process], runtime.network_interface)
                     if len(workers) != 1:
                         raise ValueError("Expected one static MoRIIO peer per API process")
-                    extra = backend._discovery_extra_config(process, runtime, register_with_router=False)
-                    peers.append(
-                        {
-                            "url": workers[0].url,
-                            "host": extra["host_ip"],
-                            "handshake_port": int(extra["handshake_port"]),
-                            "notify_port": int(extra["notify_port"]),
-                            "tp_size": backend._get_parallel_size(process.endpoint_mode, "tensor-parallel-size"),
-                            "dp_size": backend._get_parallel_size(process.endpoint_mode, "data-parallel-size"),
-                        }
-                    )
+                    peers.append({"url": workers[0].url, **backend.moriio_peer(process, runtime)})
                 args.extend(["--vllm-moriio-peers", json.dumps(peers, separators=(",", ":"))])
         return args

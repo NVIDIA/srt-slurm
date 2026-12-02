@@ -3797,14 +3797,11 @@ class SrtConfig:
             raise ValidationError(
                 f"MoRI-IO requires frontend.type: vllm-router or atomesh (got {self.frontend.type!r})"
             )
-        if bootstrap:
-            from srtctl.frontends import get_frontend
-
-            if not get_frontend(self.frontend.type).supports_mooncake_bootstrap:
-                raise ValidationError(
-                    "the Mooncake connector requires frontend.type: vllm-router or atomesh "
-                    f"for bootstrap transfer metadata (got {self.frontend.type!r})"
-                )
+        if bootstrap and not get_frontend(self.frontend.type).supports_mooncake_bootstrap:
+            raise ValidationError(
+                "the Mooncake connector requires frontend.type: vllm-router or atomesh "
+                f"for bootstrap transfer metadata (got {self.frontend.type!r})"
+            )
 
     def _validate_vllm_failover(self) -> None:
         """Rules for ``backend.failover`` (vLLM shadow engine recovery).
