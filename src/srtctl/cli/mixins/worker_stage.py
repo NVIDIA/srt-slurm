@@ -654,6 +654,7 @@ class WorkerStageMixin:
         # nodes explicitly, while preserving a recipe-provided override.
         if (
             backend.type == "trtllm"
+            and not self.config.dynamo.sidecar
             and len(endpoint_nodes) > 1
             and env_to_set.get("DYN_TRTLLM_PUBLISH_KV_EVENTS", "").lower() == "true"
         ):

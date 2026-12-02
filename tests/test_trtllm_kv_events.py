@@ -139,6 +139,20 @@ def test_attention_dp_workers_reserve_disjoint_kv_events_port_blocks() -> None:
             ),
             "multi-node TRT-LLM attention DP is unsupported",
         ),
+        (
+            lambda r: (
+                r["roles"]["agg"].pop("kv_events", None),
+                r["roles"]["agg"]["env"].update(DYN_TRTLLM_PUBLISH_KV_EVENTS="true"),
+            ),
+            "DYN_TRTLLM_PUBLISH_KV_EVENTS is only read by the Python dynamo.trtllm worker",
+        ),
+        (
+            lambda r: (
+                r["roles"]["agg"].pop("kv_events", None),
+                r.setdefault("environment", {}).update(DYN_TRTLLM_PUBLISH_KV_EVENTS="1"),
+            ),
+            "DYN_TRTLLM_PUBLISH_KV_EVENTS is only read by the Python dynamo.trtllm worker",
+        ),
     ],
 )
 def test_invalid_trtllm_kv_events_recipes_fail_at_load(mutate, message: str) -> None:

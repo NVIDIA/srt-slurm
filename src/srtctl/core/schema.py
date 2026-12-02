@@ -3855,6 +3855,14 @@ class SrtConfig:
             backend = self.backend_for_role(role)
             if not isinstance(backend, TRTLLMBackend):
                 continue
+            if self.dynamo.sidecar:
+                effective_env = {**spec.env, **self.environment}
+                legacy_kv_events = str(effective_env.get("DYN_TRTLLM_PUBLISH_KV_EVENTS", "")).strip().lower()
+                if legacy_kv_events in ("true", "1", "yes"):
+                    raise ValidationError(
+                        f"roles.{role}: DYN_TRTLLM_PUBLISH_KV_EVENTS is only read by the Python dynamo.trtllm worker "
+                        f"and is ignored in sidecar mode; remove it and set roles.{role}.kv_events: true instead"
+                    )
             mode = cast("WorkerMode", role)
             if backend.get_kv_events_config_for_mode(mode) is None:
                 continue
