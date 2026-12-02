@@ -42,6 +42,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from srtctl.contract.failures import Cause, FailureCode, SrtFailure
 from srtctl.core.processes import ManagedProcess, ProcessRegistry, terminate_and_reap
 from srtctl.core.readiness import ProcessDied, wait_until_ready
 from srtctl.core.slurm import get_hostname_ip, start_srun_process
@@ -216,9 +217,12 @@ class ServiceStageMixin:
             returncode = step.popen.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             terminate_and_reap(step.popen)
-            raise RuntimeError(f"{what} timed out after {int(timeout)}s and was killed; see {log}") from None
+            message = f"{what} timed out after {int(timeout)}s and was killed; see {log}"
+            raise SrtFailure(FailureCode.INFRA_SERVICE_FAILED, message, cause=Cause(producer=step.name)) from None
         if returncode != 0:
-            raise RuntimeError(f"{what} failed (exit {returncode}); see {log}")
+            message = f"{what} failed (exit {returncode}); see {log}"
+            cause = Cause(producer=step.name, return_code=returncode)
+            raise SrtFailure(FailureCode.INFRA_SERVICE_FAILED, message, cause=cause)
 
     def _service_container(self, service: ServiceConfig) -> str:
         kind = get_service_kind(service.type)
@@ -406,6 +410,7 @@ class ServiceStageMixin:
             terminate_timeout=SERVICE_TERMINATE_TIMEOUT_SECONDS,
             step_name=step_name,
             shutdown_tier=_SHUTDOWN_TIER[service.effective_start],
+            failure_code=FailureCode.BENCHMARK_FAILED if service.terminal else FailureCode.INFRA_SERVICE_FAILED,
         )
 
     @staticmethod
@@ -423,14 +428,18 @@ class ServiceStageMixin:
                 is_alive=lambda: proc.is_running,
             )
         except ProcessDied:
-            raise RuntimeError(
+            raise SrtFailure(
+                proc.failure_code,
                 f"services[{service.name}] exited with code {proc.exit_code} on {proc.node} before its readiness "
-                f"probe passed ({readiness.describe()}); see {proc.log_file}"
+                f"probe passed ({readiness.describe()}); see {proc.log_file}",
+                cause=Cause(producer=proc.name, return_code=proc.exit_code),
             ) from None
         if not ready:
-            raise RuntimeError(
+            raise SrtFailure(
+                FailureCode.HEALTH_CHECK_TIMEOUT,
                 f"services[{service.name}] on {proc.node} was not ready within {readiness.timeout_seconds}s "
-                f"({readiness.describe()}); see {proc.log_file}"
+                f"({readiness.describe()}); see {proc.log_file}",
+                cause=Cause(producer=proc.name),
             )
 
     def _wait_service_ready(self, proc: ManagedProcess, service: ServiceConfig, ctx: ServiceLaunchContext) -> None:
@@ -557,6 +566,9 @@ class ServiceStageMixin:
             # Belt and braces: the registry already tracks these, but terminate
             # here too so a failure inside this stage never depends on the caller.
             for proc in started:
+                # Its exit is this failure's consequence, not a cause.
+                if registry is None or not registry.set_critical(proc.name, False):
+                    proc.critical = False
                 proc.terminate()
             raise
         return started

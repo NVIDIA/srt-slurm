@@ -15,6 +15,7 @@ import yaml
 from marshmallow import ValidationError
 
 from srtctl.cli.do_sweep import SweepOrchestrator
+from srtctl.contract.failures import Cause, FailureCode, SrtFailure
 from srtctl.core.readiness import ProcessDied
 from srtctl.core.runtime import Nodes, RuntimeContext
 from srtctl.core.schema import SrtConfig
@@ -380,7 +381,8 @@ def test_declared_order_is_launch_order(tmp_path: Path) -> None:
 
 def test_readiness_gate_blocks_and_failure_terminates_started(tmp_path: Path) -> None:
     config = _load(
-        "services:\n  - name: a\n    command: [/bin/true]\n    readiness:\n      port: 9000\n      timeout_seconds: 5\n"
+        "services:\n  - name: a\n    command: [/bin/true]\n    critical: true\n"
+        "    readiness:\n      port: 9000\n      timeout_seconds: 5\n"
     )
     orchestrator = _orchestrator(config, tmp_path)
     with (
@@ -408,6 +410,8 @@ def test_readiness_gate_blocks_and_failure_terminates_started(tmp_path: Path) ->
     # Registered before the readiness wait, so a signal during the wait still finds it.
     (registered,) = [call.args[0] for call in registry.add_process.call_args_list]
     assert registered.popen is popen
+    # The monitor must not record the stage's own teardown as the failure.
+    registry.set_critical.assert_called_once_with(registered.name, False)
 
 
 WORKERS_PROBED = (
@@ -460,9 +464,13 @@ def test_one_instance_failing_readiness_terminates_every_instance(tmp_path: Path
     assert [call.args[0].popen for call in registry.add_process.call_args_list] == popens
 
 
-def test_readiness_fails_fast_when_the_process_dies(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("terminal", "code"), [(False, FailureCode.INFRA_SERVICE_FAILED), (True, FailureCode.BENCHMARK_FAILED)]
+)
+def test_readiness_fails_fast_when_the_process_dies(tmp_path: Path, terminal: bool, code: FailureCode) -> None:
     config = _load(
-        "services:\n  - name: a\n    command: [/bin/true]\n    readiness:\n      port: 9000\n      timeout_seconds: 600\n"
+        f"services:\n  - name: a\n    command: [/bin/true]\n    terminal: {str(terminal).lower()}\n"
+        "    readiness:\n      port: 9000\n      timeout_seconds: 600\n"
     )
     dead = _proc()
     dead.poll.return_value = 127
@@ -470,9 +478,25 @@ def test_readiness_fails_fast_when_the_process_dies(tmp_path: Path) -> None:
         patch(SRUN, return_value=dead),
         patch(HOST_IP, return_value="10.0.0.10"),
         patch(WAIT, side_effect=ProcessDied("gone")),
-        pytest.raises(RuntimeError, match="exited with code 127 .* before its readiness probe passed"),
+        pytest.raises(SrtFailure, match="exited with code 127 .* before its readiness probe passed") as excinfo,
     ):
         _orchestrator(config, tmp_path).start_services("after_frontend")
+    assert excinfo.value.code is code
+    assert excinfo.value.cause == Cause(producer="service_a", return_code=127)
+
+
+def test_service_processes_carry_their_failure_code(tmp_path: Path) -> None:
+    config = _load(
+        "services:\n"
+        "  - name: train\n    command: [/bin/true]\n    terminal: true\n    critical: true\n"
+        "  - name: sidecar\n    command: [/bin/true]\n    critical: true\n"
+    )
+    with patch(SRUN, side_effect=lambda **kwargs: _proc()), patch(HOST_IP, return_value="10.0.0.10"):
+        procs = _orchestrator(config, tmp_path).start_services("after_frontend")
+    assert {proc.name: proc.failure_code for proc in procs} == {
+        "service_train": FailureCode.BENCHMARK_FAILED,
+        "service_sidecar": FailureCode.INFRA_SERVICE_FAILED,
+    }
 
 
 def test_signal_during_readiness_wait_terminates_started(tmp_path: Path) -> None:
@@ -773,8 +797,9 @@ def test_otel_collector_launch_writes_dsight_input_and_survives_worker_shutdown(
 
 def test_otel_collector_missing_binary_fails_with_setup_hint(tmp_path):
     with patch("srtctl.services.otel.resolve_host_binary", return_value=None):
-        with pytest.raises(RuntimeError, match="make setup ARCH"):
+        with pytest.raises(SrtFailure, match="make setup ARCH") as raised:
             _orchestrator(_load(""), tmp_path).start_services("before_workers")
+    assert raised.value.code is FailureCode.INFRA_SERVICE_FAILED
 
 
 def test_explicit_otel_service_opt_out_removes_default_environment():

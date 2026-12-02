@@ -610,6 +610,8 @@ In failure records, values that were not observed are omitted, never `null`.
 | `metadata_write_failed` | The job was accepted but writing its metadata file failed. |
 | `unknown` | Any failure not classified above. |
 
+For failures inside the running job, see [Failure Records](failure-records.md).
+
 ### Exit codes
 
 | Exit code | Meaning |
@@ -628,6 +630,7 @@ In failure records, values that were not observed are omitted, never `null`.
 ### Reading the output as a client
 
 - A record states what happened to a submission; `code` is the cause. Decide on `status` first, then read `code`.
+- A failed job with no failure record is unclassified, not successful.
 - A failure record never proves that no job exists. If it carries `slurm_job_id`, or an `accepted` record for the same `submission_index` precedes it, Slurm accepted that job.
 - Under `launcher: docker` the job runs in the foreground after `submitted`, and the exit code after that record is the job's own.
 
