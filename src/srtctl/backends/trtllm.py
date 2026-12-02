@@ -776,6 +776,23 @@ class TRTLLMBackend(Backend):
         return process.is_leader
 
     @staticmethod
+    def _has_zmq_kv_events(config: Mapping[str, Any]) -> bool:
+        """Whether effective ``kv_cache_config.kv_events_config`` starts TRT-LLM's ZMQ publisher and follower listener.
+
+        Matches TensorRT-LLM ``py_executor_creator.py`` and ``KVEventsConfig.model_post_init``:
+        streaming discovery runs only when ``enable_kv_cache_events`` is truthy and
+        ``publisher`` resolves to ``"zmq"`` (the default when ``publisher`` is unset/None).
+        """
+        kv_cache = config.get("kv_cache_config")
+        if not isinstance(kv_cache, Mapping):
+            return False
+        events = kv_cache.get("kv_events_config")
+        if not isinstance(events, Mapping) or not events.get("enable_kv_cache_events"):
+            return False
+        publisher = events.get("publisher")
+        return publisher is None or publisher == "zmq"
+
+    @staticmethod
     def _collects_perf_metrics(config: dict[str, Any]) -> bool:
         """TensorRT-LLM's serving-frontend opt-in for performance metrics.
 
@@ -879,10 +896,9 @@ class TRTLLMBackend(Backend):
         # Multi-node attention DP publishes each node's KV events locally and exposes a
         # follower NodeMetadataServer on the same gRPC port, so every node's local rank 0
         # runs the sidecar (leader serves; followers auto-enter headless KV relay).
-        kv_events_enabled = self.get_kv_events_config_for_mode(process.endpoint_mode) is not None
         sidecar_ranks: Literal["global_zero", "local_zero"] = (
             "local_zero"
-            if kv_events_enabled and config.get("enable_attention_dp") and len(endpoint_processes) > 1
+            if self._has_zmq_kv_events(config) and config.get("enable_attention_dp") and len(endpoint_processes) > 1
             else "global_zero"
         )
 

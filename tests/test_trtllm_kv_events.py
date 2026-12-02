@@ -113,10 +113,21 @@ def test_attention_dp_workers_reserve_disjoint_kv_events_port_blocks() -> None:
     assert processes[1].kv_events_port == processes[0].kv_events_port + 4
 
 
-@pytest.mark.parametrize(("attention_dp", "expected_guard"), [(True, "SLURM_LOCALID"), (False, "SLURM_PROCID")])
-def test_multinode_kv_events_selects_sidecar_rank_guard(tmp_path: Path, attention_dp: bool, expected_guard: str) -> None:
+@pytest.mark.parametrize(
+    ("attention_dp", "kv_events", "expected_guard"),
+    [
+        pytest.param(True, True, "SLURM_LOCALID", id="attention-dp-zmq"),
+        pytest.param(True, {"publisher": None}, "SLURM_LOCALID", id="attention-dp-default-publisher"),
+        pytest.param(True, {"enable_kv_cache_events": False}, "SLURM_PROCID", id="attention-dp-events-disabled"),
+        pytest.param(True, {"publisher": "null"}, "SLURM_PROCID", id="attention-dp-null-publisher"),
+        pytest.param(False, True, "SLURM_PROCID", id="tp-only-zmq"),
+    ],
+)
+def test_multinode_kv_events_selects_sidecar_rank_guard(
+    tmp_path: Path, attention_dp: bool, kv_events: Any, expected_guard: str
+) -> None:
     recipe = _agg_recipe()
-    recipe["roles"]["agg"].update(nodes=2, workers=1, gpus=16)
+    recipe["roles"]["agg"].update(nodes=2, workers=1, gpus=16, kv_events=kv_events)
     recipe["roles"]["agg"]["args"].update(tensor_parallel_size=16, enable_attention_dp=attention_dp)
 
     launches, _ = _sweep(recipe, tmp_path, nodelist=("node-01", "node-02"))
