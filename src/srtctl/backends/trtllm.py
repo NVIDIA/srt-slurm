@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple
 import yaml
 from marshmallow import Schema
 from marshmallow_dataclass import dataclass
+from pydantic import TypeAdapter
+from pydantic import ValidationError as PydanticValidationError
 
 from srtctl.backends.base import (
     Backend,
@@ -33,6 +35,17 @@ if TYPE_CHECKING:
     from srtctl.core.runtime import RuntimeContext
     from srtctl.core.schema import DynamoConfig, ProfilingConfig
     from srtctl.core.topology import Endpoint, NodePortAllocator, Process
+
+
+_PYDANTIC_BOOL = TypeAdapter(bool)
+
+
+def _parse_trtllm_bool(value: Any) -> bool:
+    """Parse a boolean flag using Pydantic v2 coercion, matching TensorRT-LLM's ``LlmArgs`` / ``KVEventsConfig``."""
+    try:
+        return bool(_PYDANTIC_BOOL.validate_python(value))
+    except PydanticValidationError:
+        return False
 
 
 # TRT-LLM's Mooncake Store KV connector: the preset name and the module it resolves to.
@@ -442,7 +455,7 @@ class TRTLLMBackend(Backend):
     def num_kv_events_publishers(self, mode: WorkerMode) -> int:
         """Consecutive KV-event ZMQ ports an endpoint reserves (one per attention-DP rank, else one)."""
         config = self.get_config_for_mode(mode)
-        if not config.get("enable_attention_dp"):
+        if not _parse_trtllm_bool(config.get("enable_attention_dp")):
             return 1
         return max(1, int(config.get("tensor_parallel_size") or 1))
 
@@ -787,7 +800,7 @@ class TRTLLMBackend(Backend):
         if not isinstance(kv_cache, Mapping):
             return False
         events = kv_cache.get("kv_events_config")
-        if not isinstance(events, Mapping) or not events.get("enable_kv_cache_events"):
+        if not isinstance(events, Mapping) or not _parse_trtllm_bool(events.get("enable_kv_cache_events")):
             return False
         publisher = events.get("publisher")
         return publisher is None or publisher == "zmq"
@@ -898,7 +911,9 @@ class TRTLLMBackend(Backend):
         # runs the sidecar (leader serves; followers auto-enter headless KV relay).
         sidecar_ranks: Literal["global_zero", "local_zero"] = (
             "local_zero"
-            if self._has_zmq_kv_events(config) and config.get("enable_attention_dp") and len(endpoint_processes) > 1
+            if self._has_zmq_kv_events(config)
+            and _parse_trtllm_bool(config.get("enable_attention_dp"))
+            and len(endpoint_processes) > 1
             else "global_zero"
         )
 

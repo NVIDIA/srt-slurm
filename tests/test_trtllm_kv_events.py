@@ -118,7 +118,9 @@ def test_attention_dp_workers_reserve_disjoint_kv_events_port_blocks() -> None:
     [
         pytest.param(True, True, "SLURM_LOCALID", id="attention-dp-zmq"),
         pytest.param(True, {"publisher": None}, "SLURM_LOCALID", id="attention-dp-default-publisher"),
+        pytest.param(True, {"enable_kv_cache_events": "true"}, "SLURM_LOCALID", id="attention-dp-events-quoted-true"),
         pytest.param(True, {"enable_kv_cache_events": False}, "SLURM_PROCID", id="attention-dp-events-disabled"),
+        pytest.param(True, {"enable_kv_cache_events": "false"}, "SLURM_PROCID", id="attention-dp-events-quoted-false"),
         pytest.param(True, {"publisher": "null"}, "SLURM_PROCID", id="attention-dp-null-publisher"),
         pytest.param(False, True, "SLURM_PROCID", id="tp-only-zmq"),
     ],
