@@ -175,7 +175,10 @@ class SweepOrchestrator(
         self.start_services("infra", registry)
 
     def _write_mooncake_store_config(self) -> None:
-        """vLLM's and TRT-LLM's Mooncake connectors read their config from a JSON file, not env.
+        """Write the Mooncake client configs the engines read from a JSON file, not env.
+
+        vLLM's and TRT-LLM's store connectors read ``MOONCAKE_CONFIG_PATH``; SGLang's
+        HiCache Mooncake client reads ``SGLANG_HICACHE_MOONCAKE_CONFIG_PATH``.
 
         Written into log_dir (mounted at /logs in every worker) before workers
         start, pointing at the Mooncake master on the infra node.
