@@ -462,7 +462,7 @@ def test_a_socket_that_cannot_mount_fails_the_launch_and_stops_the_others(
     code, out = node.run(monkeypatch, "--lend-gib-per-socket=400", FAKE_MOONCAKE_FAIL_1="always").finish()
     assert code == 1
     assert egm.READY_MARKER not in out
-    assert "ERROR: socket 1 (exit 1) did not mount" in out
+    assert "ERROR: socket 1 (exit 1) exited before every socket mounted" in out
     configs = [e["config"] for e in node.events() if e["event"] == "setup" and e["config"]["egm_numa_nodes"] == "1"]
     assert len(configs) == 2, "one retry at 80% of MemFree"
     assert int(configs[1]["global_segment_size"]) == int((100 << 30) * 0.8) // (16 << 20) * (16 << 20)
@@ -553,6 +553,31 @@ def test_a_socket_stopped_between_steps_starts_no_further_step(tmp_path: Path) -
     egm._stop_all([runner])
     assert runner.finished.is_set() and runner.returncode == 0
     assert not mounted.exists()
+
+
+def test_a_store_that_exits_after_mounting_during_startup_is_never_ready(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Socket 1 mounts and dies while socket 0 is still mounting: its mounted flag stays set, but no READY.
+    node = FakeNode(tmp_path, TWO_SOCKETS)
+    run = node.run(monkeypatch, "--lend-gib-per-socket=400", FAKE_MOONCAKE_HANG_0="2", FAKE_MOONCAKE_DIE_1="0.2")
+    code, out = run.finish()
+    assert code == 1
+    assert egm.READY_MARKER not in out
+    assert "ERROR: socket 1 (exit 3) exited before every socket mounted" in out
+
+
+def test_non_utf8_store_output_is_forwarded_and_the_mount_still_counts(capsys: pytest.CaptureFixture[str]) -> None:
+    store = (
+        "import sys\n"
+        "sys.stdout.buffer.write(b'cuda: \\xff\\xfe\\n' + "
+        f"{egm.MOUNTED_MARKER!r}.encode() + b' socket 0\\n')\n"
+    )
+    runner = egm.SocketRunner(0, [[sys.executable, "-c", store]], threading.Lock())
+    runner.start()
+    runner.join(30)
+    assert runner.mounted.is_set() and runner.returncode == 0
+    assert "[socket 0] cuda: ��" in capsys.readouterr().out
 
 
 # --- the kind -------------------------------------------------------------------------------
@@ -674,7 +699,7 @@ def test_egm_defaults_and_a_recipe_readiness_timeout_bound_the_launcher() -> Non
         "--min-lend-gib=32",
         "--sockets=auto",
         f"--local-buffer-size={16 << 20}",
-        "--startup-timeout=900",
+        "--startup-timeout=840",  # 60 s inside the probe's 900, so the launcher's timeout fires first
     ]
 
 
@@ -731,6 +756,11 @@ def test_egm_builds_its_own_command_once_per_node() -> None:
     )
     with pytest.raises(ValidationError, match="drop placement.per: worker"):
         _load_yaml(HEAD + "services:" + MASTER + per_worker + "    readiness:\n      log: {pattern: ready}\n")
+
+
+def test_a_recipe_readiness_timeout_must_leave_the_launcher_room_to_fire_first() -> None:
+    with pytest.raises(ValidationError, match=r"readiness.timeout_seconds must exceed 60"):
+        _load(extra="    readiness:\n      log: {pattern: 'store ready'}\n      timeout_seconds: 60\n")
 
 
 # --- the launch -------------------------------------------------------------------------------

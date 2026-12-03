@@ -547,8 +547,11 @@ One instance runs per placed node (`placement.per: worker` is refused) and runs
 
 The instance is ready when its log says `Mooncake EGM store ready:`, after every socket mounted. A socket
 that cannot mount fails the readiness probe and so the job. A store process exiting later ends the
-service, which is critical by default. On SIGTERM every store closes its segment. The launcher gives the
-sockets `readiness.timeout_seconds` (default 600) to mount.
+service, which is critical by default. On SIGTERM every store closes its segment. The sockets get 600 s to
+mount and the readiness probe waits 660 s, so the launcher's own timeout fires first: it logs the sockets
+still pending and stops their stores. To change the wait, give the whole probe, since `readiness` needs
+one: `readiness: {log: {pattern: "Mooncake EGM store ready:"}, timeout_seconds: N}` gives the sockets
+`N - 60` s, so `N` must exceed 60.
 
 Because the stores start before the workers, available memory excludes the model the workers load. The
 stores register through the P2P handshake, so the load-time check requires the master's
@@ -571,8 +574,9 @@ Rejected at load time, so `srtctl dry-run` catches them:
 - `source` with a moving `rev`, or with a multi-node placement.
 - `type: mooncake-store` without a `mooncake-master` entry; two `mooncake-master` entries.
 - `options.egm` with an unknown key, a non-integer or out-of-range size, `lend_gib_per_socket` below
-  `min_lend_gib`, `command`, `args` or `placement.per: worker`, or a master whose `options.store_config`
-  does not set `metadata_server: P2PHANDSHAKE` and `protocol: nvlink`.
+  `min_lend_gib`, `command`, `args`, `placement.per: worker` or a `readiness.timeout_seconds` of 60 or
+  less, or a master whose `options.store_config` does not set `metadata_server: P2PHANDSHAKE` and
+  `protocol: nvlink`.
 - `etcd` and `nats` disagreeing on `dedicated` (they share the infra node).
 
 Rejected at launch, before any service starts: two services listening on the same port on one node.

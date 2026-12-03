@@ -275,7 +275,10 @@ class SocketRunner(threading.Thread):
                 with self._lock:
                     if self._stopping:
                         return
-                    proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                    # Mooncake and CUDA log from C++; a stray non-UTF-8 byte must not kill the forwarder.
+                    proc = subprocess.Popen(
+                        command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace"
+                    )
                     self._proc = proc
                 assert proc.stdout is not None
                 for line in proc.stdout:
@@ -369,7 +372,8 @@ def supervise(args: argparse.Namespace) -> int:
         runner.start()
 
     deadline = time.monotonic() + args.startup_timeout
-    while not all(runner.mounted.is_set() for runner in runners):
+    # A store that mounted and then exited keeps its mounted flag, so readiness also needs every store running.
+    while not all(runner.mounted.is_set() for runner in runners) or any(r.finished.is_set() for r in runners):
         if stop.wait(0.5):
             _stop_all(runners)
             return 0
@@ -379,7 +383,7 @@ def supervise(args: argparse.Namespace) -> int:
                 _stop_all(runners)
                 return 0
             sockets_failed = ", ".join(f"{r.socket} (exit {r.returncode})" for r in failed)
-            print(f"ERROR: socket {sockets_failed} did not mount; stopping the rest", flush=True)
+            print(f"ERROR: socket {sockets_failed} exited before every socket mounted; stopping the rest", flush=True)
             _stop_all(runners)
             return 1
         if time.monotonic() > deadline:

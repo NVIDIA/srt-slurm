@@ -40,6 +40,9 @@ EGM_LAUNCHER = "/srtctl-runtime/mooncake_egm_store.py"
 EGM_CLIENT_CONFIG = {"protocol": "nvlink", "metadata_server": P2P_HANDSHAKE}
 # Seconds the launcher gives every socket to mount when the recipe sets no readiness timeout.
 EGM_STARTUP_TIMEOUT_SECONDS = 600
+# The readiness probe outlasts the launcher's startup timeout by this much, so the launcher's own timeout
+# fires first: it logs the sockets still pending and stops their stores before the job gives up.
+EGM_READINESS_MARGIN_SECONDS = 60
 _EGM_KEYS = (
     "lend_gib_per_socket",
     "reserve_gib_per_socket",
@@ -162,6 +165,11 @@ class MooncakeStoreService(ServiceKind):
             raise ValidationError(f"{label}: options.egm runs srtctl's EGM store launcher; drop command and args")
         if service.effective_per != "node":
             raise ValidationError(f"{label}: options.egm lends a whole node's sockets; drop placement.per: worker")
+        if service.readiness is not None and service.readiness.timeout_seconds <= EGM_READINESS_MARGIN_SECONDS:
+            raise ValidationError(
+                f"{label}.readiness.timeout_seconds must exceed {EGM_READINESS_MARGIN_SECONDS}: the EGM launcher's "
+                f"startup timeout is {EGM_READINESS_MARGIN_SECONDS}s shorter, so it fires first"
+            )
         client = store.store_config or {}
         mismatched = {key: client.get(key) for key, value in EGM_CLIENT_CONFIG.items() if client.get(key) != value}
         if mismatched:
@@ -178,7 +186,9 @@ class MooncakeStoreService(ServiceKind):
 
     @staticmethod
     def _startup_timeout(service: ServiceConfig) -> int:
-        return service.readiness.timeout_seconds if service.readiness is not None else EGM_STARTUP_TIMEOUT_SECONDS
+        if service.readiness is None:
+            return EGM_STARTUP_TIMEOUT_SECONDS
+        return service.readiness.timeout_seconds - EGM_READINESS_MARGIN_SECONDS
 
     def build_command(self, service: ServiceConfig, ctx: ServiceLaunchContext) -> list[str]:
         egm = MooncakeEgmOptions.from_service(service)
@@ -202,5 +212,5 @@ class MooncakeStoreService(ServiceKind):
             return None
         return ServiceReadinessConfig(
             log=LogProbe(pattern=re.escape(READY_MARKER)),
-            timeout_seconds=EGM_STARTUP_TIMEOUT_SECONDS + 60,  # the launcher's own timeout fires first
+            timeout_seconds=EGM_STARTUP_TIMEOUT_SECONDS + EGM_READINESS_MARGIN_SECONDS,
         )
