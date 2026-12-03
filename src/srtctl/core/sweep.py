@@ -25,7 +25,7 @@ def _vllm_parallelism_fits_allocation(config: dict[str, Any]) -> bool:
     """Check vLLM worlds against the resolved schema-2 worker allocations."""
     from dataclasses import replace
 
-    from srtctl.backends.vllm import VLLMProtocol
+    from srtctl.backends.vllm import VLLMBackend
     from srtctl.core.schema import BackendConfigField, ResourceConfig, RoleConfig, Topology
     from srtctl.frontends import get_frontend
 
@@ -37,7 +37,7 @@ def _vllm_parallelism_fits_allocation(config: dict[str, Any]) -> bool:
 
     for mode, role in roles.items():
         backend = role.engine if role.engine is not None else engine
-        if not isinstance(backend, VLLMProtocol) or topology.workers(mode) < 1:
+        if not isinstance(backend, VLLMBackend) or topology.workers(mode) < 1:
             continue
         backend = replace(backend, roles=roles)
         dp_size = backend._get_parallel_size(mode, "data-parallel-size")
