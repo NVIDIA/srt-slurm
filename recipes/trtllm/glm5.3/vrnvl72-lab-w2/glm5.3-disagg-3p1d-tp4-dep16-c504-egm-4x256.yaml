@@ -74,13 +74,13 @@ roles:
       MC_USE_TEV1: '0'
       MOONCAKE_STORE_BACKEND: cpp
       # Select the native EGM path and pin its transfer/stream optimizations.
-      TRTLLM_M31_STORE_EGM: '1'
-      TRTLLM_M31_DISABLE_EGM_DIRECT: '0'
-      TRTLLM_M31_EGM_DIRECT_SAVE: '1'
-      TRTLLM_M31_EGM_GROUPED_LOADS: '1'
-      TRTLLM_M31_EGM_GROUPED_SAVES: '1'
-      TRTLLM_M31_EGM_LOAD_STREAMS: '2'
-      TRTLLM_M31_EGM_PRIVATE_LOOP_STREAM: '1'
+      TRTLLM_EGM_STORE: '1'
+      TRTLLM_EGM_DISABLE_DIRECT: '0'
+      TRTLLM_EGM_DIRECT_SAVE: '1'
+      TRTLLM_EGM_GROUPED_LOADS: '1'
+      TRTLLM_EGM_GROUPED_SAVES: '1'
+      TRTLLM_EGM_LOAD_STREAMS: '2'
+      TRTLLM_EGM_PRIVATE_LOOP_STREAM: '1'
       FLASHINFER_CACHE_DIR: /home/rihuo/flashinfer-1016
       FLASHINFER_WORKSPACE_BASE: /home/rihuo/flashinfer-1016
       MC_ENABLE_PARALLEL_REG_MR: '0'
@@ -326,8 +326,8 @@ services:
       # Native EGM copies use raw KV device pointers without registration or a
       # host bounce. Fixed external providers own all capacity; the clients lend zero.
       stage_through_host: false
-      # Fallback per-direction budget when TRTLLM_M31_DISABLE_EGM_DIRECT=1 stages both directions,
-      # or TRTLLM_M31_EGM_DIRECT_SAVE=0 stages saves only.
+      # Fallback per-direction budget when TRTLLM_EGM_DISABLE_DIRECT=1 stages both directions,
+      # or TRTLLM_EGM_DIRECT_SAVE=0 stages saves only.
       staging_buffer_bytes: 4GiB
       async_load: true
       # BTK runs two async-load workers. In the FP8 KV variant, loads (p50 4.7GiB, p90 14.7GiB)

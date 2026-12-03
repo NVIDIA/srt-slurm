@@ -73,22 +73,22 @@ The native connector implementation is enabled explicitly in `roles.prefill.env`
 
 | Setting | Value | Effect |
 | --- | --- | --- |
-| `TRTLLM_M31_STORE_EGM` | `1` | Select native NVLink EGM transport. |
-| `TRTLLM_M31_DISABLE_EGM_DIRECT` | `0` | Copy EGM pages directly into KV device pointers without registering GPU pools or staging through host slots. |
-| `TRTLLM_M31_EGM_DIRECT_SAVE` | `1` | Keep saves direct as well as loads. |
-| `TRTLLM_M31_EGM_GROUPED_LOADS` | `1` | Group reads by source segment. |
-| `TRTLLM_M31_EGM_GROUPED_SAVES` | `1` | Group writes by destination segment and prefer node-local allocation. |
-| `TRTLLM_M31_EGM_LOAD_STREAMS` | `2` | Use up to two copy streams per asynchronous load; small loads stay on one stream. |
-| `TRTLLM_M31_EGM_PRIVATE_LOOP_STREAM` | `1` | Keep executor waits off the legacy default stream so they do not hold up Mooncake's per-thread default streams. |
+| `TRTLLM_EGM_STORE` | `1` | Select native NVLink EGM transport. |
+| `TRTLLM_EGM_DISABLE_DIRECT` | `0` | Copy EGM pages directly into KV device pointers without registering GPU pools or staging through host slots. |
+| `TRTLLM_EGM_DIRECT_SAVE` | `1` | Keep saves direct as well as loads. |
+| `TRTLLM_EGM_GROUPED_LOADS` | `1` | Group reads by source segment. |
+| `TRTLLM_EGM_GROUPED_SAVES` | `1` | Group writes by destination segment and prefer node-local allocation. |
+| `TRTLLM_EGM_LOAD_STREAMS` | `2` | Use up to two copy streams per asynchronous load; small loads stay on one stream. |
+| `TRTLLM_EGM_PRIVATE_LOOP_STREAM` | `1` | Keep executor waits off the legacy default stream so they do not hold up Mooncake's per-thread default streams. |
 
-The `TRTLLM_M31_*` names are retained by tekit; these transport paths also support
-GLM. The recipes keep `transfer_batch_size: 512` and, as the FP8 recipe does, run
+The `TRTLLM_EGM_*` names require an image built from tekit `a4f056e2fc` or later.
+The recipes keep `transfer_batch_size: 512` and, as the FP8 recipe does, run
 four asynchronous load workers (BTK: two) with a 300-second object lease (BTK: 60
 seconds), so prefixes of AgentX sessions that idle up to 300 seconds stay in the pool.
 
-For a staged comparison, change `TRTLLM_M31_DISABLE_EGM_DIRECT` to `1` in
+For a staged comparison, change `TRTLLM_EGM_DISABLE_DIRECT` to `1` in
 `roles.prefill.env`. To keep direct loads and stage saves alone, keep that switch
-at `0` and set `TRTLLM_M31_EGM_DIRECT_SAVE` to `0`. Both use the configured
+at `0` and set `TRTLLM_EGM_DIRECT_SAVE` to `0`. Both use the configured
 `staging_buffer_bytes: 4GiB` per active transfer direction; the native worker
 sizes its pools for the selected directions.
 `TRTLLM_MOONCAKE_STORE_STAGE_THROUGH_HOST` does not override the native EGM
