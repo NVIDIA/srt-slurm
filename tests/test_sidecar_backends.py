@@ -4,11 +4,13 @@
 """Observable command and topology contracts for native-gRPC sidecars."""
 
 import json
+import os
 import shlex
 import socket
 import subprocess
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -814,6 +816,44 @@ def test_trtllm_sidecar_uses_native_grpc_on_rank_zero(tmp_path: Path, mode: str,
         assert "--disaggregation-mode" not in script
     else:
         assert f"--disaggregation-mode {mode}" in script
+
+
+def test_trtllm_multinode_attention_dp_starts_one_relay_per_follower(tmp_path: Path) -> None:
+    """Exercise rank selection in the actual MPI wrapper, including the relay's system port."""
+    example = Path(__file__).parents[1] / "examples/features/trtllm-sidecar-multinode-attention-dp.yaml"
+    config = load_config(example)
+    backend = config.backend
+    assert isinstance(backend, TRTLLMBackend)
+    endpoints = backend.allocate_endpoints(0, 0, 1, 0, 0, 4, 2, ("node-01", "node-02"))
+    processes = backend.endpoints_to_processes(endpoints, dynamo_sidecar=True)
+    leader, follower = processes
+    assert backend.serving_sidecars(processes) == 1
+    assert backend.runs_dynamo_sidecar(follower, processes)
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        leader = replace(leader, sidecar_grpc_port=port)
+        runtime = _runtime(tmp_path)
+        log = tmp_path / "sidecars"
+        stub = tmp_path / "sidecar"
+        stub.write_text(f'#!/bin/bash\necho "$SLURM_PROCID $DYN_SYSTEM_PORT $2" >> {shlex.quote(str(log))}\nexit 31\n')
+        stub.chmod(0o755)
+        runtime.dynamo = DynamoConfig(sidecar=True, sidecar_binary=str(stub))
+        _, _, script = backend.build_worker_command(leader, [leader, follower], runtime)
+        for rank in range(4):
+            result = subprocess.run(
+                ["bash", "-c", "trtllm-llmapi-launch() { sleep 0.3; return 23; }\n" + script],
+                env={**os.environ, "SLURM_PROCID": str(rank), "DYN_SYSTEM_PORT": str(leader.sys_port)},
+                timeout=10,
+                check=False,
+            )
+            assert result.returncode == (31 if rank in (0, 2) else 23)
+        assert log.read_text().splitlines() == [
+            f"0 {leader.sys_port} 127.0.0.1:{port}",
+            f"2 {follower.sys_port} 127.0.0.1:{port}",
+        ]
 
 
 def test_trtllm_sidecar_rejects_direct_frontend(tmp_path: Path) -> None:

@@ -41,7 +41,7 @@ def build_sidecar_launch_command(
     grpc_port: int,
     engine_name: str,
     startup_timeout: int,
-    rank_zero_only: bool = False,
+    mpi_follower_ports: dict[int, int] | None = None,
 ) -> list[str]:
     """Supervise an engine and optional sidecar; spontaneous exits are failures.
 
@@ -56,26 +56,28 @@ def build_sidecar_launch_command(
     if startup_timeout < 1:
         raise ValueError(f"sidecar_startup_timeout must be at least 1, got {startup_timeout}")
 
-    rank_guard = ""
-    if rank_zero_only:
-        rank_guard = """if [[ "${SLURM_PROCID:-0}" != "0" ]]; then
-    set +e
-    wait "${ENGINE_PID}"
-    status=$?
-    set -e
-    if [[ "${status}" == 0 ]]; then status=1; fi
-    exit "${status}"
-fi
-"""
-
-    if sidecar is None:
-        supervision = """set +e
+    wait_engine = """set +e
 wait "${ENGINE_PID}"
 status=$?
 set -e
 if [[ "${status}" == 0 ]]; then status=1; fi
 exit "${status}"
 """
+    rank_guard = ""
+    if mpi_follower_ports is not None:
+        indented_wait = "".join(f"    {line}\n" for line in wait_engine.splitlines())
+        if mpi_follower_ports:
+            # The leader inherits its normal environment. Each relay needs its
+            # own allocated metrics port; all other tasks just supervise MPI.
+            cases = "".join(
+                f"    {rank}) export DYN_SYSTEM_PORT={port} ;;\n" for rank, port in mpi_follower_ports.items()
+            )
+            rank_guard = f'case "${{SLURM_PROCID:?}}" in\n    0) ;;\n{cases}    *)\n{indented_wait}    ;;\nesac\n'
+        else:
+            rank_guard = f'if [[ "${{SLURM_PROCID:-0}}" != "0" ]]; then\n{indented_wait}fi\n'
+
+    if sidecar is None:
+        supervision = wait_engine
     else:
         supervision = f"""{rank_guard}port_ready=0
 for _ in $(seq 1 {startup_timeout}); do

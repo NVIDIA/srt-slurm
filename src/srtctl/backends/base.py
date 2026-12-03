@@ -413,6 +413,10 @@ class Backend(ABC):
         """
         return False
 
+    def serving_sidecars(self, endpoint_processes: list["Process"]) -> int:
+        """Number of generate registrations this endpoint contributes to Dynamo health."""
+        return sum(self.runs_dynamo_sidecar(p, endpoint_processes) for p in endpoint_processes)
+
     def sidecar_engine_metrics_port(self, process: "Process", endpoint_processes: list["Process"]) -> int | None:
         """In Dynamo sidecar mode, the allocated port the native engine serves Prometheus on.
 

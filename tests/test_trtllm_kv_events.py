@@ -1,0 +1,173 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""``roles.<role>.kv_events`` for TensorRT-LLM Dynamo sidecars, without Slurm or GPUs."""
+
+from __future__ import annotations
+
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+from marshmallow import ValidationError
+
+from srtctl.backends import TRTLLMBackend
+from srtctl.core.config import resolve_config_with_defaults
+from srtctl.core.schema import SrtConfig
+from srtctl.core.topology import NodePortAllocator
+from srtctl.mock import MockOptions, run_mock_sweep
+from srtctl.ports import KV_EVENTS_PORTS
+
+EXAMPLES = Path(__file__).resolve().parents[1] / "examples" / "trtllm"
+
+
+def _agg_recipe() -> dict[str, Any]:
+    recipe = yaml.safe_load((EXAMPLES / "dynamo-agg.yaml").read_text())
+    recipe["model"].update(path="hf:Qwen/Qwen3-0.6B", container="trtllm.sqsh")
+    return recipe
+
+
+def _load(recipe: dict[str, Any]) -> SrtConfig:
+    return SrtConfig.Schema().load(resolve_config_with_defaults(recipe, None))
+
+
+def _sweep(recipe: dict[str, Any], tmp_path: Path) -> tuple[list[dict[str, Any]], Path]:
+    path = tmp_path / "recipe.yaml"
+    path.write_text(yaml.safe_dump(recipe))
+    launches: list[dict[str, Any]] = []
+    exit_code = run_mock_sweep(
+        config_path=path,
+        output_dir=tmp_path / "outputs" / "4401",
+        job_id="4401",
+        options=MockOptions(child_duration_s=0.05, phase_pause_s=0.01, nodelist=("node-01",), on_srun=launches.append),
+    )
+    assert exit_code == 0
+    return launches, tmp_path / "outputs"
+
+
+def test_colocated_trtllm_sidecars_write_distinct_kv_event_configs(tmp_path: Path) -> None:
+    launches, outputs = _sweep(_agg_recipe(), tmp_path)
+    workers = [launch for launch in launches if launch.get("step_name", "").startswith("agg_")]
+    assert len(workers) == 2
+
+    endpoints: list[str] = []
+    for idx, worker in enumerate(workers):
+        expected_cfg = f"/logs/trtllm_config_agg_w{idx}.yaml"
+        assert expected_cfg in " ".join(worker["command"])
+        (written_path,) = outputs.rglob(f"trtllm_config_agg_w{idx}.yaml")
+        engine_cfg = yaml.safe_load(written_path.read_text())
+        kv_cache = engine_cfg["kv_cache_config"]
+        assert kv_cache["use_kv_cache_manager_v2"] is True
+        assert kv_cache["enable_block_reuse"] is True
+        kv_events = kv_cache["kv_events_config"]
+        assert kv_events["enable_kv_cache_events"] is True
+        assert kv_events["publisher"] == "zmq"
+        assert kv_events["endpoint"] == f"tcp://127.0.0.1:{KV_EVENTS_PORTS.base + idx}"
+        endpoints.append(kv_events["endpoint"])
+
+    assert len(set(endpoints)) == 2
+
+
+def test_kv_events_dict_overrides_merge_over_defaults(tmp_path: Path) -> None:
+    recipe = _agg_recipe()
+    recipe["roles"]["agg"]["workers"] = 1
+    recipe["roles"]["agg"]["kv_events"] = {"topic": "trtllm-kv", "buffer_steps": 2048}
+
+    _, outputs = _sweep(recipe, tmp_path)
+    (written_path,) = outputs.rglob("trtllm_config_agg_w0.yaml")
+    kv_events = yaml.safe_load(written_path.read_text())["kv_cache_config"]["kv_events_config"]
+    assert kv_events == {
+        "enable_kv_cache_events": True,
+        "publisher": "zmq",
+        "topic": "trtllm-kv",
+        "buffer_steps": 2048,
+        "endpoint": f"tcp://127.0.0.1:{KV_EVENTS_PORTS.base}",
+    }
+
+
+@pytest.mark.parametrize(
+    ("attention_dp", "events_enabled"),
+    [("false", True), (True, "false")],
+)
+def test_disabled_engine_option_skips_follower_relay(attention_dp: bool | str, events_enabled: bool | str) -> None:
+    recipe = _agg_recipe()
+    recipe["resources"]["gpus_per_node"] = 2
+    role = recipe["roles"]["agg"]
+    role.update(nodes=2, workers=1, gpus=4, kv_events={"enable_kv_cache_events": events_enabled})
+    role["args"].update(tensor_parallel_size=4, enable_attention_dp=attention_dp)
+    backend = _load(recipe).backend
+    assert isinstance(backend, TRTLLMBackend)
+    endpoints = backend.allocate_endpoints(0, 0, 1, 0, 0, 4, 2, ("node-01", "node-02"))
+    processes = backend.endpoints_to_processes(endpoints, dynamo_sidecar=True)
+
+    assert [p.node for p in processes if backend.runs_dynamo_sidecar(p, processes)] == ["node-01"]
+
+
+def test_attention_dp_workers_reserve_disjoint_kv_events_port_blocks() -> None:
+    recipe = _agg_recipe()
+    recipe["roles"]["agg"]["gpus"] = 4
+    recipe["roles"]["agg"]["args"]["tensor_parallel_size"] = 4
+    recipe["roles"]["agg"]["args"]["enable_attention_dp"] = True
+    config = _load(recipe)
+
+    backend = config.backend
+    assert isinstance(backend, TRTLLMBackend)
+    endpoints = backend.allocate_endpoints(0, 0, 2, 0, 0, 4, 8, ("node-01",))
+    processes = backend.endpoints_to_processes(endpoints, port_allocator=NodePortAllocator(), dynamo_sidecar=True)
+    assert len(processes) == 2
+    assert backend.num_kv_events_publishers("agg") == 4
+
+    bound: Counter[int] = Counter()
+    for process in processes:
+        assert process.kv_events_port is not None
+        for rank in range(4):
+            bound[process.kv_events_port + rank] += 1
+    assert all(count == 1 for count in bound.values())
+    assert processes[1].kv_events_port == processes[0].kv_events_port + 4
+
+
+@pytest.mark.parametrize(
+    ("mutate", "message"),
+    [
+        (lambda r: r["roles"]["agg"].pop("sidecar"), "requires Dynamo sidecar mode"),
+        (
+            lambda r: r["roles"]["agg"].update(kv_events={"endpoint": "tcp://127.0.0.1:5557"}),
+            "sets endpoint, which srtctl allocates",
+        ),
+        (
+            lambda r: r["roles"]["agg"]["args"]["kv_cache_config"].update(
+                kv_events_config={"enable_kv_cache_events": True}
+            ),
+            "cannot be combined with roles.agg.args.kv_cache_config.kv_events_config",
+        ),
+        (
+            lambda r: r["roles"]["agg"]["args"]["kv_cache_config"].update(use_kv_cache_manager_v2=False),
+            "requires KV cache manager V2",
+        ),
+        (
+            lambda r: r["roles"]["agg"]["args"]["kv_cache_config"].update(enable_block_reuse=False),
+            "requires block reuse",
+        ),
+        (
+            lambda r: (
+                r["roles"]["agg"].pop("kv_events", None),
+                r["roles"]["agg"]["env"].update(DYN_TRTLLM_PUBLISH_KV_EVENTS="true"),
+            ),
+            "DYN_TRTLLM_PUBLISH_KV_EVENTS is only read by the Python dynamo.trtllm worker",
+        ),
+        (
+            lambda r: (
+                r["roles"]["agg"].pop("kv_events", None),
+                r.setdefault("environment", {}).update(DYN_TRTLLM_PUBLISH_KV_EVENTS="1"),
+            ),
+            "DYN_TRTLLM_PUBLISH_KV_EVENTS is only read by the Python dynamo.trtllm worker",
+        ),
+    ],
+)
+def test_invalid_trtllm_kv_events_recipes_fail_at_load(mutate, message: str) -> None:
+    recipe = _agg_recipe()
+    mutate(recipe)
+    with pytest.raises(ValidationError, match=message):
+        _load(recipe)
