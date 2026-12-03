@@ -80,7 +80,7 @@ profiling__start_profile_on_worker() {
         # Direct SGLang and vLLM serve the engine's own route. vLLM takes the step window from the
         # --profiler-config srtctl derives from the profiling: block and ignores the fields it does
         # not know in this payload.
-        sglang|vllm) start_path="/start_profile" ;;
+        sglang|vllm|dynamo-direct|sgl-router) start_path="/start_profile" ;;
         *)
             echo "Error: unsupported SRTCTL_FRONTEND_TYPE='${SRTCTL_FRONTEND_TYPE}' (expected 'dynamo', 'sglang' or 'vllm')" >&2
             return 1
@@ -113,7 +113,7 @@ profiling__stop_profile_on_worker() {
     local stop_path=""
     case "${SRTCTL_FRONTEND_TYPE}" in
         dynamo) stop_path="/engine/control/stop_profile" ;;
-        sglang|vllm) stop_path="/stop_profile" ;;
+        sglang|vllm|dynamo-direct|sgl-router) stop_path="/stop_profile" ;;
         *)
             echo "Error: unsupported SRTCTL_FRONTEND_TYPE='${SRTCTL_FRONTEND_TYPE}' (expected 'dynamo', 'sglang' or 'vllm')" >&2
             return 1

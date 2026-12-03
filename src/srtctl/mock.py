@@ -326,6 +326,7 @@ def mock_infrastructure(*, options: MockOptions, output_dir: Path):
         ("srtctl.cli.mixins.frontend_stage.get_hostname_ip", _fake_hostname_ip),
         ("srtctl.cli.mixins.benchmark_stage.get_hostname_ip", _fake_hostname_ip),
         ("srtctl.cli.mixins.service_stage.get_hostname_ip", _fake_hostname_ip),
+        ("srtctl.frontends.dynamo_direct.get_hostname_ip", _fake_hostname_ip),
         ("srtctl.frontends.infera.get_hostname_ip", _fake_hostname_ip),
         ("srtctl.frontends.sglang.get_hostname_ip", _fake_hostname_ip),
         ("srtctl.frontends.static_router.get_hostname_ip", _fake_hostname_ip),
