@@ -53,7 +53,7 @@ class FrontendStageMixin:
     Requires:
         self.config: SrtConfig
         self.runtime: RuntimeContext
-        self.backend: BackendProtocol
+        self.backend: Backend
         self.backend_processes: list[Process]
     """
 
@@ -63,7 +63,7 @@ class FrontendStageMixin:
 
     @property
     def backend(self) -> Any:
-        """Access the backend config (implements BackendProtocol)."""
+        """Access the backend config (implements Backend)."""
         return self.config.backend
 
     @property
@@ -159,6 +159,8 @@ class FrontendStageMixin:
             nodelist=[topology.nginx_node],
             output=str(nginx_log),
             container_image=self.config.frontend.nginx_container,
+            reuse_container=self.runtime.reuse_container,
+            container_prepare_timeout_seconds=self.runtime.container_prepare_timeout_seconds,
             container_mounts=self.runtime.container_mounts,
             use_bash_wrapper=False,  # Already wrapped in bash -c
             srun_options={

@@ -22,6 +22,9 @@ from typing import Any
 import yaml
 from ruamel.yaml.comments import CommentedMap
 
+from srtctl.contract.failures import InvocationError, RecipeInvalidError, UnsupportedRecipeSchemaError
+from srtctl.ports import validate_port_bases
+
 from .lockfile import verify_lock_integrity
 from .roles import ROLE_NAMES
 from .schema import ClusterConfig, SrtConfig
@@ -176,18 +179,18 @@ def require_current_schema(config: Mapping[str, Any]) -> None:
 
     version = config.get("schema")
     if version is None:
-        raise ValueError(
+        raise UnsupportedRecipeSchemaError(
             "recipe has no `schema:` key, which marks the pre-2.0 layout; schema 1 recipes no longer load. "
             f"Declare `schema: {CURRENT_SCHEMA_VERSION}` or {MIGRATE_HINT}"
         )
     if isinstance(version, bool) or not isinstance(version, int) or version not in SUPPORTED_SCHEMA_VERSIONS:
-        raise ValueError(
+        raise UnsupportedRecipeSchemaError(
             f"schema {version!r} is not supported; this srtctl loads schema {CURRENT_SCHEMA_VERSION} only. "
             f"For an older recipe, {MIGRATE_HINT}"
         )
     legacy = legacy_keys_present(config)
     if legacy:
-        raise ValueError(
+        raise UnsupportedRecipeSchemaError(
             f"recipe uses the pre-2.0 (v1) layout: {', '.join(legacy)}. These keys no longer load; {MIGRATE_HINT}"
         )
 
@@ -288,6 +291,22 @@ def resolve_config_with_defaults(user_config: dict[str, Any], cluster_config: di
         tachometer = config.setdefault("observability", {}).setdefault("tachometer", {})
         tachometer.setdefault("default_gpu_exporter", copy.deepcopy(cluster_config["default_gpu_exporter"]))
 
+    # The same cluster exporter serves GPU power telemetry: a recipe that enables
+    # telemetry without naming a GPU exporter inherits it (image, port, command and
+    # power metrics), so one recipe measures power on NVIDIA and AMD clusters alike.
+    # Recipes that name a GPU exporter are untouched; the CPU power legs are
+    # independent of the GPU exporter, so adding one keeps the inheritance.
+    telemetry = config.get("telemetry")
+    cluster_gpu_exporter = cluster_config.get("default_gpu_exporter")
+    if (
+        isinstance(telemetry, dict)
+        and telemetry.get("enabled")
+        and isinstance(cluster_gpu_exporter, dict)
+        and "dcgm_exporter" not in telemetry
+    ):
+        telemetry["dcgm_exporter"] = copy.deepcopy(cluster_gpu_exporter)
+        logger.debug("Applied cluster default_gpu_exporter to telemetry.dcgm_exporter")
+
     # Resolve every container alias in one pass (model.container,
     # frontend.container_image / nginx_container, benchmark.container_image,
     # exporter images, mooncake_kv_store.container, services, ...).
@@ -304,6 +323,9 @@ def resolve_config_with_defaults(user_config: dict[str, Any], cluster_config: di
     if "health_check" not in config and cluster_config.get("default_health_check"):
         config["health_check"] = cluster_config["default_health_check"]
         logger.debug("Applied default_health_check: %s", config["health_check"])
+
+    if "reuse_container" not in config and "default_reuse_container" in cluster_config:
+        config["reuse_container"] = cluster_config["default_reuse_container"]
 
     # Cluster-wide host setup (e.g. locking GPU clocks on nodes that need it).
     # Whole-block replace, like default_health_check: a recipe that sets
@@ -437,7 +459,7 @@ def _expand_wildcard(
     matched = [k for k in all_keys if fnmatch.fnmatch(k, pattern)]
     if not matched:
         available = ", ".join([*override_keys, *[f"{k}[i]" for k in zip_keys]]) or "(none)"
-        raise ValueError(f"No variants match '{pattern}'. Available: {available}")
+        raise InvocationError(f"No variants match '{pattern}'. Available: {available}")
 
     configs: list[tuple[str, dict[str, Any]]] = []
     for key in matched:
@@ -495,11 +517,15 @@ def _expand_override_variants(
         List of (suffix, config_dict) tuples.
 
     Raises:
-        ValueError: If selector specifies a non-existent key or out-of-range index.
+        InvocationError: If selector specifies a non-existent key or out-of-range index.
+        RecipeInvalidError: If ``base`` or an override section is not a mapping.
     """
     base = raw_config["base"]
     override_keys = sorted(k for k in raw_config if k.startswith("override_"))
     zip_keys = sorted(k for k in raw_config if k.startswith("zip_override_"))
+    for key in ("base", *override_keys, *zip_keys):
+        if not isinstance(raw_config[key], dict):
+            raise RecipeInvalidError(f"{key}: expected a mapping, got {type(raw_config[key]).__name__}")
 
     if selector is not None:
         # zip_override_foo[N] — single variant by index
@@ -508,11 +534,11 @@ def _expand_override_variants(
             zip_key, idx = m.group(1), int(m.group(2))
             if zip_key not in raw_config:
                 available = ", ".join(f"{k}[i]" for k in zip_keys) or "(none)"
-                raise ValueError(f"'{zip_key}' not found in config. Available zip groups: {available}")
+                raise InvocationError(f"'{zip_key}' not found in config. Available zip groups: {available}")
             group_name = zip_key[len("zip_override_") :]
             variants = expand_zip_override(group_name, raw_config[zip_key], base)
             if idx >= len(variants):
-                raise ValueError(
+                raise InvocationError(
                     f"Index [{idx}] out of range for '{zip_key}' "
                     f"(has {len(variants)} variants, valid: 0–{len(variants) - 1})"
                 )
@@ -529,14 +555,14 @@ def _expand_override_variants(
         if selector.startswith("zip_override_"):
             if selector not in raw_config:
                 available = ", ".join(zip_keys) or "(none)"
-                raise ValueError(f"'{selector}' not found in config. Available: {available}")
+                raise InvocationError(f"'{selector}' not found in config. Available: {available}")
             group_name = selector[len("zip_override_") :]
             return expand_zip_override(group_name, raw_config[selector], base)
 
         # override_foo — single override variant
         if selector not in raw_config:
             all_selectors = ", ".join([*override_keys, *[f"{k}[i]" for k in zip_keys]]) or "(none)"
-            raise ValueError(f"Override '{selector}' not found in config. Available: {all_selectors}")
+            raise InvocationError(f"Override '{selector}' not found in config. Available: {all_selectors}")
         suffix = selector[len("override_") :]
         override_dict = raw_config[selector]
         merged = deep_merge(base, override_dict)
@@ -708,6 +734,11 @@ def get_srtslurm_setting(key: str, default: Any = None) -> Any:
     return default
 
 
+def cluster_port_bases() -> dict[str, int]:
+    """srtslurm.yaml ``port_bases`` as ``NodePortAllocator`` bases; empty when unset, ``ValueError`` when invalid."""
+    return validate_port_bases(get_srtslurm_setting("port_bases") or {})
+
+
 def git_clone_command_prefix() -> list[str]:
     """Return the ``git`` invocation every clone/fetch in srtctl should start from.
 
@@ -871,27 +902,35 @@ def expand_trtllm_serve_defaults(cfg: dict) -> dict:
     default every trtllm-serve worker endpoint answers HTTP 404 and the capture
     silently has no worker-level data.
 
-    Applies to every ``frontend.type: trtllm_serve`` recipe, to each role that
-    runs TRT-LLM, independent of ``observability.enabled``. ``roles.<role>.args``
+    Applies to every recipe whose frontend launches ``direct`` workers (the
+    engine's own server: ``trtllm_serve``, or a router such as ``smg`` in front
+    of trtllm-serve), to each role that runs TRT-LLM, independent of
+    ``observability.enabled``. ``roles.<role>.args``
     is created when absent, so a role with no engine arguments gets the default
     too. Every write is a ``setdefault``: an explicit ``return_perf_metrics:
     false`` in the recipe wins, but is reported loudly. Mutates ``cfg`` in place
     and returns it.
     """
     from srtctl.core.schema import TRTLLM_SERVE_ENGINE_DEFAULTS
+    from srtctl.frontends import FRONTEND_NONE, get_frontend, list_frontend_types
 
     frontend = cfg.get("frontend")
-    if not isinstance(frontend, dict) or frontend.get("type") != "trtllm_serve":
+    frontend_type = frontend.get("type") if isinstance(frontend, dict) else None
+    # An unset type is Dynamo; an unknown one is reported by schema validation.
+    if frontend_type in (None, FRONTEND_NONE) or frontend_type not in list_frontend_types():
+        return cfg
+    if get_frontend(frontend_type).worker_launch != "direct":
         return cfg
 
     sections = _setdefault_trtllm_role_args(cfg, TRTLLM_SERVE_ENGINE_DEFAULTS)
     opted_out = [f"roles.{role}" for role, args in sections.items() if args.get("return_perf_metrics") is False]
     if opted_out:
         logger.warning(
-            "frontend.type: trtllm_serve with return_perf_metrics: false on %s — those "
+            "frontend.type: %s with return_perf_metrics: false on %s — those "
             "trtllm-serve workers will NOT mount /prometheus/metrics (HTTP 404), so the "
             "Tachometer backend_* endpoints and the per-request Prometheus histograms "
             "will be empty for them. Remove the line to keep the default.",
+            frontend_type,
             ", ".join(opted_out),
         )
     return cfg
@@ -920,9 +959,7 @@ def expand_trtllm_engine_defaults(cfg: dict) -> dict:
     sets for trtllm-serve. What the default drops is the iteration-level
     ``trtllm_*`` gauges (``trtllm_kv_cache_*``, running / waiting requests,
     iteration latency) and, on Dynamo, the ``dynamo_component_kvstats_*`` gauges,
-    the router worker-load sample and the Planner's forward-pass metrics. No
-    benchmark client reads them; the component dashboard's KV-utilisation
-    panels do, and show no data (or the gauge's seeded 0 %) on a default run.
+    the router worker-load sample and the Planner's forward-pass metrics.
     Roles whose args select the legacy ``tensorrt`` backend are skipped: its
     ``LlmArgs`` rejects the key on containers before the backend's removal and
     always collected the statistics anyway.
@@ -986,7 +1023,7 @@ def load_config(path: Path | str) -> SrtConfig:
     if user_config is None:
         raise ValueError(f"Invalid config in {path}: YAML file is empty")
     if not isinstance(user_config, dict):
-        raise TypeError(f"Invalid config in {path}: top-level YAML must be a mapping")
+        raise RecipeInvalidError(f"Invalid config in {path}: top-level YAML must be a mapping")
 
     # Strip lock: section if present (lockfiles are valid recipes)
     # Preserved for comparison after the new run completes

@@ -19,12 +19,14 @@ import logging
 import os
 import subprocess
 import sys
+import textwrap
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from srtctl.backends.vllm import MOONCAKE_STORE_CONFIG_FILENAME, VLLMProtocol
+from srtctl.backends.base import WorkerMode
+from srtctl.backends.vllm import VLLMBackend
 from srtctl.cli.mixins import (
     BenchmarkStageMixin,
     FrontendStageMixin,
@@ -33,8 +35,11 @@ from srtctl.cli.mixins import (
     TelemetryStageMixin,
     WorkerStageMixin,
 )
+from srtctl.contract.failures import Cause, FailureCode, SrtFailure, as_failure, reraise_as
 from srtctl.core.config import load_config
+from srtctl.core.failure_log import FailureLog
 from srtctl.core.health import wait_for_port
+from srtctl.core.launcher import get_launcher
 from srtctl.core.lockfile import write_lockfile
 from srtctl.core.processes import (
     ProcessRegistry,
@@ -43,9 +48,10 @@ from srtctl.core.processes import (
 )
 from srtctl.core.resource_snapshot import record_resource_snapshot
 from srtctl.core.runtime import RuntimeContext
-from srtctl.core.schema import SrtConfig
-from srtctl.core.slurm import get_slurm_job_id, start_srun_process
+from srtctl.core.schema import SrtConfig, container_creation_env
+from srtctl.core.slurm import resolve_container_name, start_srun_process
 from srtctl.core.status import JobStage, JobStatus, LogStreamer, StatusReporter, tachometer_outbox
+from srtctl.core.supervisor import WORKER_RESTARTS_FILENAME
 from srtctl.core.topology import Endpoint, NodePortAllocator, Process, allocate_endpoints_het
 from srtctl.logging_utils import setup_logging
 from srtctl.ports import (
@@ -55,6 +61,33 @@ from srtctl.ports import (
 from srtctl.services.implicit import uses_discovery_plane
 
 logger = logging.getLogger(__name__)
+
+# Workflow metadata forwarded into the post-benchmark or eval-only process.
+POST_EVAL_PASSTHROUGH_ENV = (
+    "RUN_EVAL",
+    "EVAL_ONLY",
+    "IS_MULTINODE",
+    "FRAMEWORK",
+    "PRECISION",
+    "MODEL_PREFIX",
+    "RUNNER_TYPE",
+    "RESULT_FILENAME",
+    "SPEC_DECODING",
+    "ISL",
+    "OSL",
+    "MODEL",
+    "MODEL_PATH",
+    "MAX_MODEL_LEN",
+    "EVAL_MAX_MODEL_LEN",
+    "PREFILL_TP",
+    "PREFILL_EP",
+    "PREFILL_DP_ATTN",
+    "PREFILL_NUM_WORKERS",
+    "DECODE_TP",
+    "DECODE_EP",
+    "DECODE_DP_ATTN",
+    "DECODE_NUM_WORKERS",
+)
 
 
 @dataclass
@@ -78,10 +111,11 @@ class SweepOrchestrator(
     config: SrtConfig
     runtime: RuntimeContext
     serve_only: bool = False
+    failures: FailureLog = field(default_factory=FailureLog.disabled)
 
     @property
     def backend(self):
-        """Access the backend config (implements BackendProtocol)."""
+        """Access the backend config (implements Backend)."""
         return self.config.backend
 
     @functools.cached_property
@@ -106,6 +140,7 @@ class SweepOrchestrator(
                 decode_nodes=self.runtime.nodes.decode_group,
                 gpus_per_node=r.gpus_per_node,
                 pack_multinode_workers=self.backend.type == "trtllm",
+                gpu_indices_by_mode=r.gpu_indices_by_mode,
             )
         return self.config.allocate_worker_endpoints(self.runtime.nodes.worker)
 
@@ -114,10 +149,21 @@ class SweepOrchestrator(
         """Compute physical process topology from endpoints (cached).
 
         Port defaults come from ``srtctl.ports`` and are allocated
-        deterministically within a job.
+        deterministically within a job; srtslurm.yaml ``port_bases`` moves a
+        kind's first port.
         """
-        allocator = NodePortAllocator(bases={SIDECAR_GRPC_PORTS.name: self.config.dynamo.sidecar_port})
+        if self.runtime.port_bases:
+            logger.info("Port bases from srtslurm.yaml port_bases: %s", self.runtime.port_bases)
+        allocator = NodePortAllocator(
+            bases={**self.runtime.port_bases, SIDECAR_GRPC_PORTS.name: self.config.dynamo.sidecar_port}
+        )
         return self.config.worker_processes(self.endpoints, port_allocator=allocator)
+
+    @functools.cached_property
+    def worker_runtime(self) -> RuntimeContext:
+        """Give engines the listener node selected by the frontend's topology resolver."""
+        topology = self._compute_frontend_topology()
+        return replace(self.runtime, frontend_node=topology.frontend_nodes[0])
 
     def start_head_infrastructure(self, registry: ProcessRegistry) -> None:
         """Start the discovery plane (etcd, NATS) as services.
@@ -129,18 +175,24 @@ class SweepOrchestrator(
         self.start_services("infra", registry)
 
     def _write_mooncake_store_config(self) -> None:
-        """vLLM's MooncakeStoreConnector reads its config from a JSON file, not env.
+        """Write the Mooncake client configs the engines read from a JSON file, not env.
+
+        vLLM's and TRT-LLM's store connectors read ``MOONCAKE_CONFIG_PATH``; SGLang's
+        HiCache Mooncake client reads ``SGLANG_HICACHE_MOONCAKE_CONFIG_PATH``.
 
         Written into log_dir (mounted at /logs in every worker) before workers
         start, pointing at the Mooncake master on the infra node.
         """
         backend = self.config.backend
-        if not isinstance(backend, VLLMProtocol) or backend.mooncake_kv_store is None:
+        served_model_name = backend.get_served_model_name(self.runtime.model_path.name)
+        for filename, store_cfg in backend.mooncake_store_configs(
+            self.runtime.infra_node_ip, served_model_name
+        ).items():
+            store_cfg_path = self.runtime.log_dir / filename
+            store_cfg_path.write_text(json.dumps(store_cfg, indent=2))
+            logger.info("Wrote mooncake_store_config to %s: %s", store_cfg_path, store_cfg)
+        if not isinstance(backend, VLLMBackend) or backend.mooncake_kv_store is None:
             return
-        store_cfg = backend.build_mooncake_store_config(self.runtime.infra_node_ip)
-        store_cfg_path = self.runtime.log_dir / MOONCAKE_STORE_CONFIG_FILENAME
-        store_cfg_path.write_text(json.dumps(store_cfg, indent=2))
-        logger.info("Wrote mooncake_store_config to %s: %s", store_cfg_path, store_cfg)
         if not backend.mooncake_kv_store.device_names_by_gpu:
             return
         # Render only GPU subsets actually launched, rather than all 2**N subsets.
@@ -157,39 +209,35 @@ class SweepOrchestrator(
                     written.add(filename)
 
     def _print_connection_info(self) -> None:
-        """Print srun commands for connecting to nodes."""
-        container_args = f"--container-image={self.runtime.container_image}"
-        mounts_str = ",".join(f"{src}:{dst}" for src, dst in self.runtime.container_mounts.items())
-        if mounts_str:
-            container_args += f" --container-mounts={mounts_str}"
-
+        """Print connections using the same image, role options and root mode as launches."""
+        launcher = get_launcher()
         logger.info("")
         logger.info("=" * 60)
         logger.info("Connection Commands")
         logger.info("=" * 60)
         if self.config.frontend.type != "none":
             logger.info("Frontend URL: http://%s:%d", self._public_api_node(), FRONTEND_PUBLIC_PORT)
-        logger.info("")
-        logger.info("To connect to head node (%s):", self.runtime.nodes.head)
-        logger.info(
-            "  srun %s --jobid %s -w %s --overlap --pty bash",
-            container_args,
-            self.runtime.job_id,
-            self.runtime.nodes.head,
-        )
 
-        # Print worker node connection commands
-        for node in self.runtime.nodes.compute:
-            if node != self.runtime.nodes.head:
-                logger.info("")
-                logger.info("To connect to worker node (%s):", node)
-                logger.info(
-                    "  srun %s --jobid %s -w %s --overlap --pty bash",
-                    container_args,
-                    self.runtime.job_id,
-                    node,
-                )
-
+        targets: list[tuple[str, WorkerMode | None]] = [(self.runtime.nodes.head, None)]
+        targets.extend((process.node, process.endpoint_mode) for process in self.backend_processes)
+        seen: set[tuple[str, str, str | None]] = set()
+        for node, mode in targets:
+            image = self._worker_container_image(mode) if mode else str(self.runtime.container_image)
+            options = self._worker_srun_options(mode) if mode else self.runtime.srun_options
+            resolved = resolve_container_name(
+                image,
+                reuse_container=self.runtime.reuse_container,
+                srun_options=options,
+                srun_export_env=container_creation_env(self.config),
+                job_id=str(self.runtime.job_id),
+            )
+            key = (node, image, resolved.name)
+            if key in seen:
+                continue
+            seen.add(key)
+            logger.info("")
+            logger.info("To connect to %s (%s):", f"{mode} worker" if mode else "head node", node)
+            logger.info("  %s", launcher.shell_command(self.runtime, node, image=image, container_name=resolved.name))
         logger.info("=" * 60)
         logger.info("")
 
@@ -319,7 +367,166 @@ class SweepOrchestrator(
         if setup.ignore_failure:
             logger.warning("host_setup failed on %s (ignore_failure: true, continuing)", ", ".join(failures))
             return
-        raise RuntimeError(f"host_setup failed on: {', '.join(failures)}")
+        message = f"host_setup failed on: {', '.join(failures)}"
+        raise SrtFailure(FailureCode.INFRA_SERVICE_FAILED, message, cause=Cause(producer="host_setup"))
+
+    # One probe per branch; the first that proves synchronisation prints its
+    # evidence and wins, so clock_sync_<node>.out records *which* source
+    # vouched (and, for chrony/ntp, the offset it reported). Every probe is
+    # read-only and unprivileged on stock images: timedatectl reads the kernel
+    # maxerror over D-Bus, chronyc/ntpq ask their daemon. The last
+    # branch reads that same kernel value directly through adjtimex(2), for
+    # hosts whose clock is disciplined but expose no daemon to ask: no systemd
+    # PID 1 or D-Bus (container-rooted Slurm nodes), no chrony/ntp CLI. Each
+    # probe's stderr is kept and printed on the failure path, so the .out says
+    # why nothing vouched ("Failed to connect to bus", "command not found", ...).
+    #
+    # The kernel probe is plain Python shipped inside the bash one-liner, so it
+    # must stay free of single quotes.
+    CLOCK_SYNC_ADJTIMEX_PROBE = textwrap.dedent(
+        """\
+        import ctypes
+        import sys
+
+        # Match systemd ntp_synced(): STA_UNSYNC can stay set when chrony disables RTC sync.
+        MAXERROR_LIMIT_US = 16_000_000
+
+
+        class timex(ctypes.Structure):  # struct timex, LP64 layout (adjtimex(2))
+            _fields_ = [
+                ("modes", ctypes.c_uint),
+                ("offset", ctypes.c_long),
+                ("freq", ctypes.c_long),
+                ("maxerror", ctypes.c_long),
+                ("esterror", ctypes.c_long),
+                ("status", ctypes.c_int),
+                ("constant", ctypes.c_long),
+                ("precision", ctypes.c_long),
+                ("tolerance", ctypes.c_long),
+                ("time", ctypes.c_long * 2),
+                ("tick", ctypes.c_long),
+                ("ppsfreq", ctypes.c_long),
+                ("jitter", ctypes.c_long),
+                ("shift", ctypes.c_int),
+                ("stabil", ctypes.c_long),
+                ("jitcnt", ctypes.c_long),
+                ("calcnt", ctypes.c_long),
+                ("errcnt", ctypes.c_long),
+                ("stbcnt", ctypes.c_long),
+                ("tai", ctypes.c_int),
+                ("pad", ctypes.c_int * 11),
+            ]
+
+
+        tx = timex()  # modes == 0: read-only query
+        state = ctypes.CDLL(None, use_errno=True).adjtimex(ctypes.byref(tx))
+        if state < 0:
+            sys.exit("adjtimex failed: errno %d" % ctypes.get_errno())
+        if tx.maxerror >= MAXERROR_LIMIT_US:
+            sys.exit("kernel clock unsynchronised: state %d status 0x%x maxerror %dus" % (state, tx.status, tx.maxerror))
+        print("maxerror %dus status 0x%x" % (tx.maxerror, tx.status))
+        """
+    )
+    CLOCK_SYNC_SCRIPT = (
+        'timedatectl=$(timedatectl show -p NTPSynchronized --value 2>&1); if grep -qx yes <<<"$timedatectl"; then '
+        'echo "$(hostname): timedatectl NTPSynchronized=yes"; exit 0; fi; '
+        "if chronyc=$(chronyc -n tracking 2>&1) && grep -Eq '^Leap status *: *Normal' <<<\"$chronyc\"; then "
+        'echo "$(hostname): chronyc Leap status Normal"; '
+        "grep -E '^(Reference ID|System time|Last offset)' <<<\"$chronyc\"; exit 0; fi; "
+        "if ntpq=$(ntpq -pn 2>&1) && grep -q '^[*]' <<<\"$ntpq\"; then "
+        'echo "$(hostname): ntpq has a selected peer"; grep \'^[*]\' <<<"$ntpq"; exit 0; fi; '
+        f"if adjtimex=$(python3 -c '{CLOCK_SYNC_ADJTIMEX_PROBE}' 2>&1); then "
+        'echo "$(hostname): kernel adjtimex maxerror below 16s ($adjtimex)"; exit 0; fi; '
+        '{ echo "$(hostname): system clock is not NTP-synchronised"; '
+        'echo "timedatectl: $timedatectl"; echo "chronyc: $chronyc"; echo "ntpq: $ntpq"; echo "adjtimex: $adjtimex"; } >&2; '
+        "exit 1"
+    )
+    CLOCK_SYNC_TIMEOUT_SECONDS = 30
+
+    @staticmethod
+    def _clock_sync_evidence(log: Path) -> str:
+        """First line the probe printed (which daemon vouched), formatted for the OK log line."""
+        try:
+            first = log.read_text().splitlines()[0].strip()
+        except (OSError, IndexError):
+            return ""
+        # The probe prefixes with "<hostname>: "; the log line already names the node.
+        return f" ({first.split(': ', 1)[-1]})" if first else ""
+
+    def _clock_sync_nodes(self) -> list[str]:
+        """Every node whose clock feeds a power artifact: collector host, benchmark client, workers."""
+        nodes = [
+            self.runtime.nodes.head,
+            self.runtime.nodes.bench,
+            self.runtime.nodes.infra,
+            *self.runtime.nodes.compute,
+        ]
+        return list(dict.fromkeys(nodes))
+
+    def _check_clock_sync(self) -> None:
+        """Refuse to start servers for a power run on nodes whose clocks are not NTP-synchronised.
+
+        DCGM power publication compares collector sample timestamps with the
+        benchmark child's window boundaries by raw float, so it holds only
+        when the hosts involved share a synchronised wall clock. This does not
+        measure skew -- it asks each node's own time daemon whether it is
+        locked -- but it catches the gross case (chrony down, misconfigured
+        image) before GPU time is spent.
+
+        Under ``telemetry.required`` a failure aborts the job here. Otherwise
+        the failing nodes are kept in ``_clock_sync_failures`` and handed to
+        the power session when it starts, so the manifest records
+        ``clock_sync_unverified`` and ``publication_valid: false`` instead of
+        silently claiming an alignment nobody checked.
+        """
+        self._clock_sync_failures: list[str] = []
+        telemetry = self.config.telemetry
+        if not (telemetry.enabled and telemetry.dcgm_exporter is not None and telemetry.clock_sync_check):
+            return
+        if os.environ.get("EVAL_ONLY", "false").lower() == "true":
+            return
+
+        nodes = self._clock_sync_nodes()
+        logger.info("clock_sync_check: probing NTP synchronisation on %d node(s)", len(nodes))
+        procs = []
+        for node in nodes:
+            log = self.runtime.log_dir / f"clock_sync_{node}.out"
+            proc = start_srun_process(
+                command=["bash", "-c", self.CLOCK_SYNC_SCRIPT],
+                nodelist=[node],
+                output=str(log),
+                container_image=None,  # bare host: the time daemon lives outside the container
+                het_group=self.runtime.nodes.het_group_for(node),
+            )
+            procs.append((node, proc, log))
+
+        failures = []
+        for node, proc, log in procs:
+            try:
+                returncode = proc.wait(timeout=self.CLOCK_SYNC_TIMEOUT_SECONDS)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                logger.error("clock_sync_check timed out on %s (see %s)", node, log)
+                failures.append(node)
+                continue
+            if returncode != 0:
+                logger.error("clock_sync_check failed on %s (see %s)", node, log)
+                failures.append(node)
+                continue
+            logger.info("clock_sync_check: %s OK%s", node, self._clock_sync_evidence(log))
+
+        if not failures:
+            logger.info("clock_sync_check: all %d node(s) report NTP-synchronised clocks", len(nodes))
+            return
+        message = (
+            f"clock_sync_check: {', '.join(failures)} did not report an NTP-synchronised clock; "
+            "power sample and measurement-window timestamps would not be comparable"
+        )
+        if telemetry.required:
+            raise SrtFailure(FailureCode.TELEMETRY_REQUIRED_FAILED, message, cause=Cause(producer="clock_sync_check"))
+        self._clock_sync_failures = failures
+        logger.warning("%s (telemetry.required is false; continuing, artifacts will be marked unpublishable)", message)
 
     def _run_host_teardown(self) -> None:
         """Undo host_setup after workers stop.
@@ -363,6 +570,8 @@ class SweepOrchestrator(
                 output=str(log),
                 container_image=str(self.runtime.container_image),
                 container_mounts=self.runtime.container_mounts,
+                reuse_container=self.runtime.reuse_container,
+                container_prepare_timeout_seconds=self.runtime.container_prepare_timeout_seconds,
                 het_group=self.runtime.nodes.het_group_for(node),
             )
             procs.append((node, proc, log))
@@ -371,7 +580,8 @@ class SweepOrchestrator(
             if proc.wait() != 0:
                 failures.append((node, log))
         if failures:
-            raise RuntimeError("Model staging failed on: " + ", ".join(f"{n} (see {log})" for n, log in failures))
+            message = "Model staging failed on: " + ", ".join(f"{n} (see {log})" for n, log in failures)
+            raise SrtFailure(FailureCode.INFRA_SERVICE_FAILED, message, cause=Cause(producer="stage_model"))
         logger.info("Model staging complete on %d node(s)", len(worker_nodes))
 
     def _ensure_model_cached(self) -> None:
@@ -388,6 +598,12 @@ class SweepOrchestrator(
         in cache and skip downloading entirely - no locks created.
         """
         if not self.runtime.is_hf_model:
+            return
+
+        if self.runtime.hf_snapshot_path:
+            logger.info(
+                "Using pinned HF snapshot %s; skipping unversioned model pre-download", self.runtime.hf_snapshot_path
+            )
             return
 
         hf_home = self._get_hf_home()
@@ -462,6 +678,8 @@ class SweepOrchestrator(
                 output=str(download_log),
                 container_image=str(self.runtime.container_image),
                 container_mounts=self.runtime.container_mounts,
+                reuse_container=self.runtime.reuse_container,
+                container_prepare_timeout_seconds=self.runtime.container_prepare_timeout_seconds,
                 env_to_set=hf_env,
                 use_bash_wrapper=False,  # command is already bash -c
                 het_group=self.runtime.nodes.het_group_for(download_node),
@@ -495,16 +713,25 @@ class SweepOrchestrator(
         """Run lm-eval after the main benchmark completes (or directly in eval-only mode)."""
         from srtctl.benchmarks import get_runner
 
+        # The eval harness uses a local HTTP endpoint, so run it beside the
+        # resolved public endpoint (router, nginx or direct worker).
+        eval_node = self._public_api_node()
+        bench_runtime = self.benchmark_runtime
+
         # In eval-only mode the benchmark health check was skipped, so do the
         # full model-ready wait here.  In post-benchmark mode a quick port
         # check is sufficient since the server already served traffic.
         if os.environ.get("EVAL_ONLY", "false").lower() == "true":
             logger.info("EVAL_ONLY: Waiting for server health before eval...")
             if not self._wait_for_service_ready(stop_event):
-                logger.error("Server did not become healthy for eval")
+                message = "Server did not become healthy for eval"
+                logger.error(message)
+                self.failures.write_unless_process_failed(SrtFailure(FailureCode.HEALTH_CHECK_TIMEOUT, message))
                 return 1
         else:
-            if not wait_for_port(self._public_api_node(), FRONTEND_PUBLIC_PORT, timeout=30):
+            probe_host = bench_runtime.benchmark_target_host or eval_node
+            probe_port = bench_runtime.benchmark_port
+            if not wait_for_port(probe_host, probe_port, timeout=30):
                 logger.error("Server health check failed before eval - skipping")
                 return 1
 
@@ -513,7 +740,7 @@ class SweepOrchestrator(
             # Recipe-provided dispatch (post_eval.command), with the same placeholders
             # the lm-eval runner fills in itself.
             placeholders = {
-                "{endpoint}": f"http://localhost:{self.runtime.frontend_port}",
+                "{endpoint}": bench_runtime.benchmark_endpoint,
                 "{infmax_workspace}": "/infmax-workspace",
             }
             cmd = list(self.config.post_eval.command)
@@ -525,8 +752,9 @@ class SweepOrchestrator(
             except ValueError as e:
                 logger.error("lm-eval runner not available: %s", e)
                 return 1
-            cmd = runner.build_command(self.config, self.runtime)
+            cmd = runner.build_command(self.config, bench_runtime)
 
+        logger.info("Eval node: %s", eval_node)
         logger.info("Eval command: %s", " ".join(cmd))
         logger.info("Eval log: %s", eval_log)
 
@@ -536,29 +764,7 @@ class SweepOrchestrator(
         env_to_set = {}
         for var in [
             *self.config.post_eval.passthrough_env,
-            "RUN_EVAL",
-            "EVAL_ONLY",
-            "IS_MULTINODE",
-            "FRAMEWORK",
-            "PRECISION",
-            "MODEL_PREFIX",
-            "RUNNER_TYPE",
-            "RESULT_FILENAME",
-            "SPEC_DECODING",
-            "ISL",
-            "OSL",
-            "MODEL",
-            "MODEL_PATH",
-            "MAX_MODEL_LEN",
-            "EVAL_MAX_MODEL_LEN",
-            "PREFILL_TP",
-            "PREFILL_EP",
-            "PREFILL_DP_ATTN",
-            "PREFILL_NUM_WORKERS",
-            "DECODE_TP",
-            "DECODE_EP",
-            "DECODE_DP_ATTN",
-            "DECODE_NUM_WORKERS",
+            *POST_EVAL_PASSTHROUGH_ENV,
         ]:
             val = os.environ.get(var)
             if val:
@@ -584,13 +790,16 @@ class SweepOrchestrator(
 
         proc = start_srun_process(
             command=cmd,
-            nodelist=[self.runtime.nodes.head],
+            step_name="eval",
+            nodelist=[eval_node],
             output=str(eval_log),
-            container_image=str(self.runtime.container_image),
+            container_image=str(self.config.post_eval.container_image or self.runtime.container_image),
             container_mounts=self.runtime.container_mounts,
+            reuse_container=self.runtime.reuse_container,
+            container_prepare_timeout_seconds=self.runtime.container_prepare_timeout_seconds,
             env_to_set=env_to_set,
             srun_options=self.runtime.srun_options,
-            het_group=self.runtime.nodes.het_group_for(self.runtime.nodes.head),
+            het_group=self.runtime.nodes.het_group_for(eval_node),
         )
 
         while proc.poll() is None:
@@ -601,6 +810,11 @@ class SweepOrchestrator(
             time.sleep(1)
 
         return proc.returncode or 0
+
+    def _record_signal(self, sig: str) -> None:
+        """Record the shutdown signal after any process failure that preceded it."""
+        self.failures.flush_process_failures()
+        self.failures.write(SrtFailure(FailureCode.TERMINATED, f"Received {sig}", subcode=sig))
 
     def run(self) -> int:
         """Run the complete sweep."""
@@ -627,8 +841,13 @@ class SweepOrchestrator(
 
         registry = ProcessRegistry(job_id=self.runtime.job_id)
         stop_event = threading.Event()
-        setup_signal_handlers(stop_event, registry)
-        start_process_monitor(stop_event, registry)
+        self.failures.registry = registry
+        self.failures.stop_event = stop_event
+        setup_signal_handlers(stop_event, registry, on_signal=self._record_signal)
+        # The supervisor relaunches workers whose role has a restart policy; it
+        # runs inside the monitor tick, ahead of the critical-failure check.
+        supervisor = self.build_worker_supervisor(registry, stop_event)
+        start_process_monitor(stop_event, registry, reconcile=supervisor.reconcile)
 
         exit_code = 1
 
@@ -642,6 +861,10 @@ class SweepOrchestrator(
             # Stage 0: Bare-host node setup (GPU clocks, kernel modules). Runs
             # before anything containerized so workers see the prepared node.
             self._run_host_setup()
+
+            # Stage 0b: power runs compare clocks across nodes; refuse to spend
+            # GPU time if any node is not NTP-synchronised.
+            self._check_clock_sync()
 
             # Stage 1: the discovery plane (etcd, NATS) as services. Implied by the
             # dynamo frontend; static/direct frontends imply nothing here.
@@ -674,6 +897,7 @@ class SweepOrchestrator(
             reporter.report(JobStatus.WORKERS, JobStage.WORKERS, "Starting workers")
             worker_procs = self.start_all_workers()
             registry.add_processes(worker_procs)
+            self.track_workers(supervisor, worker_procs)
 
             # Stage 3: Frontend
             reporter.report(JobStatus.FRONTEND, JobStage.FRONTEND, "Starting frontend")
@@ -682,7 +906,8 @@ class SweepOrchestrator(
                 registry.add_process(proc)
 
             # Stage 3b: sidecar services (start: after_frontend, the default),
-            # once workers and the frontend are healthy and before telemetry.
+            # launched right after the frontend process starts (overlapping model
+            # load before the worker-count health gate and telemetry).
             self.start_services("after_frontend", registry)
 
             if self.config.telemetry.enabled:
@@ -712,22 +937,30 @@ class SweepOrchestrator(
             self._print_connection_info()
 
             if self.serve_only:
-                exit_code = self.run_benchmark(registry, stop_event, reporter)
+                exit_code = self.run_benchmark(registry, stop_event, reporter, supervisor=supervisor)
             elif os.environ.get("EVAL_ONLY", "false").lower() == "true":
                 reporter.report(JobStatus.BENCHMARK, JobStage.BENCHMARK, "Running eval-only evaluation")
                 logger.info("EVAL_ONLY=true: Skipping benchmark stage and running lm-eval evaluation...")
                 exit_code = self._run_post_eval(stop_event)
                 if exit_code != 0:
-                    logger.error("Eval-only evaluation failed with exit code %d", exit_code)
+                    message = f"Eval-only evaluation failed with exit code {exit_code}"
+                    logger.error(message)
+                    if not self.failures.written:
+                        cause = Cause(producer="eval", return_code=exit_code)
+                        self.failures.write_unless_process_failed(
+                            SrtFailure(FailureCode.BENCHMARK_FAILED, message, cause=cause)
+                        )
                 else:
                     logger.info("Eval-only evaluation completed successfully")
             elif self.power_telemetry_blocks_benchmark():
-                logger.error("Required power telemetry failed startup - skipping the formal benchmark")
-                reporter.report(JobStatus.FAILED, JobStage.BENCHMARK, "Required power telemetry failed startup")
+                message = "Required power telemetry failed startup"
+                logger.error("%s - skipping the formal benchmark", message)
+                reporter.report(JobStatus.FAILED, JobStage.BENCHMARK, message)
+                self.failures.write(SrtFailure(FailureCode.TELEMETRY_REQUIRED_FAILED, message))
                 exit_code = 1
             else:
                 # Stage 4: Benchmark (status reported AFTER health check passes)
-                exit_code = self.run_benchmark(registry, stop_event, reporter)
+                exit_code = self.run_benchmark(registry, stop_event, reporter, supervisor=supervisor)
 
                 # Stage 5: Post-benchmark eval (optional, non-fatal)
                 if os.environ.get("RUN_EVAL", "false").lower() == "true" and exit_code == 0:
@@ -742,20 +975,32 @@ class SweepOrchestrator(
         except Exception as e:
             logger.exception("Error during sweep")
             reporter.report(JobStatus.FAILED, JobStage.CLEANUP, str(e))
+            self.failures.write_unless_process_failed(as_failure(e))
             exit_code = 1
 
         finally:
             logger.info("Cleanup")
             # NOTE: finalize before registry.cleanup() so samples and manifest are durable.
+            run_exit_code = exit_code
             exit_code = self.finalize_power_telemetry(exit_code, interrupted=stop_event.is_set())
             exit_code = self.finalize_cpu_power_telemetry(exit_code, interrupted=stop_event.is_set())
             exit_code = self.finalize_cpu_power_host_telemetry(exit_code, interrupted=stop_event.is_set())
+            if run_exit_code == 0 and exit_code != 0 and not self.failures.written:
+                self.failures.write(
+                    SrtFailure(FailureCode.TELEMETRY_REQUIRED_FAILED, "Required telemetry failed after the run")
+                )
+            if exit_code != 0 and not self.failures.written:
+                self.failures.write_unless_process_failed(
+                    SrtFailure(FailureCode.UNKNOWN, f"Sweep failed with exit code {exit_code}")
+                )
             stop_event.set()
             registry.cleanup()
             # After cleanup so the GPUs are idle before node state is reverted.
             self._run_host_teardown()
             if exit_code != 0:
                 registry.print_failure_details()
+            if restart_summary := supervisor.summary_line():
+                logger.warning("%s; details in %s", restart_summary, self.runtime.log_dir / WORKER_RESTARTS_FILENAME)
             # Deliberately AFTER _run_host_teardown(): the final pass plus its
             # thread-join can take up to DEFAULT_JOIN_TIMEOUT_SECONDS, and on
             # the SLURM walltime-kill path this feature exists to survive
@@ -769,7 +1014,7 @@ class SweepOrchestrator(
             # Post-process first: generate rollup, upload logs to S3, eagerly
             # push logs_url to the status API. Runs before report_completed so
             # the final PUT can reassert the artifact pointer.
-            self.run_postprocess(exit_code, reporter=reporter)
+            self.run_postprocess(exit_code, reporter=reporter, received_signal=registry.received_signal)
             if log_streamer is not None:
                 log_streamer.stop()
             reporter.report_completed(
@@ -795,13 +1040,20 @@ def main():
 
     setup_logging()
 
+    failures = FailureLog.disabled()
     try:
         config_path = Path(args.config)
+        failures = FailureLog.from_env(config_path) or failures
+        failures.rotate()
         if not config_path.exists():
-            logger.error("Config file not found: %s", config_path)
+            message = f"Config file not found: {config_path}"
+            logger.error(message)
+            failures.write(SrtFailure(FailureCode.JOB_PREPARATION_FAILED, message))
             sys.exit(1)
 
-        config = load_config(config_path)
+        with reraise_as(FailureCode.RECIPE_INVALID, Exception):
+            config = load_config(config_path)
+        failures.configure(config.reporting)
 
         # Check for setup_script override from CLI (passed via env var)
         setup_script_override = os.environ.get("SRTCTL_SETUP_SCRIPT")
@@ -809,21 +1061,23 @@ def main():
             logger.info("Setup script override: %s", setup_script_override)
             config = replace(config, setup_script=setup_script_override)
 
-        job_id = get_slurm_job_id()
+        job_id = get_launcher().job_id()
         if not job_id:
-            logger.error("Not running in SLURM (SLURM_JOB_ID not set)")
+            logger.error("Not running inside a job (SLURM_JOB_ID, or SRTCTL_JOB_ID under launcher: docker, not set)")
             sys.exit(1)
 
         # Type narrowing: job_id is str after the check above
         assert job_id is not None
         runtime = RuntimeContext.from_config(config, job_id)
-        orchestrator = SweepOrchestrator(config=config, runtime=runtime, serve_only=args.serve_only)
+        orchestrator = SweepOrchestrator(config=config, runtime=runtime, serve_only=args.serve_only, failures=failures)
         exit_code = orchestrator.run()
 
         sys.exit(exit_code)
 
-    except Exception:
+    except Exception as e:
         logger.exception("Fatal error")
+        if not failures.written:
+            failures.write(as_failure(e))
         sys.exit(1)
 
 

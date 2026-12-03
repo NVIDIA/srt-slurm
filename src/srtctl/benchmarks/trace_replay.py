@@ -73,7 +73,7 @@ class TraceReplayRunner(AIPerfBenchmarkRunner):
         runtime: RuntimeContext,
     ) -> list[str]:
         b = config.benchmark
-        endpoint = f"http://localhost:{runtime.frontend_port}"
+        endpoint = runtime.benchmark_endpoint
 
         model_name = config.served_model_name or config.model.path
 
@@ -85,7 +85,7 @@ class TraceReplayRunner(AIPerfBenchmarkRunner):
         ttft_threshold = getattr(b, "ttft_threshold_ms", None) or 2000
         itl_threshold = getattr(b, "itl_threshold_ms", None) or 25
 
-        tokenizer_path = str(runtime.model_path) if runtime.is_hf_model else "/model"
+        tokenizer_path = runtime.worker_model_arg
 
         cmd = [
             "bash",

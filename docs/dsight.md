@@ -13,12 +13,13 @@ indexed query semantics, static detail format and browser API.
 Before using DSight, agents must read this guide and load the applicable skills
 below by reading their `SKILL.md` files. This applies when building or querying
 reports, analyzing existing results, preparing dashboard views, or changing
-DSight code. The skills are maintained alongside DSight; no global installation
+DSight code. The skills are maintained in this repository; no global installation
 is required.
 
 | Skill | When to load it |
 | --- | --- |
-| [dsight-query](../src/srtctl/dsight/skills/dsight-query/SKILL.md) | Query an existing report, inspect source coverage, compare runs, or gather evidence for a dashboard view. Prefer the normalized SQLite cache through the read-only CLI, Python or MCP interface. |
+| [dsight-query](https://github.com/NVIDIA/srt-slurm/blob/main/.agents/skills/dsight-query/SKILL.md) | Query an existing report, inspect source coverage, compare runs, or gather evidence for a dashboard view. Prefer the normalized SQLite cache through the read-only CLI, Python or MCP interface. |
+| [slurm-job-sizing](https://github.com/NVIDIA/srt-slurm/blob/main/src/srtctl/dsight/skills/slurm-job-sizing/SKILL.md) | Prepare or submit Slurm jobs: prefer short, parallel hypothesis tests for debugging; size full runs from history and phase timing distributions while preserving non-preemptible resources. |
 
 ## Generate on a cluster login node
 
@@ -162,7 +163,10 @@ for alignment. The catalog includes every captured family, including families
 with no samples in the client trace interval. Presentation categories reuse the
 Tachometer taxonomy: **Frontend, Router, Workers, GPU, Host**, with subgroups
 such as engine scheduling, KV cache, and host memory. Unknown families remain
-selectable with their raw names and stored values.
+selectable with their raw names and stored values. A worker with a Dynamo sidecar
+can have a sidecar endpoint and a native engine endpoint; both belong to the same
+worker. See [worker metrics with Dynamo sidecars](dsight-data-flow.md#worker-metrics-with-dynamo-sidecars)
+for per-engine coverage, including TRT-LLM's missing engine endpoint.
 
 Worker logs can also supply metrics without Tachometer. The shared
 `LogMetricGenerator` interface normalizes these into the same series/catalog used
@@ -186,13 +190,14 @@ timestamp remain in the query evidence and are marked as chart gaps.
 Nsight worker filenames follow
 `<host>_<role>_w<index>_profile_rank<rank>.sqlite` for MPI ranks and
 `<host>_<role>_w<index>_profile_gpu<devices>.sqlite` for per-process workers
-(including TokenSpeed and SGLang captures); the role is `prefill`, `decode`, or `agg` as in the worker logs,
+(including TokenSpeed, SGLang and vLLM captures); the role is `prefill`, `decode`, or `agg` as in the worker logs,
 and a failover shadow engine's `_e<k>` suffix is retained as the report's
 engine. Frontend names follow `<host>_frontend_<index>.sqlite`. A `_window<n>`
 suffix is accepted. Unknown
 names remain unmapped. Imported NVTX categories are the frontend
 `preprocess.*`/`route.*`/`transport.*` ranges, TRT-LLM executor and scheduling
-ranges, SGLang `scheduler.*` stages, and TokenSpeed forward/graph-replay,
+ranges, SGLang `scheduler.*` stages, vLLM per-step `schedule: *` and
+`gpu_model_runner: *` stages, and TokenSpeed forward/graph-replay,
 input preparation, sampling, cache and commit annotations. OS PID/TID, GPU device
 sets and distributed ranks stay separate; a GPU-set filename does not imply rank 0.
 The default
@@ -323,7 +328,7 @@ per-request assignment of shared batch time is applied.
 
 ## Session zoom example
 
-Build the small client-only capture in [examples/dsight/fit-session](../examples/dsight/fit-session):
+Build the small client-only capture in [examples/dsight/fit-session](https://github.com/NVIDIA/srt-slurm/blob/main/examples/dsight/fit-session):
 
 ```bash
 uv run --no-dev srtctl dsight build examples/dsight/fit-session --output /tmp/dsight-fit-session
@@ -350,7 +355,8 @@ return total, offset, limit, range and items. Limits are at most 1,000; metric
 `summary`, `requests`, `request`, `lifecycle`, `metrics`, `profiles`, `nsys`,
 `cpu`, `iterations`, `server_spans`, `sources`. Rank filters follow the recorded
 `rank_kind`: TRT-LLM global rank (with local rank retained separately), TokenSpeed
-attention TP rank, or the Nsight report's recorded distributed rank. Prefer
+attention TP rank, the data-parallel rank of a worker's vLLM (`engine` label) or
+SGLang (`dp_rank` label) metrics, or the Nsight report's recorded distributed rank. Prefer
 `--profile` for captures that only identify a GPU set.
 
 Lifecycle queries return `available: false` and empty `stages`, `activities`,
@@ -419,11 +425,11 @@ The implementation separates these responsibilities:
 - `sources.py` parses shared filenames and discovers OTel captures;
   `identities.py` decodes common Dynamo identities from text and JSON logs.
   Both are independent of the backend engine.
-- `engines.py` contains frozen `EngineDialect` descriptors for TRT-LLM, TokenSpeed
-  and SGLang. Each can provide any subset of NVTX names/prefixes, a single-line
+- `engines.py` contains frozen `EngineDialect` descriptors for TRT-LLM, TokenSpeed,
+  SGLang and vLLM. Each can provide any subset of NVTX names/prefixes, a single-line
   log decoder and exact metric definitions. Log decoders return typed identity, iteration and snapshot observations.
   Decoding has no clocks, joins, filesystem access or UI state.
-- `log_metrics/base.py` defines the `LogMetricGenerator` Protocol and immutable
+- `log_metrics/base.py` defines the `LogMetricGenerator` abstract base class and immutable
   metric definitions/events. `log_metrics/tokenspeed.py` implements its
   Dynamo–TokenSpeed dialect, and `log_metrics/sglang.py` implements SGLang batch
   snapshots and completed-request statistics. `log_metrics/reader.py` normalizes all registered

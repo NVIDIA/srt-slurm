@@ -3,7 +3,13 @@
 
 """Tests for post-processing: benchmark extraction, S3 upload, and AI analysis."""
 
+import json
+import logging
+import os
+from pathlib import Path
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 from srtctl.core.schema import (
     DEFAULT_AI_ANALYSIS_PROMPT,
@@ -354,14 +360,12 @@ class TestS3Config:
         """A same-named file from another benchmark type (a custom runner's inputs.json) must not be dropped."""
         from srtctl.core.schema import DEFAULT_S3_EXCLUDE
 
-        aiperf_patterns = [p for p in DEFAULT_S3_EXCLUDE if not p.startswith("perf_dashboard")]
-        assert aiperf_patterns, DEFAULT_S3_EXCLUDE
-        for pattern in aiperf_patterns:
+        assert DEFAULT_S3_EXCLUDE
+        for pattern in DEFAULT_S3_EXCLUDE:
             assert pattern.startswith(("artifacts/*/", "sa-bench_*/*/")), pattern
         for name in ("server_metrics_export.jsonl", "gpu_telemetry_export.jsonl", "inputs.json"):
             assert f"artifacts/*/{name}" in DEFAULT_S3_EXCLUDE
             assert f"sa-bench_*/*/{name}" in DEFAULT_S3_EXCLUDE
-        assert "perf_dashboard_bundle/*" in DEFAULT_S3_EXCLUDE and "perf_dashboard.json" in DEFAULT_S3_EXCLUDE
 
     def test_full_config(self):
         """Test S3Config with all fields."""
@@ -856,6 +860,24 @@ class TestCopyConfigToLogs:
         assert (log_dir / GIT_STATE_FILENAME).exists()
         assert (log_dir / GIT_STATE_FILENAME).read_text() == "# srtctl git state snapshot\n"
 
+    def test_copies_when_the_log_dir_refuses_mode_changes(self, tmp_path, monkeypatch, caplog):
+        """Test files are copied without a warning when chmod is refused (SMB/CIFS fixed modes)."""
+        mixin, log_dir = self._create_mixin_with_runtime(tmp_path)
+        (tmp_path / "config.yaml").write_text("name: test\n")
+        real_chmod = os.chmod
+
+        def chmod_refused_in_log_dir(path, mode, *args, **kwargs):
+            if Path(path).resolve().is_relative_to(log_dir):
+                raise PermissionError(1, "Operation not permitted", str(path))
+            return real_chmod(path, mode, *args, **kwargs)
+
+        monkeypatch.setattr(os, "chmod", chmod_refused_in_log_dir)
+        with caplog.at_level(logging.WARNING):
+            mixin._copy_config_to_logs()
+
+        assert (log_dir / "config.yaml").read_text() == "name: test\n"
+        assert "Failed to copy" not in caplog.text
+
     def test_copy_failure_does_not_raise(self, tmp_path):
         """Test graceful handling when copy fails."""
         mixin, log_dir = self._create_mixin_with_runtime(tmp_path)
@@ -882,13 +904,56 @@ class TestBuildPowerEnergyReport:
         mixin.runtime.log_dir = log_dir
         return mixin
 
-    def test_skips_quietly_when_no_power_telemetry_present(self, tmp_path):
+    def test_skips_quietly_when_no_power_telemetry_present(self, tmp_path, caplog):
         """No benchmark.out / no samples.csv (telemetry disabled) must not raise or write anything."""
         mixin = self._create_mixin(tmp_path)
 
-        mixin._build_power_energy_report()  # should not raise
+        with caplog.at_level(logging.DEBUG, logger="srtctl.cli.mixins.postprocess_stage"):
+            mixin._build_power_energy_report()  # should not raise
 
         assert not (tmp_path / "power_energy_report.json").exists()
+        skipped = [r for r in caplog.records if "Power energy report skipped" in r.getMessage()]
+        assert [r.levelno for r in skipped] == [logging.DEBUG]
+
+    def test_says_why_at_info_when_power_was_collected_but_no_report_could_be_built(self, tmp_path, caplog):
+        """A run with power CSVs and no report is a finding, not a non-event: the sweep log must carry the reason.
+
+        Here the benchmark died before aiperf wrote profile_export_aiperf.json
+        (as run 3090377 did), so the report has no profiling window.
+        """
+        log_dir = tmp_path
+        (log_dir / "benchmark.out").write_text(
+            "17:59:31.680 NOTICE   Phase profiling (profiling) started (runner.py:593)\n"
+        )
+        conc_dir = log_dir / "agentic" / "conc_4" / "aiperf_artifacts"
+        conc_dir.mkdir(parents=True)
+        (conc_dir / "profile_export.jsonl").write_text(
+            json.dumps(
+                {
+                    "metadata": {
+                        "benchmark_phase": "profiling",
+                        "request_start_ns": 10_000_000_000,
+                        "request_end_ns": 20_000_000_000,
+                    }
+                }
+            )
+            + "\n"
+        )
+        # ...but no profile_export_aiperf.json: aiperf never reached its summary step.
+        cpu_csv = log_dir / "power" / "cpu" / "samples.csv"
+        cpu_csv.parent.mkdir(parents=True)
+        cpu_csv.write_text("schema_version,timestamp_unix,hostname,source,sensor,socket_id,power_w,total_power_w\n")
+        mixin = self._create_mixin(log_dir)
+
+        with caplog.at_level(logging.DEBUG, logger="srtctl.cli.mixins.postprocess_stage"):
+            mixin._build_power_energy_report()
+
+        assert not (log_dir / "power_energy_report.json").exists()
+        skipped = [r for r in caplog.records if "Power energy report skipped" in r.getMessage()]
+        assert len(skipped) == 1
+        assert skipped[0].levelno == logging.INFO
+        assert "power samples present" in skipped[0].getMessage()
+        assert "profile_export_aiperf.json" in skipped[0].getMessage()
 
     def test_writes_report_json_for_a_valid_run(self, tmp_path):
         import csv
@@ -983,7 +1048,7 @@ class TestArchiveScript:
             "artifacts/run_c32/server_metrics_export.jsonl": "m" * 5000,
             "artifacts/run_c128/profile_export.jsonl": "b" * 5000,
             "sa-bench_isl_128/conc_4/aiperf_artifacts/profile_export.jsonl": "c" * 5000,
-            "perf_dashboard_bundle/profile_export.jsonl": "d" * 5000,  # a copy; not an archive default
+            "unrelated/profile_export.jsonl": "d" * 5000,  # outside the configured archive roots
             "sweep_1.log": "log",
         }
         for rel, body in files.items():
@@ -1038,3 +1103,49 @@ class TestArchiveScript:
         assert result.stdout.strip() == ""
         assert "no file matched" in result.stderr
         assert list(out_dir.iterdir()) == []
+
+
+class TestAIAnalysisGhInstall:
+    """The gh CLI download in the AI-analysis container matches the node's architecture."""
+
+    def _gh_install_section(self, tmp_path):
+        from srtctl.cli.mixins.postprocess_stage import PostProcessStageMixin
+
+        mixin = PostProcessStageMixin()
+        mixin.runtime = MagicMock()
+        mixin.runtime.log_dir = tmp_path
+        mixin._postprocess_node = MagicMock(return_value=("node001", None))
+        proc = MagicMock()
+        proc.poll.return_value = 0
+        proc.returncode = 0
+        with patch("srtctl.cli.mixins.postprocess_stage.start_srun_process", return_value=proc) as mock_srun:
+            mixin._run_ai_analysis(AIAnalysisConfig(enabled=True, openrouter_api_key="sk-or-test"))
+        lines = mock_srun.call_args.kwargs["command"][2].splitlines()
+        start = next(i for i, line in enumerate(lines) if "Installing GitHub CLI" in line)
+        end = next(i for i, line in enumerate(lines) if "Dependencies installed" in line)
+        return "\n".join(["set -e", *lines[start:end]])
+
+    @pytest.mark.parametrize(("machine", "asset"), [("x86_64", "linux_amd64"), ("aarch64", "linux_arm64")])
+    def test_gh_tarball_matches_node_arch(self, tmp_path, machine, asset):
+        import subprocess
+
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        urls = tmp_path / "urls.txt"
+        stubs = {
+            "uname": f'echo "{machine}"',
+            "curl": f'echo "$*" >> "{urls}"; echo \'  "tag_name": "v2.0.0",\'',
+            "tar": "cat > /dev/null",
+        }
+        for name, body in stubs.items():
+            stub = bin_dir / name
+            stub.write_text(f"#!/bin/bash\n{body}\n")
+            stub.chmod(0o755)
+
+        section = self._gh_install_section(tmp_path)
+        env = {"PATH": f"{bin_dir}:/usr/bin:/bin"}
+        subprocess.run(["bash", "-c", section], env=env, check=True, capture_output=True, text=True)
+
+        downloads = [line for line in urls.read_text().splitlines() if "releases/download" in line]
+        assert len(downloads) == 1
+        assert f"gh_2.0.0_{asset}.tar.gz" in downloads[0]

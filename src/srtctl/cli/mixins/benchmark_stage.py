@@ -7,16 +7,20 @@ Benchmark stage mixin for SweepOrchestrator.
 Handles benchmark execution and profiling.
 """
 
+import functools
 import json
 import logging
 import re
 import shlex
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
-from srtctl.backends.trtllm import TRTLLMProtocol
+from srtctl.backends.base import WorkerMode
+from srtctl.backends.trtllm import TRTLLMBackend
+from srtctl.contract.failures import Cause, FailureCode, SrtFailure
 from srtctl.core.fingerprint import format_identity_verification, verify_identity
 from srtctl.core.health import wait_for_model
 from srtctl.core.ip_utils import url_host
@@ -30,23 +34,31 @@ from srtctl.core.power.contract import (
 from srtctl.core.processes import terminate_and_reap
 from srtctl.core.slurm import get_hostname_ip, start_srun_process
 from srtctl.core.status import JobStage, JobStatus, StatusReporter
+from srtctl.core.telemetry import sidecar_logical_worker_metrics_target, sidecar_worker_metrics_targets
 from srtctl.frontends import FRONTEND_NONE, get_frontend
-from srtctl.ports import FRONTEND_PUBLIC_PORT, SGLANG_HTTP_PORT_BASE
+from srtctl.ports import FRONTEND_PUBLIC_PORT
 from srtctl.runtime_scripts.nsys_window import finish as finish_nsys_windows
 
 _BENCHMARK_TERMINATE_TIMEOUT = 15.0
 _BENCHMARK_KILL_TIMEOUT = 10.0
+_BENCHMARK_STEP = "benchmark"
 # How often manual mode checks for failures and for terminal services finishing.
 MANUAL_POLL_SECONDS = 5.0
 
 if TYPE_CHECKING:
     from srtctl.benchmarks.base import BenchmarkRunner
+    from srtctl.chaos import ChaosRunner
+    from srtctl.cli.mixins.frontend_stage import FrontendTopology
     from srtctl.cli.mixins.telemetry_stage import TelemetryStageMixin
+    from srtctl.cli.mixins.worker_stage import WorkerStageMixin
+    from srtctl.core.failure_log import FailureLog
     from srtctl.core.processes import ManagedProcess, ProcessRegistry
     from srtctl.core.runtime import RuntimeContext
     from srtctl.core.schema import SrtConfig
+    from srtctl.core.supervisor import WorkerSupervisor
     from srtctl.core.topology import Endpoint, Process
-    from srtctl.frontends import FrontendProtocol
+    from srtctl.frontends import Frontend
+    from srtctl.services.config import ServiceConfig
 
 logger = logging.getLogger(__name__)
 
@@ -58,7 +70,7 @@ def _get_health_expectations(
 
     The frontend knows what its readiness endpoint counts (Dynamo generate
     registrations, Router-expanded DP ranks, logical workers); see
-    ``FrontendProtocol.health_expectations``.
+    ``Frontend.health_expectations``.
     """
     frontend = get_frontend(config.frontend.type)
     n_prefill, n_decode, count_desc = frontend.health_expectations(config, backend_processes)
@@ -101,6 +113,7 @@ class BenchmarkStageMixin:
     runtime: "RuntimeContext"
     benchmark_child_reaped: bool | None = None
     benchmark_child_allows_window_mutation: bool | None = None
+    failures: "FailureLog"
 
     @property
     def endpoints(self) -> list["Endpoint"]:
@@ -112,17 +125,20 @@ class BenchmarkStageMixin:
         """Backend worker processes."""
         raise NotImplementedError
 
-    def _orchestrator_node(self) -> str:
-        """Node the frontend/orchestrator runs on (honors frontend.placement.node)."""
-        placement = self.config.frontend.placement.location
-        if placement == "head":
-            return self.runtime.nodes.head
-        from srtctl.core.topology import placed_node
+    def capture_power_worker_identity(self, registry: "ProcessRegistry") -> None:
+        """Record the GPUs each worker holds for power telemetry (TelemetryStageMixin)."""
+        raise NotImplementedError
 
-        return placed_node(self.backend_processes, placement, self.runtime.nodes.head, kind="frontend.placement.node")
+    def _compute_frontend_topology(self) -> "FrontendTopology":
+        """Frontend and nginx placement (FrontendStageMixin)."""
+        raise NotImplementedError
+
+    def service_nodes(self, service: "ServiceConfig") -> list[str]:
+        """Physical nodes a service's placement selects (ServiceStageMixin)."""
+        raise NotImplementedError
 
     @property
-    def frontend(self) -> "FrontendProtocol | None":
+    def frontend(self) -> "Frontend | None":
         """The frontend implementation for ``frontend.type``; ``None`` for a services-only job."""
         if self.config.frontend.type == FRONTEND_NONE:
             return None
@@ -134,7 +150,38 @@ class BenchmarkStageMixin:
         direct_nodes = frontend.direct_endpoint_nodes(self.backend_processes) if frontend is not None else []
         if len(direct_nodes) == 1:
             return direct_nodes[0]
-        return self._orchestrator_node()
+        if self.config.frontend.placement.location == "head":
+            return self.runtime.nodes.head
+        topology = self._compute_frontend_topology()
+        return topology.nginx_node or topology.frontend_nodes[0]
+
+    @functools.cached_property
+    def _public_api_endpoint(self) -> tuple[str | None, str | None, int | None]:
+        """Resolved public frontend ``(node, ip, port)``; all None for ``frontend.type: none``."""
+        if self.config.frontend.type == FRONTEND_NONE:
+            return None, None, None
+        node = self._public_api_node()
+        ip = (
+            self.runtime.head_node_ip
+            if node == self.runtime.nodes.head
+            else get_hostname_ip(node, self.runtime.network_interface)
+        )
+        return node, ip, self.runtime.frontend_port
+
+    @functools.cached_property
+    def benchmark_runtime(self) -> "RuntimeContext":
+        """RuntimeContext routed to ``benchmark.target_service`` when set, else ``self.runtime``."""
+        if self.config.benchmark.target_service is None:
+            return self.runtime
+        resolved = self.config.resolve_benchmark_target_service()
+        if resolved is None:
+            return self.runtime
+        service, port = resolved
+        nodes = self.service_nodes(service)
+        if not nodes:
+            raise RuntimeError(f"benchmark.target_service {service.name!r} selected no nodes in this allocation")
+        host = get_hostname_ip(nodes[0], self.runtime.network_interface)
+        return replace(self.runtime, benchmark_target_host=host, benchmark_target_port=port)
 
     def _benchmark_node(self) -> str:
         """Node the benchmark client runs on (honors benchmark.placement.node).
@@ -150,7 +197,7 @@ class BenchmarkStageMixin:
 
         return placed_node(self.backend_processes, placement, self.runtime.nodes.head, kind="benchmark.placement.node")
 
-    def _logical_worker_endpoints(self) -> list[tuple[str, str, int]]:
+    def _logical_worker_endpoints(self) -> list[tuple[WorkerMode, str, int]]:
         """Return ``(mode, IP, port)`` for every routable worker endpoint.
 
         Positive HTTP ports identify Router-facing node-local vLLM pools;
@@ -163,7 +210,7 @@ class BenchmarkStageMixin:
         frontend = self.frontend
         if frontend is None:
             return []
-        endpoints: list[tuple[str, str, int]] = []
+        endpoints: list[tuple[WorkerMode, str, int]] = []
         for process in self.backend_processes:
             port = frontend.worker_endpoint_port(process, self.config, self.runtime)
             if port is None:
@@ -172,7 +219,7 @@ class BenchmarkStageMixin:
             endpoints.append((process.endpoint_mode, host, port))
         return endpoints
 
-    def _profiling_worker_endpoints(self) -> list[tuple[str, str, int]]:
+    def _profiling_worker_endpoints(self) -> list[tuple[WorkerMode, str, int]]:
         """Return only the process endpoints that control this capture.
 
         Iteration-triggered Nsight captures for vLLM and SGLang target either
@@ -188,7 +235,7 @@ class BenchmarkStageMixin:
         if frontend is None:
             return []
         leader_only_control = frontend.profiling_control_is_leader_only(self.config)
-        endpoints: list[tuple[str, str, int]] = []
+        endpoints: list[tuple[WorkerMode, str, int]] = []
         selected_modes: set[str] = set()
         for process in self.backend_processes:
             worker_index = process.endpoint_index
@@ -298,7 +345,7 @@ class BenchmarkStageMixin:
         )
 
     @staticmethod
-    def _get_worker_endpoint_env(endpoints: list[tuple[str, str, int]]) -> dict[str, str]:
+    def _get_worker_endpoint_env(endpoints: list[tuple[WorkerMode, str, int]]) -> dict[str, str]:
         """Build mode-specific benchmark environment from logical endpoints."""
         env: dict[str, str] = {}
         prefixes = {"prefill": "PREFILL", "decode": "DECODE", "agg": "AGG"}
@@ -324,15 +371,14 @@ class BenchmarkStageMixin:
         """
         from srtctl.services.implicit import effective_services
 
-        service_nodes = getattr(self, "service_nodes", None)
-        if service_nodes is None:
+        if type(self).service_nodes is BenchmarkStageMixin.service_nodes:
             return {}
         env: dict[str, str] = {}
         for entry in effective_services(self.config):
             service = entry.service
             if service.external:
                 continue
-            nodes = service_nodes(service)
+            nodes = self.service_nodes(service)
             if not nodes:
                 continue
             key = re.sub(r"[^A-Za-z0-9]", "_", service.name).upper()
@@ -341,23 +387,33 @@ class BenchmarkStageMixin:
                 get_hostname_ip(node, self.runtime.network_interface) for node in nodes
             )
             env[f"SRT_SERVICE_{key}_NODE_COUNT"] = str(len(nodes))
+            if service.effective_port is not None:
+                env[f"SRT_SERVICE_{key}_PORT"] = str(service.effective_port)
         return env
 
     def run_benchmark(
-        self, registry: "ProcessRegistry", stop_event: threading.Event, reporter: StatusReporter | None = None
+        self,
+        registry: "ProcessRegistry",
+        stop_event: threading.Event,
+        reporter: StatusReporter | None = None,
+        supervisor: "WorkerSupervisor | None" = None,
     ) -> int:
         """Run the benchmark."""
         serve_only = bool(getattr(self, "serve_only", False))
         logger.info("Waiting for workers to be ready...")
 
         if not self._wait_for_service_ready(stop_event):
-            logger.error("Server did not become healthy")
+            message = "Server did not become healthy"
+            logger.error(message)
+            self.failures.write_unless_process_failed(SrtFailure(FailureCode.HEALTH_CHECK_TIMEOUT, message))
             if reporter:
                 stage = JobStage.FRONTEND if serve_only else JobStage.BENCHMARK
                 reporter.report(JobStatus.FAILED, stage, "Workers failed health check")
             return 1
 
         logger.info("Server is healthy")
+        if self.config.telemetry.enabled and self.config.telemetry.dcgm_exporter is not None:
+            self.capture_power_worker_identity(registry)
         write_server_ready_marker(self.runtime.log_dir)
 
         # Identity verification: compare recipe identity against runtime fingerprints
@@ -411,8 +467,13 @@ class BenchmarkStageMixin:
             while not stop_event.is_set():
                 if terminal and all(not proc.is_running for proc in terminal):
                     exit_code = max((proc.exit_code or 0) for proc in terminal)
+                    process_failed = exit_code != 0 and self.failures.flush_process_failures()
                     for proc in terminal:
-                        logger.info("Terminal service step %s exited with code %s", proc.name, proc.exit_code)
+                        message = f"Terminal service step {proc.name} exited with code {proc.exit_code}"
+                        logger.info(message)
+                        if proc.exit_code and not process_failed:
+                            cause = Cause(producer=proc.name, return_code=proc.exit_code)
+                            self.failures.write(SrtFailure(FailureCode.BENCHMARK_FAILED, message, cause=cause))
                     if exit_code:
                         logger.error("Terminal service(s) failed; job exit code %d", exit_code)
                     else:
@@ -420,8 +481,18 @@ class BenchmarkStageMixin:
                     return exit_code
                 if registry.check_failures():
                     logger.error("Worker failure detected while serving")
+                    self.failures.flush_process_failures()
                     return 1
                 time.sleep(MANUAL_POLL_SECONDS)
+            # The process monitor ticks faster than this loop and sets stop_event
+            # itself when a critical process dies; a stop that follows such a
+            # failure is a failed run, not a clean shutdown.
+            # Read the recorded failures rather than scanning again: by now the
+            # monitor's cleanup has SIGTERMed everything else too.
+            if registry.has_failures:
+                logger.error("Worker failure detected while serving")
+                self.failures.flush_process_failures()
+                return 1
             return 0
 
         logger.info("Starting benchmark")
@@ -435,6 +506,7 @@ class BenchmarkStageMixin:
             runner = get_runner(benchmark_type)
         except ValueError as e:
             logger.error("%s", e)
+            self.failures.write(SrtFailure(FailureCode.RECIPE_INVALID, str(e)))
             return 1
 
         # Validate config
@@ -442,6 +514,7 @@ class BenchmarkStageMixin:
         if errors:
             for error in errors:
                 logger.error("Config error: %s", error)
+            self.failures.write(SrtFailure(FailureCode.RECIPE_INVALID, "; ".join(errors)))
             return 1
 
         logger.info("Running %s benchmark", runner.name)
@@ -461,20 +534,49 @@ class BenchmarkStageMixin:
         for proc in tachometer_procs:
             registry.add_process(proc)
 
-        # Run the benchmark script
+        # Run the benchmark script (and optional concurrent chaos timeline)
         benchmark_log = self.runtime.log_dir / "benchmark.out"
+        chaos_runner = self._start_chaos_runner(registry, stop_event, supervisor)
         try:
             exit_code = self._run_benchmark_script(runner, benchmark_log, stop_event)
         finally:
+            if chaos_runner is not None:
+                chaos_runner.stop()
             if tachometer_procs:
                 cast("TelemetryStageMixin", self).stop_tachometer(tachometer_procs)
 
         if exit_code != 0:
-            logger.error("Benchmark failed with exit code %d", exit_code)
+            message = f"Benchmark failed with exit code {exit_code}"
+            logger.error(message)
+            cause = Cause(producer="benchmark", return_code=exit_code)
+            self.failures.write_unless_process_failed(SrtFailure(FailureCode.BENCHMARK_FAILED, message, cause=cause))
         else:
             logger.info("Benchmark completed successfully")
 
         return exit_code
+
+    def _start_chaos_runner(
+        self,
+        registry: "ProcessRegistry",
+        stop_event: threading.Event,
+        supervisor: "WorkerSupervisor | None",
+    ) -> "ChaosRunner | None":
+        """Start the concurrent chaos fault timeline if ``config.chaos`` has events."""
+        if not self.config.chaos.enabled:
+            return None
+        from srtctl.chaos import ChaosRunner
+
+        chaos_runner = ChaosRunner(
+            chaos=self.config.chaos,
+            config=self.config,
+            runtime=self.runtime,
+            registry=registry,
+            supervisor=supervisor,
+            endpoint_groups=cast("WorkerStageMixin", self).worker_endpoint_groups(),
+            stop_event=stop_event,
+        )
+        chaos_runner.start()
+        return chaos_runner
 
     def _run_benchmark_script(
         self,
@@ -483,12 +585,12 @@ class BenchmarkStageMixin:
         stop_event: threading.Event,
     ) -> int:
         """Run the actual benchmark script."""
-
-        cmd = runner.build_command(self.config, self.runtime)
+        bench_runtime = self.benchmark_runtime
+        cmd = runner.build_command(self.config, bench_runtime)
         env_to_set = self._get_benchmark_env(runner)
-        env_to_set.update(runner.get_environment(self.config, self.runtime))
-        container_image = runner.get_container_image(self.config, self.runtime)
-        container_mounts = runner.get_container_mounts(self.config, self.runtime)
+        env_to_set.update(runner.get_environment(self.config, bench_runtime))
+        container_image = runner.get_container_image(self.config, bench_runtime)
+        container_mounts = runner.get_container_mounts(self.config, bench_runtime)
 
         logger.info("Script: %s", runner.script_path)
         logger.info("Command: %s", shlex.join(cmd))
@@ -512,9 +614,12 @@ class BenchmarkStageMixin:
         bench_node = self._benchmark_node()
         proc = start_srun_process(
             command=cmd,
+            step_name=_BENCHMARK_STEP,
             nodelist=[bench_node],
             output=str(log_file),
             container_image=str(container_image),
+            reuse_container=self.runtime.reuse_container,
+            container_prepare_timeout_seconds=self.runtime.container_prepare_timeout_seconds,
             container_mounts=container_mounts,
             env_to_set=env_to_set,
             srun_options=self.runtime.srun_options,
@@ -558,6 +663,7 @@ class BenchmarkStageMixin:
             if proc.poll() is None:
                 outcome = terminate_and_reap(
                     proc,
+                    step_name=_BENCHMARK_STEP,
                     terminate_timeout=_BENCHMARK_TERMINATE_TIMEOUT,
                     kill_timeout=_BENCHMARK_KILL_TIMEOUT,
                 )
@@ -578,7 +684,7 @@ class BenchmarkStageMixin:
     def _get_benchmark_profiling_env(
         self,
         runner: "BenchmarkRunner",
-        profiling_endpoints: list[tuple[str, str, int]] | None = None,
+        profiling_endpoints: list[tuple[WorkerMode, str, int]] | None = None,
     ) -> dict[str, str]:
         """Get environment variables for the benchmark script."""
         env: dict[str, str] = {}
@@ -656,7 +762,10 @@ class BenchmarkStageMixin:
             env["BENCH_MODEL_NAME"] = self.config.served_model_name
             env["HEAD_NODE"] = self.runtime.nodes.head
             env["HEAD_PORT"] = str(self.runtime.frontend_port)
-            env["PROFILE_WORKER_PORT"] = str(SGLANG_HTTP_PORT_BASE)
+            # The IP lists share one port: the HTTP port of the first leader on each node.
+            http_ports = [process.http_port for process in self.backend_processes if process.http_port > 0]
+            if http_ports:
+                env["PROFILE_WORKER_PORT"] = str(min(http_ports))
 
         # Let benchmark scripts know the backend type so they can select the right profiling lib
         if self.config.backend_type == "trtllm":
@@ -709,18 +818,20 @@ class BenchmarkStageMixin:
         windows_dir = self.runtime.container_log_dir / telemetry.storage_subdir / WINDOWS_DIRNAME
         return {MEASUREMENT_WINDOW_DIR_ENV: str(windows_dir)}
 
-    def _get_aiperf_server_metrics_env(
-        self,
-        logical_endpoints: list[tuple[str, str, int]] | None = None,
-        *,
-        logical_workers_only: bool = False,
-    ) -> dict[str, str]:
+    def _get_aiperf_server_metrics_env(self, *, logical_workers_only: bool = False) -> dict[str, str]:
         """Build server metrics URLs for AIPerf benchmarks.
 
         Built-in AIPerf runners retain their existing physical-process metrics
         behavior, which is required by vLLM data-parallel layouts. Custom
-        benchmarks use logical worker leaders so distributed SGLang follower
-        ranks are not advertised as separate engines.
+        benchmarks use logical worker leaders so distributed follower ranks are
+        not advertised as separate engines, except followers that run
+        data-parallel ranks of their own: SGLang attention-DP ranks and vLLM
+        per-GPU or node-local DP groups (see ``_process_owns_dp_ranks``).
+        In a Dynamo sidecar job, built-in runners get exactly what Tachometer
+        scrapes (``sidecar_worker_metrics_targets``): each sidecar's runtime
+        endpoint and each native engine's own Prometheus endpoint. Custom
+        runners keep one URL per logical leader, aligned with
+        ``SRT_*_ENDPOINTS`` (``sidecar_logical_worker_metrics_target``).
         """
         urls: list[str] = []
         frontend = self.frontend
@@ -733,41 +844,59 @@ class BenchmarkStageMixin:
         # native commands and do not consume dynamo_metrics_flags.
         dynamo_trtllm_metrics_disabled = (
             frontend.worker_launch == "dynamo"
-            and isinstance(backend, TRTLLMProtocol)
+            and isinstance(backend, TRTLLMBackend)
             and not (
                 (not self.config.dynamo.sidecar and backend.dynamo_metrics_flags) or backend.publish_events_and_metrics
             )
         )
-        metrics_path = frontend.metrics_path
-        if logical_workers_only:
-            # Sidecars use native worker commands, so publish_metrics does not
-            # control their existing logical-worker URL discovery. Their native
-            # HTTP metrics live on the logical endpoint, not the sidecar's port.
-            if self.config.dynamo.sidecar:
-                if logical_endpoints is None:
-                    logical_endpoints = self._logical_worker_endpoints()
-                urls = [f"http://{host}:{port}{metrics_path}" for _, host, port in logical_endpoints]
-            elif not dynamo_trtllm_metrics_disabled:
+        if self.config.dynamo.sidecar and logical_workers_only:
+            # One live URL per routable logical leader, in SRT_*_ENDPOINTS order;
+            # consumers such as drain detection read them positionally. Like the
+            # other sidecar URLs before it, this list is not gated on TRT-LLM's
+            # publish flags, which never reach a sidecar.
+            for process in self.backend_processes:
+                if frontend.worker_endpoint_port(process, self.config, self.runtime) is None:
+                    continue
+                target = sidecar_logical_worker_metrics_target(process, self.backend_processes, backend, frontend)
+                if target is not None:
+                    host = get_hostname_ip(process.node, self.runtime.network_interface)
+                    urls.append(f"http://{url_host(host)}:{target.port}{target.path}")
+        elif self.config.dynamo.sidecar:
+            # Only processes that run a sidecar serve its runtime metrics, and the
+            # native engine serves its own on a separate port (for TRT-LLM, the
+            # OpenEngine Prometheus listener, only with the performance-metrics
+            # opt-in). TRT-LLM sidecars do not receive --publish-metrics, so
+            # only the legacy combined flag opens the gate above; runtime-only
+            # metrics are not advertised as an engine-metrics capture.
+            if not dynamo_trtllm_metrics_disabled:
+                for target in sidecar_worker_metrics_targets(self.backend_processes, backend, frontend):
+                    host = get_hostname_ip(target.process.node, self.runtime.network_interface)
+                    urls.append(f"http://{url_host(host)}:{target.port}{target.path}")
+        elif logical_workers_only:
+            if not dynamo_trtllm_metrics_disabled:
                 for process in self.backend_processes:
-                    if frontend.worker_endpoint_port(process, self.config, self.runtime) is None:
+                    routable = frontend.worker_endpoint_port(process, self.config, self.runtime) is not None
+                    if not routable and not self._process_owns_dp_ranks(process):
                         continue
                     # Routability does not imply metrics support. The frontend
                     # owns both the supported ranks/roles and the metrics port.
                     port = frontend.worker_metrics_port(process, self.runtime)
-                    if port is None:
+                    metrics_path = frontend.worker_metrics_path(backend, process.endpoint_mode)
+                    if port is None or metrics_path is None:
                         continue
                     host = get_hostname_ip(process.node, self.runtime.network_interface)
                     urls.append(f"http://{host}:{port}{metrics_path}")
         elif frontend.worker_launch == "direct":
             # Every rank the frontend says serves metrics. trtllm-serve mounts its
             # Prometheus route only when the engine runs with return_perf_metrics
-            # (expand_trtllm_serve_defaults sets it on every trtllm_serve recipe;
+            # (expand_trtllm_serve_defaults sets it on every direct-worker recipe;
             # an explicit false opts out), so gate each worker on its own engine
             # config -- publish_events_and_metrics is a dynamo.trtllm flag that
             # never reaches a trtllm-serve worker.
             for process in self.backend_processes:
                 port = frontend.worker_metrics_port(process, self.runtime)
-                if port is None:
+                metrics_path = frontend.worker_metrics_path(backend, process.endpoint_mode)
+                if port is None or metrics_path is None:
                     continue
                 if is_trtllm and not self.config.backend.get_config_for_mode(process.endpoint_mode).get(
                     "return_perf_metrics"
@@ -777,14 +906,13 @@ class BenchmarkStageMixin:
                 urls.append(f"http://{host}:{port}{metrics_path}")
         # Dynamo TRT-LLM engine metrics require either the metrics-only
         # flag (the default) or the legacy combined flag (also enabled by
-        # observability). Retain the existing sidecar gate because sidecars
-        # do not receive --publish-metrics. An explicit legacy False disables
-        # both flags. Runtime-only metrics may still exist with publication disabled,
+        # observability). An explicit legacy False disables both flags. Runtime-only metrics may still exist with publication disabled,
         # but must not be advertised as an engine-metrics capture.
         elif not dynamo_trtllm_metrics_disabled:
             for process in self.backend_processes:
                 port = frontend.worker_metrics_port(process, self.runtime)
-                if port is None:
+                metrics_path = frontend.worker_metrics_path(backend, process.endpoint_mode)
+                if port is None or metrics_path is None:
                     continue
                 host = get_hostname_ip(process.node, self.runtime.network_interface)
                 urls.append(f"http://{host}:{port}{metrics_path}")
@@ -815,6 +943,19 @@ class BenchmarkStageMixin:
 
         return {"AIPERF_SERVER_METRICS_URLS": ",".join(urls)}
 
+    def _process_owns_dp_ranks(self, process: "Process") -> bool:
+        """Whether a worker rank exports metrics for data-parallel ranks of its own.
+
+        A pure-TP follower serves no engine of its own. With SGLang attention DP
+        (``attn-dp-size`` or ``dp-size`` > 1), every physical process schedules
+        distinct DP ranks and exports their cache and load metrics. With vLLM
+        data parallelism, every per-GPU rank and every node-local DP group serves
+        the requests routed to its ranks and exports their request, token and
+        speculative-decoding counters. Scraping only the leader drops them. The
+        backend decides (``Backend.owns_dp_ranks``).
+        """
+        return self.config.backend.owns_dp_ranks(process)
+
     def _get_benchmark_env(self, runner: "BenchmarkRunner") -> dict[str, str]:
         """Get environment variables for the benchmark script."""
         from srtctl.benchmarks.base import AIPerfBenchmarkRunner
@@ -832,7 +973,7 @@ class BenchmarkStageMixin:
             if gpus_per_node is not None:
                 env["SRT_GPUS_PER_NODE"] = str(gpus_per_node)
             worker_nodes = getattr(getattr(self.runtime, "nodes", None), "worker", None)
-            if isinstance(worker_nodes, (list, tuple)):
+            if isinstance(worker_nodes, list | tuple):
                 env["SRT_WORKER_NODES"] = ",".join(worker_nodes)
         env["SRTCTL_FRONTEND_TYPE"] = self.config.frontend.type
 
@@ -840,10 +981,17 @@ class BenchmarkStageMixin:
         # a different node than the orchestrator (e.g. benchmark.placement.node: last_decode
         # with frontend.placement.node: first_decode), "localhost" is wrong — the
         # command should target http://$SRT_FRONTEND_HOST:$SRT_FRONTEND_PORT.
-        # A services-only job (frontend.type none) has no endpoint to point at.
-        if self.config.frontend.type != "none":
-            env["SRT_FRONTEND_HOST"] = get_hostname_ip(self._public_api_node(), self.runtime.network_interface)
-            env["SRT_FRONTEND_PORT"] = str(self.runtime.frontend_port)
+        # When benchmark.target_service is set, redirect the benchmark endpoint to
+        # that service (e.g. a gateway in front of the frontend).
+        bench_runtime = self.benchmark_runtime
+        if bench_runtime.benchmark_target_host is not None:
+            env["SRT_FRONTEND_HOST"] = bench_runtime.benchmark_target_host
+            env["SRT_FRONTEND_PORT"] = str(bench_runtime.benchmark_port)
+        else:
+            _fe_node, fe_ip, fe_port = self._public_api_endpoint
+            if fe_ip is not None and fe_port is not None:
+                env["SRT_FRONTEND_HOST"] = fe_ip
+                env["SRT_FRONTEND_PORT"] = str(fe_port)
 
         # Propagate top-level recipe environment to the bench step. Workers
         # already get this via worker_stage; benches need it too for things
@@ -872,7 +1020,7 @@ class BenchmarkStageMixin:
                 env.update(self._get_aiperf_server_metrics_env())
             elif is_custom:
                 assert logical_endpoints is not None
-                env.update(self._get_aiperf_server_metrics_env(logical_endpoints, logical_workers_only=True))
+                env.update(self._get_aiperf_server_metrics_env(logical_workers_only=True))
         if isinstance(runner, AIPerfBenchmarkRunner) and self.config.benchmark.aiperf_package:
             env["AIPERF_PACKAGE"] = self.config.benchmark.aiperf_package
 

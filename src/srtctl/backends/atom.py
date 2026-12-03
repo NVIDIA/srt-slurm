@@ -15,50 +15,30 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal
 from marshmallow import Schema
 from marshmallow_dataclass import dataclass
 
-from srtctl.backends.base import BoundRolesField, RoleSettings, role_args, role_env
+from srtctl.backends.base import Backend, BoundRolesField, RoleSettings, WorkerMode, role_args
 from srtctl.ports import DYN_SYSTEM_PORT_BASE, LMCACHE_SERVER_PORT
 
 if TYPE_CHECKING:
-    from srtctl.backends.base import SrunConfig
     from srtctl.core.runtime import RuntimeContext
     from srtctl.core.schema import ProfilingConfig
     from srtctl.core.topology import Endpoint, NodePortAllocator, Process
 
-WorkerMode = Literal["prefill", "decode", "agg"]
-
 
 @dataclass(frozen=True)
-class AtomProtocol:
+class AtomBackend(Backend):
     """Launch ``atom.entrypoints.openai_server`` on ROCm workers."""
 
+    # Engine type discriminator.
     type: Literal["atom"] = "atom"
     # The roles this engine runs (`roles.<role>` of the recipe), bound by SrtConfig and
     # never written on `engine:`. Per-role env and native ATOM CLI args are read from here.
     roles: Mapping[str, RoleSettings] = field(default_factory=dict, metadata={"marshmallow_field": BoundRolesField()})
+    # KV-transfer connector between prefill and decode workers.
     connector: Literal["mooncake"] = "mooncake"
+    # Mooncake transport; unset lets ATOM choose.
     mooncake_protocol: Literal["rdma", "tcp"] | None = None
 
     Schema: ClassVar[builtins.type[Schema]] = Schema
-
-    def get_srun_config(self) -> SrunConfig:
-        from srtctl.backends.base import SrunConfig
-
-        return SrunConfig(mpi=None, oversubscribe=False, launch_per_endpoint=False)
-
-    def fatal_log_patterns(self, mode: WorkerMode) -> tuple[str, ...]:
-        """The srun step exits with the engine; its exit code is the whole story."""
-        return ()
-
-    def get_config_for_mode(self, mode: WorkerMode) -> dict[str, Any]:
-        """The role's native ATOM CLI arguments (``roles.<role>.args``)."""
-        return role_args(self.roles, mode)
-
-    def get_environment_for_mode(self, mode: WorkerMode) -> dict[str, str]:
-        """The role's environment (``roles.<role>.env``)."""
-        return role_env(self.roles, mode)
-
-    def get_process_environment(self, process: Process) -> dict[str, str]:
-        return {}
 
     def get_served_model_name(self, default: str) -> str:
         """The name ATOM serves: a role's ``served-model-name``, else its literal ``--model``."""
@@ -68,23 +48,6 @@ class AtomProtocol:
             if name:
                 return name
         return default
-
-    @property
-    def mooncake_kv_store(self) -> None:
-        return None
-
-    @property
-    def failover(self) -> None:
-        return None
-
-    def get_mooncake_worker_env(self, infra_node_ip: str, local_hostname: str) -> dict[str, str]:
-        return {}
-
-    def get_failover_environment(self, process: Process, job_id: str) -> dict[str, str]:
-        return {}
-
-    def should_set_visible_devices(self) -> bool:
-        return True
 
     def allocate_endpoints(
         self,
@@ -97,6 +60,7 @@ class AtomProtocol:
         gpus_per_node: int,
         available_nodes: Sequence[str],
         spread_workers: bool = False,
+        gpu_indices_by_mode: Mapping[WorkerMode, Sequence[frozenset[int]]] | None = None,
     ) -> list[Endpoint]:
         from srtctl.core.topology import allocate_endpoints
 
@@ -110,6 +74,7 @@ class AtomProtocol:
             gpus_per_node=gpus_per_node,
             available_nodes=available_nodes,
             spread_workers=spread_workers,
+            gpu_indices_by_mode=gpu_indices_by_mode,
         )
 
     def endpoints_to_processes(
@@ -192,7 +157,7 @@ class AtomProtocol:
                 "--server-port",
                 str(process.http_port),
                 "-tp",
-                str(len(process.gpu_indices)),
+                str(_tensor_parallel_size(len(process.gpu_indices), config)),
             ]
         )
         kv_transfer_config = self._kv_transfer_config(process, worker_ip, extra_connectors)
@@ -220,3 +185,31 @@ def _config_to_cli_args(config: dict[str, Any]) -> list[str]:
 
 def _canonical_arg_key(key: str) -> str:
     return key.lstrip("-").replace("_", "-")
+
+
+# ATOM sizes a worker as tp x pp x pcp GPUs; decode context parallelism reuses the TP GPUs.
+_GPU_SPLITTING_ARGS = ("pipeline-parallel-size", "prefill-context-parallel-size")
+
+
+def _tensor_parallel_size(gpu_count: int, config: Mapping[str, Any]) -> int:
+    """The worker's GPUs left for tensor parallelism after its pipeline and prefill-context stages.
+
+    Reads the arguments ``_config_to_cli_args`` passes: ``null`` and ``false`` are omitted, so they leave ATOM's
+    default of 1.
+    """
+    stages = 1
+    seen: set[str] = set()
+    for key, value in config.items():
+        name = _canonical_arg_key(key)
+        if name not in _GPU_SPLITTING_ARGS or value is None or value is False:
+            continue
+        if name in seen:
+            raise ValueError(f"ATOM config sets {name} more than once")
+        seen.add(name)
+        stages *= int(value)
+    if stages < 1 or gpu_count % stages:
+        raise ValueError(
+            f"ATOM worker has {gpu_count} GPU(s), which its pipeline x prefill-context parallelism of {stages} "
+            "does not divide"
+        )
+    return gpu_count // stages

@@ -15,11 +15,27 @@ default_time_limit: "04:00:00"
 # On ROCm/Linux, select one visibility mask and omit the NVIDIA exporter:
 # visible_devices_env: ROCR_VISIBLE_DEVICES
 # default_gpu_exporter: null
-# Or configure your cluster's exporter (recipe exporter settings still win):
+# Or configure your cluster's exporter once; tachometer scrapes it and
+# `telemetry: {enabled: true}` recipes measure GPU power with it (recipe
+# exporter settings still win). `gpu_labels` and `gpu_metrics` say which labels
+# identify a GPU and which metrics to record; unset means DCGM. For
+# rocm/device-metrics-exporter:
 # default_gpu_exporter:
-#   container_image: "your-gpu-exporter:image"
-#   command: "your-gpu-exporter --port {port}"
-#   port: 9401
+#   container_image: "docker://rocm/device-metrics-exporter:v1.5.2"
+#   command: "/home/amd/tools/entrypoint.sh"   # pyxis runs `command`, not the image ENTRYPOINT
+#   port: 5000                                  # the port this exporter serves on
+#   kind: custom
+#   gpu_labels:
+#     index: gpu_id
+#     identity: serial_number
+#   gpu_metrics:
+#     power:
+#       metric: gpu_power_usage
+#       scope: amd_device_metrics_exporter_gpu_power_usage
+#     gpu_util:
+#       metric: gpu_gfx_activity
+#     temperature:
+#       metric: gpu_junction_temperature
 
 # Some clusters see intermittent git smart-HTTP failures negotiating HTTP/2
 # against github.com (stalls, or truncated responses git misreports as
@@ -36,6 +52,10 @@ default_time_limit: "04:00:00"
 #   max_attempts: 540        # 540 * 10s = 90 min
 #   interval_seconds: 10
 
+# Reuse extracted container filesystems on each node (recipe true/false wins).
+# Requires Pyxis :no_exec support and a named-container cleanup policy.
+# default_reuse_container: true
+
 # Commands run on every allocated node's bare host, OUTSIDE the container,
 # before any worker starts -- for node state a container cannot reach, such as
 # locking GPU clocks on machines that need it. Runs as you, so anything
@@ -51,6 +71,30 @@ default_time_limit: "04:00:00"
 #   nodes: all                     # all | workers
 #   ignore_failure: false
 #   timeout_seconds: 300
+
+# Give idle nodes back to the scheduler before post-processing. After every
+# worker stops, the job shrinks to its batch host (`scontrol update
+# NodeList=<batch host>`) and the S3 upload / AI analysis run there. Needs job
+# shrinking allowed (no SchedulerParameters=disable_job_shrink); het jobs are
+# skipped. The outcome is written to <log_dir>/allocation-release.json.
+# release_nodes_before_postprocess: true   # Default: false
+
+# First port of a per-process port block, by port kind, for nodes that already
+# run a service on srtctl's default. Example: KV-events publishers start at
+# 3000; a node agent that listens there (a Teleport agent, for example) makes
+# the engine fail with "Address already in use" after it has loaded the model.
+# A kind takes one port per allocation upward from this one, so pick a number
+# with free ports above it. Kinds that can be moved: docs/architecture.md, Port
+# Allocation Strategy. See docs/cluster-config.md.
+# port_bases:
+#   kv_events: 3100
+
+# Where jobs run. `slurm` (default): srun steps inside an sbatch allocation.
+# `docker`: the whole job on this machine (a single GPU VM without Slurm), each
+# container under `docker run --gpus all --network host`. See docs/cluster-config.md#launcher.
+# launcher: docker
+# docker_args: ["--user", "1000:1000"]
+# docker_gpus: "device=2,3,4,5"   # `--gpus` for every container; default: all
 
 # SLURM directive compatibility
 # Set to false if your cluster doesn't support --gpus-per-node
@@ -110,6 +154,13 @@ model_paths:
 #   # prompt: |
 #   #   You are analyzing benchmark failure logs for an LLM serving system.
 #   #   ...
+
+# Failure records each job writes when it fails (docs/failure-records.md).
+# Used only by recipes that set no `reporting` key of their own.
+# reporting:
+#   failures:
+#     file: true     # write <output_dir>/logs/failures.jsonl (default true)
+#     stdout: false  # also print each record as an SRT_FAILURE line in the sweep log (default false)
 
 # Usage:
 # In your job config, you can now use:

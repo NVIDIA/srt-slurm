@@ -23,11 +23,25 @@ from srtctl.dsight.importer import Importer
 from srtctl.dsight.mcp import query_trace
 from srtctl.dsight.model import lifecycle
 from srtctl.dsight.query import TraceDataset
+from srtctl.dsight.storage import FILENAME, write_store
 
 ORIGIN = 1789642711000000000
 CLIENT = "11111111-1111-4111-8111-111111111111"
 SERVER = "22222222-2222-4222-8222-222222222222"
 TRACE = "1234567890abcdef1234567890abcdef"
+
+
+def trtllm_iteration_line(iteration: int, global_rank: int, stamp: str, *, scheduled: int = 18) -> str:
+    """A PyExecutor iteration log line in the TensorRT-LLM v1.3.0rc29 format."""
+    return (
+        f"[09/17/2026-10:58:33] [TRT-LLM] [I] [_torch  ] [RANK {global_rank}] iter = {iteration}, "
+        f"global_rank = {global_rank}, rank = 0, num_scheduled_requests = {scheduled}, adp_dummy_ctx_tokens = 0, "
+        "adp_dummy_gen_tokens = 0, kv_cache_util = 0.250, currank_total_requests = 32/64, "
+        "host_step_time = 1e-3ms, prev_device_step_time = 2.5E+1ms, "
+        f"timestamp = {stamp}, states = {{'num_ctx_requests': 1, 'num_ctx_tokens': 3198, "
+        "'num_generation_tokens': 17, 'cached_kv_tokens': 512}, num_active = 20, num_fetched = 2, "
+        "num_dummy = 0, num_unscheduled = 2"
+    )
 
 
 def write_run(root: Path) -> tuple[Path, Path]:
@@ -122,8 +136,8 @@ def write_run(root: Path) -> tuple[Path, Path]:
     for role in ("prefill", "decode"):
         (logs / f"{role}-host_{role}_w0.out").write_text(
             f"2026-09-17T10:58:33.230Z Engine ID map: request_id={SERVER} trtllm_client_id=7 disagg_request_id=99\n"
-            "[TRT-LLM] iter = 12588, global_rank = 0, rank = 0, num_scheduled_requests = 18, kv_cache_util = 0.08, "
-            "host_step_time = 29.9ms, prev_device_step_time = 28.6ms, timestamp = 2026-09-17 10:58:33\n"
+            + trtllm_iteration_line(12588, 0, "2026-09-17 10:58:33")
+            + "\n"
         )
     metrics = logs / "tachometer" / "local"
     metrics.mkdir(parents=True)
@@ -460,7 +474,15 @@ def test_metric_rank_labels_survive_null_columns(artifacts):
     assert series["samples"] == 4
 
 
-def test_per_process_and_shadow_engine_reports_map_to_the_agg_worker_and_keep_scheduler_stages(tmp_path):
+@pytest.mark.parametrize(
+    "stages",
+    [
+        ("scheduler.run_batch", "scheduler.process_batch_result"),
+        ("schedule: update_after_schedule", "gpu_model_runner: forward"),
+    ],
+    ids=["sglang", "vllm"],
+)
+def test_per_process_and_shadow_engine_reports_map_to_the_agg_worker_and_keep_scheduler_stages(tmp_path, stages):
     logs, sqlites = write_run(tmp_path)
     (logs / "agg-host_agg_w0.out").write_text("")
     (logs / "agg-host_agg_w0_e1.out").write_text("")
@@ -476,15 +498,16 @@ def test_per_process_and_shadow_engine_reports_map_to_the_agg_worker_and_keep_sc
         conn.executemany(
             "INSERT INTO NVTX_EVENTS VALUES (?, ?, ?, NULL, 17)",
             [
-                (2_300_000_000, 2_400_000_000, "scheduler.run_batch"),
-                (2_400_000_000, 2_450_000_000, "scheduler.process_batch_result"),
+                (2_300_000_000, 2_400_000_000, stages[0]),
+                (2_400_000_000, 2_450_000_000, stages[1]),
                 (2_450_000_000, 2_460_000_000, "attention_layer_3"),
+                (2_460_000_000, 2_461_000_000, "schedule: allocate_slots"),
             ],
         )
     data = Importer(logs, sqlites).run()
     agg = next(p for p in data["profiles"] if p["file"].startswith("agg-host"))
     assert (agg["worker"], agg["rank"], agg["engine"], agg["gpus"]) == ("agg-0", None, 1, "0-1")
-    assert agg["names"] == ["scheduler.run_batch", "scheduler.process_batch_result"]
+    assert agg["names"] == list(stages)
     assert next(w for w in data["workers"] if w["id"] == "agg-0")["profiles"] == [agg["id"]]
     dataset = TraceDataset(data)
     assert dataset.query("nsys", worker="agg-0", start=2, end=3)["total"] == 2
@@ -499,6 +522,9 @@ def test_per_process_and_shadow_engine_reports_map_to_the_agg_worker_and_keep_sc
         ("sglang:num_running_reqs", "Running requests", "requests"),
         ("sglang:num_queue_reqs", "Waiting requests", "requests"),
         ("sglang:token_usage", "KV cache utilization", "ratio"),
+        ("vllm:num_requests_running", "Running requests", "requests"),
+        ("vllm:num_requests_waiting", "Waiting requests", "requests"),
+        ("vllm:kv_cache_usage_perc", "KV cache utilization", "ratio"),
     ],
 )
 def test_engine_gauges_are_imported(artifacts, name, label, unit):
@@ -527,20 +553,13 @@ def test_engine_gauges_are_imported(artifacts, name, label, unit):
 def test_iteration_and_identity_on_one_line_preserve_ranks_window_and_provenance(artifacts, timezone):
     logs, _ = artifacts
     worker_log = logs / "decode-host_decode_w0.out"
-    iteration = (
-        "[TRT-LLM] iter = 42, global_rank = 4, rank = 0, num_scheduled_requests = 2, "
-        "kv_cache_util = 0.25, host_step_time = 1e-3ms, prev_device_step_time = 2.5E+1ms, "
-        "timestamp = "
-    )
-    identity = f" Engine ID map: request_id={SERVER} trtllm_client_id=8 disagg_request_id=101"
+    identity = f"Engine ID map: request_id={SERVER} trtllm_client_id=8 disagg_request_id=101 "
     worker_log.write_text(
-        iteration
-        + "2026-09-17 10:58:34"
-        + identity
+        identity
+        + trtllm_iteration_line(42, 4, "2026-09-17 10:58:34", scheduled=2)
         + "\n"
-        + iteration
-        + "2026-09-17 10:58:10"
         + identity.replace("client_id=8", "client_id=9")
+        + trtllm_iteration_line(42, 4, "2026-09-17 10:58:10", scheduled=2)
         + "\n"
     )
     data = Importer(logs, iteration_timezone=timezone).run()
@@ -566,6 +585,27 @@ def test_iteration_and_identity_on_one_line_preserve_ranks_window_and_provenance
         "host_step_ms": 0.001,
         "previous_device_step_ms": 25.0,
         "local_time": "2026-09-17 10:58:34",
+        "fields": {
+            "iter": 42,
+            "global_rank": 4,
+            "rank": 0,
+            "num_scheduled_requests": 2,
+            "adp_dummy_ctx_tokens": 0,
+            "adp_dummy_gen_tokens": 0,
+            "kv_cache_util": 0.25,
+            "currank_total_requests": [32, 64],
+            "host_step_time": 0.001,
+            "prev_device_step_time": 25.0,
+            "timestamp": "2026-09-17 10:58:34",
+            "states.num_ctx_requests": 1,
+            "states.num_ctx_tokens": 3198,
+            "states.num_generation_tokens": 17,
+            "states.cached_kv_tokens": 512,
+            "num_active": 20,
+            "num_fetched": 2,
+            "num_dummy": 0,
+            "num_unscheduled": 2,
+        },
         "start": 3.0 if timezone else None,
         "end": 4.0 if timezone else None,
         "evidence": [source, 1],
@@ -581,6 +621,38 @@ def test_iteration_and_identity_on_one_line_preserve_ranks_window_and_provenance
         "evidence": [source, 1],
         "identity_ambiguous": False,
     }
+
+
+def test_sparse_iteration_fields_are_json_native_and_round_trip_through_the_store(artifacts, tmp_path):
+    logs, sqlites = artifacts
+    # A future format: shared keys removed or N/A, a new key, and an empty per-request list.
+    (logs / "prefill-host_prefill_w0.out").write_text(
+        "[TRT-LLM] [I] [_torch][RANK 2] iter = 7, global_rank = 2, rank = 0, kv_cache_util = N/A, "
+        "currank_total_requests = 0/0, prev_device_step_time = N/A, timestamp = 2026-09-17 10:58:33, "
+        "states = {'cached_kv_tokens_per_req': [], 'num_ctx_tokens': 0}, future_mode = warm\n"
+    )
+    data = Importer(logs, sqlites, iteration_timezone="UTC").run()
+    row = next(r for r in data["iterations"] if r["worker"] == "prefill-0")
+    assert [row[k] for k in ("batch_requests", "kv_cache_util", "host_step_ms", "previous_device_step_ms")] == [
+        None
+    ] * 4
+    assert list(row["fields"].items()) == [
+        ("iter", 7),
+        ("global_rank", 2),
+        ("rank", 0),
+        ("kv_cache_util", None),
+        ("currank_total_requests", [0, 0]),
+        ("prev_device_step_time", None),
+        ("timestamp", "2026-09-17 10:58:33"),
+        ("states.cached_kv_tokens_per_req", []),
+        ("states.num_ctx_tokens", 0),
+        ("future_mode", "warm"),
+    ]
+    assert json.loads(json.dumps(row["fields"], allow_nan=False)) == row["fields"]
+    write_store(data, tmp_path / FILENAME)
+    stored = TraceDataset.from_path(tmp_path / FILENAME).query("iterations", worker="prefill-0")
+    assert stored == TraceDataset(data).query("iterations", worker="prefill-0")
+    assert list(stored["items"][0]["fields"].items()) == list(row["fields"].items())  # Log order survives storage.
 
 
 def test_nvtx_selection_preserves_shared_annotations_and_detokenize_threshold(artifacts):

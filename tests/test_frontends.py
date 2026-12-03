@@ -7,12 +7,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
+from typing import ClassVar
 from unittest.mock import MagicMock, patch
 
 import pytest
 import yaml
 
-from srtctl.core.schema import ObservabilityConfig
+from srtctl.backends import SGLangBackend
+from srtctl.core.health import WorkerHealthResult
+from srtctl.core.schema import ObservabilityConfig, RoleConfig
 from srtctl.frontends import (
     DynamoFrontend,
     SGLangFrontend,
@@ -69,9 +72,12 @@ class TestFrontendRegistry:
         assert list_frontend_types() == [
             "atomesh",
             "dynamo",
+            "infera",
+            "llm-d",
             "none",
             "sglang",
             "sglang-router",
+            "smg",
             "tilert-router",
             "trtllm_serve",
             "vllm",
@@ -89,6 +95,7 @@ class TestFrontendRegistry:
         ("frontend_type", "launch", "agg_port", "pd_port", "expands"),
         [
             ("dynamo", "dynamo", "allocated", "allocated", False),
+            ("infera", "direct", "allocated", "allocated", False),
             ("sglang", "direct", "public", "public", False),
             ("sglang-router", "direct", "allocated", "allocated", False),
             ("trtllm_serve", "direct", "public", "allocated", False),
@@ -110,11 +117,12 @@ class TestFrontendRegistry:
         [
             # metrics/endpoint: ports for (agg leader, agg follower, routed decode pool, prefill leader)
             ("dynamo", "/metrics", (7500, 7501, 7501, 7502), (7500, None, None, 7502), [], 7500),
+            ("infera", "/metrics", (6100, None, None, 6100), (6100, None, None, 6100), [], 6100),
             ("vllm", "/metrics", (8000, None, None, None), (8000, None, None, 8000), ["n0"], 7500),
             ("sglang", "/metrics", (8000, None, None, None), (8000, None, None, 8000), ["n0"], 7500),
             ("sglang-router", "/metrics", (6100, None, None, 6100), (6100, None, None, 6100), [], 7500),
             ("vllm-router", "/metrics", (6100, None, 6132, 6100), (6100, None, 6132, 6100), [], 7500),
-            ("trtllm_serve", "/prometheus/metrics", (None, None, 6132, 6100), (8000, None, None, 6100), [], 6100),
+            ("trtllm_serve", "/prometheus/metrics", (None, None, 6132, 6100), (8000, None, None, 6100), ["n0"], 6100),
         ],
     )
     def test_worker_port_contract(self, frontend_type, metrics_path, metrics, endpoint, direct_nodes, ready):
@@ -151,6 +159,7 @@ class TestFrontendRegistry:
 
     def test_dynamic_frontend_base_carries_the_registration_defaults(self, monkeypatch):
         """Dynamo is a DynamicFrontend; a future registration-based frontend inherits the same defaults."""
+        from srtctl.core.health import WorkerHealthResult
         from srtctl.frontends import DynamicFrontend, base
 
         assert isinstance(get_frontend("dynamo"), DynamicFrontend)
@@ -160,6 +169,24 @@ class TestFrontendRegistry:
         class ToyDiscovery(DynamicFrontend):
             type = "toy-discovery"
             worker_launch = "direct"
+
+            def parse_health(self, response_json, expected_prefill, expected_decode):
+                return WorkerHealthResult(ready=True, message="ready")
+
+            def worker_metrics_port(self, process, runtime):
+                return process.sys_port
+
+            def worker_endpoint_port(self, process, config, runtime):
+                return process.sys_port
+
+            def profiling_control_port(self, process, config, runtime):
+                return process.sys_port
+
+            def worker_ready_port(self, process):
+                return process.sys_port
+
+            def start_frontends(self, topology, runtime, config, backend, backend_processes, stop_event=None):
+                return []
 
         toy = get_frontend("toy-discovery")
         assert isinstance(toy, ToyDiscovery)
@@ -182,22 +209,15 @@ class TestFrontendRegistry:
 
         monkeypatch.setattr(base, "_FRONTENDS", dict(base._FRONTENDS))
 
+        from srtctl.frontends.static_router import StaticRouterFrontend
+
         @register_frontend("toy-router")
-        class ToyRouter:
+        class ToyRouter(StaticRouterFrontend):
+            type = "toy-router"
             required_backend = "vllm"
-            worker_launch = "direct"
-            expands_node_local_dp = False
-
-            @property
-            def type(self) -> str:
-                return "toy-router"
-
-            def validate(self, config) -> None:
-                del config
-
-            def worker_api_port(self, mode: str) -> str:
-                del mode
-                return "allocated"
+            executable = ("toy-router",)
+            pd_flag = "--disaggregated"
+            process_name = "toy-router"
 
         assert isinstance(get_frontend("toy-router"), ToyRouter)
         assert "toy-router" in list_frontend_types()
@@ -205,11 +225,11 @@ class TestFrontendRegistry:
     def test_schema_rejects_unknown_type_at_load(self):
         from marshmallow import ValidationError
 
-        from srtctl.backends import SGLangProtocol
+        from srtctl.backends import SGLangBackend
         from srtctl.core.schema import FrontendConfig, ResourceConfig, RoleConfig, SrtConfig
 
         with pytest.raises(
-            ValidationError, match="Unknown frontend.type 'toy-router'.*Available: atomesh, dynamo, none"
+            ValidationError, match="Unknown frontend.type 'toy-router'.*Available: atomesh, dynamo, infera, llm-d, none"
         ):
             SrtConfig(
                 name="toy",
@@ -217,7 +237,7 @@ class TestFrontendRegistry:
                 resources=ResourceConfig(gpu_type="h100", gpus_per_node=8),
                 roles={"agg": RoleConfig(nodes=1, workers=1)},
                 frontend=FrontendConfig(type="toy-router", enable_multiple_frontends=False),
-                engine=SGLangProtocol(),
+                engine=SGLangBackend(),
             )
 
     @pytest.mark.parametrize(
@@ -227,7 +247,7 @@ class TestFrontendRegistry:
     def test_schema_enforces_required_backend_generically(self, frontend_type, required):
         from marshmallow import ValidationError
 
-        from srtctl.backends import TRTLLMProtocol
+        from srtctl.backends import TRTLLMBackend
         from srtctl.core.schema import FrontendConfig, ResourceConfig, RoleConfig, SrtConfig
 
         assert get_frontend(frontend_type).required_backend == required
@@ -238,7 +258,7 @@ class TestFrontendRegistry:
                 resources=ResourceConfig(gpu_type="h100", gpus_per_node=8),
                 roles={"agg": RoleConfig(nodes=1, workers=1)},
                 frontend=FrontendConfig(type=frontend_type, enable_multiple_frontends=False),
-                engine=TRTLLMProtocol(),
+                engine=TRTLLMBackend(),
             )
 
 
@@ -270,6 +290,66 @@ class TestFrontendProperties:
         frontend = DynamoFrontend()
         assert frontend.health_endpoint == "/health"
 
+    @staticmethod
+    def _probe_dynamo(bodies: dict[str, tuple[int, dict]]) -> tuple[list[str], WorkerHealthResult]:
+        """Probe a fake Dynamo frontend for 1P + 1D; ``bodies`` maps each path to its status and JSON body."""
+        requested: list[str] = []
+
+        def get(url: str, timeout: float) -> SimpleNamespace:
+            path = url.removeprefix("http://node0:8000")
+            requested.append(path)
+            status, body = bodies[path]
+            return SimpleNamespace(status_code=status, json=lambda: body)
+
+        with patch("srtctl.frontends.dynamo.requests.get", side_effect=get):
+            result = DynamoFrontend().probe_ready("node0", 8000, 1, 1, None)
+        return requested, result
+
+    _DYNAMO_INSTANCES: ClassVar[list[dict[str, str]]] = [
+        {"component": "prefill", "endpoint": "generate"},
+        {"component": "tensorrt_llm", "endpoint": "generate"},
+    ]
+
+    def test_dynamo_probe_reads_instances_from_listing_health(self):
+        """A frontend that lists instances in /health (before ai-dynamo/dynamo#16454) gets one request."""
+        requested, result = self._probe_dynamo({"/health": (200, {"instances": self._DYNAMO_INSTANCES})})
+        assert requested == ["/health"]
+        assert result.ready
+
+    def test_dynamo_probe_asks_for_instances_when_health_is_status_only(self):
+        """A status-only /health (ai-dynamo/dynamo#16454) falls back to /health?instances=true."""
+        requested, result = self._probe_dynamo(
+            {
+                "/health": (200, {"status": "healthy", "stage": "ready"}),
+                "/health?instances=true": (
+                    200,
+                    {"status": "healthy", "stage": "ready", "instances": self._DYNAMO_INSTANCES},
+                ),
+            }
+        )
+        assert requested == ["/health", "/health?instances=true"]
+        assert result.ready
+        assert result.prefill_ready == 1 and result.decode_ready == 1
+
+    def test_dynamo_probe_counts_partial_registration_from_fallback(self):
+        """The fallback listing is counted like /health: a missing decode keeps the job waiting."""
+        requested, result = self._probe_dynamo(
+            {
+                "/health": (200, {"status": "healthy", "stage": "ready"}),
+                "/health?instances=true": (200, {"instances": self._DYNAMO_INSTANCES[:1]}),
+            }
+        )
+        assert requested == ["/health", "/health?instances=true"]
+        assert not result.ready
+        assert "Have 1 prefills and 0 decodes" in result.message
+
+    def test_dynamo_probe_not_ready_without_fallback_on_http_error(self):
+        """A non-200 /health is not ready and skips the instance listing."""
+        requested, result = self._probe_dynamo({"/health": (503, {"status": "unhealthy"})})
+        assert requested == ["/health"]
+        assert not result.ready
+        assert "/health returned HTTP 503" in result.message
+
     def test_sglang_health_endpoint(self):
         """SGLangFrontend uses /workers endpoint."""
         frontend = SGLangRouterFrontend()
@@ -296,6 +376,7 @@ class TestFrontendProperties:
         implied = get_frontend("dynamo").implied_services(dynamo_config)
         assert [(entry.service.name, entry.service.type, entry.reason) for entry in implied] == [
             ("etcd", "etcd", "frontend.type dynamo"),
+            ("otel-collector", "otel-collector", "Dynamo lifecycle tracing (independent of observability.enabled)"),
             ("nats", "nats", "dynamo.request_plane nats"),
         ]
         for frontend_type in ("vllm", "sglang", "sglang-router", "trtllm_serve", "vllm-router"):
@@ -464,7 +545,7 @@ class MockConfig:
 @pytest.mark.parametrize("ready", [True, False])
 def test_sglang_router_starts_only_after_workers_are_healthy(tmp_path, ready):
     """Probe the advertised worker IPs before spawning the static router."""
-    from srtctl.backends.sglang import SGLangProtocol
+    from srtctl.backends.sglang import SGLangBackend
 
     stop = Event()
     probed = []
@@ -477,6 +558,8 @@ def test_sglang_router_starts_only_after_workers_are_healthy(tmp_path, ready):
         network_interface="fabric0",
         log_dir=tmp_path,
         container_image="image.sqsh",
+        reuse_container=False,
+        container_prepare_timeout_seconds=1800.0,
         container_mounts={},
         environment={},
         srun_options={"mem": "0"},
@@ -504,7 +587,7 @@ def test_sglang_router_starts_only_after_workers_are_healthy(tmp_path, ready):
         patch("srtctl.frontends.sglang.start_srun_process", side_effect=launch) as start,
     ):
         frontend = SGLangRouterFrontend()
-        args = (MockTopology(["node0"]), runtime, config, SGLangProtocol(), workers)
+        args = (MockTopology(["node0"]), runtime, config, SGLangBackend(), workers)
         if ready:
             processes = frontend.start_frontends(*args, stop_event=stop)
             assert len(processes) == 1
@@ -532,9 +615,8 @@ class TestSGLangGrpcScheme:
             topology=MockWorkerCounts(num_agg=2),
         )
 
-        # Mock backend without gRPC
-        backend = MagicMock()
-        backend.is_grpc_mode.return_value = False
+        # Native backend without gRPC.
+        backend = SGLangBackend()
 
         # Mock runtime
         runtime = MagicMock()
@@ -573,11 +655,7 @@ class TestSGLangGrpcScheme:
             topology=MockWorkerCounts(num_agg=1),
         )
 
-        # Mock SGLangProtocol backend with gRPC enabled
-        from srtctl.backends.sglang import SGLangProtocol
-
-        backend = MagicMock(spec=SGLangProtocol)
-        backend.is_grpc_mode.side_effect = lambda mode: mode == "agg"
+        backend = SGLangBackend(roles={"agg": RoleConfig(args={"grpc-mode": True})})
 
         # Mock runtime
         runtime = MagicMock()
@@ -614,8 +692,7 @@ class TestSGLangGrpcScheme:
             topology=MockWorkerCounts(num_prefill=1, num_decode=2),
         )
 
-        backend = MagicMock()
-        backend.is_grpc_mode.return_value = False
+        backend = SGLangBackend()
 
         runtime = MagicMock()
         runtime.network_interface = "eth0"
@@ -658,8 +735,7 @@ class TestSGLangGrpcScheme:
             topology=MockWorkerCounts(num_agg=2),
         )
 
-        backend = MagicMock()
-        backend.is_grpc_mode.return_value = False
+        backend = SGLangBackend()
 
         runtime = MagicMock()
         runtime.log_dir = MagicMock()
@@ -704,8 +780,7 @@ class TestFrontendEnvHandling:
             topology=MockWorkerCounts(num_agg=1),
         )
 
-        backend = MagicMock()
-        backend.is_grpc_mode.return_value = False
+        backend = SGLangBackend()
 
         runtime = MagicMock()
         runtime.log_dir = MagicMock()
@@ -739,8 +814,7 @@ class TestFrontendEnvHandling:
             frontend=MockFrontendConfig(),
             topology=MockWorkerCounts(num_agg=1),
         )
-        backend = MagicMock()
-        backend.is_grpc_mode.return_value = False
+        backend = SGLangBackend()
         runtime = MagicMock()
         runtime.log_dir = MagicMock()
         runtime.log_dir.__truediv__ = lambda self, x: f"/logs/{x}"
@@ -775,8 +849,7 @@ class TestFrontendEnvHandling:
             topology=MockWorkerCounts(num_agg=1),
         )
 
-        backend = MagicMock()
-        backend.is_grpc_mode.return_value = False
+        backend = SGLangBackend()
 
         runtime = MagicMock()
         runtime.log_dir = MagicMock()
@@ -810,8 +883,7 @@ class TestFrontendEnvHandling:
             topology=MockWorkerCounts(num_agg=1),
         )
 
-        backend = MagicMock()
-        backend.is_grpc_mode.return_value = False
+        backend = SGLangBackend()
 
         runtime = MagicMock()
         runtime.log_dir = MagicMock()
@@ -848,8 +920,7 @@ class TestNumaBind:
             frontend=MockFrontendConfig(numa_bind=True),
             topology=MockWorkerCounts(num_agg=1),
         )
-        backend = MagicMock()
-        backend.is_grpc_mode.return_value = False
+        backend = SGLangBackend()
         runtime = MagicMock()
         runtime.log_dir = MagicMock()
         runtime.log_dir.__truediv__ = lambda self, x: f"/logs/{x}"
@@ -874,8 +945,7 @@ class TestNumaBind:
             frontend=MockFrontendConfig(),
             topology=MockWorkerCounts(num_agg=1),
         )
-        backend = MagicMock()
-        backend.is_grpc_mode.return_value = False
+        backend = SGLangBackend()
         runtime = MagicMock()
         runtime.log_dir = MagicMock()
         runtime.log_dir.__truediv__ = lambda self, x: f"/logs/{x}"
@@ -895,13 +965,18 @@ class TestNumaBind:
             log_dir=Path("/logs"),
             nodes=SimpleNamespace(infra="infra-node", het_group_for=lambda node: None),
             infra_node_ip="10.0.0.9",
+            head_node_ip="10.0.0.8",
             container_image=Path("/container.sqsh"),
+            reuse_container=False,
+            container_prepare_timeout_seconds=1800.0,
+            srun_options={},
             container_mounts={},
             environment={},
         )
         config = SimpleNamespace(
-            frontend=SimpleNamespace(args=None, env=None, worker_selection=None, numa_bind=True),
+            frontend=SimpleNamespace(type="dynamo", args=None, env=None, router_policy_config=None, numa_bind=True),
             observability=ObservabilityConfig(),
+            services=[],
             dynamo=SimpleNamespace(
                 install=False, get_install_commands=lambda: "", request_plane="tcp", event_plane=None
             ),
@@ -930,13 +1005,18 @@ def test_dynamo_frontend_is_a_named_step_with_a_drain_timeout():
         log_dir=Path("/logs"),
         nodes=SimpleNamespace(infra="infra-node", het_group_for=lambda node: None),
         infra_node_ip="10.0.0.9",
+        head_node_ip="10.0.0.8",
         container_image=Path("/container.sqsh"),
+        reuse_container=False,
+        container_prepare_timeout_seconds=1800.0,
+        srun_options={},
         container_mounts={},
         environment={},
     )
     config = SimpleNamespace(
-        frontend=SimpleNamespace(args=None, env=None),
+        frontend=SimpleNamespace(type="dynamo", args=None, env=None, router_policy_config=None),
         observability=ObservabilityConfig(),
+        services=[],
         dynamo=SimpleNamespace(install=False, get_install_commands=lambda: "", request_plane="tcp", event_plane=None),
         setup_script=None,
     )
@@ -956,13 +1036,18 @@ def _dynamo_frontend_call(*, dynamo_install: bool, event_plane: str | None = "zm
         log_dir=Path("/logs"),
         nodes=SimpleNamespace(infra="infra-node", het_group_for=lambda node: None),
         infra_node_ip="10.0.0.9",
+        head_node_ip="10.0.0.8",
         container_image=Path("/container.sqsh"),
+        reuse_container=False,
+        container_prepare_timeout_seconds=1800.0,
+        srun_options={},
         container_mounts={},
         environment={},
     )
     config = SimpleNamespace(
-        frontend=SimpleNamespace(type="dynamo", args=None, env=None, worker_selection=None),
+        frontend=SimpleNamespace(type="dynamo", args=None, env=None, router_policy_config=None),
         observability=ObservabilityConfig(),
+        services=[],
         dynamo=SimpleNamespace(
             install=dynamo_install,
             get_install_commands=lambda: "echo install-dynamo",
@@ -1007,38 +1092,36 @@ class TestDynamoFrontendEventPlane:
         assert mock_srun.call_args.kwargs["env_to_set"]["DYN_EVENT_PLANE"] == event_plane
 
 
-def test_dynamo_frontend_materializes_inline_worker_selection(tmp_path):
+def test_dynamo_frontend_materializes_inline_router_policy_config(tmp_path):
     """Inline policy config becomes a mounted YAML file and frontend CLI argument."""
     frontend = DynamoFrontend()
     topology = SimpleNamespace(frontend_nodes=["node0"], frontend_port=8180)
     runtime = SimpleNamespace(
         log_dir=tmp_path,
         infra_node_ip="10.0.0.9",
+        head_node_ip="10.0.0.8",
         nodes=SimpleNamespace(infra="infra-node", het_group_for=lambda node: None),
         container_image=Path("/container.sqsh"),
+        reuse_container=False,
+        container_prepare_timeout_seconds=1800.0,
+        srun_options={},
         container_mounts={tmp_path: Path("/logs")},
         environment={},
     )
-    worker_selection = {
-        "prefill": "max-kv-overlap",
-        "decode": "default",
-        "instances": [
-            {
-                "name": "max-kv-overlap",
-                "type": "dynamo-two-tier-cost-fn",
-                "parameters": {
-                    "cache_threshold": 0.0,
-                    "balance_abs_threshold": 1_000_000_000,
-                    "balance_rel_threshold": 1_000_000_000.0,
-                },
-            }
-        ],
+    router_policy_config = {
+        "worker_selection": {
+            "prefill": {"type": "dynamo-two-tier-cost-fn", "parameters": {"cache_threshold": 0.0}},
+            "decode": "default",
+        },
+        "default_policy_class": "standard",
+        "policy_classes": [{"name": "standard", "quantum": 200}],
     }
     config = SimpleNamespace(
         frontend=SimpleNamespace(
-            type="dynamo", args={"router-mode": "kv"}, env=None, worker_selection=worker_selection
+            type="dynamo", args={"router-mode": "kv"}, env=None, router_policy_config=router_policy_config
         ),
         observability=ObservabilityConfig(),
+        services=[],
         dynamo=SimpleNamespace(
             install=False,
             get_install_commands=lambda: "",
@@ -1053,8 +1136,56 @@ def test_dynamo_frontend_materializes_inline_worker_selection(tmp_path):
         frontend.start_frontends(topology, runtime, config, MagicMock(), [])
 
     policy_path = tmp_path / "router_policy_config.yaml"
-    assert yaml.safe_load(policy_path.read_text()) == {"worker_selection": worker_selection}
+    # The document is written as given: no wrapping key, every section kept.
+    assert yaml.safe_load(policy_path.read_text()) == router_policy_config
     cmd = mock_srun.call_args.kwargs["command"]
     policy_arg = cmd.index("--router-policy-config")
     assert cmd[policy_arg + 1] == "/logs/router_policy_config.yaml"
     assert cmd[cmd.index("--router-mode") + 1] == "kv"
+
+
+def test_router_policy_config_path_resolution():
+    """One resolver: inline is the generated file, a relative path is under /configs, absolute is kept."""
+    from srtctl.frontends.dynamo import router_policy_config_path
+
+    assert router_policy_config_path(None) is None
+    assert (
+        router_policy_config_path({"worker_selection": {"aggregated": "default"}}) == "/logs/router_policy_config.yaml"
+    )
+    assert router_policy_config_path("router-policies/two-tier.yaml") == "/configs/router-policies/two-tier.yaml"
+    assert router_policy_config_path("/work/policy.yaml") == "/work/policy.yaml"
+
+
+def test_dynamo_frontend_passes_a_router_policy_config_path(tmp_path):
+    """A path is passed to the frontend and no file is generated."""
+    frontend = DynamoFrontend()
+    topology = SimpleNamespace(frontend_nodes=["node0"], frontend_port=8180)
+    runtime = SimpleNamespace(
+        log_dir=tmp_path,
+        infra_node_ip="10.0.0.9",
+        head_node_ip="10.0.0.8",
+        nodes=SimpleNamespace(infra="infra-node", het_group_for=lambda node: None),
+        container_image=Path("/container.sqsh"),
+        reuse_container=False,
+        container_prepare_timeout_seconds=1800.0,
+        srun_options={},
+        container_mounts={tmp_path: Path("/logs")},
+        environment={},
+    )
+    config = SimpleNamespace(
+        frontend=SimpleNamespace(
+            type="dynamo", args=None, env=None, router_policy_config="router-policies/two-tier.yaml"
+        ),
+        observability=ObservabilityConfig(),
+        services=[],
+        dynamo=SimpleNamespace(install=False, get_install_commands=lambda: "", request_plane="tcp", event_plane=None),
+        setup_script=None,
+    )
+
+    with patch("srtctl.frontends.dynamo.start_srun_process") as mock_srun:
+        mock_srun.return_value = MagicMock()
+        frontend.start_frontends(topology, runtime, config, MagicMock(), [])
+
+    cmd = mock_srun.call_args.kwargs["command"]
+    assert cmd[cmd.index("--router-policy-config") + 1] == "/configs/router-policies/two-tier.yaml"
+    assert not (tmp_path / "router_policy_config.yaml").exists()

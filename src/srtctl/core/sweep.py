@@ -14,6 +14,10 @@ import itertools
 import logging
 from typing import Any
 
+from marshmallow import ValidationError
+
+from srtctl.contract.failures import RecipeInvalidError
+
 logger = logging.getLogger(__name__)
 
 
@@ -81,6 +85,14 @@ def expand_template(template: Any, values: dict[str, Any]) -> Any:
         return template
 
 
+class SweepPointError(ValueError):
+    """One sweep point failed validation; ``params`` names the point."""
+
+    def __init__(self, params: dict[str, Any], error: Exception) -> None:
+        super().__init__(f"sweep point {params}: {error}")
+        self.params = params
+
+
 def generate_sweep_configs(sweep_config: dict) -> list[tuple[dict, dict]]:
     """Generate all job configs from a sweep configuration.
 
@@ -115,6 +127,13 @@ def generate_sweep_configs(sweep_config: dict) -> list[tuple[dict, dict]]:
 
     # Extract sweep parameters
     sweep_params = sweep_config["sweep"]
+    if not isinstance(sweep_params, dict):
+        raise RecipeInvalidError(
+            f"sweep: expected a mapping of parameter name to values, got {type(sweep_params).__name__}"
+        )
+    for name, values in sweep_params.items():
+        if not isinstance(values, list):
+            raise RecipeInvalidError(f"sweep.{name}: expected a list of values, got {type(values).__name__}")
 
     # Generate all combinations
     param_names = list(sweep_params.keys())
@@ -138,17 +157,20 @@ def generate_sweep_configs(sweep_config: dict) -> list[tuple[dict, dict]]:
         config["name"] = f"{sweep_config['name']}_{param_str}"
 
         # Validate the point exactly as load_config will when it is submitted.
-        resolved = resolve_config_with_defaults(config, cluster_config)
-        expand_engine_config_defaults(resolved)
-        # A Cartesian vLLM topology sweep can request a larger parallel world
-        # than the GPUs allocated to a worker. Drop those variants before full
-        # schema validation so one impossible combination does not abort the
-        # entire sweep (notably for vllm-router, which validates DP eagerly).
-        if not _vllm_parallelism_fits_allocation(resolved):
-            filtered_count += 1
-            continue
+        try:
+            resolved = resolve_config_with_defaults(config, cluster_config)
+            expand_engine_config_defaults(resolved)
+            # A Cartesian vLLM topology sweep can request a larger parallel world
+            # than the GPUs allocated to a worker. Drop those variants before full
+            # schema validation so one impossible combination does not abort the
+            # entire sweep (notably for vllm-router, which validates DP eagerly).
+            if not _vllm_parallelism_fits_allocation(resolved):
+                filtered_count += 1
+                continue
 
-        schema.load(resolved)
+            schema.load(resolved)
+        except (ValueError, ValidationError) as e:
+            raise SweepPointError(params, e) from e
 
         configs.append((config, params))
 

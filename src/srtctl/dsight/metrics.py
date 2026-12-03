@@ -21,6 +21,7 @@ from pyarrow import ipc
 from srtctl.analysis.metric_catalog import describe_metric
 
 from .engines import MetricDefinition, engine_metrics
+from .point_buffer import PointBuffer
 from .sources import canonical_role
 
 if TYPE_CHECKING:
@@ -42,6 +43,16 @@ METRICS = {
     **ENGINE_METRICS,
 }
 
+
+# Column or inline label keys that scope a series to a rank, in precedence order,
+# with the recorded rank kind. Data-parallel keys apply only to a worker's own
+# endpoints: a router series' dp_rank names its routing target, not its source.
+# They are read from the series' inline labels only: Tachometer metadata columns
+# are static per endpoint, so an extra_metadata key of the same name is no rank.
+# SGLang schedulers label their DP rank dp_rank; vLLM labels each data-parallel
+# engine with its DP rank as engine (vLLM b272cff368 engine-core-client).
+_RANK_KEYS = (("global_rank", "global_rank"), ("rank", "rank"))
+_WORKER_RANK_KEYS = (("dp_rank", "dp"), ("engine", "dp"))
 
 _LABEL = re.compile(r"\s*([^\s=,]+)\s*=\s*")
 
@@ -310,18 +321,13 @@ def read_metrics(run: Importer) -> list[dict[str, Any]]:
                     if key not in _VALUE_COLUMNS and row[key] not in (None, "")
                 }
                 labels.update({f"metric.{key}": value for key, value in metric_labels.items()})
+                candidates = [
+                    (value, kind) for key, kind in _RANK_KEYS for value in (row.get(key), metric_labels.get(key))
+                ]
+                if worker not in (None, "frontend"):
+                    candidates += [(metric_labels.get(key), kind) for key, kind in _WORKER_RANK_KEYS]
                 rank, rank_kind = next(
-                    (
-                        (value, kind)
-                        for kind, value in (
-                            ("global_rank", row.get("global_rank")),
-                            ("global_rank", metric_labels.get("global_rank")),
-                            ("rank", row.get("rank")),
-                            ("rank", metric_labels.get("rank")),
-                        )
-                        if value is not None and value != ""
-                    ),
-                    (None, None),
+                    ((value, kind) for value, kind in candidates if value is not None and value != ""), (None, None)
                 )
                 key = (name, histogram, host, gpu, tuple(sorted(labels.items())))
                 if key not in series_by_key:
@@ -347,7 +353,7 @@ def read_metrics(run: Importer) -> list[dict[str, Any]]:
                         "raw_host": raw_host,
                         "host_source": "raw label" if raw_host else "scraper configuration" if host else "unknown",
                         "host_evidence": config_source,
-                        "points": [],
+                        "points": run.point_buffers.buffer(len(series_by_key)) if run.point_buffers else [],
                         "source_ids": set(),
                     }
                     if histogram:
@@ -371,33 +377,42 @@ def read_metrics(run: Importer) -> list[dict[str, Any]]:
         }
         for name, family in sorted(families.items())
     }
+    if run.point_buffers:
+        run.point_buffers.prepare()
     finalize_metrics(run, result, catalog)
+    if run.point_buffers:
+        run.point_buffers.release_raw()
     return result
 
 
 def finalize_metrics(run: Importer, result: list[dict[str, Any]], catalog: dict[str, dict[str, Any]]) -> None:
     """Shared series finalization for captured and log-derived measurements."""
     for series in result:
-        series["points"].sort(key=lambda point: (point[0], point[2], point[3]))
-        points, seen = [], set()
-        for point in series["points"]:
-            # Separate request events can have equal values at a clock tick.
-            # Their source line, not just time/value, is their observation identity.
-            identity = tuple(point) if series.get("temporal") == "event" else tuple(point[:2])
-            if identity not in seen:
-                points.append(point)
-                seen.add(identity)
-            else:
-                run.audit["duplicate_metric_points"] += 1
-        series["points"] = points
-        conflicts = []
-        conflicting_samples = 0
-        if series.get("temporal") != "event":
-            for timestamp, samples in groupby(points, key=lambda point: point[0]):
-                count = sum(1 for _ in samples)
-                if count > 1:
-                    conflicts.append(timestamp)
-                    conflicting_samples += count
+        if isinstance(series["points"], PointBuffer):
+            points = series["points"]
+            duplicates, conflicts, conflicting_samples = points.finalize()
+            run.audit["duplicate_metric_points"] += duplicates
+        else:
+            series["points"].sort(key=lambda point: (point[0], point[2], point[3]))
+            points, seen = [], set()
+            for point in series["points"]:
+                # Separate request events can have equal values at a clock tick.
+                # Their source line, not just time/value, is their observation identity.
+                identity = tuple(point) if series.get("temporal") == "event" else tuple(point[:2])
+                if identity not in seen:
+                    points.append(point)
+                    seen.add(identity)
+                else:
+                    run.audit["duplicate_metric_points"] += 1
+            series["points"] = points
+            conflicts = []
+            conflicting_samples = 0
+            if series.get("temporal") != "event":
+                for timestamp, samples in groupby(points, key=lambda point: point[0]):
+                    count = sum(1 for _ in samples)
+                    if count > 1:
+                        conflicts.append(timestamp)
+                        conflicting_samples += count
         series["conflict_timestamps"] = conflicts
         series["conflicting_samples"] = conflicting_samples
         run.audit["conflicting_metric_samples"] += conflicting_samples

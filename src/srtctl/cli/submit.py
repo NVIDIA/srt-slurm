@@ -27,17 +27,24 @@ import tempfile
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn, cast
 
 import yaml
+from marshmallow import ValidationError
 from rich.console import Console
 from rich.panel import Panel
 from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.syntax import Syntax
 from rich.table import Table
+from rich.text import Text
+from ruamel.yaml.error import YAMLError as RuamelYAMLError
 
-from srtctl.backends import VLLMMooncakeKVStoreConfig, VLLMProtocol
+from srtctl.backends import SGLangBackend, VLLMBackend, VLLMMooncakeKVStoreConfig
+from srtctl.backends.base import WorkerMode
+from srtctl.cli.apply_report import ApplyReport
+from srtctl.contract.failures import FailureCode, InvocationError, SrtFailure, reraise_as
 from srtctl.core.config import (
+    cluster_port_bases,
     expand_engine_config_defaults,
     generate_override_configs,
     get_srtslurm_setting,
@@ -57,12 +64,26 @@ from srtctl.core.git_state import (
     git_snapshot_sources_from_extra_mounts,
     write_git_state_snapshot,
 )
+from srtctl.core.image_bake import (
+    DEFAULT_TIME_LIMIT as BAKE_DEFAULT_TIME_LIMIT,
+)
+from srtctl.core.image_bake import (
+    BakePlan,
+    bake_image,
+    build_vllm_patches,
+    default_configs_dir,
+    default_output_image,
+    read_sa_bench_deps,
+    resolve_setup_script,
+    resolve_vllm_patch,
+)
+from srtctl.core.launcher import get_launcher
 from srtctl.core.lockfile import load_lockfile_fingerprints
-from srtctl.core.runtime import Nodes
+from srtctl.core.runtime import Nodes, resolve_local_model_mount, resolve_model_path
 from srtctl.core.schema import SrtConfig, installs_dynamo
 from srtctl.core.status import create_job_record
 from srtctl.core.validation import preflight_config_variants
-from srtctl.frontends.dynamo import ROUTER_POLICY_CONFIG_CONTAINER_PATH
+from srtctl.frontends.dynamo import router_policy_config_path
 from srtctl.ports import FRONTEND_PUBLIC_PORT, MOONCAKE_MASTER_PORT
 from srtctl.runtime_scripts.dynamo_wheels import arch_from_binary, detect_target_arch
 from srtctl.status_server.server import add_arguments as add_status_server_arguments
@@ -71,9 +92,9 @@ from srtctl.status_server.server import serve as serve_status_server
 console = Console()
 logger = logging.getLogger(__name__)
 
-# Populated by submit_with_orchestrator on successful submission. Consumed by
-# main() when --json is set so callers get one JSON line per submitted job.
-_submissions: list[dict] = []
+# Rebound by main() for `apply`; collects accepted submissions and failures.
+_report: ApplyReport = ApplyReport()
+_RECIPE_ERRORS = (ValueError, yaml.YAMLError, RuamelYAMLError, ValidationError)
 
 # Rendered --set/--unset overrides for the current invocation; echoed into every
 # submission record so a caller can see exactly what was applied.
@@ -88,7 +109,7 @@ def _record_submission(data: dict) -> None:
         data["applied_overrides"] = list(_active_overrides)
     if _pinned_sources:
         data["pinned_sources"] = list(_pinned_sources)
-    _submissions.append(data)
+    _report.submitted(data)
 
 
 def _format_preflight_error(label: str, results: list[Any]) -> str:
@@ -106,7 +127,15 @@ def _assert_preflight_passed(raw_config: dict[str, Any], *, label: str) -> None:
     )
     failed = [result for result in results if not result.ok]
     if failed:
-        raise ValueError(_format_preflight_error(label, failed))
+        raise SrtFailure(
+            FailureCode.PREFLIGHT_FAILED,
+            _format_preflight_error(label, failed),
+            issues=[
+                {"code": issue.code, "field": issue.field, "message": issue.message}
+                for result in failed
+                for issue in result.errors
+            ],
+        )
 
 
 def _install_mock_submit_patches() -> list:
@@ -251,16 +280,35 @@ def show_config_details(config: SrtConfig) -> None:
     environment variables (global and backend per-mode) so users can verify their
     config is correct before submitting.
     """
+    console.print(f"Launcher: {get_launcher().name}")
+    docker_args = get_srtslurm_setting("docker_args")
+    if docker_args:
+        console.print(f"Extra docker run args: {' '.join(docker_args)}", crop=False)
     visible_devices_env = get_srtslurm_setting("visible_devices_env", "CUDA_VISIBLE_DEVICES")
     console.print(f"GPU subset visibility variable: {visible_devices_env}")
+    for role, spec in config.roles.items():
+        layout = spec.gpu_layout
+        if layout:
+            slots = " | ".join(",".join(str(i) for i in sorted(slot)) for slot in layout)
+            console.print(
+                f"{role}: gpu_indices={slots} ({visible_devices_env} per worker; {len(layout)} worker(s) per node)",
+                crop=False,
+            )
+        policy = spec.restart
+        if policy.enabled:
+            console.print(
+                f"{role}: restart={policy.policy}, max_restarts={policy.max_restarts}, "
+                f"backoff_seconds={policy.backoff_seconds:g}, max_backoff_seconds={policy.max_backoff_seconds:g}",
+                crop=False,
+            )
     if config.role_backends or config.role_containers:
         for role, backend in config.active_role_backends():
             console.print(f"{role}: engine={backend.type}, container={config.worker_container_for_role(role)}")
 
     if config.frontend.type == "dynamo" and not config.dynamo.sidecar:
-        from srtctl.backends.trtllm import TRTLLMProtocol
+        from srtctl.backends.trtllm import TRTLLMBackend
 
-        if isinstance(config.backend, TRTLLMProtocol):
+        if isinstance(config.backend, TRTLLMBackend):
             descriptions = {
                 "--publish-metrics": "metrics only",
                 "--publish-events-and-metrics": "metrics and KV events",
@@ -274,34 +322,39 @@ def show_config_details(config: SrtConfig) -> None:
                 )
             )
 
-    from srtctl.backends.trtllm import TRTLLMProtocol
+    from srtctl.backends.trtllm import TRTLLMBackend
 
-    if isinstance(config.backend, TRTLLMProtocol):
-        if config.backend.numa_memory_bind == "local":
-            console.print("TRT-LLM NUMA: GPU-local CPU binding and strict GPU-local memory binding (--bind-memory)")
+    trtllm_statistics = []
+    for role, backend in config.active_role_backends():
+        if not isinstance(backend, TRTLLMBackend):
+            continue
+        mode = cast(WorkerMode, role)
+        if backend.numa_cpu_bind:
+            description = "GPU-local CPU affinity (numactl --cpunodebind=<node>)"
+            if policy := backend.numa_wrapper_policy:
+                description += f" and {policy.description} ({policy.flag})"
+            console.print(f"TRT-LLM NUMA ({mode}): {description}")
+            environment = {**backend.get_environment_for_mode(mode), **config.environment}
+            affinity = environment["TLLM_NUMA_AWARE_WORKER_AFFINITY"]
+            console.print(f"{mode}: TLLM_NUMA_AWARE_WORKER_AFFINITY={affinity} (effective)")
         # Engine-yaml statistics keys srtctl defaults at config load
         # (expand_trtllm_engine_defaults, expand_trtllm_serve_defaults,
         # expand_observability). Shown for both frontends so a run that expects
         # the iteration-level trtllm_* gauges can see before submitting that
         # enable_iter_perf_stats is off.
-        modes = ("prefill", "decode") if config.topology.is_disaggregated else ("agg",)
-        rows = []
-        for mode in modes:
-            section = config.backend.get_config_for_mode(mode)
-            rows.append(
-                f"{mode}: enable_iter_perf_stats={_engine_bool(section.get('enable_iter_perf_stats'))}, "
-                f"return_perf_metrics={_engine_bool(section.get('return_perf_metrics'))}"
-            )
-        rows.append(
-            "(engine yaml; the iteration-level trtllm_* gauges and the dashboard's KV-utilisation panels "
-            "need enable_iter_perf_stats: true)"
+        section = backend.get_config_for_mode(mode)
+        trtllm_statistics.append(
+            f"{mode}: enable_iter_perf_stats={_engine_bool(section.get('enable_iter_perf_stats'))}, "
+            f"return_perf_metrics={_engine_bool(section.get('return_perf_metrics'))}"
         )
-        console.print(Panel("\n".join(rows), title="TRT-LLM Engine Statistics", border_style="cyan"))
+    if trtllm_statistics:
+        trtllm_statistics.append("(engine yaml; the iteration-level trtllm_* gauges need enable_iter_perf_stats: true)")
+        console.print(Panel("\n".join(trtllm_statistics), title="TRT-LLM Engine Statistics", border_style="cyan"))
 
     if config.frontend.type == "vllm":
         from srtctl.backends.vllm import find_vllm_orchestration_recipe_flags
 
-        if isinstance(config.backend, VLLMProtocol):
+        if isinstance(config.backend, VLLMBackend):
             orchestration_flags = find_vllm_orchestration_recipe_flags(config.backend)
             if orchestration_flags:
                 for role, flag_name in orchestration_flags:
@@ -318,9 +371,17 @@ def show_config_details(config: SrtConfig) -> None:
     mounts_table.add_column("Host Path", style="green")
     mounts_table.add_column("Container Path", style="cyan")
 
-    # Built-in mounts (always present at runtime)
-    model_path = os.path.expandvars(config.model.path)
-    mounts_table.add_row("built-in", model_path, "/model")
+    # Built-in mounts
+    if config.model.hf_snapshot_path:
+        console.print(f"Pinned HF model snapshot (engine and benchmark): {config.model.hf_snapshot_path}")
+    try:
+        model_path, is_hf_model = resolve_model_path(config.model.path)
+    except (FileNotFoundError, ValueError):
+        model_path = Path(os.path.expandvars(config.model.path))
+        is_hf_model = config.model.path.startswith("hf:")
+    if not is_hf_model:
+        model_mount, model_mount_target, _ = resolve_local_model_mount(model_path)
+        mounts_table.add_row("built-in", str(model_mount), str(model_mount_target))
     mounts_table.add_row("built-in", "<log_dir>", "/logs")
 
     # Cluster-level mounts from srtslurm.yaml
@@ -512,13 +573,91 @@ def show_config_details(config: SrtConfig) -> None:
                 "outlives this allocation and is inherited by the next job on these nodes."
             )
 
+    # --- Chaos fault injection (runs concurrently alongside the benchmark) ---
+    if config.chaos.enabled:
+        chaos_table = Table(title="Chaos Fault Injection", show_lines=False, pad_edge=False)
+        chaos_table.add_column("#", style="dim", width=5, justify="right")
+        chaos_table.add_column("After", style="cyan", width=10, justify="right")
+        chaos_table.add_column("Type", style="yellow", width=16)
+        chaos_table.add_column("Role", style="white", width=8)
+        chaos_table.add_column("Target / Options", style="white")
+        for idx, ev in enumerate(config.chaos.events):
+            if ev.type == "rolling_restart":
+                detail = (
+                    f"max_unavailable={ev.max_unavailable} "
+                    f"{'graceful' if ev.graceful else 'force'} timeout={ev.timeout_seconds:g}s"
+                )
+            else:
+                parts = [f"workers={ev.workers}"]
+                proc = ev.effective_process
+                if proc is not None:
+                    parts.append(f"process={proc} rank={ev.rank}")
+                if ev.type == "kill":
+                    parts.append(f"SIG{ev.normalized_signal}")
+                    if ev.respawn:
+                        parts.append("respawn")
+                    if ev.wait_ready:
+                        parts.append("wait_ready")
+                elif ev.type == "freeze":
+                    parts.append(
+                        f"duration={ev.duration_seconds:g}s" if ev.duration_seconds is not None else "hold-until-end"
+                    )
+                detail = " ".join(parts)
+            label = f" [{ev.name}]" if ev.name else ""
+            chaos_table.add_row(str(idx), f"+{ev.after_seconds:g}s", ev.type, ev.role, detail + label)
+        if config.chaos.schedule is not None:
+            sched = config.chaos.schedule
+            sched_parts = [
+                f"mean={sched.mean_interval_seconds:g}s",
+                f"min={sched.min_interval_seconds:g}s",
+                f"workers={sched.workers}",
+            ]
+            if sched.max_events is not None:
+                sched_parts.append(f"max={sched.max_events}")
+            if sched.respawn and sched.type == "kill":
+                sched_parts.append("respawn")
+            if sched.wait_ready and sched.type == "kill":
+                sched_parts.append("wait_ready")
+            chaos_table.add_row(
+                "soak",
+                f"+{sched.initial_delay_seconds:g}s",
+                sched.type,
+                sched.role,
+                " ".join(sched_parts),
+            )
+        console.print(Panel(chaos_table, border_style="yellow" if config.chaos.leashed else "red"))
+        meta_parts = [f"hot_metric={config.chaos.hot_metric}"]
+        if config.chaos.leashed:
+            meta_parts.append("leashed=true (observe only; no signals sent)")
+        if config.chaos.min_healthy > 0:
+            meta_parts.append(f"min_healthy={config.chaos.min_healthy}")
+        if config.chaos.seed is not None:
+            meta_parts.append(f"seed={config.chaos.seed}")
+        console.print(f"[dim]chaos:[/] -> chaos_events.json ({' '.join(meta_parts)})")
+
+    # --- Port bases (srtslurm.yaml) ---
+    port_bases = cluster_port_bases()
+    if port_bases:
+        moved = ", ".join(f"{kind} ports start at {base}" for kind, base in port_bases.items())
+        console.print(f"[bold cyan]Port bases:[/] {moved} [dim]source: srtslurm.yaml port_bases[/]")
+
+    # --- Node release before post-processing (srtslurm.yaml) ---
+    if get_srtslurm_setting("release_nodes_before_postprocess", False):
+        console.print(
+            "[bold cyan]Node release:[/] after workers stop, the job shrinks to its batch host "
+            "(scontrol update NodeList=<batch host>); the S3 upload and AI analysis run there "
+            "[dim]source: srtslurm.yaml release_nodes_before_postprocess[/]"
+        )
+
     # --- post_eval (RUN_EVAL / EVAL_ONLY dispatch) ---
-    if config.post_eval.passthrough_env or config.post_eval.command:
+    if config.post_eval.passthrough_env or config.post_eval.command or config.post_eval.container_image:
         console.print("[bold cyan]Post-eval dispatch:[/]")
         if config.post_eval.command:
             console.print(f"    [yellow]command:[/] {shlex.join(config.post_eval.command)}", crop=False)
         if config.post_eval.passthrough_env:
             console.print(f"    [yellow]passthrough_env:[/] {', '.join(config.post_eval.passthrough_env)}", crop=False)
+        if config.post_eval.container_image:
+            console.print(f"    [yellow]container_image:[/] {config.post_eval.container_image}", crop=False)
 
     # --- services (see docs/services.md) ---
     # Plain lines, not a Table: repo URLs and long argv overflow a narrow console and a
@@ -548,7 +687,9 @@ def show_config_details(config: SrtConfig) -> None:
                 continue
             console.print(f"    [yellow]command:[/] {shlex.join(service.preview_command())}", crop=False)
             container = service.container or get_service_kind(service.type).container_fallback(config)
-            console.print(f"    [yellow]container:[/] {container or '<job container>'}")
+            launch_kind = get_service_kind(service.type)
+            container_label = "<host-native>" if launch_kind.host_native(service) else container or "<job container>"
+            console.print(f"    [yellow]container:[/] {container_label}")
             if service.source is not None:
                 console.print(f"    [yellow]source:[/] {service.source.git} @ {service.source.rev}", crop=False)
                 if service.source.path:
@@ -570,9 +711,18 @@ def show_config_details(config: SrtConfig) -> None:
                 console.print(f"    [yellow]env.{var}:[/] {val}", crop=False)
 
     # --- srun options ---
+    if config.reuse_container:
+        console.print(
+            "[dim]reuse_container: true[/] --container-name=srtctl_<image hash>_<job id>:no_exec "
+            "[dim](shared per image and root-remap mode on each node; preparation timeout follows health_check)[/]"
+        )
     if config.srun_options:
         opts = " ".join(f"--{k}={v}" if v else f"--{k}" for k, v in config.srun_options.items())
         console.print(f"[dim]srun options:[/] {opts}")
+    for mode, role in config.roles.items():
+        if role.srun_options:
+            opts = " ".join(f"--{k}={v}" if v else f"--{k}" for k, v in role.srun_options.items())
+            console.print(f"[dim]{mode} worker srun options (override recipe):[/] {opts}")
 
     # Dynamo install runs apt-get/pip as root inside the container, so srtctl injects
     # ENROOT_REMAP_ROOT=yes (via srun --export) on the worker + dynamo-frontend launches.
@@ -587,6 +737,12 @@ def show_config_details(config: SrtConfig) -> None:
                 console.print(f"[dim]dynamo source sha:[/] {source.sha}", crop=False)
             else:
                 console.print("[dim]dynamo source sha:[/] resolved from rev at submit (srtctl apply)")
+            if config.dynamo.router_plugin_crate is not None:
+                console.print(
+                    f"[dim]dynamo router plugin crate:[/] {config.dynamo.router_plugin_crate} "
+                    "[dim](linked into the frontend build; cache keyed by its contents)[/]",
+                    crop=False,
+                )
         elif source is not None and source.pypi:
             console.print(f"[dim]dynamo source:[/] PyPI ai-dynamo=={source.pypi}")
         elif source is not None and source.wheel:
@@ -603,12 +759,13 @@ def show_config_details(config: SrtConfig) -> None:
     show_extensions = (
         config.benchmark.type == "custom"
         or config.benchmark.container_image
+        or config.benchmark.target_service is not None
         or config.observability.enabled
         or config.observability.tachometer.enabled
         or config.telemetry.enabled
         or mooncake_cfg is not None
         or config.profiling.enabled
-        or config.frontend.worker_selection is not None
+        or config.frontend.router_policy_config is not None
     )
     if show_extensions:
         details = Table(title="Execution Extensions", show_lines=False, pad_edge=False)
@@ -620,6 +777,11 @@ def show_config_details(config: SrtConfig) -> None:
             details.add_row("benchmark", "type", config.benchmark.type)
             if config.benchmark.command:
                 details.add_row("benchmark", "command", config.benchmark.command)
+
+        resolved_target = config.resolve_benchmark_target_service()
+        if resolved_target is not None:
+            target_svc, target_port = resolved_target
+            details.add_row("benchmark", "target_service", f"{target_svc.name} (:{target_port})")
 
         # Surface a non-default benchmark container regardless of type — accuracy
         # benchmarks like AIME (run via type: custom + the NeMo Skills container)
@@ -697,12 +859,10 @@ def show_config_details(config: SrtConfig) -> None:
                 details.add_row("observability", "nsys report timeout", f"{settings.report_timeout_secs}s")
                 details.add_row("observability", "nsys reports", "<log_dir>/profiles/{prefill,decode,agg,frontend}/")
                 details.add_row("observability", "nsys env", "DYN_ENABLE_RUST_NVTX=1; DYN_NVTX=1")
-                if config.backend_type == "trtllm":
-                    details.add_row(
-                        "observability", "nsys TRT-LLM env", "TLLM_PROFILE_LOG_RANKS=all; TLLM_LLMAPI_ENABLE_NVTX=1"
-                    )
-                elif config.backend_type == "sglang":
-                    details.add_row("observability", "nsys SGLang env", "SGLANG_ENABLE_NVTX_SCHEDULER=1")
+                if nvtx_environment := config.backend.nvtx_environment:
+                    # Fold rather than ellipsize: a variable name is one unbreakable word.
+                    env_text = "; ".join(f"{name}={value}" for name, value in nvtx_environment.items())
+                    details.add_row("observability", "nsys worker env", Text(env_text, overflow="fold"))
                 if settings.nvtx_injection_path:
                     details.add_row("observability", "NVTX_INJECTION64_PATH", settings.nvtx_injection_path)
 
@@ -732,6 +892,7 @@ def show_config_details(config: SrtConfig) -> None:
             details.add_row("telemetry", "artifacts", f"<log_dir>/{config.telemetry.storage_subdir}")
             if exporter is not None:
                 details.add_row("telemetry", "dcgm_exporter", f"{exporter.container_image} (port {exporter.port})")
+                details.add_row("telemetry", "power_metric", exporter.power_mapping.power_metric)
 
             cpu_exporter = config.telemetry.cpu_power_exporter
             if cpu_exporter is not None:
@@ -748,23 +909,25 @@ def show_config_details(config: SrtConfig) -> None:
                     f"{', required' if cpu_power.required else ''})",
                 )
 
-        if config.frontend.worker_selection is not None:
-            details.add_row("frontend", "router_policy_config", f"{ROUTER_POLICY_CONFIG_CONTAINER_PATH} (auto)")
-            details.add_row(
-                "frontend",
-                "worker_selection",
-                yaml.safe_dump(config.frontend.worker_selection, sort_keys=False).rstrip(),
-            )
+        policy_config = config.frontend.router_policy_config
+        if isinstance(policy_config, dict):
+            details.add_row("frontend", "router_policy_config", f"{router_policy_config_path(policy_config)} (auto)")
+            details.add_row("frontend", "policy (inline)", yaml.safe_dump(policy_config, sort_keys=False).rstrip())
+        elif policy_config is not None:
+            details.add_row("frontend", "router_policy_config", router_policy_config_path(policy_config))
 
         if mooncake_cfg is not None:
             details.add_row("mooncake", "container", mooncake_cfg.container or "<job container>")
             if isinstance(mooncake_cfg, VLLMMooncakeKVStoreConfig) and mooncake_cfg.device_names_by_gpu:
                 details.add_row("mooncake", "device_names_by_gpu", str(mooncake_cfg.device_names_by_gpu))
-                details.add_row("mooncake", "process config", "/logs/mooncake_store_config_gpu<physical-ids>.json")
+                role = "[_<role>]" if isinstance(backend, VLLMBackend) and backend.mooncake_store_role_modes() else ""
+                details.add_row(
+                    "mooncake", "process config", f"/logs/mooncake_store_config{role}_gpu<physical-ids>.json"
+                )
             details.add_row("mooncake", "master_port", f"{MOONCAKE_MASTER_PORT} (auto)")
             if mooncake_cfg.master_extra_args:
                 details.add_row("mooncake", "master_extra_args", shlex.join(mooncake_cfg.master_extra_args))
-            if isinstance(backend, VLLMProtocol):
+            if isinstance(backend, VLLMBackend):
                 # vLLM workers need MOONCAKE_CONFIG_PATH pointing at a JSON file
                 # — srtslurm writes this at job start. Show the resolved JSON
                 # so operators can sanity-check protocol/device_name/sizes
@@ -781,6 +944,42 @@ def show_config_details(config: SrtConfig) -> None:
                     "MOONCAKE_CONFIG_PATH",
                     "/logs/mooncake_store_config.json (auto)",
                 )
+                # A role with its own roles.<role>.mooncake_store_config reads its own file.
+                for mode in backend.mooncake_store_role_modes():
+                    path = f"/logs/{backend.mooncake_store_config_filename(mode)}"
+                    details.add_row("mooncake", f"MOONCAKE_CONFIG_PATH ({mode})", f"{path} (auto)")
+                    details.add_row(
+                        "mooncake",
+                        f"store_config ({mode})",
+                        json.dumps(backend.build_mooncake_store_config("<infra_ip>", mode), indent=2),
+                    )
+            elif isinstance(backend, SGLangBackend) and backend.mooncake_store_configs("<infra_ip>", "<model>"):
+                # HiCache Mooncake roles read the client config rendered from options.store_config.
+                for mode in backend.hicache_mooncake_modes():
+                    path = backend.get_mooncake_worker_env("<infra_ip>", "<worker_ip>", mode)
+                    details.add_row(
+                        "mooncake",
+                        f"SGLANG_HICACHE_MOONCAKE_CONFIG_PATH ({mode})",
+                        f"{path['SGLANG_HICACHE_MOONCAKE_CONFIG_PATH']} (auto)",
+                    )
+                details.add_row(
+                    "mooncake", "store_config", json.dumps(backend.build_mooncake_store_config("<infra_ip>"), indent=2)
+                )
+            elif isinstance(backend, TRTLLMBackend):
+                # One client config per role using the mooncake-store connector; the
+                # role's workers read it through MOONCAKE_CONFIG_PATH. model_key defaults
+                # to the served model name, which needs the staged model when not configured.
+                served_model_name = backend.get_served_model_name("<model directory name>")
+                for mode in backend.mooncake_store_modes():
+                    path = backend.get_mooncake_worker_env("<infra_ip>", "<worker_ip>", mode)["MOONCAKE_CONFIG_PATH"]
+                    details.add_row("mooncake", f"MOONCAKE_CONFIG_PATH ({mode})", f"{path} (auto)")
+                    details.add_row(
+                        "mooncake",
+                        f"store_config ({mode})",
+                        json.dumps(
+                            backend.build_mooncake_store_config(mode, "<infra_ip>", served_model_name), indent=2
+                        ),
+                    )
 
         console.print(Panel(details, border_style="blue"))
 
@@ -811,8 +1010,8 @@ def _cpu_power_exporter_problem(srtctl_source: Path) -> str | None:
 def validate_setup(srtctl_source: Path, config: SrtConfig | None = None) -> None:
     """Validate that make setup has been run and required binaries exist.
 
-    Checks for NATS, etcd, Tachometer, and compute-arch uv binaries. Raises SystemExit
-    with a clear error message if anything is missing.
+    Checks for NATS, etcd, Tachometer, and compute-arch uv binaries. Raises SrtFailure
+    if anything is missing.
 
     cpu-power-exporter is only required by recipes that configure
     telemetry.cpu_power_exporter; every other recipe submits without it.
@@ -844,7 +1043,10 @@ def validate_setup(srtctl_source: Path, config: SrtConfig | None = None) -> None
         console.print(f"  cd {srtctl_source}")
         console.print("  make setup ARCH=aarch64  [dim]# for GB200/Grace compute nodes[/]")
         console.print("  make setup ARCH=x86_64   [dim]# for x86_64 compute nodes[/]\n")
-        raise SystemExit(1)
+        raise SrtFailure(
+            FailureCode.SETUP_INCOMPLETE,
+            f"Required binaries not found in {srtctl_source}: {', '.join(missing)}",
+        )
 
     # Optional: the default process exporter is host-native and skipped at launch
     # (with a warning in the sweep log) when its binary is absent. Surface that at
@@ -1164,6 +1366,8 @@ def submit_with_orchestrator(
 
     if config is None:
         config = load_config(config_path)
+    # An invalid srtslurm.yaml port_bases stops dry-run and apply here, not the job after it has queued.
+    cluster_port_bases()
 
     runtime_config_filename = "config.yaml"
     resolved_runtime_config_text: str | None = None
@@ -1173,15 +1377,16 @@ def submit_with_orchestrator(
         resolved_runtime_config_text = runtime_config_text
         runtime_config_filename = f"config_{variant_suffix}.yaml" if variant_suffix else "config_resolved.yaml"
 
-    script_content = generate_minimal_sbatch_script(
-        config=config,
-        config_path=config_path,
-        setup_script=setup_script,
-        output_dir=output_dir,
-        runtime_config_filename=runtime_config_filename,
-        serve_only=serve_only,
-        staged_config_dir=render_dir,
-    )
+    with reraise_as(FailureCode.RECIPE_INVALID, ValueError):
+        script_content = generate_minimal_sbatch_script(
+            config=config,
+            config_path=config_path,
+            setup_script=setup_script,
+            output_dir=output_dir,
+            runtime_config_filename=runtime_config_filename,
+            serve_only=serve_only,
+            staged_config_dir=render_dir,
+        )
 
     # Identity validation (inline, <1s) — runs for both dry-run and submit
     if config.identity and config.identity.model and config.identity.model.repo:
@@ -1192,6 +1397,15 @@ def submit_with_orchestrator(
             console.print(f"[green]✓[/] HF model: {hf_result.message}")
         else:
             console.print(f"[yellow]⚠ HF model: {hf_result.message}[/]")
+
+    launcher = get_launcher()
+    launcher_problems = launcher.validate(config)
+    if launcher_problems:
+        raise SrtFailure(
+            FailureCode.RECIPE_INVALID,
+            f"{config.name} cannot run under launcher: {launcher.name}:\n"
+            + "\n".join(f"  - {problem}" for problem in launcher_problems),
+        )
 
     if dry_run:
         console.print()
@@ -1215,7 +1429,7 @@ def submit_with_orchestrator(
     # Validate setup before submitting (not during dry-run)
     srtctl_root = get_srtslurm_setting("srtctl_root")
     srtctl_source = Path(srtctl_root) if srtctl_root else Path(__file__).parent.parent.parent.parent
-    validate_setup(srtctl_source)
+    validate_setup(srtctl_source, config)
 
     if render_dir is not None:
         return _render_to_dir(
@@ -1236,42 +1450,39 @@ def submit_with_orchestrator(
     console.print(f"[bold cyan]🚀 Submitting:[/] {config.name}")
     logger.debug("Script: %s", script_path)
 
+    # Priority: CLI -o flag > srtslurm.yaml output_dir > srtctl_root/outputs
+    if output_dir:
+        output_base = output_dir
+    else:
+        custom_output_dir = get_srtslurm_setting("output_dir")
+        output_base = Path(os.path.expandvars(custom_output_dir)) if custom_output_dir else srtctl_source / "outputs"
+    job_name = get_job_name(config)
+
     keep_script = False
     try:
-        result = subprocess.run(
-            ["sbatch", script_path],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
+        try:
+            job_id = launcher.submit(Path(script_path))
+        except SrtFailure as e:
+            console.print(f"[bold red]❌ sbatch failed:[/] {e.cause.message if e.cause else e.message}")
+            keep_script = True
+            raise
+        job_output_dir = output_base / job_id
+        _report.accepted(job_id, job_name, job_output_dir)
 
-        job_id = result.stdout.strip().split()[-1]
-
-        # Determine output directory
-        # Priority: CLI -o flag > srtslurm.yaml output_dir > srtctl_root/outputs
-        if output_dir:
-            job_output_dir = output_dir / job_id
-        else:
-            custom_output_dir = get_srtslurm_setting("output_dir")
-            if custom_output_dir:
-                job_output_dir = Path(os.path.expandvars(custom_output_dir)) / job_id
-            else:
-                srtctl_root = get_srtslurm_setting("srtctl_root")
-                srtctl_source = Path(srtctl_root) if srtctl_root else Path(__file__).parent.parent.parent.parent
-                job_output_dir = srtctl_source / "outputs" / job_id
-        job_output_dir.mkdir(parents=True, exist_ok=True)
-
-        shutil.copy(source_config_path or config_path, job_output_dir / "config.yaml")
-        if source_config_path:
-            assert resolved_runtime_config_text is not None
-            runtime_config_path = job_output_dir / runtime_config_filename
-            runtime_config_path.write_text(resolved_runtime_config_text)
-        shutil.copy(script_path, job_output_dir / "sbatch_script.sh")
+        with reraise_as(FailureCode.JOB_PREPARATION_FAILED, OSError):
+            job_output_dir.mkdir(parents=True, exist_ok=True)
+            # Contents only: a share mounted with fixed modes (SMB/CIFS) refuses the chmod
+            # shutil.copy does, and sbatch has already accepted the job at this point.
+            shutil.copyfile(source_config_path or config_path, job_output_dir / "config.yaml")
+            if source_config_path:
+                assert resolved_runtime_config_text is not None
+                runtime_config_path = job_output_dir / runtime_config_filename
+                runtime_config_path.write_text(resolved_runtime_config_text)
+        with reraise_as(FailureCode.SBATCH_ARCHIVE_FAILED, OSError):
+            shutil.copyfile(script_path, job_output_dir / "sbatch_script.sh")
         git_sources = git_snapshot_sources_from_extra_mounts(config)
         if git_sources:
             write_git_state_snapshot(job_output_dir / GIT_STATE_FILENAME, git_sources)
-
-        job_name = get_job_name(config)
 
         # Build comprehensive job metadata
         metadata: dict[str, Any] = {
@@ -1317,8 +1528,15 @@ def submit_with_orchestrator(
         if config.setup_script:
             metadata["setup_script"] = config.setup_script
 
-        with open(job_output_dir / f"{job_id}.json", "w") as f:
+        with (
+            reraise_as(FailureCode.METADATA_WRITE_FAILED, OSError),
+            open(job_output_dir / f"{job_id}.json", "w") as f,
+        ):
             json.dump(metadata, f, indent=2)
+
+        log_dir = f"{job_output_dir}/logs"
+        with reraise_as(FailureCode.JOB_PREPARATION_FAILED, OSError):
+            os.makedirs(log_dir, exist_ok=True)
 
         _record_submission(
             {
@@ -1343,10 +1561,8 @@ def submit_with_orchestrator(
             metadata=metadata,
         )
 
-        log_dir = f"{job_output_dir}/logs"
-        os.makedirs(log_dir, exist_ok=True)
         log = f"{log_dir}/sweep_{job_id}.log"
-        result = subprocess.run(
+        subprocess.run(
             ["touch", log],
             check=False,
         )
@@ -1354,16 +1570,19 @@ def submit_with_orchestrator(
         console.print(f"[bold green]✅ Job {job_id} submitted![/]")
         console.print(f"[dim]📁 Logs:[/] {log_dir}")
         console.print(f"[dim]📋 Monitor:[/] tail -f {log}")
-        console.print(f"[dim]📊 Queue:[/] squeue --job {job_id}")
+        console.print(f"[dim]📊 Queue:[/] {launcher.status_hint(job_id)}")
 
         _print_running_summary(config, console, serve_only=serve_only)
 
+        exit_code = launcher.start(job_id, job_output_dir)
+        if exit_code is not None:
+            if exit_code != 0:
+                console.print(f"[bold red]❌ Job {job_id} exited {exit_code}[/] (see {log})")
+                raise SystemExit(exit_code)
+            console.print(f"[bold green]✅ Job {job_id} finished[/]")
+
         return job_id
 
-    except subprocess.CalledProcessError as e:
-        console.print(f"[bold red]❌ sbatch failed:[/] {e.stderr}")
-        keep_script = True
-        raise
     finally:
         if not keep_script:
             with contextlib.suppress(OSError):
@@ -1407,7 +1626,8 @@ def submit_single(
         job_id string on success, None for dry_run.
     """
     if config is None and config_path:
-        config = load_config(config_path)
+        with reraise_as(FailureCode.RECIPE_INVALID, *_RECIPE_ERRORS):
+            config = load_config(config_path)
 
     if config is None:
         raise ValueError("Either config_path or config must be provided")
@@ -1468,12 +1688,16 @@ def submit_sweep(
         enforce_preflight: When False, skip the pre-submit model/container/telemetry
             FS checks for every variant (propagated to submit_single).
     """
-    from srtctl.core.sweep import generate_sweep_configs
+    from srtctl.core.sweep import SweepPointError, generate_sweep_configs
 
-    with open(config_path) as f:
-        sweep_config = yaml.safe_load(f)
-
-    configs = generate_sweep_configs(sweep_config)
+    with reraise_as(FailureCode.RECIPE_INVALID, *_RECIPE_ERRORS):
+        with open(config_path) as f:
+            sweep_config = yaml.safe_load(f)
+        try:
+            configs = generate_sweep_configs(sweep_config)
+        except SweepPointError as e:
+            with _report.item(parameters=e.params):
+                raise SrtFailure(FailureCode.RECIPE_INVALID, str(e)) from e
 
     # Display sweep table
     table = Table(title=f"Sweep: {sweep_config.get('name', 'unnamed')} ({len(configs)} jobs)")
@@ -1527,7 +1751,7 @@ def submit_sweep(
     ) as progress:
         task = progress.add_task("Submitting jobs...", total=len(configs))
 
-        for i, (config_dict, _params) in enumerate(configs, 1):
+        for i, (config_dict, params) in enumerate(configs, 1):
             job_name = config_dict.get("name", f"job_{i}")
             progress.update(task, description=f"[{i}/{len(configs)}] {job_name}")
 
@@ -1537,16 +1761,18 @@ def submit_sweep(
                 with os.fdopen(fd, "w") as f:
                     yaml.dump(config_dict, f)
 
-                config = load_config(Path(temp_config_path))
-                submit_single(
-                    config_path=Path(temp_config_path),
-                    config=config,
-                    dry_run=False,
-                    setup_script=setup_script,
-                    tags=tags,
-                    output_dir=output_dir,
-                    enforce_preflight=enforce_preflight,
-                )
+                with _report.item(parameters=params):
+                    with reraise_as(FailureCode.RECIPE_INVALID, *_RECIPE_ERRORS):
+                        config = load_config(Path(temp_config_path))
+                    submit_single(
+                        config_path=Path(temp_config_path),
+                        config=config,
+                        dry_run=False,
+                        setup_script=setup_script,
+                        tags=tags,
+                        output_dir=output_dir,
+                        enforce_preflight=enforce_preflight,
+                    )
             finally:
                 with contextlib.suppress(OSError):
                     os.remove(temp_config_path)
@@ -1628,36 +1854,42 @@ def submit_directory(
         console.print(f"[bold]({i}/{len(yaml_files)})[/] Processing: {relative_path}")
 
         try:
-            if is_override_config(yaml_file):
-                submit_override(
-                    yaml_file,
-                    dry_run=dry_run,
-                    setup_script=setup_script,
-                    tags=tags,
-                    output_dir=output_dir,
-                    enforce_preflight=enforce_preflight,
-                )
-            elif force_sweep or is_sweep_config(yaml_file):
-                submit_sweep(
-                    yaml_file,
-                    dry_run=dry_run,
-                    setup_script=setup_script,
-                    tags=tags,
-                    output_dir=output_dir,
-                    enforce_preflight=enforce_preflight,
-                )
-            else:
-                submit_single(
-                    config_path=yaml_file,
-                    dry_run=dry_run,
-                    setup_script=setup_script,
-                    tags=tags,
-                    output_dir=output_dir,
-                    enforce_preflight=enforce_preflight,
-                )
+            with _report.item(recipe_path=str(yaml_file)):
+                if is_override_config(yaml_file):
+                    submit_override(
+                        yaml_file,
+                        dry_run=dry_run,
+                        setup_script=setup_script,
+                        tags=tags,
+                        output_dir=output_dir,
+                        enforce_preflight=enforce_preflight,
+                    )
+                elif force_sweep or is_sweep_config(yaml_file):
+                    submit_sweep(
+                        yaml_file,
+                        dry_run=dry_run,
+                        setup_script=setup_script,
+                        tags=tags,
+                        output_dir=output_dir,
+                        enforce_preflight=enforce_preflight,
+                    )
+                else:
+                    submit_single(
+                        config_path=yaml_file,
+                        dry_run=dry_run,
+                        setup_script=setup_script,
+                        tags=tags,
+                        output_dir=output_dir,
+                        enforce_preflight=enforce_preflight,
+                    )
             success_count += 1
         except Exception as e:
-            console.print(f"[bold red]  ❌ Error:[/] {e}")
+            if isinstance(e, SrtFailure) and e.code is FailureCode.SETUP_INCOMPLETE:
+                raise
+            if isinstance(e, SrtFailure):
+                console.print(Text.assemble(("  ❌ ", "bold red"), e.human_line()), soft_wrap=True)
+            else:
+                console.print(f"[bold red]  ❌ Error:[/] {e}")
             logger.debug("Full traceback:", exc_info=True)
             error_count += 1
 
@@ -1693,7 +1925,7 @@ def parse_config_arg(arg: str) -> tuple[Path, str | None]:
     if ":" in arg:
         path_str, selector = arg.rsplit(":", 1)
         if not path_str.strip():
-            raise ValueError("Invalid config path in selector syntax.")
+            raise InvocationError("Invalid config path in selector syntax.")
         valid = bool(
             selector == "base"
             or re.fullmatch(r"override_\S+", selector)
@@ -1702,7 +1934,7 @@ def parse_config_arg(arg: str) -> tuple[Path, str | None]:
             or ("*" in selector or "?" in selector)
         )
         if not valid:
-            raise ValueError(
+            raise InvocationError(
                 f"Invalid selector '{selector}'. "
                 "Must be 'base', 'override_<name>', 'zip_override_<name>', "
                 "'zip_override_<name>[N]', or a glob pattern like '*mtp*'."
@@ -1742,23 +1974,28 @@ def materialize_config_path(config_path: Path, overrides: Sequence[Any] = (), *,
         return
     if not from_stdin and (not config_path.exists() or config_path.is_dir()):
         if config_path.is_dir() and overrides:
-            raise ValueError("--set/--unset apply to a single config file, not a directory")
+            raise InvocationError("--set/--unset apply to a single config file, not a directory")
         yield config_path  # let the caller report the missing file, or handle the directory
         return
 
     payload = sys.stdin.read() if from_stdin else config_path.read_text()
     if not payload.strip():
-        raise ValueError("No YAML received on stdin" if from_stdin else f"{config_path} is empty")
+        if from_stdin:
+            raise InvocationError("No YAML received on stdin")
+        raise SrtFailure(FailureCode.RECIPE_INVALID, f"{config_path} is empty")
 
     changed = from_stdin
     if overrides or pin_sources:
         from srtctl.core.yaml_utils import dump_yaml_with_comments, load_yaml_text_with_comments
 
-        document = load_yaml_text_with_comments(payload)
+        with reraise_as(FailureCode.RECIPE_INVALID, *_RECIPE_ERRORS):
+            document = load_yaml_text_with_comments(payload)
         if overrides:
             from srtctl.core.overrides import apply_overrides_to_recipe
 
-            for entry in apply_overrides_to_recipe(document, overrides):
+            with reraise_as(FailureCode.INVOCATION_INVALID, ValueError, TypeError):
+                applied = apply_overrides_to_recipe(document, overrides)
+            for entry in applied:
                 logger.info("Applied override: %s", entry)
             changed = True
         if pin_sources and "source" in payload:
@@ -1818,12 +2055,12 @@ def submit_override(
             submit_sweep).
         serve_only: Keep the inference endpoint running without launching a benchmark.
     """
-    with open(config_path) as f:
-        raw_config = yaml.safe_load(f)
-
-    override_configs = generate_override_configs(raw_config, selector=selector)
+    with reraise_as(FailureCode.RECIPE_INVALID, *_RECIPE_ERRORS):
+        with open(config_path) as f:
+            raw_config = yaml.safe_load(f)
+        override_configs = generate_override_configs(raw_config, selector=selector)
     if render_dir is not None and len(override_configs) != 1:
-        raise ValueError(
+        raise InvocationError(
             "render needs exactly one variant: pass a selector (-f config.yaml:base or -f config.yaml:override_name) "
             f"instead of rendering {len(override_configs)} variants into one directory"
         )
@@ -1843,61 +2080,66 @@ def submit_override(
     from srtctl.core.config import resolve_override_yaml
     from srtctl.core.yaml_utils import dump_yaml_with_comments
 
-    resolved_variants = resolve_override_yaml(config_path, selector=selector)
+    with reraise_as(FailureCode.RECIPE_INVALID, *_RECIPE_ERRORS):
+        resolved_variants = resolve_override_yaml(config_path, selector=selector)
     if serve_only and len(resolved_variants) != 1:
-        raise ValueError("--serve-only requires an override selector that resolves to exactly one job")
+        raise InvocationError("--serve-only requires an override selector that resolves to exactly one job")
 
     for i, (suffix, config_cm) in enumerate(resolved_variants, 1):
         variant_label = "base" if suffix == "base" else f"override_{suffix}"
-        job_name = config_cm.get("name", "unnamed")
-        runtime_config_text = dump_yaml_with_comments(config_cm)
-        if runtime_config_text is None:
-            raise RuntimeError("dump_yaml_with_comments returned None unexpectedly")
+        with _report.item(variant=variant_label):
+            job_name = config_cm.get("name", "unnamed")
+            runtime_config_text = dump_yaml_with_comments(config_cm)
+            if runtime_config_text is None:
+                raise RuntimeError("dump_yaml_with_comments returned None unexpectedly")
 
-        if dry_run:
-            console.print(f"[bold cyan][{i}/{len(override_configs)}][/] {variant_label}: {job_name}")
+            if dry_run:
+                console.print(f"[bold cyan][{i}/{len(override_configs)}][/] {variant_label}: {job_name}")
 
-        logger.info(f"Override variant: {variant_label} -> {job_name}")
+            logger.info(f"Override variant: {variant_label} -> {job_name}")
 
-        resolved_config = resolve_config_with_defaults(yaml.safe_load(runtime_config_text), load_cluster_config())
-        # Same expansions load_config applies, so the dry-run details and the
-        # sbatch-time config match what the in-job loader will run with.
-        expand_engine_config_defaults(resolved_config)
-        config = SrtConfig.Schema().load(resolved_config)
+            with reraise_as(FailureCode.RECIPE_INVALID, *_RECIPE_ERRORS):
+                resolved_config = resolve_config_with_defaults(
+                    yaml.safe_load(runtime_config_text), load_cluster_config()
+                )
+                # Same expansions load_config applies, so the dry-run details and the
+                # sbatch-time config match what the in-job loader will run with.
+                expand_engine_config_defaults(resolved_config)
+                config = SrtConfig.Schema().load(resolved_config)
 
-        if "sweep" in config_cm:
-            if serve_only:
-                raise ValueError("--serve-only does not support sweep configs")
-            fd, temp_config_path = tempfile.mkstemp(suffix=".yaml", prefix="srtctl_override_", text=True)
-            try:
-                with os.fdopen(fd, "w") as f:
-                    f.write(runtime_config_text)
-                submit_sweep(
-                    config_path=Path(temp_config_path),
+            if "sweep" in config_cm:
+                if serve_only:
+                    raise InvocationError("--serve-only does not support sweep configs")
+                fd, temp_config_path = tempfile.mkstemp(suffix=".yaml", prefix="srtctl_override_", text=True)
+                try:
+                    with os.fdopen(fd, "w") as f:
+                        f.write(runtime_config_text)
+                    submit_sweep(
+                        config_path=Path(temp_config_path),
+                        dry_run=dry_run,
+                        setup_script=setup_script,
+                        tags=tags,
+                        output_dir=output_dir,
+                        enforce_preflight=enforce_preflight,
+                    )
+                finally:
+                    with contextlib.suppress(OSError):
+                        os.remove(temp_config_path)
+            else:
+                submit_single(
+                    config_path=config_path,
+                    config=config,
                     dry_run=dry_run,
                     setup_script=setup_script,
                     tags=tags,
                     output_dir=output_dir,
+                    variant_suffix=suffix,
+                    source_config_path=config_path,
+                    runtime_config_text=runtime_config_text,
                     enforce_preflight=enforce_preflight,
+                    serve_only=serve_only,
+                    render_dir=render_dir,
                 )
-            finally:
-                with contextlib.suppress(OSError):
-                    os.remove(temp_config_path)
-        else:
-            submit_single(
-                config_path=config_path,
-                config=config,
-                dry_run=dry_run,
-                setup_script=setup_script,
-                tags=tags,
-                output_dir=output_dir,
-                variant_suffix=suffix,
-                source_config_path=config_path,
-                runtime_config_text=runtime_config_text,
-                enforce_preflight=enforce_preflight,
-                serve_only=serve_only,
-                render_dir=render_dir,
-            )
 
 
 def resolve_override_cmd(
@@ -1943,16 +2185,122 @@ def resolve_override_cmd(
         console.print(f"[green]Wrote:[/] {p}")
 
 
-def main():
-    # If no args at all, launch interactive mode
-    if len(sys.argv) == 1:
-        from srtctl.cli.interactive import run_interactive
+def _resolve_container_alias(name: str) -> Path:
+    """Accept either a raw .sqsh path or a container alias from srtslurm.yaml."""
+    containers = get_srtslurm_setting("containers") or {}
+    return Path(containers.get(name, name)).expanduser()
 
-        sys.exit(run_interactive())
 
-    setup_logging()
+def _run_bake_image(args) -> int:
+    source = _resolve_container_alias(args.source_image)
+    setup_script: Path | None = None
+    configs_dir: Path | None = None
+    if args.setup_script:
+        configs_dir = default_configs_dir()
+        if not configs_dir.is_dir():
+            raise FileNotFoundError(f"configs directory not found: {configs_dir}")
+        setup_script = resolve_setup_script(args.setup_script, configs_dir=configs_dir)
 
-    parser = argparse.ArgumentParser(
+    vllm_patches = ()
+    raw_patches = getattr(args, "patches", None) or []
+    if raw_patches:
+        configs_dir = configs_dir or default_configs_dir()
+        host_paths = [resolve_vllm_patch(item, configs_dir=configs_dir) for item in raw_patches]
+        vllm_patches = build_vllm_patches(host_paths)
+
+    output = args.output_image or default_output_image(
+        source,
+        dynamo_version=args.dynamo_version,
+        sa_bench=args.sa_bench,
+        setup_script=setup_script,
+        vllm_patches=vllm_patches,
+    )
+    output = Path(output).expanduser()
+
+    if output.exists() and not args.force:
+        console.print(f"[bold red]Output already exists:[/] {output}")
+        console.print("Pass --force to overwrite it.")
+        return 1
+
+    deps: tuple[str, ...] = ()
+    imports = ""
+    if args.sa_bench:
+        deps, imports = read_sa_bench_deps()
+
+    plan = BakePlan(
+        source_image=source,
+        output_image=output,
+        dynamo_version=args.dynamo_version,
+        sa_bench=args.sa_bench,
+        sa_bench_deps=deps,
+        sa_bench_imports=imports,
+        setup_script=setup_script,
+        configs_dir=configs_dir,
+        vllm_patches=vllm_patches,
+        time_limit=args.bake_time_limit,
+        slurm_overrides={"account": args.bake_account, "partition": args.bake_partition},
+    )
+    return bake_image(plan, dry_run=args.bake_dry_run)
+
+
+def cache_inputs_cmd(
+    config_path: Path,
+    dry_run: bool = False,
+    account: str | None = None,
+    partition: str | None = None,
+    time_limit: str | None = None,
+    num_workers: int | None = None,
+) -> int:
+    """Pre-generate whatever the recipe's benchmark can build before its job runs.
+
+    Returns the exit code of the prewarm step (0 for --dry-run).
+    """
+    from srtctl.benchmarks import get_runner
+
+    config = load_config(config_path)
+    plan = get_runner(config.benchmark.type).plan_prewarm(
+        config,
+        account=account,
+        partition=partition,
+        time_limit=time_limit,
+        num_workers=num_workers,
+    )
+    if plan is None:
+        console.print(f"[bold red]Error:[/] benchmark '{config.benchmark.type}' has nothing to pre-generate")
+        return 1
+
+    table = Table(show_header=False, box=None, padding=(0, 2, 0, 0))
+    table.add_column(style="cyan")
+    table.add_column()
+    for label, value in plan.summary_rows:
+        table.add_row(label, value)
+    console.print(Panel(table, title=plan.title, border_style="cyan"))
+
+    command = shlex.join(plan.srun_command())
+    if dry_run:
+        console.print(Syntax(command, "bash", theme="monokai", word_wrap=True))
+        return 0
+
+    console.print(f"[dim]{command}[/dim]\n")
+    exit_code = plan.run()
+    if exit_code == 0:
+        console.print(f"\n[green]{plan.done_message}[/]")
+    else:
+        console.print(f"\n[bold red]Prewarm failed[/] (exit code {exit_code})")
+    return exit_code
+
+
+class _ArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        if _report.active:
+            _report.fail(InvocationError(message))
+        super().error(message)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """The `srtctl` argument parser; building it has no side effects (docs/cli-reference.md is rendered from it)."""
+    parser = _ArgumentParser(
+        prog="srtctl",
         description="srtctl - SLURM job submission",
         epilog="""Examples:
   srtctl                                         # Interactive mode
@@ -1962,13 +2310,16 @@ def main():
   srtctl apply -f config.yaml --sweep            # Submit sweep
   srtctl preflight -f config.yaml                # Check model/container availability
   srtctl dry-run -f config.yaml                  # Dry run
+  srtctl cache-inputs -f config.yaml             # Pre-generate benchmark datasets
+  srtctl bake-image --image model.sqsh --sa-bench  # Bake dependencies into an image
   srtctl render -f config.yaml --to ./rendered   # Write the sbatch script for someone else to submit
   srtctl resolve-override -f config.yaml         # Resolve override YAML (no submit)
   srtctl resolve-override -f config.yaml --stdout  # Print to stdout
   srtctl monitor                                 # Live job dashboard
   srtctl monitor --outputs /path/to/outputs      # Dashboard with custom outputs dir
   srtctl status-server --host 0.0.0.0            # Local status collector for reporting.status.endpoint
-  srtctl schema-docs [--check]                   # Regenerate (or verify) docs/schema-reference.md
+  srtctl schema-docs [--check]                   # Regenerate (or verify) the generated docs
+  srtctl schema [--cluster]                      # JSON Schema for recipes (or srtslurm.yaml)
   srtctl migrate -f config.yaml --in-place       # Rewrite a pre-2.0 recipe into the current schema (dir: recursive)
   srtctl skill --target claude                   # Install the srtctl agent skill into this project
   srtctl --version                               # Version (from the git tag), commit, schema and lockfile versions
@@ -2042,7 +2393,14 @@ def main():
         "--json",
         action="store_true",
         dest="json_output",
-        help="Emit one JSON line per submission on stdout; prose output goes to stderr.",
+        help="Write newline-delimited JSON records to stdout (accepted, submitted and failure records); "
+        "prose goes to stderr.",
+    )
+    apply_parser.add_argument(
+        "--failures-file",
+        type=Path,
+        dest="failures_file",
+        help="Append every failure record of this run, as JSON lines, to this file.",
     )
     apply_parser.add_argument(
         "--mock",
@@ -2114,6 +2472,38 @@ def main():
     )
     add_override_args(preflight_parser)
 
+    cache_inputs_parser = subparsers.add_parser(
+        "cache-inputs",
+        help="Pre-generate the datasets a recipe's benchmark would otherwise build at run time",
+    )
+    cache_inputs_parser.add_argument(
+        "-f",
+        "--file",
+        type=str,
+        required=True,
+        dest="config",
+        help="YAML config file, or file:selector for overrides",
+    )
+    cache_inputs_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print the srun command and the datasets it would build, then exit",
+    )
+    cache_inputs_parser.add_argument("--account", type=str, help="SLURM account (default: recipe slurm.account)")
+    cache_inputs_parser.add_argument("--partition", type=str, help="SLURM partition (default: recipe slurm.partition)")
+    cache_inputs_parser.add_argument(
+        "--time",
+        dest="time_limit",
+        type=str,
+        help="SLURM time limit (default: recipe slurm.time_limit). Long-ISL sweeps need more than a benchmark run.",
+    )
+    cache_inputs_parser.add_argument(
+        "--num-workers",
+        dest="num_workers",
+        type=int,
+        help="Worker processes for prompt generation (default: auto, min(cpu_count, 8))",
+    )
+
     monitor_parser = subparsers.add_parser("monitor", help="Live dashboard for srt-slurm jobs", add_help=False)
     monitor_parser.add_argument("args", nargs=argparse.REMAINDER)
 
@@ -2153,21 +2543,113 @@ def main():
     check_parser.add_argument("path", type=Path, help="Lockfile or output dir to check against")
     check_parser.add_argument("--json", action="store_true", dest="json_output", help="Output as JSON")
 
+    # Image baking: srtctl bake-image --image IMAGE --dynamo VERSION --sa-bench --script NAME --patch FILE
+    bake_parser = subparsers.add_parser(
+        "bake-image",
+        help="Preinstall dynamo / sa-bench deps / a setup script / a vLLM patch into a new container image",
+    )
+    bake_parser.add_argument(
+        "--image",
+        dest="source_image",
+        required=True,
+        help="Source .sqsh path, or a container alias from srtslurm.yaml",
+    )
+    bake_parser.add_argument(
+        "-o",
+        "--output",
+        dest="output_image",
+        type=Path,
+        help="Output .sqsh path (default: source name plus what was installed)",
+    )
+    bake_parser.add_argument(
+        "--dynamo",
+        dest="dynamo_version",
+        help="ai-dynamo version to install, e.g. 1.2.0.dev20260526",
+    )
+    bake_parser.add_argument(
+        "--sa-bench",
+        action="store_true",
+        help="Install the Python packages sa-bench needs at runtime",
+    )
+    bake_parser.add_argument(
+        "--script",
+        "--setup-script",
+        dest="setup_script",
+        help=(
+            "Run a configs/ setup script inside the image before saving it "
+            "(same as recipe setup_script). Name or path, e.g. install-nixl-dsv4.sh"
+        ),
+    )
+    bake_parser.add_argument(
+        "--patch",
+        dest="patches",
+        action="append",
+        metavar="FILE.diff",
+        help=(
+            "Apply a unified diff to vLLM in the image (repeatable). Name under "
+            "configs/patches/ or a path. Conflicts abort the bake; no image is kept."
+        ),
+    )
+    bake_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite the output image if it already exists",
+    )
+    bake_parser.add_argument(
+        "--time",
+        dest="bake_time_limit",
+        default=BAKE_DEFAULT_TIME_LIMIT,
+        help=f"Time limit when srun allocates a node itself (default: {BAKE_DEFAULT_TIME_LIMIT})",
+    )
+    bake_parser.add_argument(
+        "--account",
+        dest="bake_account",
+        help="SLURM account (default: default_account from srtslurm.yaml)",
+    )
+    bake_parser.add_argument(
+        "--partition",
+        dest="bake_partition",
+        help="SLURM partition (default: default_partition from srtslurm.yaml)",
+    )
+    bake_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        dest="bake_dry_run",
+        help="Print the srun command and install script without running them",
+    )
+
     # Generated schema reference: srtctl schema-docs [--check] [--output PATH]
     schema_docs_parser = subparsers.add_parser(
         "schema-docs",
-        help="Regenerate docs/schema-reference.md from the code",
+        help="Regenerate the generated docs (schema reference, JSON Schemas, CLI reference) from the code",
     )
     schema_docs_parser.add_argument(
         "--check",
         action="store_true",
-        help="Exit 1 if the checked-in document is stale instead of rewriting it (used by CI)",
+        help="Exit 1 if a checked-in generated file is stale instead of rewriting it (used by CI)",
     )
     schema_docs_parser.add_argument(
+        "--docs-dir",
+        type=Path,
+        default=None,
+        help="Docs directory to write into (default: the checkout's docs/)",
+    )
+
+    # Machine-readable schema: srtctl schema [--cluster] [--output PATH]
+    schema_parser = subparsers.add_parser(
+        "schema",
+        help="Print the JSON Schema for recipes (or srtslurm.yaml with --cluster)",
+    )
+    schema_parser.add_argument(
+        "--cluster",
+        action="store_true",
+        help="Emit the schema for srtslurm.yaml instead of a recipe",
+    )
+    schema_parser.add_argument(
         "--output",
         type=Path,
         default=None,
-        help="Write the schema reference to this path instead of docs/schema-reference.md",
+        help="Write the JSON Schema to this path instead of stdout",
     )
 
     # Recipe migration: srtctl migrate -f recipe.yaml [--in-place | --output PATH]
@@ -2184,7 +2666,7 @@ def main():
     skill_parser.add_argument(
         "--root",
         type=Path,
-        default=Path.cwd(),
+        default=None,
         help="Project root to install under (default: the current directory)",
     )
     skill_parser.add_argument(
@@ -2212,6 +2694,30 @@ def main():
         help="Write the migrated recipe to this path (single file only; default: print to stdout)",
     )
 
+    return parser
+
+
+def main():
+    """Run the CLI; on every exit path restore the console and reset the report to an inactive one."""
+    global console, _report
+    original_console = console
+    try:
+        _run()
+    finally:
+        console = original_console
+        _report = ApplyReport()
+
+
+def _run():
+    # If no args at all, launch interactive mode
+    if len(sys.argv) == 1:
+        from srtctl.cli.interactive import run_interactive
+
+        sys.exit(run_interactive())
+
+    setup_logging()
+
+    parser = build_parser()
     args = parser.parse_args()
 
     if args.command in ("dsight", "dashboard"):
@@ -2223,10 +2729,6 @@ def main():
     render_dir: Path | None = getattr(args, "render_dir", None)
     mock_mode = bool(getattr(args, "mock_mode", False))
     serve_only = bool(getattr(args, "serve_only", False))
-    if serve_only and mock_mode:
-        parser.error("--serve-only cannot be combined with --mock")
-    if serve_only and getattr(args, "sweep", False):
-        parser.error("--serve-only does not support sweeps")
 
     # Always rebind the module console on each invocation so json-mode prose
     # goes to stderr and non-json prose returns to stdout. Save the original
@@ -2242,11 +2744,19 @@ def main():
         global console
         console = _original_console
 
-    if json_mode:
-        _submissions.clear()
+    global _report
+    _report = ApplyReport(
+        active=args.command == "apply",
+        json_out=sys.stdout if json_mode else None,
+        failures_file=getattr(args, "failures_file", None),
+    )
 
     from srtctl.core.overrides import parse_overrides
 
+    if serve_only and mock_mode:
+        parser.error("--serve-only cannot be combined with --mock")
+    if serve_only and getattr(args, "sweep", False):
+        parser.error("--serve-only does not support sweeps")
     try:
         overrides = parse_overrides(getattr(args, "set_overrides", None), getattr(args, "unset_overrides", None))
     except ValueError as exc:
@@ -2257,6 +2767,15 @@ def main():
     _mock_patch_teardowns: list = []
     if mock_mode:
         _mock_patch_teardowns = _install_mock_submit_patches()
+
+    if args.command == "bake-image":
+        try:
+            exit_code = _run_bake_image(args)
+        except (ValueError, RuntimeError, FileNotFoundError) as e:
+            console.print(f"[bold red]bake-image failed:[/] {e}")
+            exit_code = 1
+        restore_console()
+        sys.exit(exit_code)
 
     # Handle diff and check commands first (they don't use -f/config)
     if args.command == "diff":
@@ -2317,19 +2836,35 @@ def main():
         sys.exit(1 if all_results else 0)
 
     if args.command == "schema-docs":
-        from srtctl.core.schema_docs import DEFAULT_OUTPUT, schema_reference_is_current, write_schema_reference
+        from srtctl.cli.docs_gen import DOCS_DIR, stale_generated, write_generated
 
-        output = args.output or DEFAULT_OUTPUT
+        docs_dir = args.docs_dir or DOCS_DIR
         if args.check:
-            if schema_reference_is_current(output):
-                console.print(f"[green]✓[/] {output} is up to date")
+            stale = stale_generated(docs_dir)
+            if not stale:
+                console.print(f"[green]✓[/] Generated docs in {docs_dir} are up to date")
                 restore_console()
                 return
-            console.print(f"[bold red]✗[/] {output} is stale; run `srtctl schema-docs` and commit the result")
+            for path in stale:
+                console.print(f"[bold red]✗[/] {path} is stale; run `srtctl schema-docs` and commit the result")
             restore_console()
             sys.exit(1)
-        written = write_schema_reference(output)
-        console.print(f"[green]✓[/] Wrote {written}")
+        for path in write_generated(docs_dir):
+            console.print(f"[green]✓[/] Wrote {path}")
+        restore_console()
+        return
+
+    if args.command == "schema":
+        from srtctl.core.schema import ClusterConfig, SrtConfig
+        from srtctl.core.schema_docs import json_schema
+
+        text = json.dumps(json_schema(ClusterConfig if args.cluster else SrtConfig), indent=2) + "\n"
+        if args.output is None:
+            sys.stdout.write(text)
+        else:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(text, encoding="utf-8")
+            console.print(f"[green]✓[/] Wrote {args.output}")
         restore_console()
         return
 
@@ -2340,7 +2875,7 @@ def main():
             print(render_skill(args.target))
             restore_console()
             return
-        written = install_skill(args.target, args.root)
+        written = install_skill(args.target, args.root or Path.cwd())
         console.print(f"[green]✓[/] Wrote {written}")
         restore_console()
         return
@@ -2402,19 +2937,20 @@ def main():
         )
         return
 
-    # Parse config arg: supports path:selector format for overrides
-    config_path, selector = parse_config_arg(args.config)
-
     is_dry_run = args.command == "dry-run"
     tags = [t.strip() for t in (getattr(args, "tags", "") or "").split(",") if t.strip()] or None
 
     try:
-        with materialize_config_path(
-            config_path, overrides, pin_sources=args.command == "apply"
-        ) as effective_config_path:
+        # Supports path:selector format for overrides
+        config_path, selector = parse_config_arg(args.config)
+        with (
+            contextlib.nullcontext() if config_path.is_dir() else _report.item(recipe_path=str(config_path)),
+            materialize_config_path(
+                config_path, overrides, pin_sources=args.command == "apply"
+            ) as effective_config_path,
+        ):
             if not effective_config_path.exists():
-                console.print(f"[bold red]Config not found:[/] {config_path}")
-                sys.exit(1)
+                raise InvocationError(f"Config not found: {config_path}")
 
             # resolve-override has its own simple dispatch path
             if args.command == "resolve-override":
@@ -2454,6 +2990,25 @@ def main():
                 restore_console()
                 return
 
+            if args.command == "cache-inputs":
+                if effective_config_path.is_dir():
+                    raise ValueError("cache-inputs expects a recipe file, not a directory")
+                if is_override_config(effective_config_path):
+                    raise ValueError(
+                        "cache-inputs expects a plain recipe; resolve the variants first with "
+                        f"'srtctl resolve-override -f {config_path}' and pass one of the generated files"
+                    )
+                exit_code = cache_inputs_cmd(
+                    effective_config_path,
+                    dry_run=args.dry_run,
+                    account=args.account,
+                    partition=args.partition,
+                    time_limit=args.time_limit,
+                    num_workers=args.num_workers,
+                )
+                restore_console()
+                sys.exit(exit_code)
+
             setup_script = getattr(args, "setup_script", None)
             output_dir = getattr(args, "output_dir", None)
 
@@ -2472,9 +3027,9 @@ def main():
             # Handle directory input
             if effective_config_path.is_dir():
                 if serve_only:
-                    raise ValueError("--serve-only expects a single config file, not a directory")
+                    raise InvocationError("--serve-only expects a single config file, not a directory")
                 if render_dir is not None:
-                    raise ValueError("render expects a single config file, not a directory")
+                    raise InvocationError("render expects a single config file, not a directory")
                 if selector:
                     logger.warning(f"Selector ':{selector}' ignored for directory input")
                 submit_directory(
@@ -2504,9 +3059,9 @@ def main():
                 is_sweep = args.sweep or is_sweep_config(effective_config_path)
                 if is_sweep:
                     if serve_only:
-                        raise ValueError("--serve-only does not support sweep configs")
+                        raise InvocationError("--serve-only does not support sweep configs")
                     if render_dir is not None:
-                        raise ValueError("render does not support sweep configs; render one variant at a time")
+                        raise InvocationError("render does not support sweep configs; render one variant at a time")
                     submit_sweep(
                         effective_config_path,
                         dry_run=is_dry_run,
@@ -2526,46 +3081,36 @@ def main():
                         serve_only=serve_only,
                         render_dir=render_dir,
                     )
+        # Mock-mode post-submit: spawn the detached orchestrator worker so the
+        # real SweepOrchestrator runs against the output_dir that submit just
+        # wrote to (Popen itself isn't patched).
+        if mock_mode:
+            for submission in _report.submissions:
+                _spawn_mock_worker(submission, tick_s=float(args.mock_tick_s))
     except Exception as e:
-        # Restore subprocess.run etc. before we exit so in-process test
-        # invocations don't leak patches across runs.
-        for patcher in _mock_patch_teardowns:
-            with contextlib.suppress(Exception):
-                patcher.stop()
-        _mock_patch_teardowns = []
-        restore_console()
-        if json_mode:
-            sys.stdout.write(json.dumps({"status": "error", "error": str(e)}) + "\n")
-            sys.stdout.flush()
-            logger.debug("Full traceback:", exc_info=True)
-            sys.exit(1)
-        console.print(f"[bold red]Error:[/] {e}")
         logger.debug("Full traceback:", exc_info=True)
+        if _report.active:
+            console.print(_report.fail(e).human_line(), markup=False, highlight=False, soft_wrap=True)
+            sys.exit(_report.exit_code)
+        restore_console()
+        if isinstance(e, SrtFailure):
+            console.print(e.human_line(), markup=False, highlight=False, soft_wrap=True)
+        else:
+            console.print(f"[bold red]Error:[/] {e}")
         sys.exit(1)
-
-    # Mock-mode post-submit: spawn the detached orchestrator worker so the
-    # real SweepOrchestrator runs against the output_dir that submit just
-    # wrote to. Tear down sbatch patches AFTER the spawn so the spawned
-    # subprocess inherits a clean environment (Popen itself isn't patched).
-    if mock_mode:
-        for submission in _submissions:
-            _spawn_mock_worker(submission, tick_s=float(args.mock_tick_s))
+    finally:
+        # Restore subprocess.run etc. so in-process test invocations don't leak patches across runs.
         for patcher in _mock_patch_teardowns:
             with contextlib.suppress(Exception):
                 patcher.stop()
-        _mock_patch_teardowns = []
 
-    if json_mode:
-        if not _submissions:
-            sys.stdout.write(json.dumps({"status": "no-submissions"}) + "\n")
-        else:
-            for record in _submissions:
-                sys.stdout.write(json.dumps(record) + "\n")
-        sys.stdout.flush()
+    _report.finish()
 
     # Restore the pre-main console binding so direct library callers aren't
     # affected by this invocation's json-mode rebinding.
     restore_console()
+    if _report.exit_code:
+        sys.exit(_report.exit_code)
 
 
 if __name__ == "__main__":

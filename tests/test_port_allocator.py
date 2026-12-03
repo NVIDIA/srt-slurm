@@ -13,19 +13,28 @@ from pathlib import Path
 
 import pytest
 
+from srtctl.backends.sglang import SGLangBackend
+from srtctl.core.config import resolve_config_with_defaults
 from srtctl.core.schema import SrtConfig
 from srtctl.core.topology import NodePortAllocator, Process
 from srtctl.ports import (
     BOOTSTRAP_PORTS,
     DIST_INIT_PORTS,
+    FRONTEND_PUBLIC_PORT,
     HTTP_PORTS,
     KV_EVENTS_PORTS,
+    LLM_D_DP_RANK_PORTS,
     MORIIO_HANDSHAKE_PORTS,
     MORIIO_NOTIFY_PORTS,
     NCCL_PORTS,
     NIXL_PORTS,
+    PROXY_PORTS,
     SIDECAR_GRPC_PORTS,
+    SMG_METRICS_PORT,
     SYS_PORTS,
+    TOKENSPEED_METRICS_PORTS,
+    TOKENSPEED_PORTS,
+    TOKENSPEED_ZMQ_PORTS,
     TRTLLM_DIST_INIT_PORTS,
     VLLM_SCAN_PORTS,
     PortKind,
@@ -35,6 +44,7 @@ TOPOLOGY_EXAMPLE_DIRS = (
     "examples/atom",
     "examples/sglang",
     "examples/tilert",
+    "examples/tokenspeed",
     "examples/vllm",
     "examples/trtllm",
     "examples/mocker",
@@ -92,7 +102,12 @@ class TestNodePortAllocator:
             MORIIO_HANDSHAKE_PORTS,
             MORIIO_NOTIFY_PORTS,
             TRTLLM_DIST_INIT_PORTS,
+            TOKENSPEED_PORTS,
+            TOKENSPEED_ZMQ_PORTS,
+            TOKENSPEED_METRICS_PORTS,
             SIDECAR_GRPC_PORTS,
+            PROXY_PORTS,
+            LLM_D_DP_RANK_PORTS,
         ]
         assert len({kind.name for kind in kinds}) == len(kinds)
         assert len({kind.base for kind in kinds}) == len(kinds)
@@ -131,11 +146,14 @@ def test_example_topologies_bind_no_port_twice(recipe: Path):
             "kv_events": process.kv_events_port,
             "kvbm_zmq": process.kvbm_zmq_port,
             "sidecar_grpc": process.sidecar_grpc_port,
+            "proxy": process.proxy_port,
             "nccl": process.nccl_port,
             "vllm_scan": process.vllm_scan_port,
             "moriio_handshake": process.moriio_handshake_port,
             "moriio_notify": process.moriio_notify_port,
             "trtllm_dist_init": process.trtllm_dist_init_port,
+            "tokenspeed": process.tokenspeed_port,
+            "tokenspeed_metrics": process.tokenspeed_metrics_port,
         }
         for kind, port in ports.items():
             if port is not None:
@@ -166,3 +184,64 @@ def test_example_topologies_bind_no_port_twice(recipe: Path):
         if p.is_leader and p.dist_init_port is not None and p.engine_id == 0
     )
     assert all(count == 1 for count in dist_init_by_leader.values()), f"{recipe}: dist_init_port repeats on a node"
+    # SMG binds all ZMQ handshakes on one frontend node, even for remote endpoints.
+    zmq_by_endpoint = {(p.endpoint_mode, p.endpoint_index): p.tokenspeed_zmq_port for p in processes}
+    zmq_ports = [port for port in zmq_by_endpoint.values() if port is not None]
+    assert len(zmq_ports) == len(set(zmq_ports)), f"{recipe}: TokenSpeed handshakes repeat on the gateway"
+    if zmq_ports:
+        # The synthetic allocation starts at node-0, the required SMG head placement.
+        # Compare across port kinds and include the router's own listeners.
+        gateway_node = "node-0"
+        gateway_ports = {FRONTEND_PUBLIC_PORT, SMG_METRICS_PORT}
+        gateway_ports.update(port for node, _kind, port in per_node if node == gateway_node)
+        gateway_ports.update(port for node, port in dist_init_by_leader if node == gateway_node)
+        collisions = set(zmq_ports).intersection(gateway_ports)
+        assert not collisions, f"{recipe}: gateway ZMQ ports collide with head-node listeners: {collisions}"
+
+
+@pytest.mark.parametrize(
+    "dp_args",
+    [
+        {"attn-dp-size": 2},
+        {"attention_data_parallel_size": 2},
+        # Deprecated spelling (sgl-project/sglang#41818) that older SGLang builds accept.
+        {"dp-size": 2, "enable-dp-attention": True},
+        # DP replicas publish per replica rank instead.
+        {"tensor-parallel-size": 1, "dp-size": 2},
+    ],
+)
+@pytest.mark.parametrize("sidecar", [False, True])
+def test_sglang_dp_workers_sharing_a_node_get_disjoint_kv_events_blocks(dp_args: dict, sidecar: bool):
+    """SGLang binds kv_events_port + DP rank, so 2-rank workers on one node need 2-port blocks.
+
+    Two attention-DP prefill workers packed on one node used to get 5200 and 5201; worker 0's DP1
+    publisher then bound 5201 too and failed with "Address already in use".
+    """
+    args = {"tensor-parallel-size": 2, **dp_args}
+    data = {
+        "schema": 2,
+        "engine": "sglang",
+        "name": "sglang-dp-kv-events",
+        "model": {"path": "hf:Qwen/Qwen3-0.6B", "container": "lmsysorg/sglang:latest", "precision": "bf16"},
+        "resources": {"gpu_type": "gb300", "gpus_per_node": 4},
+        "dynamo": {"sidecar": sidecar},
+        "roles": {
+            "prefill": {"nodes": 1, "workers": 2, "gpus": 2, "kv_events": True, "args": args},
+            "decode": {"nodes": 1, "workers": 1, "gpus": 2, "kv_events": True, "args": args},
+        },
+    }
+    config = SrtConfig.Schema().load(resolve_config_with_defaults(data, None))
+    processes = _example_processes(config)
+    prefill_nodes = {p.node for p in processes if p.endpoint_mode == "prefill"}
+    assert len(prefill_nodes) == 1, "both prefill workers should share a node for this test"
+
+    bound: Counter[tuple[str, int]] = Counter()
+    for process in processes:
+        backend = config.backend_for_role(process.endpoint_mode)
+        assert isinstance(backend, SGLangBackend)
+        ranks = backend.num_dp_ranks(process.endpoint_mode)
+        assert ranks == 2
+        for rank in range(ranks):
+            bound[(process.node, process.kv_events_port + rank)] += 1
+    duplicates = {key: count for key, count in bound.items() if count > 1}
+    assert not duplicates, f"KV-event ports bound twice on one node: {duplicates}"

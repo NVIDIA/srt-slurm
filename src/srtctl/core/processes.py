@@ -10,17 +10,21 @@ This module provides lifecycle management for srun processes, including:
 - Graceful cleanup on exit or failure
 """
 
+import contextlib
 import logging
 import os
 import re
-import shutil
 import signal
 import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from srtctl.contract.failures import FailureCode
+from srtctl.core.topology import Process
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +33,8 @@ FRONTEND_TERMINATE_TIMEOUT_SECONDS = 20.0
 
 # Bytes read per step while scanning a worker log for fatal markers.
 _LOG_SCAN_CHUNK_BYTES = 65536
+# Bytes read from the end of a failed process's log for its last lines.
+_LOG_TAIL_BYTES = 65536
 
 
 @dataclass(frozen=True)
@@ -40,18 +46,28 @@ class TerminationOutcome:
 
 
 def terminate_and_reap(
-    popen: subprocess.Popen, *, terminate_timeout: float = 10.0, kill_timeout: float = 5.0
+    popen: subprocess.Popen,
+    *,
+    terminate_timeout: float = 10.0,
+    kill_timeout: float = 5.0,
+    step_name: str | None = None,
 ) -> TerminationOutcome:
-    """Terminate, then kill, while preserving whether SIGKILL was required."""
+    """Terminate, then kill, while preserving whether SIGKILL was required.
+
+    With ``step_name``, each signal goes to the launched task through ``signal_step``
+    (``scancel``, ``docker kill``) and falls back to signalling ``popen`` itself.
+    """
     if popen.poll() is not None:
         return TerminationOutcome(reaped=True, force_killed=False)
-    popen.terminate()
+    if not (step_name and signal_step(step_name, "TERM")):
+        popen.terminate()
     try:
         popen.wait(timeout=terminate_timeout)
         return TerminationOutcome(reaped=True, force_killed=False)
     except subprocess.TimeoutExpired:
         logger.warning("Process did not terminate, killing...")
-    popen.kill()
+    if not (step_name and signal_step(step_name, "KILL")):
+        popen.kill()
     try:
         popen.wait(timeout=kill_timeout)
         return TerminationOutcome(reaped=True, force_killed=True)
@@ -101,8 +117,17 @@ class ManagedProcess:
     # False for wrappers that finalize a profiler before signalling its application.
     signal_full: bool = True
     fatal_log_patterns: tuple[str, ...] = ()
+    # Owned by a WorkerSupervisor with a restart policy: an exit is the
+    # supervisor's to handle (relaunch), so ``check_failures`` leaves it alone
+    # until the supervisor gives up and clears the flag.
+    supervised: bool = False
+    worker_assignments: tuple[Process, ...] = ()
+    # The code a failure of this process is recorded under: the inference stack under test by default,
+    # infra_service_failed for the services that support it.
+    failure_code: FailureCode = FailureCode.WORKER_FAILED
     _stopped_via_step: bool = field(default=False, init=False, repr=False)
     _stop_deadline: float | None = field(default=None, init=False, repr=False)
+    _stop_escalations: int = field(default=0, init=False, repr=False)
     # Log-watch state: bytes already scanned, the partial line after the last newline,
     # and the compiled patterns (built on first use).
     _log_offset: int = field(default=0, init=False, repr=False)
@@ -176,7 +201,7 @@ class ManagedProcess:
                 return
             except subprocess.TimeoutExpired:
                 logger.warning(
-                    "Step %s (%s) did not exit %.0fs after SIGTERM; terminating srun", self.step_name, self.name, wait
+                    "Step %s (%s) did not exit %.0fs after SIGTERM; escalating", self.step_name, self.name, wait
                 )
         outcome = terminate_and_reap(self.popen, terminate_timeout=wait, kill_timeout=5)
         if not outcome.reaped:
@@ -196,6 +221,38 @@ class ManagedProcess:
         if not self._stopped_via_step:
             self.popen.terminate()
         self._stop_deadline = time.monotonic() + self.terminate_timeout
+        self._stop_escalations = 0
+
+    def advance_stop(self) -> bool:
+        """Non-blocking ``await_stop``: escalate once the current deadline passes; True once the process is gone.
+
+        Past the SIGTERM deadline a step-signalled process gets SIGTERM on its srun
+        (which aborts the step), anything else SIGKILL; each escalation allows 5s
+        more. For callers that must not block, such as a process-monitor tick.
+        """
+        if not self.is_running:
+            return True
+        now = time.monotonic()
+        if self._stop_deadline is None or now < self._stop_deadline:
+            return False
+        if self._stop_escalations == 0 and self._stopped_via_step:
+            logger.warning(
+                "Step %s (%s) did not exit %.0fs after SIGTERM; escalating",
+                self.step_name,
+                self.name,
+                self.terminate_timeout,
+            )
+            self.popen.terminate()
+        else:
+            first_kill = self._stop_escalations == (1 if self._stopped_via_step else 0)
+            if first_kill:
+                logger.warning("Process %s did not exit after SIGTERM, killing...", self.name)
+            else:
+                logger.error("Process %s was not reaped after SIGKILL", self.name)
+            self.popen.kill()
+        self._stop_escalations += 1
+        self._stop_deadline = now + 5.0
+        return False
 
     def await_stop(self) -> None:
         """Wait out this process's own deadline after ``request_stop``, then escalate to SIGKILL."""
@@ -209,12 +266,12 @@ class ManagedProcess:
             pass
         if self._stopped_via_step:
             logger.warning(
-                "Step %s (%s) did not exit %.0fs after SIGTERM; terminating srun",
+                "Step %s (%s) did not exit %.0fs after SIGTERM; escalating",
                 self.step_name,
                 self.name,
                 self.terminate_timeout,
             )
-            outcome = terminate_and_reap(self.popen, terminate_timeout=5, kill_timeout=5)
+            outcome = terminate_and_reap(self.popen, terminate_timeout=5, kill_timeout=5, step_name=self.step_name)
         else:
             logger.warning("Process %s did not exit %.0fs after SIGTERM, killing...", self.name, self.terminate_timeout)
             self.popen.kill()
@@ -231,31 +288,14 @@ class ManagedProcess:
 NamedProcesses = dict[str, ManagedProcess]
 
 
-def list_step_ids(job_id: str | None = None) -> dict[str, str] | None:
-    """``{step name: <job>.<step>}`` for the running steps of this job; None when Slurm cannot be asked."""
-    job_id = job_id or os.environ.get("SLURM_JOB_ID") or os.environ.get("SLURM_JOBID")
-    if not job_id or shutil.which("squeue") is None:
-        return None
-    try:
-        result = subprocess.run(
-            ["squeue", "--steps", f"--jobs={job_id}", "--noheader", "--format=%i %j"],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        logger.warning("squeue --steps failed: %s", exc)
-        return None
-    if result.returncode != 0:
-        logger.warning("squeue --steps exited %d: %s", result.returncode, result.stderr.strip())
-        return None
-    steps: dict[str, str] = {}
-    for line in result.stdout.splitlines():
-        parts = line.split()
-        if len(parts) >= 2:
-            steps.setdefault(parts[1], parts[0])
-    return steps
+def list_step_ids(job_id: str | None = None, *, unique_names: set[str] | None = None) -> dict[str, str] | None:
+    """``{step name: step id}`` for the running named steps of this job; None when the launcher cannot be asked.
+
+    ``unique_names`` are step names that must occur once; a duplicate makes the listing ambiguous (None).
+    """
+    from srtctl.core.launcher import get_launcher
+
+    return get_launcher().list_step_ids(job_id, unique_names=unique_names)
 
 
 def find_step_id(step_name: str, job_id: str | None = None) -> str | None:
@@ -267,38 +307,20 @@ def find_step_id(step_name: str, job_id: str | None = None) -> str | None:
 def signal_step(
     step_name: str, sig: str = "TERM", *, step_ids: dict[str, str] | None = None, full: bool = True
 ) -> bool:
-    """Signal the Slurm step named ``step_name``; True when delivered.
+    """Signal the task of the step named ``step_name`` through the selected launcher; True when delivered.
 
-    ``srun`` turns a SIGTERM aimed at itself into a step abort that SIGKILLs the
-    task, so a process that must flush on SIGTERM (tachometer compacting its
-    parquet, an engine shutting down cleanly) has to be signalled through Slurm:
-    ``scancel --signal=<sig> --full <job>.<step>``. ``step_ids`` is a listing from
-    ``list_step_ids`` to reuse instead of querying again. With ``full=False``,
-    only the tasks receive the signal; profiler wrappers use that to finalize
-    reports before stopping applications in a separate session.
+    Under Slurm, ``srun`` turns a SIGTERM aimed at itself into a step abort that
+    SIGKILLs the task, so a process that must flush on SIGTERM (tachometer
+    compacting its parquet, an engine shutting down cleanly) is signalled with
+    ``scancel --signal=<sig> --full <job>.<step>``; under ``launcher: docker``, with
+    ``docker kill --signal``. ``step_ids`` is a listing from ``list_step_ids`` to
+    reuse instead of querying again. With ``full=False``, only the tasks receive the
+    signal; profiler wrappers use that to finalize reports before stopping
+    applications in a separate session.
     """
-    if shutil.which("scancel") is None:
-        return False  # not under Slurm (tests, the mock): the caller signals srun directly
-    step_id = step_ids.get(step_name) if step_ids is not None else find_step_id(step_name)
-    if step_id is None:
-        logger.warning("No running step named %s found; falling back to signalling srun", step_name)
-        return False
-    try:
-        result = subprocess.run(
-            ["scancel", f"--signal={sig}", *(["--full"] if full else []), step_id],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        logger.warning("scancel --signal=%s %s failed: %s", sig, step_id, exc)
-        return False
-    if result.returncode != 0:
-        logger.warning("scancel --signal=%s %s exited %d: %s", sig, step_id, result.returncode, result.stderr.strip())
-        return False
-    logger.info("Sent SIG%s to step %s (%s)", sig, step_id, step_name)
-    return True
+    from srtctl.core.launcher import get_launcher
+
+    return get_launcher().signal_step(step_name, sig, step_ids=step_ids, full=full)
 
 
 class ProcessRegistry:
@@ -326,10 +348,14 @@ class ProcessRegistry:
         """
         self.job_id = job_id
         self._processes: dict[str, ManagedProcess] = {}
-        self._lock = threading.Lock()
+        # Reentrant: the signal handler cleans up on the main thread, which may already hold it.
+        self._lock = threading.RLock()
         self._failed_processes: list[str] = []
         # name -> the log line that failed a process whose step was still running
         self._failure_reasons: dict[str, str] = {}
+        # Name of the signal (SIGTERM, SIGINT) whose handler started the shutdown; None when
+        # the run ended on its own or on a process failure. Set by setup_signal_handlers().
+        self.received_signal: str | None = None
 
     def add_process(self, process: ManagedProcess) -> None:
         """Add a process to the registry.
@@ -363,6 +389,8 @@ class ProcessRegistry:
                     shutdown_tier=proc.shutdown_tier,
                     signal_full=proc.signal_full,
                     fatal_log_patterns=proc.fatal_log_patterns,
+                    worker_assignments=proc.worker_assignments,
+                    failure_code=proc.failure_code,
                 )
             self.add_process(proc)
 
@@ -379,6 +407,8 @@ class ProcessRegistry:
         """
         with self._lock:
             for name, proc in self._processes.items():
+                if proc.supervised:
+                    continue  # a WorkerSupervisor decides whether this exit is a relaunch or a failure
                 if not proc.critical or name in self._failed_processes:
                     continue
                 if not proc.is_running:
@@ -404,6 +434,37 @@ class ProcessRegistry:
                         line,
                     )
 
+            return len(self._failed_processes) > 0
+
+    def record_failure(self, name: str, reason: str | None = None) -> None:
+        """Mark ``name`` failed from outside ``check_failures`` (a supervisor that gave up on a fatal marker)."""
+        with self._lock:
+            if name not in self._failed_processes:
+                self._failed_processes.append(name)
+            if reason is not None:
+                self._failure_reasons[name] = reason
+
+    def set_critical(self, name: str, critical: bool) -> bool:
+        """Update ``ManagedProcess.critical`` for a single registered process under the registry lock.
+
+        Used before an intentional fault on a specific worker so that worker's
+        exit does not abort the job while surviving workers remain critical.
+        """
+        with self._lock:
+            proc = self._processes.get(name)
+            if proc is None:
+                return False
+            proc.critical = critical
+            return True
+
+    @property
+    def has_failures(self) -> bool:
+        """Whether ``check_failures`` has recorded a critical failure, without scanning again.
+
+        Use this after a stop: a fresh scan would also count the processes that
+        cleanup itself just terminated.
+        """
+        with self._lock:
             return len(self._failed_processes) > 0
 
     def cleanup(self) -> None:
@@ -461,24 +522,48 @@ class ProcessRegistry:
                 logger.error("Node: %s", proc.node or "unknown")
                 logger.error("Log file: %s", proc.log_file or "none")
 
-                # Tail the log file if available
                 if proc.log_file and proc.log_file.exists():
                     try:
-                        # Invalid UTF-8 must not hide worker failure diagnostics.
-                        lines = proc.log_file.read_text(errors="replace").splitlines()
+                        lines = _log_tail(proc.log_file, tail_lines)
                         if lines:
                             logger.error("\nLast %d lines of log:", tail_lines)
-                            for line in lines[-tail_lines:]:
+                            for line in lines:
                                 logger.error("  %s", line)
                     except Exception as e:  # noqa: BLE001
                         logger.error("Could not read log file: %s", e)
 
         logger.error("=" * 60)
 
+    def failures(
+        self, tail_lines: int = 50, skip: Collection[str] = ()
+    ) -> list[tuple[str, FailureCode, int | None, str]]:
+        """Recorded failed processes not in ``skip``, in detection order, as ``(name, code, exit_code, detail)``."""
+        with self._lock:
+            failed = [
+                (name, proc, self._failure_reasons.get(name))
+                for name in self._failed_processes
+                if (proc := self._processes.get(name)) and name not in skip
+            ]
+        details = []
+        for name, proc, reason in failed:
+            detail = reason or ""
+            if not detail and proc.log_file and proc.log_file.exists():
+                with contextlib.suppress(OSError):
+                    detail = "\n".join(_log_tail(proc.log_file, tail_lines))
+            # A log-line failure was detected while the step ran; its exit code is cleanup's.
+            exit_code = None if reason is not None else proc.exit_code
+            details.append((name, proc.failure_code, exit_code, detail))
+        return details
+
     def get_process(self, name: str) -> ManagedProcess | None:
         """Get a process by name."""
         with self._lock:
             return self._processes.get(name)
+
+    def pop_process(self, name: str) -> ManagedProcess | None:
+        """Remove and return a process by name (None when absent). Does not stop it."""
+        with self._lock:
+            return self._processes.pop(name, None)
 
     def get_all_processes(self) -> dict[str, ManagedProcess]:
         """Get a copy of all registered processes."""
@@ -492,20 +577,44 @@ class ProcessRegistry:
             return len(self._processes)
 
 
+def _log_tail(log_file: Path, tail_lines: int) -> list[str]:
+    # Read only the end: worker logs reach gigabytes. Invalid UTF-8 must not hide worker failure diagnostics.
+    with log_file.open("rb") as log:
+        start = max(0, log.seek(0, os.SEEK_END) - _LOG_TAIL_BYTES)
+        log.seek(start)
+        lines = log.read().decode(errors="replace").splitlines()
+    return (lines[1:] if start else lines)[-tail_lines:]
+
+
 def setup_signal_handlers(
     stop_event: threading.Event,
     registry: ProcessRegistry,
+    on_signal: Callable[[str], None] | None = None,
 ) -> None:
     """Setup signal handlers for graceful shutdown.
+
+    The handler records the signal on ``registry.received_signal`` so the
+    cleanup path can tell a walltime or scancel shutdown from a process failure.
 
     Args:
         stop_event: Event to signal shutdown
         registry: ProcessRegistry to cleanup on signal
+        on_signal: Called with the signal name before cleanup; later signals are ignored
     """
 
     def signal_handler(signum, frame):
         sig_name = signal.Signals(signum).name
+        # A time limit signals every process, and uv and the batch script forward it again.
+        if registry.received_signal is not None:
+            logger.warning("Received signal %s again; shutdown already in progress", sig_name)
+            return
+        registry.received_signal = sig_name
         logger.warning("Received signal %s, initiating cleanup...", sig_name)
+        if on_signal is not None:
+            try:
+                on_signal(sig_name)
+            except Exception:
+                logger.exception("Failure hook raised; continuing shutdown")
         stop_event.set()
         registry.cleanup()
         sys.exit(1)
@@ -518,6 +627,7 @@ def start_process_monitor(
     stop_event: threading.Event,
     registry: ProcessRegistry,
     poll_interval: float = 2.0,
+    reconcile: Callable[[], None] | None = None,
 ) -> threading.Thread:
     """Start a background thread that monitors for process failures.
 
@@ -525,6 +635,10 @@ def start_process_monitor(
         stop_event: Event that signals the monitor to stop
         registry: ProcessRegistry to monitor
         poll_interval: Seconds between checks
+        reconcile: Called at the top of every tick, before the failure check, so
+            a supervisor can relaunch an exited worker (or hand it back to the
+            registry) before the check sees it. A raising reconcile is logged
+            and the monitor keeps going; it must never take the job down.
 
     Returns:
         The monitoring thread (already started)
@@ -532,6 +646,11 @@ def start_process_monitor(
 
     def monitor_loop():
         while not stop_event.is_set():
+            if reconcile is not None:
+                try:
+                    reconcile()
+                except Exception:
+                    logger.exception("Worker supervisor reconcile failed; continuing")
             if registry.check_failures():
                 logger.error("Critical process failure detected!")
                 stop_event.set()

@@ -17,14 +17,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from srtctl.backends.vllm import VLLMMooncakeKVStoreConfig, VLLMProtocol
+from srtctl.backends.vllm import VLLMBackend, VLLMMooncakeKVStoreConfig
 from srtctl.ports import ETCD_CLIENT_PORT, NATS_PORT
 from srtctl.services.config import ServiceConfig, ServicePlacementConfig
 
 if TYPE_CHECKING:
+    from srtctl.backends.base import WorkerMode
     from srtctl.core.runtime import RuntimeContext
     from srtctl.core.schema import SrtConfig
-    from srtctl.core.topology import WorkerMode
 
 ETCD_SERVICE_NAME = "etcd"
 NATS_SERVICE_NAME = "nats"
@@ -88,7 +88,7 @@ def connector_services(config: SrtConfig) -> list[EffectiveService]:
     several do. A declared service of that type owns the placement instead.
     """
     backend = config.backend
-    if not isinstance(backend, VLLMProtocol):
+    if not isinstance(backend, VLLMBackend):
         return []
     resources = config.topology
     workers: dict[WorkerMode, int] = {
@@ -140,11 +140,10 @@ def implied_services(config: SrtConfig) -> list[EffectiveService]:
     mooncake_cfg = config.backend.mooncake_kv_store
     if mooncake_cfg is not None:
         options = {}
-        if isinstance(mooncake_cfg, VLLMMooncakeKVStoreConfig):
-            if mooncake_cfg.store_config:
-                options["store_config"] = dict(mooncake_cfg.store_config)
-            if mooncake_cfg.device_names_by_gpu:
-                options["device_names_by_gpu"] = list(mooncake_cfg.device_names_by_gpu)
+        if mooncake_cfg.store_config:
+            options["store_config"] = dict(mooncake_cfg.store_config)
+        if isinstance(mooncake_cfg, VLLMMooncakeKVStoreConfig) and mooncake_cfg.device_names_by_gpu:
+            options["device_names_by_gpu"] = list(mooncake_cfg.device_names_by_gpu)
         implied.append(
             EffectiveService(
                 ServiceConfig(
@@ -175,7 +174,11 @@ def implied_services(config: SrtConfig) -> list[EffectiveService]:
                         placement=ServicePlacementConfig(node="compute"),
                         container=dcgm.container_image,
                         command=dcgm.command.format(port=dcgm.port).split() if dcgm.command else None,
-                        options={"port": dcgm.port, "collect_interval_ms": tachometer.collect_interval_ms},
+                        options={
+                            "port": dcgm.port,
+                            "collect_interval_ms": tachometer.collect_interval_ms,
+                            "kind": dcgm.kind,
+                        },
                     ),
                     implicit=True,
                     reason="observability.tachometer default exporters",

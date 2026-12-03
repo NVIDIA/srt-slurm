@@ -12,6 +12,7 @@ with :func:`register_service`, the same pattern as ``@register_benchmark``.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, cast
 
 if TYPE_CHECKING:
@@ -40,20 +41,30 @@ class ServiceLaunchContext:
     # The worker this instance is attached to under ``placement.per: worker`` (engine 0 of one
     # endpoint on this node); None for per-node instances and for previews.
     process: Process | None = None
+    # Every worker process of the job, for a kind that needs another worker's port (the llm-d
+    # sidecar reads the prefill bootstrap port); empty in previews.
+    processes: tuple[Process, ...] = ()
     # The whole recipe, for kinds whose launch depends on facts outside their own block
     # (the GMS kind reads ``engine.failover``); None in previews.
     config: SrtConfig | None = None
+    # Public frontend endpoint, when the recipe has a frontend (not ``frontend.type: none``).
+    frontend_node: str | None = None
+    frontend_ip: str | None = None
+    frontend_port: int | None = None
 
     @classmethod
     def preview(cls, node: str = "<node>") -> ServiceLaunchContext:
         """A context for rendering commands without a job (dry-run): placeholders stand in for runtime values."""
         from types import SimpleNamespace
 
+        from srtctl.ports import FRONTEND_PUBLIC_PORT
+
         runtime = SimpleNamespace(
             nodes=SimpleNamespace(head="<head>", infra="<infra>", worker=()),
             head_node_ip="<head_ip>",
             infra_node_ip="<infra_ip>",
             job_id="<job_id>",
+            log_dir=Path("<log_dir>"),
         )
         return cls(
             runtime=cast("RuntimeContext", runtime),
@@ -62,6 +73,9 @@ class ServiceLaunchContext:
             node_id=0,
             index=0,
             role="<role>",
+            frontend_node="<frontend_node>",
+            frontend_ip="<frontend_ip>",
+            frontend_port=FRONTEND_PUBLIC_PORT,
         )
 
     def template_vars(self) -> dict[str, str]:
@@ -93,6 +107,12 @@ class ServiceLaunchContext:
             "master_port": str(MOONCAKE_MASTER_PORT),
             "metadata_port": str(MOONCAKE_HTTP_METADATA_PORT),
         }
+        if self.frontend_node is not None:
+            values["frontend_node"] = self.frontend_node
+        if self.frontend_ip is not None:
+            values["frontend_ip"] = self.frontend_ip
+        if self.frontend_port is not None:
+            values["frontend_port"] = str(self.frontend_port)
         if self.process is not None:
             # placement.per: worker. The instance runs in this worker's device view, so
             # {worker_gpus} is what its CUDA_VISIBLE_DEVICES is set to.
@@ -105,6 +125,10 @@ class ServiceLaunchContext:
                     "worker_gpu_count": str(len(self.process.gpu_indices)),
                 }
             )
+            if self.process.http_port > 0:
+                values["worker_http_port"] = str(self.process.http_port)
+            if self.process.proxy_port is not None:
+                values["worker_proxy_port"] = str(self.process.proxy_port)
         return values
 
 
@@ -125,6 +149,10 @@ class ServiceKind:
     # gives no ``readiness`` (all of them, in order). Empty: launch is enough.
     default_readiness_ports: ClassVar[tuple[int, ...]] = ()
     default_readiness_timeout: ClassVar[int] = 120
+    # Instances launch together and are probed concurrently. True when the others need
+    # instance 0 ready first (a cluster head they join): it launches and passes its probe
+    # before the rest launch together.
+    leader_first: ClassVar[bool] = False
     # How tachometer treats this kind's metrics: the scraper filter (``passthrough``
     # keeps names and labels as served; ``dcgm`` / ``node_exporter`` / ``backend`` are
     # the shaped ones), the endpoint name prefix (default: the service name), and
@@ -139,6 +167,8 @@ class ServiceKind:
     # and may point at an already-running instance (``external``).
     supports_dedicated: ClassVar[bool] = False
     supports_external: ClassVar[bool] = False
+    # Kinds that accept ``host_native: true`` in recipes to run without a container.
+    supports_host_native: ClassVar[bool] = False
     # ``options`` keys this kind understands.
     option_keys: ClassVar[tuple[str, ...]] = ()
     # True when the kind assembles its own command in ``build_command`` (etcd, the
@@ -172,7 +202,7 @@ class ServiceKind:
         """True to run the command straight on the node, with no container (a static host binary)."""
         return False
 
-    def prepare(self, service: ServiceConfig, runtime: RuntimeContext) -> None:
+    def prepare(self, service: ServiceConfig, runtime: RuntimeContext, config: SrtConfig) -> None:
         """Write anything the command needs into the run's log dir; called once per service, before launch."""
 
     def skip_reason(self, service: ServiceConfig, runtime: RuntimeContext) -> str | None:
@@ -196,6 +226,14 @@ class ServiceKind:
         also needs the head to report every member before the client starts.
         """
 
+    def attaches_to(self, process: Process) -> bool:
+        """Filter eligible processes for ``placement.per: worker`` services.
+
+        By default, attach to all engine-0 processes, including followers.
+        API proxies override this to exclude processes without a listener.
+        """
+        return True
+
     def metrics(self, service: ServiceConfig) -> list[ServiceMetricsConfig]:
         """The Prometheus endpoints this service serves; empty when it publishes none.
 
@@ -203,6 +241,10 @@ class ServiceKind:
         exporters) return their own default when the recipe writes none.
         """
         return list(service.metrics)
+
+    def metrics_scrape(self, service: ServiceConfig) -> tuple[str, str | None, bool]:
+        """How tachometer treats this service's metrics: ``(filter, endpoint prefix, gpu metadata)``."""
+        return self.metrics_filter, self.metrics_endpoint_prefix, self.metrics_gpu_metadata
 
 
 _SERVICE_KINDS: dict[str, ServiceKind] = {}

@@ -40,6 +40,17 @@ class TestBenchmarkRegistry:
 class TestSABenchRunner:
     """Test SA-Bench runner."""
 
+    def test_environment_reaches_benchmark_client(self):
+        from unittest.mock import MagicMock
+
+        from srtctl.core.config import load_config
+
+        config = load_config("examples/trtllm/dynamo-sidecar-disagg.yaml")
+        assert get_runner("sa-bench").get_environment(config, MagicMock()) == {
+            "HF_HUB_CACHE": "/hf/hub",
+            "HF_HUB_OFFLINE": "1",
+        }
+
     def test_validate_config_missing_isl(self):
         """Validates that isl is required."""
         from srtctl.benchmarks.sa_bench import SABenchRunner
@@ -125,6 +136,7 @@ class TestSABenchRunner:
         runtime.frontend_port = 8000
         runtime.model_path = "/model"
         runtime.is_hf_model = False
+        runtime.worker_model_arg = "/model"
 
         config = SrtConfig(
             name="test",
@@ -153,6 +165,7 @@ class TestSABenchRunner:
         runtime.frontend_port = 8000
         runtime.model_path = "/model"
         runtime.is_hf_model = False
+        runtime.worker_model_arg = "/model"
 
         config = SrtConfig(
             name="test",
@@ -165,6 +178,66 @@ class TestSABenchRunner:
         assert cmd[-2] == ""  # empty dataset path
         assert cmd[-1] == "false"  # per-request HTTP sessions by default
 
+    def test_build_command_custom_endpoint(self):
+        """build_command passes the API path through to bench.sh."""
+        from unittest.mock import MagicMock
+
+        from srtctl.benchmarks.sa_bench import SABenchRunner
+
+        runner = SABenchRunner()
+        runtime = MagicMock(frontend_port=8000, worker_model_arg="/model")
+
+        cmd = runner.build_command(self._endpoint_config("/v1/chat/completions"), runtime)
+
+        assert cmd[-2:] == ["", "/v1/chat/completions"]
+
+    def test_build_command_cache_precedes_custom_endpoint(self):
+        """The cache and endpoint occupy distinct trailing bench.sh arguments."""
+        from dataclasses import replace
+        from unittest.mock import MagicMock
+
+        from srtctl.benchmarks.sa_bench import DATASET_CACHE_MOUNT, SABenchRunner
+
+        runner = SABenchRunner()
+        runtime = MagicMock(frontend_port=8000, worker_model_arg="/model")
+        config = self._endpoint_config("/v1/chat/completions")
+        config = replace(config, benchmark=replace(config.benchmark, dataset_cache_dir="/lustre/cache"))
+
+        cmd = runner.build_command(config, runtime)
+
+        assert cmd[-2:] == [DATASET_CACHE_MOUNT, "/v1/chat/completions"]
+
+    def _endpoint_config(self, endpoint):
+        from srtctl.core.schema import BenchmarkConfig, ModelConfig, ResourceConfig, SrtConfig
+
+        return SrtConfig(
+            name="test",
+            model=ModelConfig(path="/model", container="/image", precision="fp4"),
+            resources=ResourceConfig(gpu_type="h100"),
+            benchmark=BenchmarkConfig(
+                type="sa-bench",
+                isl=8192,
+                osl=1024,
+                concurrencies="2560",
+                endpoint=endpoint,
+            ),
+        )
+
+    @pytest.mark.parametrize("endpoint", ["/v1/completions", "/v1/chat/completions"])
+    def test_validate_config_accepts_both_api_paths(self, endpoint):
+        """The dynamo adapter serves both APIs, so neither needs extra config."""
+        from srtctl.benchmarks.sa_bench import SABenchRunner
+
+        assert SABenchRunner().validate_config(self._endpoint_config(endpoint)) == []
+
+    def test_validate_config_rejects_relative_endpoint(self):
+        """bench.sh appends the path to the frontend URL, so it must be absolute."""
+        from srtctl.benchmarks.sa_bench import SABenchRunner
+
+        errors = SABenchRunner().validate_config(self._endpoint_config("v1/chat/completions"))
+
+        assert any("absolute path" in error for error in errors)
+
     def test_build_command_enables_http_connection_reuse(self):
         """Explicit opt-in is appended without shifting existing arguments."""
         from unittest.mock import MagicMock
@@ -173,7 +246,7 @@ class TestSABenchRunner:
         from srtctl.core.schema import BenchmarkConfig, ModelConfig, ResourceConfig, SrtConfig
 
         runner = SABenchRunner()
-        runtime = MagicMock(frontend_port=8000, model_path="/model", is_hf_model=False)
+        runtime = MagicMock(frontend_port=8000, worker_model_arg="/model")
         config = SrtConfig(
             name="test",
             model=ModelConfig(path="/model", container="/image", precision="fp4"),
@@ -192,6 +265,84 @@ class TestSABenchRunner:
 
         assert cmd[-2] == "/data/bench.jsonl"
         assert cmd[-1] == "true"
+
+    def test_build_command_passes_container_cache_path(self):
+        """bench.sh receives the mount point, never the host path."""
+        from unittest.mock import MagicMock
+
+        from srtctl.benchmarks.sa_bench import DATASET_CACHE_MOUNT, SABenchRunner
+        from srtctl.core.schema import BenchmarkConfig, ModelConfig, ResourceConfig, SrtConfig
+
+        runner = SABenchRunner()
+        runtime = MagicMock(frontend_port=8000, worker_model_arg="/model")
+        config = SrtConfig(
+            name="test",
+            model=ModelConfig(path="/model", container="/image", precision="fp4"),
+            resources=ResourceConfig(gpu_type="h100"),
+            benchmark=BenchmarkConfig(
+                type="sa-bench",
+                isl=1024,
+                osl=128,
+                concurrencies="4x8",
+                dataset_cache_dir="/lustre/shared/sa-bench-cache",
+            ),
+        )
+
+        cmd = runner.build_command(config, runtime)
+
+        assert cmd[-1] == DATASET_CACHE_MOUNT
+        assert "/lustre/shared/sa-bench-cache" not in cmd
+
+    def test_get_container_mounts_adds_cache_dir(self, tmp_path):
+        """The host cache dir is created and mounted at the fixed container path."""
+        from pathlib import Path
+        from unittest.mock import MagicMock
+
+        from srtctl.benchmarks.sa_bench import DATASET_CACHE_MOUNT, SABenchRunner
+        from srtctl.core.schema import BenchmarkConfig, ModelConfig, ResourceConfig, SrtConfig
+
+        runner = SABenchRunner()
+        runtime = MagicMock(container_mounts={Path("/logs"): Path("/logs")})
+        host_cache = tmp_path / "sa-bench-cache"
+        config = SrtConfig(
+            name="test",
+            model=ModelConfig(path="/model", container="/image", precision="fp4"),
+            resources=ResourceConfig(gpu_type="h100"),
+            benchmark=BenchmarkConfig(
+                type="sa-bench", isl=1024, osl=128, concurrencies="4x8", dataset_cache_dir=str(host_cache)
+            ),
+        )
+
+        mounts = runner.get_container_mounts(config, runtime)
+
+        assert host_cache.is_dir()
+        assert mounts[host_cache.resolve()] == Path(DATASET_CACHE_MOUNT)
+        assert mounts[Path("/logs")] == Path("/logs")
+
+    def test_get_container_mounts_unchanged_without_cache_dir(self):
+        """Mounts are untouched when the feature is not configured."""
+        from pathlib import Path
+        from unittest.mock import MagicMock
+
+        from srtctl.benchmarks.sa_bench import SABenchRunner
+        from srtctl.core.schema import BenchmarkConfig, ModelConfig, ResourceConfig, SrtConfig
+
+        runner = SABenchRunner()
+        runtime = MagicMock(container_mounts={Path("/logs"): Path("/logs")})
+        config = SrtConfig(
+            name="test",
+            model=ModelConfig(path="/model", container="/image", precision="fp4"),
+            resources=ResourceConfig(gpu_type="h100"),
+            benchmark=BenchmarkConfig(type="sa-bench", isl=1024, osl=128, concurrencies="4x8"),
+        )
+
+        assert runner.get_container_mounts(config, runtime) == {Path("/logs"): Path("/logs")}
+
+    def test_dataset_cache_dir_schema_default(self):
+        """The YAML field stays opt-in when omitted."""
+        from srtctl.core.schema import BenchmarkConfig
+
+        assert BenchmarkConfig().dataset_cache_dir is None
 
     def test_http_connection_reuse_schema_default_and_roundtrip(self):
         """The YAML field is typed and remains opt-in when omitted."""
@@ -242,10 +393,12 @@ class TestCustomBenchmarkRunner:
         environment=None,
         dynamo_sidecar=False,
         trtllm_config=None,
+        engine_args=None,
+        backend=None,
     ):
         from types import SimpleNamespace
 
-        from srtctl.backends import TRTLLMProtocol
+        from srtctl.backends import TRTLLMBackend
         from srtctl.cli.mixins.benchmark_stage import BenchmarkStageMixin
 
         class Stage(BenchmarkStageMixin):
@@ -253,7 +406,7 @@ class TestCustomBenchmarkRunner:
             def backend_processes(self):
                 return processes
 
-        # Mirrors TRTLLMProtocol.get_config_for_mode: the engine yaml section for
+        # Mirrors TRTLLMBackend.get_config_for_mode: the engine yaml section for
         # a worker mode ("agg" maps to the "aggregated" section).
         engine_sections = trtllm_config or {}
 
@@ -265,10 +418,12 @@ class TestCustomBenchmarkRunner:
         def get_environment_for_mode(mode):
             return dict(mode_environments.get(mode, {}))
 
-        if backend_type == "trtllm":
+        if backend is not None:
+            backend_type = backend.type
+        elif backend_type == "trtllm":
             from srtctl.core.schema import RoleConfig
 
-            backend = TRTLLMProtocol(
+            backend = TRTLLMBackend(
                 publish_metrics=publish_metrics,
                 publish_events_and_metrics=publish_events_and_metrics,
                 roles={
@@ -277,20 +432,30 @@ class TestCustomBenchmarkRunner:
                     if role in mode_environments or mode in engine_sections
                 },
             )
+        elif engine_args is not None:
+            from srtctl.backends import SGLangBackend
+            from srtctl.core.schema import RoleConfig
+
+            backend = SGLangBackend(roles={role: RoleConfig(args=args) for role, args in engine_args.items()})
         else:
             backend = SimpleNamespace(
                 type=backend_type,
+                prometheus_metrics_path="/metrics",
+                is_grpc_mode=lambda mode: False,
                 publish_metrics=publish_metrics,
                 publish_events_and_metrics=publish_events_and_metrics,
                 prefill_environment=prefill_environment or {},
                 aggregated_environment=aggregated_environment or {},
                 get_config_for_mode=get_config_for_mode,
                 get_environment_for_mode=get_environment_for_mode,
+                owns_dp_ranks=lambda process: False,
             )
 
         stage = Stage()
         stage.config = SimpleNamespace(
-            benchmark=SimpleNamespace(type=benchmark_type, aiperf_package=None, placement=PlacementConfig()),
+            benchmark=SimpleNamespace(
+                type=benchmark_type, aiperf_package=None, placement=PlacementConfig(), target_service=None
+            ),
             backend=backend,
             backend_type=backend_type,
             dynamo=SimpleNamespace(sidecar=dynamo_sidecar),
@@ -302,6 +467,8 @@ class TestCustomBenchmarkRunner:
         stage.runtime = SimpleNamespace(
             environment=environment or {},
             frontend_port=8000,
+            head_node_ip="ip-head-node",
+            benchmark_target_host=None,
             network_interface="ibp1s0",
             nodes=SimpleNamespace(head="head-node"),
         )
@@ -346,6 +513,133 @@ class TestCustomBenchmarkRunner:
         assert runner.build_command(config, runtime) == ["bash", "-lc", "python /bench/run.py --foo bar"]
         assert runner.get_container_image(config, runtime) == "nvcr.io/nvidia/python:3.11"
         assert runner.get_environment(config, runtime) == {"FOO": "bar"}
+
+    @staticmethod
+    def _two_node_disagg_processes():
+        from srtctl.core.topology import Process
+
+        # Decode nodes sort before prefill nodes, so a sorted URL list would reorder roles.
+        return [
+            Process("node-p0", frozenset(range(4)), 7500, 6100, "prefill", 0, node_rank=0),
+            Process("node-p1", frozenset(range(4)), 7501, 0, "prefill", 0, node_rank=1),
+            Process("node-d0", frozenset(range(4)), 7504, 6100, "decode", 0, node_rank=0),
+            Process("node-d1", frozenset(range(4)), 7505, 0, "decode", 0, node_rank=1),
+        ]
+
+    def _custom_env(self, engine_args, **kwargs):
+        from unittest.mock import patch
+
+        from srtctl.benchmarks.custom import CustomBenchmarkRunner
+
+        stage = self._benchmark_stage("dynamo", self._two_node_disagg_processes(), engine_args=engine_args, **kwargs)
+        with patch(
+            "srtctl.cli.mixins.benchmark_stage.get_hostname_ip",
+            side_effect=lambda node, interface: f"ip-{node}",
+        ):
+            return stage._get_benchmark_env(CustomBenchmarkRunner())
+
+    @pytest.mark.parametrize(
+        "dp_args",
+        [
+            {"dp-size": 8},
+            {"dp_size": 8},
+            {"data-parallel-size": 8},
+            {"dp-size": 8, "enable-dp-attention": True},
+            {"attn-dp-size": 8},
+            {"attention_data_parallel_size": 8},
+        ],
+    )
+    def test_sglang_attention_dp_custom_metrics_scrape_followers_in_topology_order(self, dp_args):
+        env = self._custom_env({"prefill": dp_args, "decode": dp_args})
+
+        # Routing still targets logical leaders; only metrics include follower ranks.
+        assert env["SRT_PREFILL_ENDPOINTS"] == "ip-node-p0:7500"
+        assert env["SRT_DECODE_ENDPOINTS"] == "ip-node-d0:7504"
+        assert env["AIPERF_SERVER_METRICS_URLS"] == (
+            "http://ip-node-p0:7500/metrics,http://ip-node-p1:7501/metrics,"
+            "http://ip-node-d0:7504/metrics,http://ip-node-d1:7505/metrics"
+        )
+
+    def test_sglang_attention_dp_followers_are_scraped_per_role(self):
+        env = self._custom_env({"prefill": {"tp-size": 8}, "decode": {"dp-size": 8}})
+
+        assert env["AIPERF_SERVER_METRICS_URLS"] == (
+            "http://ip-node-p0:7500/metrics,http://ip-node-d0:7504/metrics,http://ip-node-d1:7505/metrics"
+        )
+
+    def test_sglang_pure_tp_custom_metrics_keep_logical_leaders(self):
+        env = self._custom_env({"prefill": {"tp-size": 8}, "decode": {"tp-size": 8}})
+
+        assert env["AIPERF_SERVER_METRICS_URLS"] == "http://ip-node-p0:7500/metrics,http://ip-node-d0:7504/metrics"
+
+    @pytest.mark.parametrize(
+        "dp_launch_mode,decode,nodes,owners",
+        [
+            # DEP8 on two 4-GPU nodes: each node's worker serves and counts DP ranks 0-3 or 4-7.
+            ("per_node", {"data-parallel-size": 8}, 2, [0, 1]),
+            ("per_gpu", {"data-parallel-size": 8}, 2, list(range(8))),
+            # A TP4 replica exactly fills a node.
+            ("per_node", {"tensor-parallel-size": 4, "data-parallel-size": 2}, 2, [0, 1]),
+            # Replicas spanning nodes, by TP, PP or PCP: the follower nodes run headless.
+            ("per_node", {"tensor-parallel-size": 8, "data-parallel-size": 2}, 4, [0]),
+            ("per_node", {"tensor-parallel-size": 2, "pipeline-parallel-size": 4, "data-parallel-size": 2}, 4, [0]),
+            (
+                "per_node",
+                {"tensor-parallel-size": 4, "prefill-context-parallel-size": 2, "data-parallel-size": 2},
+                4,
+                [0],
+            ),
+            # No data parallelism: one TP8 engine.
+            ("per_node", {"tensor-parallel-size": 8}, 2, [0]),
+            ("per_gpu", {"tensor-parallel-size": 8}, 2, [0]),
+        ],
+        ids=["dep8-per-node", "dep8-per-gpu", "tp4-dp2", "tp8-dp2", "pp4-dp2", "pcp2-dp2", "tp8", "tp8-per-gpu"],
+    )
+    def test_vllm_custom_metrics_scrape_followers_that_own_dp_ranks(self, dp_launch_mode, decode, nodes, owners):
+        from unittest.mock import patch
+
+        from srtctl.backends import VLLMBackend
+        from srtctl.benchmarks.custom import CustomBenchmarkRunner
+        from srtctl.core.schema import RoleConfig
+        from srtctl.core.topology import Endpoint
+
+        backend = VLLMBackend(
+            dp_launch_mode=dp_launch_mode,
+            roles={"prefill": RoleConfig(args={"tensor-parallel-size": 4}), "decode": RoleConfig(args=decode)},
+        )
+        endpoints = [
+            Endpoint("prefill", 0, ("node-p0",), frozenset(range(4))),
+            Endpoint("decode", 0, tuple(f"node-d{i}" for i in range(nodes)), frozenset(range(4))),
+        ]
+        processes = backend.endpoints_to_processes(endpoints, frontend_type="dynamo")
+        stage = self._benchmark_stage("dynamo", processes, backend=backend)
+        with patch(
+            "srtctl.cli.mixins.benchmark_stage.get_hostname_ip",
+            side_effect=lambda node, interface: f"ip-{node}",
+        ):
+            env = stage._get_benchmark_env(CustomBenchmarkRunner())
+
+        decode_processes = [p for p in processes if p.endpoint_mode == "decode"]
+        # Routing still targets logical leaders; only metrics include follower ranks.
+        assert env["SRT_DECODE_ENDPOINTS"] == f"ip-node-d0:{decode_processes[0].sys_port}"
+        assert env["AIPERF_SERVER_METRICS_URLS"].split(",") == [
+            f"http://ip-{p.node}:{p.sys_port}/metrics" for p in [processes[0], *(decode_processes[i] for i in owners)]
+        ]
+
+    @pytest.mark.parametrize("dp_launch_mode", ["per_node", "per_gpu"])
+    def test_vllm_engine_without_data_parallelism_owns_no_dp_ranks(self, dp_launch_mode):
+        from srtctl.backends import VLLMBackend
+        from srtctl.core.schema import RoleConfig
+        from srtctl.core.topology import Endpoint
+
+        backend = VLLMBackend(
+            dp_launch_mode=dp_launch_mode, roles={"agg": RoleConfig(args={"tensor-parallel-size": 4})}
+        )
+        [process] = backend.endpoints_to_processes(
+            [Endpoint("agg", 0, ("node0",), frozenset(range(4)))], frontend_type="dynamo"
+        )
+
+        assert not backend.owns_dp_ranks(process)
 
     def test_disaggregated_worker_endpoints_use_logical_leaders(self):
         from unittest.mock import patch
@@ -428,13 +722,17 @@ class TestCustomBenchmarkRunner:
         from srtctl.benchmarks.custom import CustomBenchmarkRunner
         from srtctl.core.topology import Process
 
+        # Sidecar topologies give SGLang followers an HTTP port for their health server's /metrics.
         processes = [
             Process("node-a", frozenset(range(4)), 7500, 6100, "prefill", 0, node_rank=0),
-            Process("node-b", frozenset(range(4)), 7501, 0, "prefill", 0, node_rank=1),
+            Process("node-b", frozenset(range(4)), 7501, 6100, "prefill", 0, node_rank=1),
             Process("node-c", frozenset(range(4)), 7502, 6100, "decode", 0, node_rank=0),
-            Process("node-d", frozenset(range(4)), 7503, 0, "decode", 0, node_rank=1),
+            Process("node-d", frozenset(range(4)), 7503, 6100, "decode", 0, node_rank=1),
         ]
-        stage = self._benchmark_stage("dynamo", processes, dynamo_sidecar=True)
+        tp8 = {"tensor-parallel-size": 8}
+        stage = self._benchmark_stage(
+            "dynamo", processes, dynamo_sidecar=True, engine_args={"prefill": tp8, "decode": tp8}
+        )
 
         with patch(
             "srtctl.cli.mixins.benchmark_stage.get_hostname_ip",
@@ -444,6 +742,8 @@ class TestCustomBenchmarkRunner:
 
         assert env["SRT_PREFILL_ENDPOINTS"] == "ip-node-a:6100"
         assert env["SRT_DECODE_ENDPOINTS"] == "ip-node-c:6100"
+        # One URL per logical leader, aligned with SRT_*_ENDPOINTS: the native SGLang endpoint.
+        # Followers serve /metrics too under sidecars, but custom runners list leaders only.
         assert env["AIPERF_SERVER_METRICS_URLS"] == ("http://ip-node-a:6100/metrics,http://ip-node-c:6100/metrics")
 
     def test_aggregated_worker_endpoint_uses_http_port_without_dynamo(self):
@@ -506,6 +806,29 @@ class TestCustomBenchmarkRunner:
         assert env["AIPERF_SERVER_METRICS_URLS"] == (
             "http://ip-node-a:6100/prometheus/metrics,http://ip-node-c:6100/prometheus/metrics"
         )
+
+    def test_static_router_custom_endpoints_use_the_trtllm_prometheus_path(self):
+        """A router in front of trtllm-serve workers (smg) advertises each worker's
+        own port at the engine's Prometheus route, not the router's /metrics."""
+        from unittest.mock import patch
+
+        from srtctl.benchmarks.custom import CustomBenchmarkRunner
+        from srtctl.core.topology import Process
+
+        processes = [
+            Process("node-a", frozenset(range(8)), 7500, 6100, "agg", 0, node_rank=0),
+            Process("node-b", frozenset(range(8)), 7501, 0, "agg", 0, node_rank=1),
+        ]
+        stage = self._benchmark_stage("smg", processes, backend_type="trtllm")
+
+        with patch(
+            "srtctl.cli.mixins.benchmark_stage.get_hostname_ip",
+            side_effect=lambda node, interface: f"ip-{node}",
+        ):
+            env = stage._get_benchmark_env(CustomBenchmarkRunner())
+
+        assert env["SRT_AGG_ENDPOINTS"] == "ip-node-a:6100"
+        assert env["AIPERF_SERVER_METRICS_URLS"] == "http://ip-node-a:6100/prometheus/metrics"
 
     @pytest.mark.parametrize("publish_metrics", [False, True])
     @pytest.mark.parametrize("publish_events_and_metrics", [None, False, True])
@@ -779,14 +1102,23 @@ class TestCustomBenchmarkRunner:
     def test_sidecar_metric_urls_ignore_standalone_publishing_option(
         self, benchmark_type, publish_metrics, publish_events_and_metrics
     ):
-        """The standalone dynamo.trtllm flag does not change existing sidecar URLs."""
+        """The standalone dynamo.trtllm flag does not change sidecar URLs.
+
+        Built-in runners advertise the rank-zero sidecar's runtime endpoint only with the
+        legacy combined flag. Custom runners always get one live URL per logical worker for
+        drain detection: TRT-LLM's OpenEngine gRPC server serves no Prometheus endpoint of
+        its own, so that is the sidecar's runtime endpoint.
+        """
         from unittest.mock import patch
 
         from srtctl.benchmarks.custom import CustomBenchmarkRunner
         from srtctl.benchmarks.trace_replay import TraceReplayRunner
         from srtctl.core.topology import Process
 
-        processes = [Process("node-a", frozenset(range(4)), 7500, 6100, "agg", 0, node_rank=0)]
+        processes = [
+            Process("node-a", frozenset(range(4)), 7500, 6100, "agg", 0, node_rank=0),
+            Process("node-b", frozenset(range(4)), 7501, 0, "agg", 0, node_rank=1),
+        ]
         stage = self._benchmark_stage(
             "dynamo",
             processes,
@@ -804,9 +1136,7 @@ class TestCustomBenchmarkRunner:
         ):
             env = stage._get_benchmark_env(runner)
 
-        if benchmark_type == "custom":
-            assert env["AIPERF_SERVER_METRICS_URLS"] == "http://ip-node-a:6100/metrics"
-        elif publish_events_and_metrics:
+        if benchmark_type == "custom" or publish_events_and_metrics:
             assert env["AIPERF_SERVER_METRICS_URLS"] == "http://ip-node-a:7500/metrics"
         else:
             assert "AIPERF_SERVER_METRICS_URLS" not in env
@@ -905,6 +1235,7 @@ class TestSGLangBenchRunner:
         runner = SGLangBenchRunner()
         runtime = MagicMock()
         runtime.frontend_port = 8000
+        runtime.benchmark_endpoint = "http://localhost:8000"
 
         config = SrtConfig(
             name="test",
@@ -952,6 +1283,7 @@ class TestMooncakeRouterRunner:
         runtime = MagicMock()
         runtime.frontend_port = 8000
         runtime.is_hf_model = False  # Local model mounted at /model
+        runtime.worker_model_arg = "/model"
 
         cmd = runner.build_command(config, runtime)
 
@@ -1031,7 +1363,9 @@ class TestTraceReplayRunner:
         runner = TraceReplayRunner()
         runtime = MagicMock()
         runtime.frontend_port = 8000
+        runtime.benchmark_endpoint = "http://localhost:8000"
         runtime.is_hf_model = False
+        runtime.worker_model_arg = "/model"
 
         from srtctl.core.schema import BenchmarkConfig, ModelConfig, ResourceConfig, SrtConfig
 
@@ -1070,6 +1404,7 @@ class TestTraceReplayRunner:
         runtime = MagicMock()
         runtime.frontend_port = 8000
         runtime.is_hf_model = False
+        runtime.worker_model_arg = "/model"
 
         from srtctl.core.schema import BenchmarkConfig, ModelConfig, ResourceConfig, SrtConfig
 
@@ -1098,6 +1433,7 @@ class TestTraceReplayRunner:
         runtime = MagicMock()
         runtime.frontend_port = 8000
         runtime.is_hf_model = False
+        runtime.worker_model_arg = "/model"
 
         from srtctl.core.schema import BenchmarkConfig, ModelConfig, ResourceConfig, SrtConfig
 
@@ -1143,6 +1479,7 @@ class TestTraceReplayRunner:
         runtime = MagicMock()
         runtime.frontend_port = 8000
         runtime.is_hf_model = False
+        runtime.worker_model_arg = "/model"
 
         from srtctl.core.schema import BenchmarkConfig, ModelConfig, ResourceConfig, SrtConfig
 
@@ -1284,6 +1621,7 @@ class TestAgentPerfRunner:
         runner = get_runner("agentperf")
         runtime = MagicMock()
         runtime.frontend_port = 8000
+        runtime.benchmark_endpoint = "http://localhost:8000"
         config = self._config(
             agentperf_client_dir="/agentperf-client",
             agentperf_config="/workload/agentperf.yaml",
@@ -1307,6 +1645,7 @@ class TestAgentPerfRunner:
         runner = get_runner("agentperf")
         runtime = MagicMock()
         runtime.frontend_port = 8000
+        runtime.benchmark_endpoint = "http://localhost:8000"
         config = self._config(
             agentperf_client_dir="/agentperf-client",
             agentperf_config="/workload/agentperf.yaml",
@@ -1380,6 +1719,7 @@ class TestLMEvalRunner:
         runner = LMEvalRunner()
         runtime = MagicMock()
         runtime.frontend_port = 8000
+        runtime.benchmark_endpoint = "http://localhost:8000"
 
         config = MagicMock()
         cmd = runner.build_command(config, runtime)
@@ -1397,7 +1737,7 @@ class TestGSM8KRunner:
     def _sglang_config(self, **benchmark_kwargs):
         from srtctl.core.schema import BenchmarkConfig, ModelConfig, ResourceConfig, SrtConfig
 
-        # Default backend is SGLangProtocol.
+        # Default backend is SGLangBackend.
         return SrtConfig(
             name="test",
             model=ModelConfig(path="/model", container="/image", precision="fp4"),
@@ -1406,14 +1746,14 @@ class TestGSM8KRunner:
         )
 
     def _vllm_config(self, served_model_name="Qwen3.5-397B-A17B-NVFP4", **benchmark_kwargs):
-        from srtctl.backends.vllm import VLLMProtocol
+        from srtctl.backends.vllm import VLLMBackend
         from srtctl.core.schema import BenchmarkConfig, ModelConfig, ResourceConfig, SrtConfig, RoleConfig
 
         return SrtConfig(
             name="test",
             model=ModelConfig(path="/model", container="/image", precision="fp4"),
             resources=ResourceConfig(gpu_type="gb200"),
-            engine=VLLMProtocol(),
+            engine=VLLMBackend(),
             roles={"decode": RoleConfig(args={"served-model-name": served_model_name})},
             benchmark=BenchmarkConfig(type="gsm8k", **benchmark_kwargs),
         )
@@ -1430,6 +1770,7 @@ class TestGSM8KRunner:
         runner = get_runner("gsm8k")
         runtime = MagicMock()
         runtime.frontend_port = 8000
+        runtime.benchmark_endpoint = "http://localhost:8000"
 
         cmd = runner.build_command(self._sglang_config(), runtime)
         assert cmd == [
@@ -1452,6 +1793,8 @@ class TestGSM8KRunner:
         runner = get_runner("gsm8k")
         runtime = MagicMock()
         runtime.frontend_port = 8000
+        runtime.benchmark_host = "localhost"
+        runtime.benchmark_port = 8000
 
         cmd = runner.build_command(self._vllm_config(), runtime)
         assert cmd == [
@@ -1474,6 +1817,8 @@ class TestGSM8KRunner:
         runner = get_runner("gsm8k")
         runtime = MagicMock()
         runtime.frontend_port = 9001
+        runtime.benchmark_host = "localhost"
+        runtime.benchmark_port = 9001
 
         cmd = runner.build_command(
             self._vllm_config(num_examples=100, max_tokens=2048, num_shots=8, temperature=0.6, repeat=5),
@@ -1743,6 +2088,7 @@ class TestRunPostEval:
 
         from srtctl.cli.do_sweep import SweepOrchestrator
         from srtctl.core.runtime import Nodes, RuntimeContext
+        from srtctl.services.config import ServiceConfig
         from srtctl.core.schema import (
             BenchmarkConfig,
             FrontendConfig,
@@ -1761,6 +2107,7 @@ class TestRunPostEval:
             # These tests exercise the eval flow, not telemetry; opt out of the
             # default-on Tachometer so run() needs no scraper mocks.
             observability=ObservabilityConfig(tachometer=TachometerConfig(enabled=False)),
+            services=[ServiceConfig(name="otel-collector", type="otel-collector", enabled=False)],
             resources=ResourceConfig(gpu_type="h100", gpus_per_node=8),
             roles={"prefill": RoleConfig(nodes=1, workers=1), "decode": RoleConfig(nodes=2, workers=2)},
             benchmark=BenchmarkConfig(type="sa-bench", isl=1024, osl=1024, concurrencies="128x256x512"),
@@ -1860,6 +2207,135 @@ class TestRunPostEval:
                 with patch("srtctl.cli.do_sweep.start_srun_process", return_value=mock_proc):
                     result = orch._run_post_eval(stop)
         assert result == 0
+
+    @staticmethod
+    def _run_eval_with_endpoint_probes(orch, *, eval_only):
+        import os
+        import threading
+        from unittest.mock import MagicMock, patch
+
+        proc = MagicMock()
+        proc.poll.return_value = 0
+        proc.returncode = 0
+        with (
+            patch.dict(
+                os.environ,
+                {"EVAL_ONLY": str(eval_only).lower(), "RUN_EVAL": str(not eval_only).lower()},
+                clear=False,
+            ),
+            patch("srtctl.cli.mixins.benchmark_stage.wait_for_model", return_value=True) as model_ready,
+            patch("srtctl.cli.do_sweep.wait_for_port", return_value=True) as port_ready,
+            patch("srtctl.cli.do_sweep.start_srun_process", return_value=proc) as launch,
+        ):
+            assert orch._run_post_eval(threading.Event()) == 0
+        return model_ready, port_ready, launch.call_args.kwargs
+
+    @pytest.mark.parametrize(
+        ("placement", "expected_node"), [("head", "node0"), ("first_decode", "node1"), ("last_decode", "node2")]
+    )
+    @pytest.mark.parametrize("eval_only", [True, False], ids=["eval-only", "post-benchmark"])
+    @pytest.mark.parametrize("custom_command", [False, True], ids=["lm-eval", "custom-command"])
+    def test_eval_runs_on_the_frontend_it_probes(self, placement, expected_node, eval_only, custom_command):
+        """Local eval URLs reach the same placed frontend as the readiness probe."""
+        from dataclasses import replace
+
+        from srtctl.core.schema import PostEvalConfig
+
+        orch = self._make_orchestrator()
+        orch.config = replace(
+            orch.config,
+            frontend=replace(
+                orch.config.frontend,
+                enable_multiple_frontends=False,
+                placement=PlacementConfig(node=placement),
+            ),
+            post_eval=PostEvalConfig(command=["bash", "/eval.sh", "{endpoint}"])
+            if custom_command
+            else PostEvalConfig(),
+        )
+        topology = orch._compute_frontend_topology()
+        assert topology.frontend_nodes == [expected_node]
+        assert topology.nginx_node is None
+
+        model_ready, port_ready, launch = self._run_eval_with_endpoint_probes(orch, eval_only=eval_only)
+
+        if eval_only:
+            model_ready.assert_called_once()
+            assert model_ready.call_args.kwargs["host"] == expected_node
+            assert model_ready.call_args.kwargs["port"] == topology.public_port
+            port_ready.assert_not_called()
+        else:
+            port_ready.assert_called_once_with(expected_node, topology.public_port, timeout=30)
+            model_ready.assert_not_called()
+        assert launch["nodelist"] == [expected_node]
+        assert launch["step_name"] == "eval"
+        assert launch["command"][2] == f"http://localhost:{topology.public_port}"
+        assert launch["command"][1] == ("/eval.sh" if custom_command else "/srtctl-benchmarks/lm-eval/bench.sh")
+
+    @pytest.mark.parametrize("image", [None, "/images/eval.sqsh"], ids=["model-container", "post-eval-image"])
+    def test_eval_runs_in_the_post_eval_image(self, image):
+        """post_eval.container_image replaces model.container for the eval step only."""
+        from dataclasses import replace
+
+        from srtctl.core.schema import PostEvalConfig
+
+        orch = self._make_orchestrator()
+        orch.config = replace(orch.config, post_eval=PostEvalConfig(container_image=image))
+
+        _, _, launch = self._run_eval_with_endpoint_probes(orch, eval_only=True)
+
+        assert launch["container_image"] == (image or str(orch.runtime.container_image))
+
+    def test_eval_uses_the_frontend_heterogeneous_component(self):
+        """A frontend on the decode side launches eval in the decode Slurm component."""
+        from dataclasses import replace
+
+        orch = self._make_orchestrator()
+        orch.config = replace(
+            orch.config,
+            frontend=replace(
+                orch.config.frontend,
+                enable_multiple_frontends=False,
+                placement=PlacementConfig(node="first_decode"),
+            ),
+        )
+        orch.runtime = replace(
+            orch.runtime,
+            nodes=replace(
+                orch.runtime.nodes,
+                het=True,
+                prefill_group=("node0",),
+                decode_group=("node1", "node2"),
+            ),
+        )
+
+        model_ready, _, launch = self._run_eval_with_endpoint_probes(orch, eval_only=True)
+
+        assert model_ready.call_args.kwargs["host"] == "node1"
+        assert launch["nodelist"] == ["node1"]
+        assert launch["het_group"] == 1
+
+    def test_eval_runs_on_the_direct_worker_public_endpoint(self):
+        """Direct serving uses the aggregate worker's node even when the job head differs."""
+        from dataclasses import replace
+
+        from srtctl.backends import VLLMBackend
+        from srtctl.core.schema import FrontendConfig, RoleConfig
+
+        orch = self._make_orchestrator()
+        orch.config = replace(
+            orch.config,
+            engine=VLLMBackend(),
+            roles={"agg": RoleConfig(nodes=1, workers=1, gpus=8)},
+            frontend=FrontendConfig(type="vllm", enable_multiple_frontends=False),
+        )
+        orch.runtime = replace(orch.runtime, nodes=replace(orch.runtime.nodes, worker=("node1",)))
+
+        model_ready, _, launch = self._run_eval_with_endpoint_probes(orch, eval_only=True)
+
+        assert model_ready.call_args.kwargs["host"] == "node1"
+        assert launch["nodelist"] == ["node1"]
+        assert launch["command"][2] == "http://localhost:8000"
 
     def test_env_var_passthrough(self):
         """Eval env vars are passed through to srun."""
