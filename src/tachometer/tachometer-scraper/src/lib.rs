@@ -20,7 +20,14 @@ pub async fn scrape_endpoint(
         std::fs::read_to_string(path)
             .map_err(|e| anyhow::anyhow!("Failed to read file {}: {}", path, e))?
     } else {
-        let response = reqwest::get(url)
+        // One client for every scrape: reqwest::get builds a new client (TLS context, DNS
+        // resolver, connection pool) per call, which at ~70 scrapes/s costs many cores and
+        // churns the allocator.
+        static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+        let response = CLIENT
+            .get_or_init(reqwest::Client::new)
+            .get(url)
+            .send()
             .await
             .map_err(|e| anyhow::anyhow!("Failed to fetch URL {}: {}", url, e))?;
         response
