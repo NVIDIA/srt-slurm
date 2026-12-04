@@ -210,7 +210,7 @@ Benchmark configuration.
 | `reuse_http_connections` | bool | `False` | SA-Bench Dynamo adapter: reuse a benchmark-scoped HTTP connection pool. Opt-in to preserve the historical per-request ClientSession behavior. |
 | `command` | str \| None | `None` | Custom benchmark hook. ``command`` is passed to ``bash -lc`` verbatim; srtctl does NOT substitute placeholders like ``{nginx_url}`` or ``{slurm_job_id}``. Render any parameters when generating the recipe. See srtctl.benchmarks.custom.CustomBenchmarkRunner for details. |
 | `container_image` | str \| None | `None` | Image the benchmark client runs in (custom, agentperf); unset uses `model.container`. |
-| `env` | dict[str, str] | `{}` | Extra environment variables for the benchmark client (custom, agentperf). In client load balancing mode, a value of $SRT_FRONTEND_URLS or ${SRT_FRONTEND_URLS} resolves to the discovered endpoint list. |
+| `env` | dict[str, str] | `{}` | Extra environment variables for the benchmark client (custom, agentperf). A value of $SRT_FRONTEND_URLS or ${SRT_FRONTEND_URLS} resolves to the discovered endpoint list and requires frontend.load_balancer: client. |
 | `target_service` | str \| None | `None` | Name of a services[] entry the benchmark client sends requests to instead of the frontend (targets instance 0). |
 | `target_port` | int \| None | `None` | Port on target_service to send benchmark requests to; defaults to that service's tcp/http readiness port. |
 | `aiperf_package` | str \| None | `None` | aiperf pip install spec (e.g., "aiperf>=0.7.0", "aiperf @ git+https://...@commit") If set, runs pip install <spec> before benchmarking. Upgrades if already installed. |

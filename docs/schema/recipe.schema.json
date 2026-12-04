@@ -595,7 +595,7 @@
           "additionalProperties": {
             "type": "string"
           },
-          "description": "Extra environment variables for the benchmark client (custom, agentperf). In client load balancing mode, a value of $SRT_FRONTEND_URLS or ${SRT_FRONTEND_URLS} resolves to the discovered endpoint list.",
+          "description": "Extra environment variables for the benchmark client (custom, agentperf). A value of $SRT_FRONTEND_URLS or ${SRT_FRONTEND_URLS} resolves to the discovered endpoint list and requires frontend.load_balancer: client.",
           "default": {}
         },
         "target_service": {

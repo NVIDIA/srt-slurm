@@ -32,6 +32,7 @@ from srtctl.core.power.contract import (
     WINDOWS_DIRNAME,
 )
 from srtctl.core.processes import terminate_and_reap
+from srtctl.core.schema import FRONTEND_URL_ENV_REFERENCES
 from srtctl.core.slurm import get_hostname_ip, start_srun_process
 from srtctl.core.status import JobStage, JobStatus, StatusReporter
 from srtctl.core.telemetry import sidecar_logical_worker_metrics_target, sidecar_worker_metrics_targets
@@ -318,6 +319,7 @@ class BenchmarkStageMixin:
         logger.info("Waiting for server health (expecting %d health entries: %s)...", num_workers, count_desc)
 
         hc = self.config.health_check
+        poll_interval = float(hc.interval_seconds)
         timeout = float(hc.max_attempts * hc.interval_seconds)
         deadline = time.monotonic() + timeout
         for node in [self._public_api_node(), *self._additional_public_api_nodes()]:
@@ -326,7 +328,7 @@ class BenchmarkStageMixin:
                 port=FRONTEND_PUBLIC_PORT,
                 n_prefill=n_prefill,
                 n_decode=n_decode,
-                poll_interval=float(hc.interval_seconds),
+                poll_interval=poll_interval,
                 timeout=timeout,
                 report_every=60.0,
                 frontend_type=self.config.frontend.type,
@@ -334,7 +336,8 @@ class BenchmarkStageMixin:
                 config=self.config,
             ):
                 return False
-            timeout = deadline - time.monotonic()
+            # Give each remaining replica time for its first probe.
+            timeout = max(poll_interval, deadline - time.monotonic())
 
         frontend = get_frontend(self.config.frontend.type)
         backend_health_urls = frontend.get_backend_health_urls(
@@ -605,7 +608,7 @@ class BenchmarkStageMixin:
         env_to_set.update(benchmark_env)
         if frontend_urls := env_to_set.get("SRT_FRONTEND_URLS"):
             for name, value in benchmark_env.items():
-                if value in ("$SRT_FRONTEND_URLS", "${SRT_FRONTEND_URLS}"):
+                if value in FRONTEND_URL_ENV_REFERENCES:
                     env_to_set[name] = frontend_urls
         container_image = runner.get_container_image(self.config, bench_runtime)
         container_mounts = runner.get_container_mounts(self.config, bench_runtime)

@@ -92,6 +92,7 @@ def test_frontend_load_balancing_and_benchmark_targets(
     config = deepcopy(MINIMAL_CONFIG)
     config["roles"]["agg"] = {"nodes": worker_count, "workers": worker_count}
     config["frontend"] = {"load_balancer": load_balancer, "num_additional_frontends": 1}
+    config["health_check"] = {"max_attempts": 3, "interval_seconds": 2}
     if load_balancer == "client":
         config["benchmark"]["env"] = {
             "AIPERF_SERVER_URL": "$SRT_FRONTEND_URLS",
@@ -105,12 +106,17 @@ def test_frontend_load_balancing_and_benchmark_targets(
     probes = []
     wait_for_service_ready = SweepOrchestrator._wait_for_service_ready
 
-    def probe(*, host, port, **kwargs):
-        probes.append((host, port))
+    def probe(*, host, port, timeout, **kwargs):
+        probes.append((host, port, timeout))
         return host != "node2" or last_replica_ready
 
     def check_readiness(orchestrator, stop_event):
-        with patch("srtctl.cli.mixins.benchmark_stage.wait_for_model", side_effect=probe):
+        with (
+            patch("srtctl.cli.mixins.benchmark_stage.wait_for_model", side_effect=probe),
+            patch("srtctl.cli.mixins.benchmark_stage.time") as clock,
+        ):
+            # The first readiness probe uses up the shared time budget.
+            clock.monotonic.side_effect = [0.0, 6.01, 6.02]
             return wait_for_service_ready(orchestrator, stop_event)
 
     nodes = tuple(f"node{i}" for i in range(worker_count))
@@ -139,7 +145,7 @@ def test_frontend_load_balancing_and_benchmark_targets(
     assert all(f"--http-port={frontend_port}" in call["command"] for call in frontend_calls)
     assert any(call.get("step_name") == "nginx" for call in launches) is use_nginx
     assert (output_dir / "logs" / "nginx.conf").exists() is use_nginx
-    assert probes == [(node, 8000) for node in api_nodes]
+    assert probes == [(node, 8000, 6.0 if i == 0 else 2.0) for i, node in enumerate(api_nodes)]
 
     benchmark_calls = [call for call in launches if call.get("step_name") == "benchmark"]
     if not last_replica_ready:

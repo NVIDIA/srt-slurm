@@ -537,8 +537,8 @@ flowchart TB
         subgraph head["Head node (node0)"]
             sbatch["sbatch script (host)<br/>python -m srtctl.cli.do_sweep (orchestrator)"]
             infra["srun container: setup_head.py<br/>NATS server :4222, etcd server :2379"]
-            nginx["srun container: nginx (if multiple frontends)<br/>load balancer :8000"]
-            frontend0["srun container: frontend_0<br/>dynamo.frontend or sglang_router :8080"]
+            nginx["srun container: nginx (when the topology uses nginx)<br/>load balancer :8000"]
+            frontend0["srun container: frontend_0 (single frontend on head)<br/>dynamo.frontend or sglang_router :8000"]
         end
         subgraph node1["Worker node (node1): prefill"]
             prefill0["srun container: prefill_0<br/>dynamo.sglang or sglang.launch_server<br/>GPUs 0-7 (TP=8)<br/>HTTP port 30000, bootstrap port 31000"]
@@ -580,7 +580,9 @@ consumer derives one port from another.
 | `tokenspeed_zmq` | 31000 | 1 | global | SMG's handshake listener, one per TokenSpeed endpoint | yes |
 | `tokenspeed_metrics` | 6800 | 1 | per node | TokenSpeed Prometheus listener, one per node | yes |
 
-Fixed constants: frontend public port 8000, internal 8180 (behind nginx); etcd 2379, NATS 4222.
+Direct frontends, including replicas with `frontend.load_balancer: client`, bind
+port 8000. When the topology launches nginx, nginx binds port 8000 and its
+upstream frontends bind port 8180. etcd binds port 2379 and NATS binds port 4222.
 
 A cluster whose nodes already use a default moves a kind's base with [`port_bases`](cluster-config.md#cluster-config-fields) in `srtslurm.yaml`. The last column says which kinds can be moved (`CONFIGURABLE_PORT_KINDS` in `srtctl/ports.py`). The fixed constants cannot.
 

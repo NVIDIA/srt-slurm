@@ -61,6 +61,8 @@ Set `frontend.load_balancer: client` to send requests directly to the frontends.
 `num_additional_frontends + 1` replicas from worker nodes other than the head. The
 replicas listen on port 8000, and each passes its readiness check before the
 benchmark starts. For example, two replicas require two eligible worker nodes.
+srtctl warns when the recipe sets non-default nginx options, such as session
+affinity, in client mode.
 
 The benchmark receives `SRT_FRONTEND_URLS` as comma-separated HTTP base URLs in
 replica order. A single-frontend allocation produces one URL. Clients that use a

@@ -77,8 +77,9 @@ else
 fi
 
 # InferenceX gives the single frontend host precedence over AIPERF_SERVER_URL.
-# In client mode, an explicit AIPERF_SERVER_URL should reach AgentX as supplied.
-if [[ -n "${SRT_FRONTEND_URLS:-}" && -n "${AIPERF_SERVER_URL:-}" ]]; then
+# Use the replica list by default and preserve an explicit URL override.
+if [[ -n "${SRT_FRONTEND_URLS:-}" ]]; then
+    export AIPERF_SERVER_URL="${AIPERF_SERVER_URL:-$SRT_FRONTEND_URLS}"
     unset SRT_FRONTEND_HOST
 fi
 bash "$entrypoint"

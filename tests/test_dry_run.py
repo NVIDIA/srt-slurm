@@ -99,6 +99,36 @@ def test_client_frontend_load_balancing_is_visible(capsys):
     assert "AIPERF_SERVER_URL" in output
 
 
+@pytest.mark.parametrize("reference", ["$SRT_FRONTEND_URLS", "${SRT_FRONTEND_URLS}"])
+def test_frontend_url_alias_requires_client_load_balancing(reference):
+    from marshmallow import ValidationError
+
+    with pytest.raises(ValidationError, match=r"benchmark\.env\.AIPERF_SERVER_URL.*frontend\.load_balancer: client"):
+        _make_config(
+            {
+                "benchmark": {
+                    "type": "custom",
+                    "command": "echo benchmark",
+                    "env": {"AIPERF_SERVER_URL": reference},
+                }
+            }
+        )
+
+
+def test_client_frontend_load_balancing_warns_about_nginx_settings(caplog):
+    nginx_options = {
+        "nginx_session_affinity": True,
+        "nginx_session_affinity_header": "X-Correlation-ID",
+        "nginx_raise_ulimit": True,
+        "nginx_container": "custom-nginx:1.0",
+        "nginx_keepalive_timeout": "30s",
+    }
+    _make_config({"frontend": {"load_balancer": "client", **nginx_options}})
+
+    warning = next(message for message in caplog.messages if message.startswith("frontend.load_balancer: client"))
+    assert all(f"frontend.{option}" in warning for option in nginx_options)
+
+
 # "release ... post-process" on one logical line, or the srtslurm.yaml key itself.
 _NODE_RELEASE_LINE = re.compile(r"releas\w*[^\n]{0,160}post-?process|release_nodes_before_postprocess")
 

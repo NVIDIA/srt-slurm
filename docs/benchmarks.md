@@ -90,8 +90,9 @@ srtctl provides the ordered URL list in `SRT_FRONTEND_URLS`, for example
 precedence and yields a single URL for the selected service.
 
 In `benchmark.env`, assign `$SRT_FRONTEND_URLS` or `${SRT_FRONTEND_URLS}` as the
-entire value to resolve the list at job runtime. AIPerf can distribute requests
-among those URLs with its `--url` option. [Runnable AIPerf recipe](https://github.com/NVIDIA/srt-slurm/blob/main/examples/mocker/dynamo-client-load-balancing.yaml)
+entire value to resolve the list at job runtime. These aliases require
+`frontend.load_balancer: client`. AIPerf can distribute requests among those URLs
+with its `--url` option. [Runnable AIPerf recipe](https://github.com/NVIDIA/srt-slurm/blob/main/examples/mocker/dynamo-client-load-balancing.yaml)
 
 ```yaml
 benchmark:
@@ -103,9 +104,9 @@ benchmark:
     MODEL: Qwen3-0.6B
 ```
 
-For `/benchmarks/agentx.sh`, set the same `benchmark.env.AIPERF_SERVER_URL` to
-route the replay across the list. The built-in single-endpoint benchmark runners
-use the first frontend.
+`/benchmarks/agentx.sh` uses `SRT_FRONTEND_URLS` automatically in client mode.
+Set `benchmark.env.AIPERF_SERVER_URL` to override the replay targets. The built-in
+single-endpoint benchmark runners use the first frontend.
 
 #### AgentX with a custom benchmark
 
