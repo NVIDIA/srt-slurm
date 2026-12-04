@@ -45,6 +45,10 @@ class _DockerStep:
     container: str | None  # docker container name; None for a host process
 
 
+#: ``docker_gpus`` value that omits ``--gpus``, for hosts whose devices come from ``docker_args`` (e.g. ROCm).
+DOCKER_GPUS_NONE = "none"
+
+
 def _gpus_flag_value(value: str) -> str:
     """Quote a ``--gpus`` value for Docker's CSV parser.
 
@@ -76,6 +80,19 @@ class DockerLauncher(Launcher):
         self._lock = threading.Lock()
         self._counter = 0
         self._warned_srun_options: set[str] = set()
+
+    def model_mount(self, model_path: Path, hf_cache_mount: Path | None = None) -> tuple[Path, Path, Path]:
+        """The Slurm layout (``/model`` or the HF cache mount), except for a model whose symlinks leave it.
+
+        Such a model is mounted at its real host path. ``_mounts`` then binds the common root of the model
+        and its link targets at the same host path, so the links resolve without the ``/model`` alias
+        that a non-root container user cannot create under ``/``.
+        """
+        host, target, model_arg = super().model_mount(model_path, hf_cache_mount)
+        if self._escape_root(host) is None:
+            return host, target, model_arg
+        path = model_path.resolve()
+        return path, path, path
 
     # -- launching -----------------------------------------------------------
 
@@ -111,8 +128,6 @@ class DockerLauncher(Launcher):
             container_name,
             "--label",
             f"{JOB_LABEL}={self._job_label()}",
-            "--gpus",
-            _gpus_flag_value(get_srtslurm_setting("docker_gpus") or "all"),
             "--network",
             "host",
             "--ipc",
@@ -121,19 +136,19 @@ class DockerLauncher(Launcher):
             "memlock=-1",
             "--ulimit",
             "stack=67108864",
-            # Performance counters for nsys CPU sampling: a Slurm cluster allows them host-wide,
-            # a stock Ubuntu host (perf_event_paranoid=4) refuses them to anyone without this.
-            "--cap-add",
-            "PERFMON",
-            # NUMA affinity: SGLang/vLLM pin each rank's host memory and threads to its GPU's NUMA
-            # node (set_mempolicy/sched_setaffinity); without this they log "User lacks permission
-            # to set NUMA affinity" and run unpinned, which an srun step on a host without the
-            # restriction does not.
-            "--cap-add",
-            "SYS_NICE",
             "--entrypoint",
             "",
         ]
+        capabilities = get_srtslurm_setting("docker_cap_add")
+        if capabilities is None:
+            capabilities = ("PERFMON", "SYS_NICE")
+        for capability in capabilities:
+            cmd.extend(["--cap-add", capability])
+        gpu_request = get_srtslurm_setting("docker_gpus")
+        if gpu_request == "":
+            raise ValueError('docker_gpus: "" is not a GPU request; set docker_gpus: none to omit --gpus')
+        if gpu_request != DOCKER_GPUS_NONE:
+            cmd.extend(["--gpus", _gpus_flag_value("all" if gpu_request is None else gpu_request)])
         if spec.step_name:
             cmd.extend(["--label", f"{STEP_LABEL}={spec.step_name}"])
         mounts, pre_commands = self._mounts(spec)
@@ -199,8 +214,8 @@ class DockerLauncher(Launcher):
         exactly that: every weight file is a relative symlink into the hub's blob store.
         Mounted at ``/model`` on its own, the files resolve to nothing. For such a
         directory the launcher mounts the common root of the directory and its link
-        targets at its own host path and creates the recipe's container path as a
-        symlink to the directory, so the relative links resolve exactly as on the host.
+        targets at its own host path. A distinct container alias also needs a
+        symlink; model mounts retain their host path and require no alias.
         """
         mounts: list[tuple[str, str]] = []
         pre_commands: list[str] = []
@@ -213,6 +228,8 @@ class DockerLauncher(Launcher):
             if root not in roots:
                 roots.add(root)
                 mounts.append((root, root))
+            if str(container) == os.path.realpath(host):
+                continue
             parent = os.path.dirname(str(container))
             if parent not in ("", "/"):
                 pre_commands.append(f"mkdir -p {shlex.quote(parent)}")
@@ -444,6 +461,8 @@ class DockerLauncher(Launcher):
             errors.append("benchmark.placement.dedicated needs a second node")
         if config.infra_dedicated_node:
             errors.append("a dedicated infra node (etcd/NATS) needs a second node")
+        if get_srtslurm_setting("docker_gpus") == "":
+            errors.append('docker_gpus: "" is not a GPU request; set docker_gpus: none to omit --gpus')
         if config.pool_services:
             errors.append("services[].nodes (pools) need nodes of their own")
         if config.backend.get_srun_config().launch_per_endpoint:
