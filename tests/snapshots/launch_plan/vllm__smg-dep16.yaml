@@ -1,0 +1,137 @@
+schema_version: 1
+srtctl: <version>
+job:
+  name: qwen3-30b-a3b-vllm-smg-dep16
+  total_nodes: 2
+processes:
+  agg/0/0:
+    command:
+    - vllm serve Qwen/Qwen3-30B-A3B
+    - --data-parallel-size 16
+    - --device-ids 0,1,2,3,4,5,6,7
+    - --enable-expert-parallel
+    - --host 0.0.0.0
+    - --master-addr <ip:node0>
+    - --max-model-len 4096
+    - --nnodes 2
+    - --node-rank 0
+    - --port 6100
+    - --served-model-name Qwen/Qwen3-30B-A3B
+    - --tensor-parallel-size 1
+    env:
+      DYN_VLLM_KV_EVENT_PORT: '3000'
+      HEAD_NODE_IP: <ip:node0>
+      PYTHONUNBUFFERED: '1'
+      VLLM_NIXL_SIDE_CHANNEL_HOST: <ip:node0>
+      VLLM_NIXL_SIDE_CHANNEL_PORT: '5400'
+    gpus:
+    - 0
+    - 1
+    - 2
+    - 3
+    - 4
+    - 5
+    - 6
+    - 7
+    node: node0
+    paths:
+      container: null
+      image: vllm
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:DYN_VLLM_KV_EVENT_PORT: 3000 (serves, kv_events)
+      env:VLLM_NIXL_SIDE_CHANNEL_PORT: 5400 (serves, nixl)
+      flag:--port: 6100 (serves, http)
+  agg/0/1:
+    command:
+    - vllm serve Qwen/Qwen3-30B-A3B
+    - --data-parallel-size 16
+    - --device-ids 0,1,2,3,4,5,6,7
+    - --enable-expert-parallel
+    - --headless
+    - --master-addr <ip:node0>
+    - --max-model-len 4096
+    - --nnodes 2
+    - --node-rank 1
+    - --served-model-name Qwen/Qwen3-30B-A3B
+    - --tensor-parallel-size 1
+    env:
+      DYN_VLLM_KV_EVENT_PORT: '3001'
+      HEAD_NODE_IP: <ip:node0>
+      PYTHONUNBUFFERED: '1'
+      VLLM_NIXL_SIDE_CHANNEL_HOST: <ip:node1>
+      VLLM_NIXL_SIDE_CHANNEL_PORT: '5401'
+    gpus:
+    - 0
+    - 1
+    - 2
+    - 3
+    - 4
+    - 5
+    - 6
+    - 7
+    node: node1
+    paths:
+      container: null
+      image: vllm
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:DYN_VLLM_KV_EVENT_PORT: 3001 (serves, kv_events)
+      env:VLLM_NIXL_SIDE_CHANNEL_PORT: 5401 (serves, nixl)
+  benchmark/0/0:
+    command:
+    - bash /srtctl-benchmarks/sa-bench/bench.sh http://localhost:8000 128 128 16x32 inf Qwen/Qwen3-30B-A3B Qwen/Qwen3-30B-A3B false 16 0 0 0.8 10 2  true random  false
+    env:
+      SRTCTL_FRONTEND_TYPE: smg
+      SRT_FRONTEND_HOST: <ip:node0>
+      SRT_FRONTEND_PORT: '8000'
+    gpus: null
+    node: node0
+    paths:
+      container: null
+      image: vllm
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:SRT_FRONTEND_PORT: 8000 (frontend_public)
+  smg/0/0:
+    command:
+    - smg launch
+    - --host 0.0.0.0
+    - --port 8000
+    - --prometheus-port 29000
+    - --worker-urls http://<ip:node0>:6100
+    env: {}
+    gpus: null
+    node: node0
+    paths:
+      container: null
+      image: smg
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      flag:--port: 8000 (serves, frontend_public)
+      flag:--prometheus-port: 29000 (serves)
+      flag:--worker-urls: <ip:node0>:6100 -> agg/0/0 flag:--port (http)

@@ -374,7 +374,10 @@ for an override variant, the git-state snapshot of any mounted checkouts, and
 `total_nodes`, `frontend_node_index` and `client_node_index` (positions in the
 allocation's `scontrol show hostnames` order, computed with the orchestrator's own
 node-carving rules; `null` for heterogeneous jobs), `frontend_port`, `served_model_name`,
-`benchmark_type`. The directory must stay in place until the job has started.
+`benchmark_type`. It also receives `launch_plan.yaml`: every process the job will launch,
+with its node, GPUs, command, environment, container paths and ports (see
+[Launch Plan](launch-plan.md); none for a heterogeneous job). The directory must stay in
+place until the job has started.
 
 Once every configured worker has passed the health gate, the job writes
 `<log_dir>/server_ready.json` (`ready_at_unix`). A launcher driving a `manual` job with its

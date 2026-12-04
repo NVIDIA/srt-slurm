@@ -50,6 +50,7 @@ class OtelCollectorService(ServiceKind):
     """Host-native collector, ready before Dynamo starts and stopped after it flushes."""
 
     builds_command = True
+    telemetry = True
     default_start = "before_workers"
     default_critical = True
     option_keys = ("binary", "port")

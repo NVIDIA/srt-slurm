@@ -1,0 +1,127 @@
+schema_version: 1
+srtctl: <version>
+job:
+  name: qwen3-0.6b-vllm-router-moriio-disagg
+  total_nodes: 1
+processes:
+  benchmark/0/0:
+    command:
+    - bash /srtctl-benchmarks/sa-bench/bench.sh http://localhost:8000 128 128 4x8 inf /model Qwen/Qwen3-0.6B true 2 1 1 0.8 10 2  true random  false
+    env:
+      SRTCTL_FRONTEND_TYPE: vllm-router
+      SRT_FRONTEND_HOST: <ip:node0>
+      SRT_FRONTEND_PORT: '8000'
+    gpus: null
+    node: node0
+    paths:
+      container: null
+      image: vllm
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - qwen3-0.6b:/model
+    ports:
+      env:SRT_FRONTEND_PORT: 8000 (frontend_public)
+  decode/0/0:
+    command:
+    - vllm serve /model
+    - --device-ids 1
+    - --gpu-memory-utilization 0.5
+    - --host 0.0.0.0
+    - '--kv-transfer-config {"kv_connector": "MoRIIOConnector", "kv_role": "kv_consumer", "kv_connector_extra_config": {"proxy_ip": "<ip:node0>", "proxy_ping_port": "36367", "http_port": "6132", "host_ip": "<ip:node0>", "handshake_port": "26001", "notify_port": "27001", "read_mode": true}}'
+    - --max-model-len 4096
+    - --port 6132
+    - --served-model-name Qwen/Qwen3-0.6B
+    - --tensor-parallel-size 1
+    env:
+      DYN_VLLM_KV_EVENT_PORT: '3001'
+      HEAD_NODE_IP: <ip:node0>
+      PYTHONUNBUFFERED: '1'
+    gpus:
+    - 1
+    node: node0
+    paths:
+      container: null
+      image: vllm
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - qwen3-0.6b:/model
+    ports:
+      env:DYN_VLLM_KV_EVENT_PORT: 3001 (serves, kv_events)
+      flag:--kv-transfer-config.kv_connector_extra_config.handshake_port: 26001 (serves, moriio_handshake)
+      flag:--kv-transfer-config.kv_connector_extra_config.http_port: 6132 (serves, http)
+      flag:--kv-transfer-config.kv_connector_extra_config.notify_port: 27001 (serves, moriio_notify)
+      flag:--kv-transfer-config.kv_connector_extra_config.proxy_ping_port: 36367 (serves, vllm_discovery)
+      flag:--port: 6132 (serves, http)
+  prefill/0/0:
+    command:
+    - vllm serve /model
+    - --device-ids 0
+    - --gpu-memory-utilization 0.5
+    - --host 0.0.0.0
+    - '--kv-transfer-config {"kv_connector": "MoRIIOConnector", "kv_role": "kv_producer", "kv_connector_extra_config": {"proxy_ip": "<ip:node0>", "proxy_ping_port": "36367", "http_port": "6100", "host_ip": "<ip:node0>", "handshake_port": "26000", "notify_port": "27000", "read_mode": true}}'
+    - --max-model-len 4096
+    - --port 6100
+    - --served-model-name Qwen/Qwen3-0.6B
+    - --tensor-parallel-size 1
+    env:
+      DYN_VLLM_KV_EVENT_PORT: '3000'
+      HEAD_NODE_IP: <ip:node0>
+      PYTHONUNBUFFERED: '1'
+    gpus:
+    - 0
+    node: node0
+    paths:
+      container: null
+      image: vllm
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - qwen3-0.6b:/model
+    ports:
+      env:DYN_VLLM_KV_EVENT_PORT: 3000 (serves, kv_events)
+      flag:--kv-transfer-config.kv_connector_extra_config.handshake_port: 26000 (serves, moriio_handshake)
+      flag:--kv-transfer-config.kv_connector_extra_config.http_port: 6100 (serves, http)
+      flag:--kv-transfer-config.kv_connector_extra_config.notify_port: 27000 (serves, moriio_notify)
+      flag:--kv-transfer-config.kv_connector_extra_config.proxy_ping_port: 36367 (serves, vllm_discovery)
+      flag:--port: 6100 (serves, http)
+  vllm_router/0/0:
+    command:
+    - vllm-router
+    - --host 0.0.0.0
+    - --kv-connector moriio
+    - --policy consistent_hash
+    - --port 8000
+    - --vllm-discovery-address 0.0.0.0:36367
+    - --vllm-pd-disaggregation
+    - --worker-startup-timeout-secs 1800
+    env: {}
+    gpus: null
+    node: node0
+    paths:
+      container: null
+      image: vllm
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - qwen3-0.6b:/model
+    ports:
+      flag:--port: 8000 (serves, frontend_public)
+      flag:--vllm-discovery-address: 36367 (serves, vllm_discovery)
