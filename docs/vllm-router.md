@@ -263,7 +263,9 @@ Apply this template to the prefill role of `examples/vllm/vllm-router-moriio-dis
 
 ## Multiple Router processes
 
-With `enable_multiple_frontends: true`, srtctl starts nginx on the public port
-and multiple identical Router processes on the internal frontend port. Each
-Router receives the same backend topology. Use nginx session affinity when a
-client session must remain on one Router process.
+With `enable_multiple_frontends: true` and the default `load_balancer: nginx`,
+srtctl starts nginx on the public port and identical Router processes on the
+internal frontend port. Each Router receives the same backend topology. Use
+nginx session affinity when a client session must remain on one Router process.
+To expose each Router to the benchmark client, use `load_balancer: client`.
+[Client-side load balancing](frontends.md#client-side-load-balancing)

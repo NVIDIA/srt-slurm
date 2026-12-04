@@ -56,8 +56,9 @@ Every custom benchmark command receives frontend metadata plus mode-specific met
 
 | Variable                        | Format                         | Description |
 | ------------------------------- | ------------------------------ | ----------- |
-| `SRT_FRONTEND_HOST`             | IP                             | Frontend/orchestrator IP |
+| `SRT_FRONTEND_HOST`             | IP                             | Primary frontend IP or target service IP |
 | `SRT_FRONTEND_PORT`             | port                           | Frontend public port |
+| `SRT_FRONTEND_URLS`            | comma-separated HTTP base URLs | Benchmark targets with `frontend.load_balancer: client` |
 | `SRT_PREFILL_IPS`               | comma-separated IPs            | Prefill worker leader IPs |
 | `SRT_PREFILL_ENDPOINTS`         | comma-separated `IP:port`      | Prefill worker endpoints |
 | `SRT_DECODE_IPS`                | comma-separated IPs            | Decode worker leader IPs |
@@ -80,6 +81,32 @@ Two caveats for `AIPERF_SERVER_METRICS_URLS`:
 - **An explicit `AIPERF_SERVER_METRICS_URLS` in the recipe `environment:` wins.** Injection is skipped when the variable is already set, so a curated endpoint list is never clobbered.
 
 Values in `benchmark.env` are applied last and can explicitly override any automatically injected variable.
+
+#### Using multiple frontend URLs
+
+With [`frontend.load_balancer: client`](frontends.md#client-side-load-balancing),
+srtctl provides the ordered URL list in `SRT_FRONTEND_URLS`, for example
+`http://10.0.0.2:8000,http://10.0.0.3:8000`. `benchmark.target_service` takes
+precedence and yields a single URL for the selected service.
+
+In `benchmark.env`, assign `$SRT_FRONTEND_URLS` or `${SRT_FRONTEND_URLS}` as the
+entire value to resolve the list at job runtime. These aliases require
+`frontend.load_balancer: client`. AIPerf can distribute requests among those URLs
+with its `--url` option. [Runnable AIPerf recipe](https://github.com/NVIDIA/srt-slurm/blob/main/examples/mocker/dynamo-client-load-balancing.yaml)
+
+```yaml
+benchmark:
+  type: custom
+  command: >-
+    aiperf profile --url "$AIPERF_SERVER_URL" --model "$MODEL" --streaming
+  env:
+    AIPERF_SERVER_URL: $SRT_FRONTEND_URLS
+    MODEL: Qwen3-0.6B
+```
+
+`/benchmarks/agentx.sh` uses `SRT_FRONTEND_URLS` automatically in client mode.
+Set `benchmark.env.AIPERF_SERVER_URL` to override the replay targets. The built-in
+single-endpoint benchmark runners use the first frontend.
 
 #### AgentX with a custom benchmark
 
