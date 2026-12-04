@@ -148,6 +148,18 @@ class ReportingStatusConfig:
 
 
 @dataclass(frozen=True)
+class ReportingFailuresConfig:
+    """Where the coordinator writes structured failure records."""
+
+    # Append failure records to `<job output dir>/logs/failures.jsonl` (created on the first failure).
+    file: bool = True
+    # Also print each record to the sweep log as a line starting with `SRT_FAILURE `.
+    stdout: bool = False
+
+    Schema: ClassVar[type[Schema]] = Schema
+
+
+@dataclass(frozen=True)
 class ReportingConfig:
     """Reporting configuration for status updates, AI analysis, and log exports."""
 
@@ -157,6 +169,8 @@ class ReportingConfig:
     ai_analysis: "AIAnalysisConfig | None" = None
     # Upload of the log directory to S3-compatible storage after the run. Unset disables it.
     s3: "S3Config | None" = None
+    # Structured failure records written by the in-job coordinator. Unset uses the defaults.
+    failures: ReportingFailuresConfig | None = None
 
     Schema: ClassVar[type[Schema]] = Schema
 
@@ -4084,6 +4098,22 @@ class SrtConfig:
                 mooncake_cfg.validate_device_mapping(self.resources.gpus_per_node)
             except ValueError as exc:
                 raise ValidationError(str(exc)) from exc
+        if mooncake_cfg.store_config and not self.backend.mooncake_store_configs("<infra_ip>", "<model>"):
+            raise ValidationError(
+                f"the mooncake-master service sets options.store_config, but no {self.backend.type} worker reads "
+                "it: srtslurm renders it for SGLang roles with 'hicache-storage-backend: mooncake' and for vLLM "
+                "and TRT-LLM roles that run the Mooncake Store connector. Drop it, or set the role flag."
+            )
+        if (
+            isinstance(self.backend, SGLangBackend)
+            and self.backend.mooncake_store_configs("<infra_ip>", "<model>")
+            and any(s.enabled and s.type == "mooncake-master" and s.external for s in self.services)
+        ):
+            raise ValidationError(
+                "an external mooncake-master is not supported with options.store_config for SGLang: srtslurm renders "
+                "the HiCache client config's master_server_address from the job's infra node, where no master runs. "
+                "Omit store_config and point SGLANG_HICACHE_MOONCAKE_CONFIG_PATH in the role env at your own config."
+            )
         if not self.topology.is_disaggregated:
             return
 
@@ -4145,7 +4175,8 @@ class SrtConfig:
             if spec.mooncake_store_config and not isinstance(backend, TRTLLMBackend | VLLMBackend):
                 raise ValidationError(
                     f"roles.{role}.mooncake_store_config is read by TRT-LLM and vLLM only. For SGLang, set "
-                    "per-role Mooncake settings as MOONCAKE_* variables in roles.<role>.env."
+                    "per-role Mooncake settings as MOONCAKE_* variables in roles.<role>.env, or the HiCache "
+                    "client config in the mooncake-master service's options.store_config."
                 )
 
     def _validate_vllm_role_mooncake_store(self, backend: VLLMBackend) -> None:

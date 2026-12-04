@@ -39,7 +39,7 @@ from rich.table import Table
 from rich.text import Text
 from ruamel.yaml.error import YAMLError as RuamelYAMLError
 
-from srtctl.backends import VLLMBackend, VLLMMooncakeKVStoreConfig
+from srtctl.backends import SGLangBackend, VLLMBackend, VLLMMooncakeKVStoreConfig
 from srtctl.backends.base import WorkerMode
 from srtctl.cli.apply_report import ApplyReport
 from srtctl.contract.failures import FailureCode, InvocationError, SrtFailure, reraise_as
@@ -953,6 +953,18 @@ def show_config_details(config: SrtConfig) -> None:
                         f"store_config ({mode})",
                         json.dumps(backend.build_mooncake_store_config("<infra_ip>", mode), indent=2),
                     )
+            elif isinstance(backend, SGLangBackend) and backend.mooncake_store_configs("<infra_ip>", "<model>"):
+                # HiCache Mooncake roles read the client config rendered from options.store_config.
+                for mode in backend.hicache_mooncake_modes():
+                    path = backend.get_mooncake_worker_env("<infra_ip>", "<worker_ip>", mode)
+                    details.add_row(
+                        "mooncake",
+                        f"SGLANG_HICACHE_MOONCAKE_CONFIG_PATH ({mode})",
+                        f"{path['SGLANG_HICACHE_MOONCAKE_CONFIG_PATH']} (auto)",
+                    )
+                details.add_row(
+                    "mooncake", "store_config", json.dumps(backend.build_mooncake_store_config("<infra_ip>"), indent=2)
+                )
             elif isinstance(backend, TRTLLMBackend):
                 # One client config per role using the mooncake-store connector; the
                 # role's workers read it through MOONCAKE_CONFIG_PATH. model_key defaults

@@ -2696,9 +2696,38 @@
           ],
           "description": "Upload of the log directory to S3-compatible storage after the run. Unset disables it.",
           "default": null
+        },
+        "failures": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReportingFailuresConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Structured failure records written by the in-job coordinator. Unset uses the defaults.",
+          "default": null
         }
       },
       "description": "Reporting configuration for status updates, AI analysis, and log exports."
+    },
+    "ReportingFailuresConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "file": {
+          "type": "boolean",
+          "description": "Append failure records to `<job output dir>/logs/failures.jsonl` (created on the first failure).",
+          "default": true
+        },
+        "stdout": {
+          "type": "boolean",
+          "description": "Also print each record to the sweep log as a line starting with `SRT_FAILURE `.",
+          "default": false
+        }
+      },
+      "description": "Where the coordinator writes structured failure records."
     },
     "ReportingStatusConfig": {
       "type": "object",
@@ -3393,7 +3422,7 @@
         },
         "options": {
           "type": "object",
-          "description": "Kind-specific settings (``nats``: ``max_payload_mb``; ``mooncake-master``: ``store_config`` for vLLM and TRT-LLM, ``device_names_by_gpu`` for vLLM). Unknown keys are rejected by the kind.",
+          "description": "Kind-specific settings (``nats``: ``max_payload_mb``; ``mooncake-master``: ``store_config`` for vLLM, TRT-LLM and SGLang HiCache, ``device_names_by_gpu`` for vLLM; ``mooncake-store``: ``egm``). Unknown keys are rejected by the kind.",
           "default": {}
         },
         "metrics": {
