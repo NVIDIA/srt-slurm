@@ -450,7 +450,14 @@ def test_the_process_that_runs_a_sidecar_is_the_one_whose_command_starts_it(shap
 def test_trtllm_publication_gate_hides_urls_from_builtin_aiperf_only() -> None:
     recipe = _recipe(
         {"type": "trtllm", "publish_events_and_metrics": False},
-        {"agg": {"nodes": 2, "workers": 1, "gpus": 8, "args": {"tensor_parallel_size": 8}}},
+        {
+            "agg": {
+                "nodes": 2,
+                "workers": 1,
+                "gpus": 8,
+                "args": {"tensor_parallel_size": 8, "return_perf_metrics": False},
+            }
+        },
         gpus_per_node=4,
     )
     result = probe(recipe, build_commands=False)
@@ -462,9 +469,9 @@ def test_trtllm_publication_gate_hides_urls_from_builtin_aiperf_only() -> None:
     assert result.aiperf_custom == [workers[0]["url"]]
 
 
-@pytest.mark.parametrize("publish", [False, True], ids=["gate-closed", "gate-open"])
+@pytest.mark.parametrize("publish", [False, True], ids=["legacy-flag-off", "legacy-flag-on"])
 def test_trtllm_perf_metrics_opt_in_advertises_the_openengine_listener(publish: bool) -> None:
-    """With TensorRT-LLM's performance-metrics opt-in the leader's OpenEngine listener is a second target."""
+    """With TensorRT-LLM's performance-metrics opt-in (now the sidecar default), both Tachometer and built-in AIPerf advertise the OpenEngine listener."""
     recipe = _recipe(
         {"type": "trtllm", "publish_events_and_metrics": publish},
         {
@@ -484,8 +491,8 @@ def test_trtllm_perf_metrics_opt_in_advertises_the_openengine_listener(publish: 
     runtime_url, engine_url = (block["url"] for block in workers)
     leader = next(process for process in result.processes if process.is_leader)
     assert engine_url == f"http://{_node_ip(leader.node)}:{leader.http_port}/prometheus/metrics"
-    # Built-in AIPerf keeps the publication gate; behind it, exactly what Tachometer scrapes (sorted).
-    assert result.aiperf_builtin == (sorted([runtime_url, engine_url]) if publish else [])
+    # Engine metrics are active, so built-in AIPerf gets both targets without needing the legacy flag.
+    assert result.aiperf_builtin == sorted([runtime_url, engine_url])
     # Custom runners get one URL per logical worker, on the SRT_*_ENDPOINTS port: now the engine's own.
     assert result.aiperf_custom == [engine_url]
     assert [port for _, _, port in result.logical_endpoints] == [leader.http_port]

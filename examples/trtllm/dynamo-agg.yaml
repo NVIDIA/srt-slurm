@@ -5,7 +5,7 @@
 # events to the Dynamo frontend, which routes with `--router-mode kv`.
 #
 # Dynamo 1.7.0 is pip-installed into the engine container at job start (`dynamo.source`).
-# The image must ship TensorRT-LLM 1.4.0rc0 or later; see docs/sidecars.md.
+# The image must ship TensorRT-LLM 1.4.0rc3 or later; see docs/sidecars.md.
 #
 # Aliases (`qwen3-0.6b`, `trtllm`) resolve through srtslurm.yaml; see examples/README.md.
 

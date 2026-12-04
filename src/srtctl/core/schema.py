@@ -3905,11 +3905,6 @@ class SrtConfig:
                         f"roles.{role}.kv_events for trtllm requires block reuse "
                         f"(remove or enable roles.{role}.args.kv_cache_config.enable_block_reuse)"
                     )
-            if args.get("enable_attention_dp") and self.topology.gpus_per_worker(role) > self.resources.gpus_per_node:
-                raise ValidationError(
-                    f"roles.{role}.kv_events with multi-node TRT-LLM attention DP is unsupported "
-                    "(srtctl runs one sidecar on rank 0, so follower nodes cannot relay local KV events)"
-                )
 
     def _warn_python_worker(self) -> None:
         """Steer vLLM, TRT-LLM, and SGLang jobs behind the Dynamo frontend to native sidecars.
