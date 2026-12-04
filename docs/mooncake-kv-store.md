@@ -259,10 +259,34 @@ Keys every server of the pool must agree on (`model_key`, `namespace`, `metadata
 
 The [Dynamo EGM example](../examples/trtllm/dynamo-disagg-mooncake-egm.yaml)
 uses separate Mooncake providers to share Fabric-exportable host DRAM over
-NVLink. The provider helper comes from
-[the EGM implementation in `rihuo/glm5.3-mooncake-w2`](https://github.com/NVIDIA/srt-slurm/commit/c78046b14bb9ac1d261e9a9c33cd27dc6c506327).
-The example uses the existing `mooncake-master` and `generic` services, so no new
-backend or service type is required.
+NVLink. Select EGM allocation on the existing `mooncake-store` service:
+
+```yaml
+services:
+  - name: egm-pool
+    type: mooncake-store
+    placement:
+      node: workers
+    options:
+      egm: true
+      segment_size: 4GiB
+      numa_nodes: auto
+```
+
+The service uses the packaged native provider, copies it into the run's logs,
+and waits for successful allocation before starting workers. Recipes no longer
+need `configs/mooncake_egm_donor.py` or a custom provider command.
+`segment_size` is required and accepts a positive byte count or binary size.
+`numa_nodes` defaults to `auto`; a string such as `"0"` pins the pool to one
+host NUMA node. GPU visibility and fabric environment remain service `env`
+settings, as in the example.
+
+`options.config_path` defaults to `/logs/mooncake_store_config_prefill.json`;
+point it at another generated client JSON for aggregate-only or decode-only
+recipes. `options.ready_file` defaults to `/logs/<service-name>_<index>.ready`.
+Both accept service placeholders. A file readiness probe is supplied by default
+with a 300-second timeout; explicit `readiness` settings override it. Keep the
+master in the `infra` tier so it outlives provider cleanup.
 
 Use an ARM64 CUDA 13 image and a matching Mooncake wheel containing the merged
 EGM stack (`db195f7f7cad61a0a3c3141b8ecf6ca399a54fca`, or its upstream squash
@@ -278,7 +302,7 @@ above.
 
 Update the example’s model/image paths for the cluster. The image must already
 contain Dynamo, TRT-LLM and the EGM-enabled Mooncake build; no wheel installation
-or replacement runs during setup. The donor helper’s `check-install` command
+or replacement runs during setup. The packaged provider’s `check-install` command
 can check native API availability without CUDA allocation or NVLink connectivity.
 
 The master starts in `infra`. Providers start in `before_workers`, read the

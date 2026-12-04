@@ -238,7 +238,7 @@ def test_recipe_config_and_mock_launch(
         assert len({call["nodelist"][0] for call in launches}) == len(launches)
         for call in launches:
             command = call["command"]
-            assert "/configs/mooncake_egm_donor.py" in command
+            assert "/logs/mooncake_egm_donor.py" in command
             assert command[command.index("--segment-size") + 1] == (prefill_pool if is_prefill else decode_pool)
             env = call["env_to_set"]
             if is_prefill:

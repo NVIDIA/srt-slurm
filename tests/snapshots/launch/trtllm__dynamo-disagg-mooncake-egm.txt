@@ -69,7 +69,7 @@ bash_preamble: |
       esac
     done
 command: |
-    python3 /configs/mooncake_egm_donor.py serve --config /logs/mooncake_store_config_prefill.json --segment-size 4GiB --numa-nodes auto --ready-file /logs/mooncake_egm_0.ready
+    python3 /logs/mooncake_egm_donor.py serve --config /logs/mooncake_store_config_prefill.json --segment-size 4GiB --numa-nodes auto --ready-file /logs/mooncake_egm_0.ready
 
 ## service_mooncake-egm-donor_node-03
 nodelist: node-03
@@ -98,7 +98,7 @@ bash_preamble: |
       esac
     done
 command: |
-    python3 /configs/mooncake_egm_donor.py serve --config /logs/mooncake_store_config_prefill.json --segment-size 4GiB --numa-nodes auto --ready-file /logs/mooncake_egm_1.ready
+    python3 /logs/mooncake_egm_donor.py serve --config /logs/mooncake_store_config_prefill.json --segment-size 4GiB --numa-nodes auto --ready-file /logs/mooncake_egm_1.ready
 
 ## service_mooncake-egm-donor_node-04
 nodelist: node-04
@@ -127,7 +127,7 @@ bash_preamble: |
       esac
     done
 command: |
-    python3 /configs/mooncake_egm_donor.py serve --config /logs/mooncake_store_config_prefill.json --segment-size 4GiB --numa-nodes auto --ready-file /logs/mooncake_egm_2.ready
+    python3 /logs/mooncake_egm_donor.py serve --config /logs/mooncake_store_config_prefill.json --segment-size 4GiB --numa-nodes auto --ready-file /logs/mooncake_egm_2.ready
 
 ## prefill_0_node-02
 nodes: 1
@@ -349,7 +349,7 @@ use_bash_wrapper: False
 command: |
     tachometer-scraper --config <output>/logs/tachometer_config.toml --local-dir <output>/logs/tachometer/local --sync-interval 120
 
-## <unnamed>
+## benchmark
 nodelist: node-01
 output: <output>/logs/benchmark.out
 container_image: <container>

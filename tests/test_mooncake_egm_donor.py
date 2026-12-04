@@ -16,7 +16,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from configs import mooncake_egm_donor as donor
+from srtctl.services import mooncake_egm_donor as donor
 
 SignalHandler = Callable[[int, object], None] | int | None
 

@@ -118,7 +118,7 @@ services:
         stage_through_host: true
         staging_buffer_bytes: 256MiB
   - name: mooncake-egm-donor
-    type: generic
+    type: mooncake-store
     placement:
       node: workers
     # Existing before_workers tier stops after workers and before infra.
@@ -140,18 +140,12 @@ services:
           PMIX_*|PMI_*|OMPI_*|SLURM_*|SLURMD_*|MPI_*|OPAL_*|PRTE_*|HYDRA_*|I_MPI_*) unset "$name" ;;
         esac
       done
-    command:
-      - python3
-      - /configs/mooncake_egm_donor.py
-      - serve
-      - --config
-      - /logs/mooncake_store_config_prefill.json
-      - --segment-size
-      - 4GiB
-      - --numa-nodes
-      - auto
-      - --ready-file
-      - /logs/mooncake_egm_{index}.ready
+    options:
+      egm: true
+      config_path: /logs/mooncake_store_config_prefill.json
+      segment_size: 4GiB
+      numa_nodes: auto
+      ready_file: /logs/mooncake_egm_{index}.ready
     readiness:
       file:
         path: mooncake_egm_{index}.ready

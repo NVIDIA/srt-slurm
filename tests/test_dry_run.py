@@ -1663,3 +1663,15 @@ class TestChaosDryRun:
         config = _make_config()
         show_config_details(config)
         assert "Chaos Fault Injection" not in capsys.readouterr().out
+
+
+def test_mooncake_egm_service_command_is_visible(capsys, monkeypatch):
+    recipe = Path(__file__).resolve().parents[1] / "examples/trtllm/dynamo-disagg-mooncake-egm.yaml"
+    config = SrtConfig.from_yaml(recipe)
+    monkeypatch.setattr(submit, "console", Console(width=220))
+    show_config_details(config)
+    output = capsys.readouterr().out
+    assert "/logs/mooncake_egm_donor.py" in output
+    assert "--segment-size" in output and "4GiB" in output
+    assert "--numa-nodes" in output and "auto" in output
+    assert "/configs/mooncake_egm_donor.py" not in output

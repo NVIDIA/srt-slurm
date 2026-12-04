@@ -1766,3 +1766,53 @@ benchmark:
     assert custom_bench["env_to_set"]["SRT_FRONTEND_HOST"] == "127.0.0.1"
     assert custom_bench["env_to_set"]["SRT_FRONTEND_PORT"] == "18400"
     assert custom_bench["env_to_set"]["SRT_SERVICE_GATEWAY_PORT"] == "18400"
+
+
+@pytest.mark.parametrize(
+    "options", ["egm: 'true'", "egm: true", "egm: true\n      segment_size: 0", "segment_size: 4GiB"]
+)
+def test_mooncake_egm_options_fail_during_config_load(options: str) -> None:
+    with pytest.raises(ValidationError, match="options"):
+        _load(
+            f"services:\n  - name: egm\n    type: mooncake-store\n    options:\n      {options}\n",
+            head=MOONCAKE_HEAD,
+            engine="engine:\n  type: sglang\n  mooncake_kv_store:\n    container: /mooncake.sqsh\n",
+        )
+
+
+def test_mooncake_egm_default_command_readiness_and_packaged_provider(tmp_path: Path) -> None:
+    config = _load(
+        """
+services:
+  - name: egm
+    type: mooncake-store
+    options:
+      egm: true
+      segment_size: 4GiB
+""",
+        head=MOONCAKE_HEAD,
+        engine="engine:\n  type: sglang\n  mooncake_kv_store:\n    container: /mooncake.sqsh\n",
+    )
+    (service,) = config.services
+    kind = get_service_kind(service.type)
+    ctx = ServiceLaunchContext.preview()
+    command = kind.build_command(service, ctx)
+    assert command[:3] == ["python3", "/logs/mooncake_egm_donor.py", "serve"]
+    assert command[command.index("--segment-size") + 1] == "4GiB"
+    assert command[command.index("--numa-nodes") + 1] == "auto"
+    assert command[command.index("--config") + 1] == "/logs/mooncake_store_config_prefill.json"
+    probe = kind.readiness(service, ctx)
+    assert probe is not None and probe.file is not None
+    assert probe.file.path == "egm_0.ready"
+    assert command[command.index("--ready-file") + 1] == "/logs/" + probe.file.path
+    runtime = _runtime(tmp_path)
+    runtime.log_dir.mkdir(parents=True, exist_ok=True)
+    kind.prepare(service, runtime, config)
+    provider = runtime.log_dir / "mooncake_egm_donor.py"
+    assert provider.is_file()
+    # It must execute independently of srtctl and the orchestration environment.
+    import subprocess
+    import sys
+
+    result = subprocess.run([sys.executable, str(provider), "--help"], capture_output=True, text=True, check=True)
+    assert "check-install" in result.stdout

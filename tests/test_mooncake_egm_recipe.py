@@ -93,6 +93,9 @@ def test_mock_launch_prepares_pools_before_clients_and_renders_both_client_confi
         )
         == 0
     )
+    providers = list(output_dir.rglob("mooncake_egm_donor.py"))
+    assert len(providers) == 1
+    assert providers[0].read_bytes() == (ROOT / "src/srtctl/services/mooncake_egm_donor.py").read_bytes()
     master = next(launch for launch in launches if launch.get("step_name") == "service_mooncake-master")
     donors = [launch for launch in launches if launch.get("step_name", "").startswith("service_mooncake-egm-donor")]
     workers = [launch for launch in launches if launch.get("step_name", "").startswith(("prefill_", "decode_"))]
@@ -107,7 +110,7 @@ def test_mock_launch_prepares_pools_before_clients_and_renders_both_client_confi
         assert "SRT_MOONCAKE_EGM_WHEEL_DIR" not in launch["env_to_set"]
     for launch in donors:
         command = " ".join(launch["command"])
-        assert "/configs/mooncake_egm_donor.py serve" in command
+        assert "/logs/mooncake_egm_donor.py serve" in command
         assert "--segment-size 4GiB" in command
         assert "--numa-nodes auto" in command
         assert "--config /logs/mooncake_store_config_prefill.json" in command

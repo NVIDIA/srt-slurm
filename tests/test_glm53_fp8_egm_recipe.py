@@ -107,7 +107,7 @@ def test_native_transport_and_sf4_master_reach_launches_with_fixed_provider_capa
     assert "--default_kv_lease_ttl=300000" in master["command"]
     assert "--eviction_ratio=0.02" in master["command"]
     assert "--allocation_strategy=random" in master["command"]
-    providers = [call for call in calls if "/configs/mooncake_egm_donor.py" in call["command"]]
+    providers = [call for call in calls if "/logs/mooncake_egm_donor.py" in call["command"]]
     workers = [call for call in calls if call.get("step_name", "").startswith(("prefill_", "decode_"))]
     prefill_workers = [call for call in workers if call["step_name"].startswith("prefill_")]
     assert len(prefill_workers) == 5 and len(workers) == 6
