@@ -105,7 +105,7 @@ roles:
 
 ### kv_events
 
-KV events are a Dynamo frontend feature for kv-aware routing (`frontend.args.router-mode: kv`): workers publish cache/scheduling information over ZMQ and the Dynamo router uses it to place requests. Setting `kv_events` on a role passes `--kv-events-config` to that role's workers with auto-allocated ZMQ ports.
+KV events are a Dynamo frontend feature for kv-aware routing (`frontend.args.router-mode: kv`): workers publish cache/scheduling information over ZMQ and the Dynamo router uses it to place requests. Setting `kv_events` on a role passes `--kv-events-config` to vLLM and SGLang workers with auto-allocated ZMQ ports, or writes `kv_cache_config.kv_events_config` into a per-worker engine YAML for TRT-LLM sidecar workers (`sidecar: true`, enabling `use_kv_cache_manager_v2` and `enable_block_reuse` by default and binding `tcp://127.0.0.1:<port>`).
 
 ```yaml
 roles:

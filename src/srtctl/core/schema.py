@@ -3338,6 +3338,7 @@ class SrtConfig:
         self._validate_vllm_router_connector()
         self._validate_frontend()
         self._validate_dynamo_sidecar()
+        self._validate_trtllm_kv_events()
         self._validate_vllm_failover()
         self._validate_host_setup()
         self._validate_chaos()
@@ -3448,7 +3449,7 @@ class SrtConfig:
             engine_type = engine.type if engine is not None else "sglang"
             if spec.extra_args and engine_type != "trtllm":
                 raise ValidationError(f"roles.{role}.extra_args is only supported by the trtllm engine")
-            if spec.kv_events is not None and engine_type not in ("sglang", "vllm"):
+            if spec.kv_events is not None and engine_type not in ("sglang", "vllm", "trtllm"):
                 raise ValidationError(f"roles.{role}.kv_events is not supported by the {engine_type} engine")
 
         for role, spec in self.roles.items():
@@ -3865,6 +3866,49 @@ class SrtConfig:
             raise ValidationError("dynamo.sidecar: true supports sglang, vllm, and trtllm backends only")
         if isinstance(self.backend, VLLMBackend) and self.backend.dp_launch_mode != "per_node":
             raise ValidationError("vLLM sidecar mode requires engine.dp_launch_mode: per_node; per_gpu is unsupported")
+
+    def _validate_trtllm_kv_events(self) -> None:
+        """Validate ``roles.<role>.kv_events`` on TRT-LLM before submission."""
+        for role, spec in self.roles.items():
+            backend = self.backend_for_role(role)
+            if not isinstance(backend, TRTLLMBackend):
+                continue
+            if self.dynamo.sidecar:
+                effective_env = {**spec.env, **self.environment}
+                legacy_kv_events = str(effective_env.get("DYN_TRTLLM_PUBLISH_KV_EVENTS", "")).strip().lower()
+                if legacy_kv_events in ("true", "1", "yes"):
+                    raise ValidationError(
+                        f"roles.{role}: DYN_TRTLLM_PUBLISH_KV_EVENTS is only read by the Python dynamo.trtllm worker "
+                        f"and is ignored in sidecar mode; remove it and set roles.{role}.kv_events: true instead"
+                    )
+            mode = cast("WorkerMode", role)
+            if backend.get_kv_events_config_for_mode(mode) is None:
+                continue
+            if not self.dynamo.sidecar:
+                raise ValidationError(
+                    f"roles.{role}.kv_events for trtllm requires Dynamo sidecar mode (sidecar: true on every role)"
+                )
+            if isinstance(spec.kv_events, Mapping) and "endpoint" in spec.kv_events:
+                raise ValidationError(
+                    f"roles.{role}.kv_events sets endpoint, which srtctl allocates per worker from KV_EVENTS_PORTS"
+                )
+            args = backend.get_config_for_mode(mode)
+            kv_cache = args.get("kv_cache_config")
+            if isinstance(kv_cache, Mapping):
+                if kv_cache.get("kv_events_config") is not None:
+                    raise ValidationError(
+                        f"roles.{role}.kv_events cannot be combined with roles.{role}.args.kv_cache_config.kv_events_config"
+                    )
+                if kv_cache.get("use_kv_cache_manager_v2") is False:
+                    raise ValidationError(
+                        f"roles.{role}.kv_events for trtllm requires KV cache manager V2 "
+                        f"(remove or enable roles.{role}.args.kv_cache_config.use_kv_cache_manager_v2)"
+                    )
+                if kv_cache.get("enable_block_reuse") is False:
+                    raise ValidationError(
+                        f"roles.{role}.kv_events for trtllm requires block reuse "
+                        f"(remove or enable roles.{role}.args.kv_cache_config.enable_block_reuse)"
+                    )
 
     def _warn_python_worker(self) -> None:
         """Steer vLLM, TRT-LLM, and SGLang jobs behind the Dynamo frontend to native sidecars.

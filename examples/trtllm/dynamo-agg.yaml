@@ -1,11 +1,11 @@
 # TRT-LLM aggregated behind the Dynamo frontend with KV-aware routing.
 #
 # Two TP1 workers on one node, each a TRT-LLM OpenEngine gRPC engine beside a Dynamo
-# sidecar (`sidecar: true`; docs/sidecars.md), register with etcd/NATS; the Dynamo
-# frontend routes with `--router-mode kv`.
+# sidecar (`sidecar: true`, `kv_events: true`; docs/sidecars.md), publish KV-cache
+# events to the Dynamo frontend, which routes with `--router-mode kv`.
 #
 # Dynamo 1.7.0 is pip-installed into the engine container at job start (`dynamo.source`).
-# The image must ship TensorRT-LLM 1.4.0rc0 or later; see docs/sidecars.md.
+# The image must ship TensorRT-LLM 1.4.0rc3 or later; see docs/sidecars.md.
 #
 # Aliases (`qwen3-0.6b`, `trtllm`) resolve through srtslurm.yaml; see examples/README.md.
 
@@ -43,6 +43,7 @@ roles:
     workers: 2
     gpus: 1
     sidecar: true
+    kv_events: true
     env:
       PYTHONUNBUFFERED: "1"
       TLLM_LOG_LEVEL: "INFO"

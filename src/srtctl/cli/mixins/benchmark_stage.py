@@ -882,12 +882,18 @@ class BenchmarkStageMixin:
         elif self.config.dynamo.sidecar:
             # Only processes that run a sidecar serve its runtime metrics, and the
             # native engine serves its own on a separate port (for TRT-LLM, the
-            # OpenEngine Prometheus listener, only with the performance-metrics
-            # opt-in). TRT-LLM sidecars do not receive --publish-metrics, so
-            # only the legacy combined flag opens the gate above; runtime-only
-            # metrics are not advertised as an engine-metrics capture.
-            if not dynamo_trtllm_metrics_disabled:
-                for target in sidecar_worker_metrics_targets(self.backend_processes, backend, frontend):
+            # OpenEngine Prometheus listener when return_perf_metrics or
+            # perf_metrics_output_dir is active). For TRT-LLM sidecars, advertise
+            # worker URLs whenever any worker serves engine metrics (or when the
+            # legacy publish_events_and_metrics flag is set).
+            targets = sidecar_worker_metrics_targets(self.backend_processes, backend, frontend)
+            trtllm_metrics_active = (
+                not isinstance(backend, TRTLLMBackend)
+                or bool(backend.publish_events_and_metrics)
+                or any(target.engine for target in targets)
+            )
+            if trtllm_metrics_active:
+                for target in targets:
                     host = get_hostname_ip(target.process.node, self.runtime.network_interface)
                     urls.append(f"http://{url_host(host)}:{target.port}{target.path}")
         elif logical_workers_only:
