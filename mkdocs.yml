@@ -115,6 +115,7 @@ nav:
   - Reference:
       - Schema Reference: schema-reference.md
       - CLI Reference: cli-reference.md
+      - Launch Plan: launch-plan.md
       - Legacy (v1) Recipe Layout: legacy-v1.md
   - Internals:
       - Architecture: architecture.md

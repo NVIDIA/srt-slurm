@@ -1,0 +1,133 @@
+schema_version: 1
+srtctl: <version>
+job:
+  name: glm5.3-tilert-rocm-disagg
+  total_nodes: 2
+processes:
+  decode/0/0:
+    command:
+    - python -m tilert.pd_vllm.decode_server
+    - --ctrl-port 5401
+    - --engine tilert
+    - --http-port 6100
+    - --kv-cache-dtype bf16
+    - --max-seq-len 1048576
+    - --model glm5_2
+    - --model-weights-dir /models/GLM-5.3-tilert-tp8
+    - --num-mtp 3
+    - --transport mooncake
+    - --with-mtp
+    env:
+      GLM5_AR_N: '2'
+      HEAD_NODE_IP: <ip:node0>
+      RDMAV_FORK_SAFE: '1'
+    gpus:
+    - 0
+    - 1
+    - 2
+    - 3
+    - 4
+    - 5
+    - 6
+    - 7
+    node: node1
+    paths:
+      container: null
+      image: ghcr.io/tile-ai/tilert-rocm-decode:0.1.6
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - glm5.3:/model
+    ports:
+      flag:--ctrl-port: 5401 (serves, nixl)
+      flag:--http-port: 6100 (serves, http)
+  prefill/0/0:
+    command:
+    - vllm serve /model
+    - --block-size 64
+    - --device-ids 0,1,2,3,4,5,6,7
+    - --enforce-eager
+    - --gpu-memory-utilization 0.85
+    - --host 0.0.0.0
+    - --kv-cache-dtype bfloat16
+    - |-
+      --kv-transfer-config {"kv_connector":"TileRTConnector","kv_connector_module_path":"tilert.pd_vllm.prefill_connector",
+       "kv_role":"kv_producer","kv_connector_extra_config":{
+         "tilert_model":"glm5_2","tilert_max_seq_len":1048576,"tilert_transport":"mooncake"}}
+    - --max-model-len 1048576
+    - --port 6100
+    - --return-tokens-as-token-ids
+    - --served-model-name glm5_2
+    - --speculative-config {"method":"mtp","num_speculative_tokens":1}
+    - --tensor-parallel-size 8
+    - --trust-remote-code
+    env:
+      DYN_VLLM_KV_EVENT_PORT: '3000'
+      HEAD_NODE_IP: <ip:node0>
+      RDMAV_FORK_SAFE: '1'
+      VLLM_ENGINE_READY_TIMEOUT_S: '10800'
+      VLLM_NIXL_SIDE_CHANNEL_HOST: <ip:node0>
+      VLLM_NIXL_SIDE_CHANNEL_PORT: '5400'
+      VLLM_PORT: '20000'
+      VLLM_ROCM_USE_AITER: '1'
+      VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS: '1'
+      VLLM_ROCM_USE_AITER_MOE: '1'
+    gpus:
+    - 0
+    - 1
+    - 2
+    - 3
+    - 4
+    - 5
+    - 6
+    - 7
+    node: node0
+    paths:
+      container: null
+      image: ghcr.io/tile-ai/tilert-rocm-prefill:0.1.6
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - glm5.3:/model
+    ports:
+      env:DYN_VLLM_KV_EVENT_PORT: 3000 (serves, kv_events)
+      env:VLLM_NIXL_SIDE_CHANNEL_PORT: 5400 (serves, nixl)
+      env:VLLM_PORT: 20000 (serves, vllm_scan)
+      flag:--port: 6100 (serves, http)
+  tilert_router/0/0:
+    command:
+    - env TILERT_ROUTER_P_URLS=http://<ip:node0>:6100 python -m tilert.pd_vllm.pd_router
+    - --decode <ip:node1>:5401:6100
+    - --host 0.0.0.0
+    - --model-path /model
+    - --parser none
+    - --port 8000
+    - --queue-timeout 1800
+    - --vllm-url http://<ip:node0>:6100
+    env:
+      RDMAV_FORK_SAFE: '1'
+    gpus: null
+    node: node0
+    paths:
+      container: null
+      image: ghcr.io/tile-ai/tilert-rocm-decode:0.1.6
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - glm5.3:/model
+    ports:
+      flag:--decode: <ip:node1>:5401 -> decode/0/0 flag:--ctrl-port (nixl)
+      flag:--port: 8000 (serves, frontend_public)
+      flag:--vllm-url: <ip:node0>:6100 -> prefill/0/0 flag:--port (http)

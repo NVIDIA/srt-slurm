@@ -60,6 +60,9 @@ LLM_D_DP_RANK_PORT_BASE = 9700
 
 # TRT-LLM torch.distributed bootstrap, one port per MPI endpoint.
 TRTLLM_DIST_INIT_PORT_BASE = 29500
+# TRT-LLM DWDP rendezvous (TRTLLM_DWDP_MASTER_PORT): the TCPStore a DWDP group's rank 0
+# listens on and every rank of the group joins.
+DWDP_MASTER_PORT = 29600
 
 # TokenSpeed --port, one per process: a follower node's health listener and the base
 # of the engine's own NCCL free-port scan, which starts 100 to 1000 ports above it.
