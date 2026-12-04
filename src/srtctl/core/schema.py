@@ -1619,7 +1619,8 @@ class BenchmarkConfig:
     command: str | None = None
     # Image the benchmark client runs in (custom, agentperf); unset uses `model.container`.
     container_image: str | None = None
-    # Extra environment variables for the benchmark client (custom, agentperf).
+    # Extra environment variables for the benchmark client (custom, agentperf). In client load balancing mode,
+    # a value of $SRT_FRONTEND_URLS or ${SRT_FRONTEND_URLS} resolves to the discovered endpoint list.
     env: dict[str, str] = field(default_factory=dict)
     # Name of a services[] entry the benchmark client sends requests to instead of the frontend (targets instance 0).
     target_service: str | None = None
@@ -3058,14 +3059,12 @@ class FrontendConfig:
             OpenAI endpoint, no worker-count health gate; requires no engine
             roles). Pre-2.0 recipes spelled the router "sglang"; ``srtctl migrate``
             rewrites that to "sglang-router".
-        enable_multiple_frontends: Scale with nginx + multiple routers.
-            When ``True`` (default), srtctl stands up nginx and fans out
-            to ``num_additional_frontends + 1`` router replicas. When
-            ``False``, there is NO nginx proxy — the benchmark must
-            target the single master router (or a worker) directly at
-            ``http://localhost:<port>``. ``benchmark.command`` has no
-            placeholder substitution, so write the URL out literally.
-        num_additional_frontends: Additional routers beyond master (default: 9)
+        enable_multiple_frontends: Launch router replicas across worker nodes when
+            the job has multiple worker nodes. Set to ``False`` for one router.
+        num_additional_frontends: Maximum number of router replicas beyond the first (default: 9).
+        load_balancer: ``nginx`` (default) proxies traffic to router replicas.
+            ``client`` exposes the routers directly and sets ``SRT_FRONTEND_URLS``
+            to comma-separated HTTP base URLs in the benchmark step.
         nginx_container: Custom nginx container image (default: nginx:1.27.4)
         nginx_raise_ulimit: Raise nofile before nginx and set ``worker_rlimit_nofile``
             in generated nginx.conf. Off by default; enable on clusters that allow it.
@@ -3129,6 +3128,11 @@ class FrontendConfig:
     # (the first decode/GEN worker-leader node), or "dedicated" (a node reserved for
     # the frontend: needs at least 2 nodes, not supported with resources.het_jobs: true).
     placement: PlacementConfig = field(default_factory=PlacementConfig)
+    load_balancer: Literal["nginx", "client"] = "nginx"
+
+    @property
+    def client_side_load_balancing(self) -> bool:
+        return self.load_balancer == "client"
 
     Schema: ClassVar[builtins.type[Schema]] = Schema
 
@@ -3949,6 +3953,8 @@ class SrtConfig:
         if self.frontend.epp_config is not None and (frontend is None or not frontend.accepts_epp_config):
             raise ValidationError(f"frontend.epp_config is not supported with frontend.type: {self.frontend.type}")
         if frontend is None:
+            if self.frontend.client_side_load_balancing:
+                raise ValidationError("frontend.load_balancer: client requires a serving frontend")
             return
         required = frontend.required_backend
         incompatible = [

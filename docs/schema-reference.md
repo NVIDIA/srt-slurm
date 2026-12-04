@@ -127,8 +127,8 @@ Frontend/router configuration.
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `type` | str | `'dynamo'` | Frontend type - "dynamo" (default) and "infera" (Infera router, SGLang workers register in etcd); "sglang-router" (SGLang Model Gateway), "vllm-router", "smg" (Shepherd Model Gateway, any backend), "llm-d" (llm-d Endpoint Picker behind Envoy, vLLM), "atomesh", and "tilert-router" (static routers); "sglang", "vllm", and "trtllm_serve" (direct: the single aggregate worker binds the public port, no router process); "none" (services-only job: no router, no OpenAI endpoint, no worker-count health gate; requires no engine roles). Pre-2.0 recipes spelled the router "sglang"; ``srtctl migrate`` rewrites that to "sglang-router". |
-| `enable_multiple_frontends` | bool | `True` | Scale with nginx + multiple routers. When ``True`` (default), srtctl stands up nginx and fans out to ``num_additional_frontends + 1`` router replicas. When ``False``, there is NO nginx proxy — the benchmark must target the single master router (or a worker) directly at ``http://localhost:<port>``. ``benchmark.command`` has no placeholder substitution, so write the URL out literally. |
-| `num_additional_frontends` | int | `9` | Additional routers beyond master (default: 9) |
+| `enable_multiple_frontends` | bool | `True` | Launch router replicas across worker nodes when the job has multiple worker nodes. Set to ``False`` for one router. |
+| `num_additional_frontends` | int | `9` | Maximum number of router replicas beyond the first (default: 9). |
 | `nginx_container` | str | `'nginx:1.27.4'` | Custom nginx container image (default: nginx:1.27.4) |
 | `nginx_raise_ulimit` | bool | `False` | Raise nofile before nginx and set ``worker_rlimit_nofile`` in generated nginx.conf. Off by default; enable on clusters that allow it. Override per job or set ``nginx_raise_ulimit`` in srtslurm.yaml for the cluster. |
 | `nginx_session_affinity` | bool | `False` | Consistently hash ``nginx_session_affinity_header`` to a frontend. Requests without that header use a generated request ID and stay distributed. |
@@ -144,6 +144,7 @@ Frontend/router configuration.
 | `gen_router` | dict[str, Any] \| None | `None` | generation_servers.router |
 | `server_config_extra` | dict[str, Any] \| None | `None` | extra top-level ser.yaml keys |
 | `placement` | [PlacementConfig](#placementconfig) | `PlacementConfig()` | Where the frontend (trtllm_serve: the disaggregated orchestrator) runs. placement.node is "head" (default: the first prefill/CTX node), "first_decode" (the first decode/GEN worker-leader node), or "dedicated" (a node reserved for the frontend: needs at least 2 nodes, not supported with resources.het_jobs: true). |
+| `load_balancer` | one of `'nginx'`, `'client'` | `'nginx'` | ``nginx`` (default) proxies traffic to router replicas. ``client`` exposes the routers directly and sets ``SRT_FRONTEND_URLS`` to comma-separated HTTP base URLs in the benchmark step. |
 
 ### DynamoConfig
 
@@ -209,7 +210,7 @@ Benchmark configuration.
 | `reuse_http_connections` | bool | `False` | SA-Bench Dynamo adapter: reuse a benchmark-scoped HTTP connection pool. Opt-in to preserve the historical per-request ClientSession behavior. |
 | `command` | str \| None | `None` | Custom benchmark hook. ``command`` is passed to ``bash -lc`` verbatim; srtctl does NOT substitute placeholders like ``{nginx_url}`` or ``{slurm_job_id}``. Render any parameters when generating the recipe. See srtctl.benchmarks.custom.CustomBenchmarkRunner for details. |
 | `container_image` | str \| None | `None` | Image the benchmark client runs in (custom, agentperf); unset uses `model.container`. |
-| `env` | dict[str, str] | `{}` | Extra environment variables for the benchmark client (custom, agentperf). |
+| `env` | dict[str, str] | `{}` | Extra environment variables for the benchmark client (custom, agentperf). In client load balancing mode, a value of $SRT_FRONTEND_URLS or ${SRT_FRONTEND_URLS} resolves to the discovered endpoint list. |
 | `target_service` | str \| None | `None` | Name of a services[] entry the benchmark client sends requests to instead of the frontend (targets instance 0). |
 | `target_port` | int \| None | `None` | Port on target_service to send benchmark requests to; defaults to that service's tcp/http readiness port. |
 | `aiperf_package` | str \| None | `None` | aiperf pip install spec (e.g., "aiperf>=0.7.0", "aiperf @ git+https://...@commit") If set, runs pip install <spec> before benchmarking. Upgrades if already installed. |

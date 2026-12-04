@@ -446,7 +446,7 @@ class RuntimeContext:
     frontend_port: int = FRONTEND_PUBLIC_PORT
     # Listener node from the frontend topology, supplied to worker command builders.
     frontend_node: str | None = None
-    # Override benchmark endpoint when benchmark.target_service routes requests through a service.
+    # Resolved endpoint override for a target service or the primary frontend in client mode.
     benchmark_target_host: str | None = None
     benchmark_target_port: int | None = None
 
@@ -465,12 +465,12 @@ class RuntimeContext:
 
     @property
     def benchmark_host(self) -> str:
-        """Host the benchmark client targets: the target service's IP when set, else ``localhost``."""
+        """Resolved benchmark target host, with a ``localhost`` fallback."""
         return self.benchmark_target_host or "localhost"
 
     @property
     def benchmark_port(self) -> int:
-        """Port the benchmark client targets: the target service's port when set, else ``frontend_port``."""
+        """Resolved benchmark target port, defaulting to ``frontend_port``."""
         return self.benchmark_target_port if self.benchmark_target_port is not None else self.frontend_port
 
     @property

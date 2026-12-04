@@ -75,4 +75,10 @@ else
     pin=$(grep -m1 '^agentx-harness' "$INFMAX_CONTAINER_WORKSPACE/infx/bench/agentic/requirements.txt" 2>/dev/null || true)
     echo "Using ${pin:-the AgentX harness pinned by InferenceX}"
 fi
+
+# InferenceX gives the single frontend host precedence over AIPERF_SERVER_URL.
+# In client mode, an explicit AIPERF_SERVER_URL should reach AgentX as supplied.
+if [[ -n "${SRT_FRONTEND_URLS:-}" && -n "${AIPERF_SERVER_URL:-}" ]]; then
+    unset SRT_FRONTEND_HOST
+fi
 bash "$entrypoint"

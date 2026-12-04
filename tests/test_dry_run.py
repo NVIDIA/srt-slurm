@@ -81,6 +81,24 @@ def test_cluster_gpu_visibility_is_visible(tmp_path, monkeypatch, capsys):
     assert "GPU subset visibility variable: ROCR_VISIBLE_DEVICES" in capsys.readouterr().out
 
 
+def test_client_frontend_load_balancing_is_visible(capsys):
+    config = _make_config(
+        {
+            "frontend": {"load_balancer": "client"},
+            "benchmark": {
+                "type": "custom",
+                "command": '/benchmarks/run-benchmark.sh "$AIPERF_SERVER_URL"',
+                "env": {"AIPERF_SERVER_URL": "$SRT_FRONTEND_URLS"},
+            },
+        }
+    )
+    show_config_details(config)
+    output = capsys.readouterr().out
+    assert "frontend.load_balancer: client" in output
+    assert "SRT_FRONTEND_URLS is resolved at job startup" in output
+    assert "AIPERF_SERVER_URL" in output
+
+
 # "release ... post-process" on one logical line, or the srtslurm.yaml key itself.
 _NODE_RELEASE_LINE = re.compile(r"releas\w*[^\n]{0,160}post-?process|release_nodes_before_postprocess")
 
