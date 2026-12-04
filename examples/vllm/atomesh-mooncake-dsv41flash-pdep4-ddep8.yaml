@@ -1,0 +1,103 @@
+# DeepSeek-V4.1-Flash on MI355X: ATOMesh router + native vLLM Mooncake P/D, 1P1D on 12 GPUs.
+# Prefill DEP4 runs as four single-rank vLLM servers (data-parallel-external-lb) on node A;
+# each rank gets its own Mooncake bootstrap port and its own --prefill entry, so the router
+# needs no vLLM DP-rank support. Decode DEP8 is one internal-LB server on node B.
+# Resolve the model and image aliases in srtslurm.yaml. The router image must be built from
+# ROCm/ATOM zwan/e2e-v41-pd-test plus #3782 (vLLM prefill-error propagation); the worker image
+# needs a ROCm Mooncake transfer engine. Add your cluster's RDMA mounts and MC_*/NCCL fabric
+# settings. Benchmark-specific settings (DSpark forced acceptance, AgentX workloads) belong
+# in the benchmark recipe, not here.
+schema: 2
+name: dsv41flash-atomesh-vllm-mooncake-pdep4-ddep8
+identity:
+  model: {}
+  container: {}
+slurm:
+  time_limit: 04:00:00
+model:
+  path: dsv41flash
+  container: vllm
+  precision: fp4
+resources:
+  gpu_type: mi355x
+  gpus_per_node: 8
+health_check:
+  interval_seconds: 10
+  max_attempts: 720
+frontend:
+  type: atomesh
+  container_image: atomesh
+  enable_multiple_frontends: false
+  args:
+    prefill-policy: cache_aware
+    decode-policy: least_load
+    request-timeout-secs: 1800
+engine:
+  type: vllm
+  connector: mooncake
+environment:
+  VLLM_ROCM_USE_AITER: "1"
+  VLLM_ROCM_USE_AITER_MOE: "1"
+  VLLM_USE_RUST_FRONTEND: "0"
+  PYTHONHASHSEED: "0"
+  # Two hours for loading the weights and compiling, with margin.
+  VLLM_ENGINE_READY_TIMEOUT_S: "7260"
+  VLLM_MOONCAKE_CONNECTOR_TIMEOUT: "600"
+roles:
+  prefill:
+    nodes: 1
+    workers: 1
+    gpus: 4
+    args:
+      served-model-name: deepseek-ai/DeepSeek-V4.1-Flash
+      tokenizer-mode: deepseek_v41
+      moe-backend: aiter
+      block-size: 128
+      kv-cache-dtype: fp8_e4m3
+      max-model-len: 1048576
+      speculative-config: '{"method":"dspark","num_speculative_tokens":5}'
+      tensor-parallel-size: 1
+      data-parallel-size: 4
+      data-parallel-external-lb: true
+      enable-expert-parallel: true
+      enable-prefix-caching: true
+      max-num-batched-tokens: 16384
+      kv-transfer-config:
+        kv_connector: MultiConnector
+        kv_role: kv_both
+        kv_connector_extra_config:
+          connectors:
+            - kv_connector: MooncakeConnector
+              kv_role: kv_producer
+              kv_connector_extra_config:
+                mooncake_protocol: rdma
+            # Each DP rank is its own server, so this CPU tier is per rank.
+            - kv_connector: SimpleCPUOffloadConnector
+              kv_role: kv_both
+              kv_connector_extra_config:
+                cpu_bytes_to_use: 214748364800
+  decode:
+    nodes: 1
+    workers: 1
+    gpus: 8
+    args:
+      served-model-name: deepseek-ai/DeepSeek-V4.1-Flash
+      tokenizer-mode: deepseek_v41
+      moe-backend: aiter
+      block-size: 128
+      kv-cache-dtype: fp8_e4m3
+      max-model-len: 1048576
+      speculative-config: '{"method":"dspark","num_speculative_tokens":5}'
+      tensor-parallel-size: 1
+      data-parallel-size: 8
+      enable-expert-parallel: true
+      api-server-count: 4
+      max-num-seqs: 96
+      kv-transfer-config:
+        kv_connector: MooncakeConnector
+        kv_role: kv_consumer
+        kv_connector_extra_config:
+          mooncake_protocol: rdma
+benchmark:
+  type: custom
+  command: echo "Configure a workload for the selected model"
