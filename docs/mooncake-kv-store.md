@@ -29,11 +29,13 @@ First-class support for [Mooncake](https://github.com/kvcache-ai/Mooncake) as th
 
 - [Overview](#overview)
 - [Quick Start (SGLang)](#quick-start-sglang)
+  - [HiCache client config (SGLang)](#hicache-client-config-sglang)
 - [Quick Start (vLLM)](#quick-start-vllm)
 - [Quick Start (TensorRT-LLM)](#quick-start-tensorrt-llm)
 - [What srtslurm Owns vs What You Set](#what-srtslurm-owns-vs-what-you-set)
 - [Configuration Reference](#configuration-reference)
 - [Standalone Store Services](#standalone-store-services)
+  - [Decode-DRAM store (EGM)](#decode-dram-store-egm)
 - [Master Metrics Endpoint](#master-metrics-endpoint)
 - [Validation](#validation)
 - [Common Configurations](#common-configurations)
@@ -83,7 +85,7 @@ services:
     type: mooncake-master
     container: nvcr.io/nvidia/mooncake:latest   # optional; default: job container
     args: []                                     # appended to mooncake_master
-    # options.store_config: ...                  # vLLM, TensorRT-LLM; rendered into MOONCAKE_CONFIG_PATH
+    # options.store_config: ...                  # vLLM, TensorRT-LLM, SGLang HiCache; rendered into /logs
     # placement.node: dedicated                  # share the reserved infra node with etcd/nats
     # external: 10.0.0.5:8700                    # a master that already runs; nothing launches
 ```
@@ -132,6 +134,61 @@ services:
     type: mooncake-master
 ```
 
+### HiCache client config (SGLang)
+
+SGLang's HiCache uses Mooncake as its storage tier (L3) with `hicache-storage-backend: mooncake`. That
+client reads the `MOONCAKE_*` environment by default, where srtslurm always sets `MOONCAKE_TE_META_DATA_SERVER`
+to the master's HTTP metadata server, so it cannot find segments registered through the P2P handshake, such as
+those of an [EGM store](#decode-dram-store-egm). To give the HiCache client its own settings, set the master's
+`options.store_config`:
+
+```yaml
+engine: sglang
+roles:
+  prefill:
+    args:
+      disaggregation-transfer-backend: mooncake
+      enable-hierarchical-cache: true
+      hicache-storage-backend: mooncake
+  decode:
+    args:
+      disaggregation-transfer-backend: mooncake
+services:
+  - name: mooncake-master
+    type: mooncake-master
+    options:
+      store_config:                 # SGLang MooncakeStoreConfig.from_file keys
+        metadata_server: P2PHANDSHAKE
+        protocol: nvlink
+        global_segment_size: "0gb"  # a pure client: the stores own the segments
+        device_name: ""
+```
+
+srtslurm writes `store_config` plus `master_server_address: <infra_node_ip>:8700` to
+`/logs/mooncake_store_config.json` before the workers start, and sets
+`SGLANG_HICACHE_MOONCAKE_CONFIG_PATH` to it on every role whose `args` set
+`hicache-storage-backend: mooncake` (here prefill only). SGLang then loads the HiCache client from that
+file instead of the environment. Notes:
+
+- The file applies only to the HiCache client. SGLang's PD transfer engine does not read it: it always uses
+  the P2P handshake and takes its transport from `MOONCAKE_PROTOCOL` in the role `env` (or `MC_FORCE_MNNVL`).
+- A `hicache-storage-backend-extra-config` that names `master_server_address` takes precedence over the
+  file in SGLang; leave it out.
+- `MOONCAKE_LOCAL_HOSTNAME`, which srtslurm stamps on every worker, wins over a `local_hostname` in the
+  file.
+- Keys the file omits take SGLang's defaults, not the role env: `MOONCAKE_DEVICE` and
+  `MOONCAKE_GLOBAL_SEGMENT_SIZE` in a role's `env` no longer reach the HiCache client once `store_config` is
+  set, and only `protocol` falls back to `MOONCAKE_PROTOCOL`. An omitted `metadata_server` is the master's
+  HTTP metadata server (`http://<infra_node_ip>:8701/metadata`), which plain `mooncake-store` services and
+  the environment path use; an EGM store needs `P2PHANDSHAKE` set explicitly.
+- With `protocol: rdma` and `metadata_server: P2PHANDSHAKE`, SGLang may reuse the PD transfer engine for
+  HiCache (`SGLANG_HICACHE_MOONCAKE_REUSE_TE`, default on); any other protocol gets its own engine.
+- A `store_config` that no role reads is refused at load. Without `store_config`, nothing changes:
+  SGLang reads the environment.
+- `store_config` is refused with an `external` master: the rendered `master_server_address` always names the
+  job's infra node. Omit `store_config` and point `SGLANG_HICACHE_MOONCAKE_CONFIG_PATH` in the role's `env`
+  at a config file of your own that names the external master.
+
 ## Quick Start (vLLM)
 
 vLLM's `MooncakeStoreConnector` reads its configuration from a JSON file pointed to by `MOONCAKE_CONFIG_PATH` rather than directly from env vars, so the vLLM master entry takes an extra `options.store_config:` section that srtslurm renders into that JSON at job start:
@@ -168,6 +225,31 @@ Real-world production form: `MultiConnector` wraps `NixlConnector` (P2P transfer
 srtslurm stamps `MOONCAKE_MASTER`, `MOONCAKE_TE_META_DATA_SERVER`, `MOONCAKE_LOCAL_HOSTNAME`, and `MOONCAKE_CONFIG_PATH` on every worker; you supply the rest. `master_server_address` in `store_config` is also auto-filled from the infra node IP and ignored if set by hand.
 
 The role `env:` maps are injected on the vLLM workers (not on the standalone `mooncake_master` daemon; the master gets the service entry's own `env`). Use them for in-process Mooncake C++ knobs like `MC_ENABLE_DEST_DEVICE_AFFINITY`, `MC_STORE_CLIENT_METRIC`, `MC_TE_METRIC`.
+
+### Per-role store config (vLLM)
+
+Prefill and decode often need different store settings, most commonly how much host memory each rank lends to the pool. Set those keys in `roles.<role>.mooncake_store_config`; they are layered over the service's `options.store_config` for that role only:
+
+```yaml
+roles:
+  prefill:
+    mooncake_store_config:
+      global_segment_size: "64GB"      # each prefill rank lends 64 GiB
+  decode:
+    mooncake_store_config:
+      global_segment_size: "128GB"     # each decode rank lends 128 GiB
+services:
+  - name: mooncake-master
+    type: mooncake-master
+    options:
+      store_config:                    # shared by every role
+        metadata_server: "P2PHANDSHAKE"
+        protocol: "rdma"
+        device_name: "mlx5_0,mlx5_1"
+        local_buffer_size: "4GB"
+```
+
+A role with its own keys reads `/logs/mooncake_store_config_<role>.json` (its `MOONCAKE_CONFIG_PATH` points there); a role without them reads the shared `/logs/mooncake_store_config.json` as before, so recipes that set only `options.store_config` render unchanged. With `device_names_by_gpu`, the process-local file of such a role is `/logs/mooncake_store_config_<role>_gpu<physical-ids>.json` and keeps the role's keys. Sizes are read by vLLM's `_parse_size` (`GB`, `MB` and `KB` are powers of 1024). The role must run `MooncakeStoreConnector` (standalone or inside a `MultiConnector`), and keys every client of the pool must agree on (`metadata_server`, `protocol`, `tenant_id`, `master_server_address`) stay in `options.store_config`. See [`examples/vllm/dynamo-disagg-mooncake.yaml`](https://github.com/NVIDIA/srt-slurm/blob/main/examples/vllm/dynamo-disagg-mooncake.yaml).
 
 ## Quick Start (TensorRT-LLM)
 
@@ -224,7 +306,7 @@ For every role whose `args` select the connector, srtslurm writes `/logs/mooncak
 
 Keys every server of the pool must agree on (`model_key`, `namespace`, `metadata_server`, `protocol`, `master_server_address`) cannot be set per role. The rest of the keys pass through to TensorRT-LLM's reader, which supplies its own defaults (`metadata_server: P2PHANDSHAKE`, `protocol: rdma`, `namespace: trtllm`, ...). Notes:
 
-- The same recipe works with `frontend.type: trtllm_serve` and `frontend.type: dynamo`. trtllm-serve skips its own pool provisioning when `MOONCAKE_CONFIG_PATH` is already set, and `dynamo.trtllm` provisions nothing, so no wrapper is needed around either worker.
+- The same recipe works with `frontend.type: trtllm_serve` and `frontend.type: dynamo` (remove the roles' `sidecar: true` for `trtllm_serve`). trtllm-serve skips its own pool provisioning when `MOONCAKE_CONFIG_PATH` is already set, and the Dynamo worker, whether `dynamo.trtllm` or the OpenEngine engine beside a sidecar, provisions nothing, so no wrapper is needed around any of them.
 - srtslurm launches the native `mooncake_master` binary directly. A `capacity` role's ranks lend the memory, so separate donor processes are unnecessary.
 - `global_segment_size` is per rank: a node needs its ranks times the segment size of host memory. TensorRT-LLM refuses `GB`/`MB`, because vLLM's reader of the same file scales them by 1024 and TensorRT-LLM's by 1000; write `GiB` or a byte count.
 - Leave `local_hostname` unset so each rank uses its own address; a value in `store_config` would apply to every rank of the role. TensorRT-LLM does not read `MOONCAKE_LOCAL_HOSTNAME`, `MOONCAKE_MASTER`, or `MOONCAKE_TE_META_DATA_SERVER`; srtslurm still stamps them, and they are inert for these workers.
@@ -238,8 +320,9 @@ Keys every server of the pool must agree on (`model_key`, `namespace`, `metadata
 | `MOONCAKE_MASTER` env var on workers            | srtslurm  | Always computed as `<infra_node_ip>:8700`. User values in role `env` are overridden.                  |
 | `MOONCAKE_TE_META_DATA_SERVER` env var          | srtslurm  | Always computed as `http://<infra_node_ip>:8701/metadata`.                                            |
 | `MOONCAKE_LOCAL_HOSTNAME` env var               | srtslurm  | Auto-resolved per-worker via `runtime.network_interface`. User can override in role `env` for custom NICs. |
-| `MOONCAKE_CONFIG_PATH` (vLLM, TensorRT-LLM)      | srtslurm  | Always points to the JSON file srtslurm renders from `options.store_config:` (TensorRT-LLM: one file per role, `/logs/mooncake_store_config_<role>.json`). Mounted under `/logs` in every worker. |
-| `master_server_address` in `store_config`       | srtslurm  | (vLLM, TensorRT-LLM) Always overridden with `<infra_node_ip>:8700`. User values are ignored.          |
+| `SGLANG_HICACHE_MOONCAKE_CONFIG_PATH` (SGLang)   | srtslurm  | With `options.store_config`, points the roles with `hicache-storage-backend: mooncake` at `/logs/mooncake_store_config.json`. |
+| `MOONCAKE_CONFIG_PATH` (vLLM, TensorRT-LLM)      | srtslurm  | Always points to the JSON file srtslurm renders from `options.store_config:` (TensorRT-LLM: one file per role, `/logs/mooncake_store_config_<role>.json`; vLLM: that file only for a role with its own `mooncake_store_config`). Mounted under `/logs` in every worker. |
+| `master_server_address` in `store_config`       | srtslurm  | (vLLM, TensorRT-LLM, SGLang) Always overridden with `<infra_node_ip>:8700`. User values are ignored.  |
 | `role` in the TensorRT-LLM client config        | srtslurm  | Defaults to `both` for prefill and agg and `capacity` for decode; set it in `roles.<role>.mooncake_store_config` to override. |
 | `model_key` in the TensorRT-LLM client config   | srtslurm  | Defaults to the served model name; set it in `options.store_config` to override. |
 | `MOONCAKE_PROTOCOL`, `MOONCAKE_DEVICE`, etc.    | User      | Set in `roles.prefill.env` and `roles.decode.env`.                                                    |
@@ -318,12 +401,13 @@ On the `mooncake-master` service entry (the generic service fields such as `plac
 
 - **`container`** (`str`, optional): Container image used for the `mooncake_master` srun. Defaults to the job container if unset. Useful when mooncake needs a different runtime than your worker container.
 - **`args`** (`list[str]`, optional): Extra arguments appended to the standalone `mooncake_master` command. Use this for flags supported only by the Mooncake version in the selected container. Do not use it to override the RPC, HTTP metadata, or metrics ports because srtslurm configures worker endpoints and readiness checks from its own port values.
+- **`options.store_config`, SGLang**: The HiCache Mooncake client config, rendered for roles with `hicache-storage-backend: mooncake`; see [HiCache client config](#hicache-client-config-sglang).
 - **`options.store_config`** (vLLM and TensorRT-LLM, `dict[str, Any]`): Pass-through dict rendered as JSON into the file pointed to by `MOONCAKE_CONFIG_PATH`. For TensorRT-LLM the keys are those of its Mooncake client config (`protocol`, `device_name`, `global_segment_size`, `local_buffer_size`, `namespace`, `metadata_server`, `transfer_batch_size`, `stage_through_host`, and `model_key`, which defaults to the served model name); sizes are byte counts or binary units, `role` defaults per role, and `mooncake_store`-block names (`segment_size`, `pool`, `run_dir`, `master_timeout`) are refused because the client config would ignore them.
 - **`options.store_config`, vLLM**: Keys map 1:1 to vLLM's `MooncakeStoreConfig` dataclass, a mix of `str` (e.g. `protocol`), `int` (e.g. `port`), and human-readable size strings (e.g. `"4GB"`). srtslurm does not default these fields; values like `global_segment_size`, `protocol`, and `device_name` are hardware-specific and silently using a srtslurm-picked default is worse than failing loudly, so set them explicitly. `master_server_address` is auto-filled and any user value is ignored.
 
 On the roles:
 
-- **`roles.<role>.mooncake_store_config`** (TensorRT-LLM only, `dict[str, Any]`, optional): Client config keys for that role's workers, layered over `options.store_config`, for example `role` or a larger `global_segment_size`. The role must select the `mooncake-store` connector, and keys every server of the pool must agree on (`model_key`, `namespace`, `metadata_server`, `protocol`, `master_server_address`) stay in `options.store_config`. SGLang takes per-role Mooncake settings in `roles.<role>.env` instead.
+- **`roles.<role>.mooncake_store_config`** (TensorRT-LLM and vLLM, `dict[str, Any]`, optional): Store config keys for that role's workers, layered over `options.store_config`, for example a larger `global_segment_size` (or TensorRT-LLM's `role`). The role must select the store connector (TensorRT-LLM: `mooncake-store`; vLLM: `MooncakeStoreConnector`), and keys every client of the pool must agree on stay in `options.store_config` (TensorRT-LLM: `model_key`, `namespace`, `metadata_server`, `protocol`, `master_server_address`; vLLM: `metadata_server`, `protocol`, `tenant_id`, `master_server_address`). SGLang takes per-role Mooncake settings in `roles.<role>.env` instead.
 - **`roles.<role>.env`** (`dict[str, str]`, optional): Env vars injected on that role's workers.
   - For **SGLang**, keys map directly to mooncake's environment variable names. See the [SGLang server_args.py](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/environ.py) and [mooncake_store.py](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/mem_cache/storage/mooncake_store/mooncake_store.py) for the full list.
   - For **vLLM**, this is for in-process Mooncake C++ knobs (`MC_*`) read by the transfer engine / store client. vLLM's connector itself reads configuration from `MOONCAKE_CONFIG_PATH` (the JSON rendered from `options.store_config:`), not from these env vars.
@@ -366,6 +450,53 @@ services:
 
 The worker side stays in the roles' `env` (`roles.prefill.env` / `roles.decode.env`). See [Services](services.md#example-standalone-mooncake-stores) for the full shape, per-role entries, and the co-location rules.
 
+### Decode-DRAM store (EGM)
+
+On GB200/GB300-class nodes with extended GPU memory (EGM) enabled, decode nodes can lend their host DRAM
+to the prefill workers' HiCache as Mooncake segments read and written over NVLink. Prefill nodes keep
+their own DRAM for the HiCache host tier (L2), and the decode nodes' DRAM becomes the shared L3:
+
+```yaml
+engine: sglang
+roles:
+  prefill:
+    args:
+      disaggregation-transfer-backend: mooncake
+      enable-hierarchical-cache: true
+      hicache-storage-backend: mooncake
+  decode:
+    args:
+      disaggregation-transfer-backend: mooncake
+services:
+  - name: mooncake-master
+    type: mooncake-master
+    args: ["--allocation_strategy=free_ratio_first"]
+    options:
+      store_config:
+        metadata_server: P2PHANDSHAKE
+        protocol: nvlink
+        global_segment_size: "0gb"
+        device_name: ""
+  - name: decode-dram
+    type: mooncake-store
+    placement:
+      node: decode
+    options:
+      egm:
+        lend_gib_per_socket: 400
+```
+
+The `decode-dram` service starts on every decode node before the workers and mounts one EGM segment per
+NUMA socket: up to 400 GiB, less a 64 GiB reserve, sized from the socket's free memory and page cache.
+It is ready once every socket has mounted, and the job fails when one cannot. The prefill workers read
+the [HiCache client config](#hicache-client-config-sglang) rendered from `store_config`, a pure NVLink
+client of those segments. [Services](services.md#example-decode-node-dram-as-egm-segments) describes
+the options, the launcher, and its requirements on the container and the step.
+
+- `--allocation_strategy=free_ratio_first` makes the master place each put on the segment with the most
+  free space instead of a random one (Mooncake's default is `random`), so the sockets fill evenly.
+- [`examples/features/mooncake-egm-store.yaml`](https://github.com/NVIDIA/srt-slurm/blob/main/examples/features/mooncake-egm-store.yaml) is a runnable version.
+
 ## Master Metrics Endpoint
 
 The `mooncake_master` admin HTTP server is always exposed on port `8702` on the infra node and starts before workers do (srtslurm waits for it). It serves:
@@ -390,12 +521,14 @@ use the mooncake master srtslurm launches for you.
 
 Both dash and underscore forms (`disaggregation-transfer-backend`, `disaggregation_transfer_backend`) are accepted. The vLLM check looks for a Mooncake connector in each role's `kv-transfer-config`.
 
+A `store_config` that no worker reads is refused: SGLang reads it only on roles with `hicache-storage-backend: mooncake`, and TokenSpeed not at all. An [EGM store](#decode-dram-store-egm) needs `store_config` to set `metadata_server: P2PHANDSHAKE` and `protocol: nvlink`.
+
 For TensorRT-LLM, srtslurm checks at load what the workers would otherwise reject in every rank after the model has loaded:
 
 - A `mooncake-master` service needs at least one role with `kv_connector_config.connector: mooncake-store`, and those roles must not also set a `mooncake_store` block: TensorRT-LLM would read the srtslurm config instead of it.
 - Each rendered config needs a non-empty `model_key` and a known `role`; sizes must be byte counts or binary units (`local_buffer_size` at least 1, `global_segment_size` at least 0), `transfer_batch_size` must be positive, and `stage_through_host` must not be a string (TensorRT-LLM reads `"false"` as true).
 - `store_config` and `roles.<role>.mooncake_store_config` must not carry `mooncake_store`-block keys (`segment_size`, `pool`, `run_dir`, `master_timeout`), which the client config would ignore.
-- `roles.<role>.mooncake_store_config` needs a `mooncake-master` service and a role that selects the connector, must not set keys the whole pool shares, and is refused on SGLang and vLLM roles.
+- `roles.<role>.mooncake_store_config` needs a `mooncake-master` service and a role that selects the connector, must not set keys the whole pool shares, and is refused on SGLang roles. The same holds for vLLM roles, which must run `MooncakeStoreConnector` and, with `device_names_by_gpu`, must not set `device_name`.
 - A role that selects the connector without a `mooncake-master` service must name its pool itself: `MOONCAKE_CONFIG_PATH` in its `env`, or, when trtllm-serve runs the engine (`frontend.type: trtllm_serve`, or a Dynamo sidecar), a `mooncake_store` block with its own `run_dir` and one worker. Every TensorRT-LLM rank runs under `trtllm-llmapi-launch`, so it reads a config trtllm-serve rendered only back from `run_dir`, which one server owns; `dynamo.trtllm` renders none.
 - `external` on the `mooncake-master` service is refused for TensorRT-LLM: the rendered `master_server_address` always names the infra node.
 

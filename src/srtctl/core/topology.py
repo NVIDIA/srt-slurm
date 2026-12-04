@@ -18,7 +18,7 @@ After (Python):
         print(f"{endpoint.mode} worker {endpoint.index} on {endpoint.nodes}")
 """
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
 from srtctl.backends.base import WorkerMode
@@ -177,6 +177,8 @@ class Process:
         moriio_notify_port: first port of that worker's MoRI-IO notify block (one port per local rank)
         trtllm_dist_init_port: TRT-LLM torch.distributed bootstrap port; the leader's is used
         tokenspeed_port: TokenSpeed ``--port``, the base of the engine's own free-port scan
+        tokenspeed_zmq_port: SMG's handshake listener for this endpoint, shared by its nodes
+        tokenspeed_metrics_port: This node's TokenSpeed Prometheus listener, when enabled
 
     Every port is allocated by ``NodePortAllocator`` in ``endpoints_to_processes``;
     consumers read these fields and never derive one port from another.
@@ -206,6 +208,8 @@ class Process:
     vllm_scan_port: int | None = None
     trtllm_dist_init_port: int | None = None
     tokenspeed_port: int | None = None
+    tokenspeed_zmq_port: int | None = None
+    tokenspeed_metrics_port: int | None = None
     moriio_handshake_port: int | None = None
     moriio_notify_port: int | None = None
 
@@ -263,6 +267,36 @@ def placed_node(processes: list[Process], placement: str, head: str, *, kind: st
     raise ValueError(f"{kind}={placement!r} is invalid (expected head|first_decode|last_decode)")
 
 
+def spread_onto_nodes(
+    placed: Sequence[Endpoint], mode: WorkerMode, count: int, gpus_per_worker: int, gpus_per_node: int
+) -> list[Endpoint]:
+    """Workers of ``mode`` on the nodes the ``placed`` endpoints hold, one worker per node in turn, each on its node's
+    highest free GPUs: the colocated decode of spread prefill workers (``resources.spread_workers`` with
+    ``roles.decode.nodes: colocate``). The highest free GPUs keep each decode as far from its node's prefill as the
+    node allows: where GPUs are numbered socket by socket (GPUs 0-1 on socket 0 and 2-3 on socket 1 of a 4-GPU
+    node), a TP1 or TP2 decode beside a TP1 prefill on GPU 0 gets the other socket, its CPUs and its memory.
+    Raises ValueError when a worker does not fit on its node's free GPUs.
+    """
+    nodes = list(dict.fromkeys(node for endpoint in placed for node in endpoint.nodes))
+    used: dict[str, set[int]] = {node: set() for node in nodes}
+    for endpoint in placed:
+        for rank, node in enumerate(endpoint.nodes):
+            used[node] |= endpoint.gpus_on_node(rank)
+    result = []
+    for i in range(count):
+        node = nodes[i % len(nodes)]
+        free = sorted(set(range(gpus_per_node)) - used[node])
+        if gpus_per_worker > len(free):
+            raise ValueError(
+                f"Not enough free GPUs: {mode} worker {i} needs {gpus_per_worker} GPU(s) on {node}, "
+                f"which has {len(free)} free beside the workers already placed there"
+            )
+        gpu_indices = frozenset(free[len(free) - gpus_per_worker :])
+        used[node] |= gpu_indices
+        result.append(Endpoint(mode=mode, index=i, nodes=(node,), gpu_indices=gpu_indices, gpus_per_node=gpus_per_node))
+    return result
+
+
 def allocate_endpoints(
     num_prefill: int,
     num_decode: int,
@@ -275,6 +309,7 @@ def allocate_endpoints(
     spread_workers: bool = False,
     allow_prefill_decode_colocation: bool = False,
     pack_multinode_workers: bool = False,
+    gpu_indices_by_mode: Mapping[WorkerMode, Sequence[frozenset[int]]] | None = None,
 ) -> list[Endpoint]:
     """Allocate endpoints to nodes based on GPU requirements.
 
@@ -296,6 +331,12 @@ def allocate_endpoints(
             workers, allowing adjacent workers to share a partially filled node.
         allow_prefill_decode_colocation: If True, decode workers may use
             remaining GPUs on a node already used by prefill workers.
+        gpu_indices_by_mode: The GPU layout of a node for a mode, as the physical
+            GPU set of each worker slot on the node, for partial-node workers
+            whose GPUs must not be the first contiguous ones (one GPU per socket,
+            for example). One slot means one worker per node; two slots such as
+            ({0, 2}, {1, 3}) put two workers on each node. Workers fill the slots
+            in order and move to the next node when the slots are used up.
 
     Returns:
         List of Endpoint objects with node assignments
@@ -394,6 +435,41 @@ def allocate_endpoints(
         result = []
 
         nodes_per_worker = (gpus_per_worker + gpus_per_node - 1) // gpus_per_node
+        slots = tuple((gpu_indices_by_mode or {}).get(mode) or ())
+        if slots:
+            # The explicit layout is the node's: workers fill its slots in order and
+            # take a fresh node when the slots are used up, whatever the packing
+            # policy, so the mask and the GPU-local bindings follow the named GPUs.
+            used: set[int] = set()
+            for slot in slots:
+                if len(slot) != gpus_per_worker:
+                    raise ValueError(f"{mode} workers use GPUs {sorted(slot)} but need {gpus_per_worker} GPUs each")
+                if max(slot) >= gpus_per_node or min(slot) < 0:
+                    raise ValueError(f"{mode} GPU indices {sorted(slot)} do not fit a {gpus_per_node}-GPU node")
+                if used & slot:
+                    raise ValueError(f"{mode} GPU layouts overlap on GPUs {sorted(used & slot)}")
+                used |= slot
+            if gpu_offset > 0:
+                node_idx += 1
+                gpu_offset = 0
+            nodes_needed = (count + len(slots) - 1) // len(slots)
+            if node_idx + nodes_needed > len(available_nodes):
+                raise ValueError(
+                    f"Not enough nodes: {mode} needs {nodes_needed} node(s) for {count} worker(s) "
+                    f"at {len(slots)} per node, but only {len(available_nodes) - node_idx} remain"
+                )
+            for i in range(count):
+                result.append(
+                    Endpoint(
+                        mode=mode,
+                        index=i,
+                        nodes=(available_nodes[node_idx + i // len(slots)],),
+                        gpu_indices=frozenset(slots[i % len(slots)]),
+                        gpus_per_node=gpus_per_node,
+                    )
+                )
+            node_idx += nodes_needed
+            return result
 
         for i in range(count):
             if pack_multinode_workers:
@@ -496,7 +572,11 @@ def allocate_endpoints(
     # prefill and decode don't share a node. This prevents the bug where a
     # multi-node decode worker overlaps with a partial-node prefill worker.
     # When there are no more nodes (decode_nodes=0 config), allow sharing.
-    if num_decode > 0:
+    if num_decode > 0 and spread_workers and endpoints and node_idx >= len(available_nodes):
+        # Spread prefill workers took every node and the decode reserved none (roles.decode.nodes: colocate): it shares
+        # the prefill nodes, spread like them.
+        endpoints.extend(spread_onto_nodes(endpoints, "decode", num_decode, gpus_per_decode, gpus_per_node))
+    elif num_decode > 0:
         if not allow_prefill_decode_colocation and gpu_offset > 0 and (node_idx + 1) < len(available_nodes):
             node_idx += 1
             gpu_offset = 0
@@ -518,6 +598,7 @@ def allocate_endpoints_het(
     decode_nodes: Sequence[str],
     gpus_per_node: int,
     pack_multinode_workers: bool = False,
+    gpu_indices_by_mode: Mapping[WorkerMode, Sequence[frozenset[int]]] | None = None,
 ) -> list[Endpoint]:
     """Allocate endpoints for a SLURM heterogeneous job.
 
@@ -541,6 +622,7 @@ def allocate_endpoints_het(
         gpus_per_node=gpus_per_node,
         available_nodes=prefill_nodes,
         pack_multinode_workers=pack_multinode_workers,
+        gpu_indices_by_mode=gpu_indices_by_mode,
     )
     decode_eps = allocate_endpoints(
         num_prefill=0,
@@ -552,6 +634,7 @@ def allocate_endpoints_het(
         gpus_per_node=gpus_per_node,
         available_nodes=decode_nodes,
         pack_multinode_workers=pack_multinode_workers,
+        gpu_indices_by_mode=gpu_indices_by_mode,
     )
     # Endpoint is frozen; re-emit with het_group set.
     tagged: list[Endpoint] = []

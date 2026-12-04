@@ -12,6 +12,7 @@ and produces the expected artifact set that external harnesses observe.
 from __future__ import annotations
 
 import json
+import logging
 from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
@@ -81,6 +82,115 @@ def _write_config(tmp_path: Path) -> Path:
     return cfg
 
 
+@pytest.mark.parametrize("reuse", [False, True])
+@pytest.mark.parametrize(
+    ("cluster_budget", "recipe_budget", "expected"),
+    [(None, None, 1800.0), (540, None, 5400.0), (540, 90, 900.0)],
+)
+def test_container_reuse_reaches_every_containerized_stage(
+    tmp_path: Path, monkeypatch, reuse: bool, cluster_budget, recipe_budget, expected
+) -> None:
+    cluster = tmp_path / "srtslurm.yaml"
+    if cluster_budget is not None:
+        cluster.write_text(
+            yaml.safe_dump({"default_health_check": {"max_attempts": cluster_budget, "interval_seconds": 10}})
+        )
+    monkeypatch.setenv("SRTSLURM_CONFIG", str(cluster))
+    config = deepcopy(MINIMAL_CONFIG)
+    if recipe_budget is not None:
+        config["health_check"] = {"max_attempts": recipe_budget, "interval_seconds": 10}
+    if reuse:
+        config["reuse_container"] = True
+    config["dynamo"] = {"install": False}
+    config["observability"] = {"tachometer": {"enabled": False}}
+    config["services"] = [{"name": "donor", "command": ["sleep", "600"], "start": "before_workers"}]
+    path = tmp_path / "container-reuse.yaml"
+    path.write_text(yaml.safe_dump(config))
+    launches = []
+
+    assert (
+        run_mock_sweep(
+            config_path=path,
+            output_dir=tmp_path / "output",
+            job_id="42042",
+            options=MockOptions(child_duration_s=0, phase_pause_s=0, on_srun=launches.append),
+        )
+        == 0
+    )
+
+    containerized = [call for call in launches if call.get("container_image")]
+    assert containerized
+    assert all(call.get("reuse_container", False) is reuse for call in containerized)
+    assert all(call.get("container_prepare_timeout_seconds") == expected for call in containerized)
+    assert any(call.get("step_name", "").startswith("agg_") for call in containerized)
+    assert any(call.get("step_name") == "service_donor" for call in containerized)
+    assert any("frontend" in str(call.get("output", "")) for call in containerized)
+    assert any(str(call.get("output", "")).endswith("benchmark.out") for call in containerized)
+
+
+@pytest.mark.parametrize("engine", ["sglang", "trtllm"])
+@pytest.mark.parametrize("install", [False, True])
+def test_container_connections_and_preparation_follow_each_worker_role(
+    tmp_path: Path, monkeypatch, caplog, engine, install
+) -> None:
+    from srtctl.core.slurm import resolve_container_name
+
+    monkeypatch.setenv("SRTSLURM_CONFIG", str(tmp_path / "absent-srtslurm.yaml"))
+    caplog.set_level(logging.INFO)
+    config = deepcopy(MINIMAL_CONFIG)
+    config.update(
+        engine=engine,
+        frontend={"type": "dynamo"},
+        dynamo={"install": install},
+        reuse_container=True,
+        roles={
+            "prefill": {
+                "nodes": 2,
+                "workers": 1,
+                "container": "nvcr.io/fake:prefill",
+                "srun_options": {"container-name": "prefill-custom"},
+            },
+            "decode": {"nodes": 2, "workers": 1, "container": "nvcr.io/fake:decode"},
+        },
+        observability={"tachometer": {"enabled": False}},
+    )
+    path = tmp_path / "container-roles.yaml"
+    path.write_text(yaml.safe_dump(config))
+    launches = []
+    assert (
+        run_mock_sweep(
+            config_path=path,
+            output_dir=tmp_path / "output",
+            job_id="42042",
+            options=MockOptions(
+                child_duration_s=0,
+                phase_pause_s=0,
+                nodelist=("node-01", "node-02", "node-03", "node-04"),
+                on_srun=launches.append,
+            ),
+        )
+        == 0
+    )
+
+    for role in ("prefill", "decode"):
+        workers = [call for call in launches if call.get("step_name", "").startswith(f"{role}_")]
+        assert workers
+        nodes = {node for call in workers for node in call["nodelist"]}
+        assert len(nodes) == 2
+        for call in workers:
+            assert set(call["container_prepare_nodes"]) == nodes
+            assert call["container_image"] == f"nvcr.io/fake:{role}"
+            assert call["srun_export_env"] == ({"ENROOT_REMAP_ROOT": "yes"} if install else None)
+            resolved = resolve_container_name(
+                call["container_image"],
+                reuse_container=True,
+                srun_options=call["srun_options"],
+                srun_export_env=call["srun_export_env"],
+                job_id="42042",
+            )
+            assert f"--container-image={call['container_image']} --container-name={resolved.name}" in caplog.text
+
+
 @pytest.mark.parametrize("critical", [True, False])
 def test_mock_worker_restart_preserves_role_launch_settings_and_records_exhaustion(
     tmp_path: Path, critical: bool
@@ -98,7 +208,7 @@ def test_mock_worker_restart_preserves_role_launch_settings_and_records_exhausti
     output_dir = tmp_path / "outputs" / "42042"
     launches = []
 
-    def kill_and_reconcile(self, registry, stop_event, reporter):
+    def kill_and_reconcile(self, registry, stop_event, reporter, supervisor=None):
         reconcile = monitor.call_args.kwargs["reconcile"]
         original = registry.get_process("agg_0_mock-node-01")
         assert original is not None and original.supervised
@@ -169,7 +279,7 @@ def test_mock_failed_relaunch_after_a_clean_exit_tracks_and_stops_partial_worker
     config_path.write_text(yaml.safe_dump(config))
     output_dir = tmp_path / "outputs" / "42042"
 
-    def fail_and_reconcile(self, registry, stop_event, reporter):
+    def fail_and_reconcile(self, registry, stop_event, reporter, supervisor=None):
         reconcile = monitor.call_args.kwargs["reconcile"]
         for node in ("mock-node-01", "mock-node-02"):
             original = registry.get_process(f"agg_0_{node}")
@@ -223,7 +333,7 @@ def test_mock_direct_replacement_becomes_ready_on_its_public_port(tmp_path: Path
     config_path.write_text(yaml.safe_dump(config))
     output_dir = tmp_path / "outputs" / "42042"
 
-    def restart_and_probe(self, registry, stop_event, reporter):
+    def restart_and_probe(self, registry, stop_event, reporter, supervisor=None):
         reconcile = monitor.call_args.kwargs["reconcile"]
         reconcile.__self__.probe_interval = 0
         original = registry.get_process("agg_0_mock-node-01")
@@ -264,7 +374,7 @@ def test_mock_weight_cache_daemons_survive_an_engine_relaunch(tmp_path: Path) ->
     output_dir = tmp_path / "outputs" / "42042"
     launches = []
 
-    def restart_engine(self, registry, stop_event, reporter):
+    def restart_engine(self, registry, stop_event, reporter, supervisor=None):
         reconcile = monitor.call_args.kwargs["reconcile"]
         supervisor = reconcile.__self__
         clock = [0.0]
@@ -372,6 +482,23 @@ def test_mock_sweep_postprocesses_and_propagates_exit_code(tmp_path: Path, bench
     assert (output_dir / "recipe.lock.yaml").is_file(), "post-processing still runs"
     # Guard against reintroducing dashboard artifacts into automatic post-processing.
     assert not list((output_dir / "logs").glob("perf_dashboard*"))
+
+
+def test_mock_sweep_writes_failure_file_on_benchmark_failure(tmp_path: Path) -> None:
+    cfg = _write_config(tmp_path)
+    output_dir = tmp_path / "outputs" / "42047"
+
+    with patch.object(SweepOrchestrator, "_run_benchmark_script", return_value=7):
+        exit_code = run_mock_sweep(
+            config_path=cfg,
+            output_dir=output_dir,
+            job_id="42047",
+            options=MockOptions(child_duration_s=0.05, phase_pause_s=0.01),
+        )
+
+    assert exit_code == 7
+    first = json.loads((output_dir / "logs" / "failures.jsonl").read_text().splitlines()[0])
+    assert first["code"] == "benchmark_failed"
 
 
 def test_run_mock_sweep_drives_full_status_timeline(tmp_path: Path) -> None:

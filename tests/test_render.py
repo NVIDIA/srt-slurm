@@ -3,7 +3,12 @@
 """`srtctl render`: the sbatch script `apply` would submit, written out for someone else to submit."""
 
 import logging
+import os
+import signal
 import stat
+import subprocess
+import sys
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -215,3 +220,68 @@ def test_the_ready_marker_records_the_health_gate(tmp_path: Path) -> None:
     assert marker == tmp_path / SERVER_READY_FILENAME
     assert json.loads(marker.read_text())["ready_at_unix"] > 0
     assert write_server_ready_marker(tmp_path / "missing" / "dir") is None
+
+
+@pytest.mark.parametrize(
+    ("env", "venv"),
+    [({"SLURM_JOB_ID": "123"}, ".venv-compute"), ({"SRTCTL_JOB_ID": "docker-1"}, ".venv")],
+)
+def test_job_script_picks_the_venv_for_the_launcher(recipe: Path, env: dict[str, str], venv: str) -> None:
+    body = submit.generate_minimal_sbatch_script(config=SrtConfig.from_yaml(recipe), config_path=recipe)
+    start = body.index('if [ -n "${SRTCTL_JOB_ID:-}" ]')
+    block = body[start : body.index("\nfi\n", start) + 4]
+    result = subprocess.run(
+        ["bash", "-c", block + 'echo "$UV_PROJECT_ENVIRONMENT"'],
+        env={"PATH": "/usr/bin:/bin", "SRTCTL_SOURCE": "/src", **env},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.strip() == f"/src/{venv}"
+
+
+_STUB_COORDINATOR = """\
+import pathlib, signal, sys, time
+marker = pathlib.Path(sys.argv[1])
+signal.signal(signal.SIGTERM, lambda *_: (marker.write_text("SIGTERM"), sys.exit(7)))
+marker.write_text("started")
+time.sleep(30)
+"""
+
+
+def test_batch_script_forwards_sigterm_to_the_coordinator(recipe: Path, tmp_path: Path) -> None:
+    """scancel signals only the batch shell; the coordinator must still get SIGTERM to record it."""
+    marker = tmp_path / "marker"
+    (tmp_path / "coordinator.py").write_text(_STUB_COORDINATOR)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    stubs = {
+        "uv": f'[ "$1" = run ] && exec {sys.executable} {tmp_path}/coordinator.py {marker}\necho uv-stub',
+        "flock": "true",
+    }
+    for name, body in stubs.items():
+        (bin_dir / name).write_text(f"#!/bin/bash\n{body}\n")
+        (bin_dir / name).chmod(0o755)
+    with patch(
+        "srtctl.cli.submit.get_srtslurm_setting", lambda key, *_: str(tmp_path) if key == "srtctl_root" else None
+    ):
+        script = submit.generate_minimal_sbatch_script(
+            config=SrtConfig.from_yaml(recipe), config_path=recipe, output_dir=tmp_path / "out"
+        )
+    (tmp_path / "job.sh").write_text(script)
+
+    job = subprocess.Popen(
+        ["bash", str(tmp_path / "job.sh")],
+        env={**os.environ, "SLURM_JOB_ID": "1"},
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    deadline = time.monotonic() + 10
+    while not (marker.exists() and marker.read_text()) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    job.send_signal(signal.SIGTERM)
+    out, _ = job.communicate(timeout=10)
+
+    assert marker.read_text() == "SIGTERM"
+    assert job.returncode == 7
+    assert "Sweep failed (exit code: 7)" in out

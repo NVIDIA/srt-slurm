@@ -5,8 +5,11 @@
 
 Fixed ports are plain constants. Per-process ports are ``PortKind`` ranges at
 the bottom of this module, handed out by ``srtctl.core.topology.NodePortAllocator``.
+A cluster moves the first port of a kind listed in ``CONFIGURABLE_PORT_KINDS`` with
+``port_bases`` in srtslurm.yaml.
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 # Shared infrastructure services.
@@ -21,8 +24,8 @@ FRONTEND_INTERNAL_PORT = 8180
 
 # Shared worker endpoint ports.
 # SGLang uses this for --kv-events-config; vLLM uses it for
-# DYN_VLLM_KV_EVENT_PORT.
-KV_EVENTS_PORT_BASE = 5200
+# DYN_VLLM_KV_EVENT_PORT. A cluster moves it with port_bases.kv_events in srtslurm.yaml.
+KV_EVENTS_PORT_BASE = 3000
 
 # SGLang backend ports.
 SGLANG_HTTP_PORT_BASE = 6100
@@ -52,6 +55,8 @@ LLM_D_ENVOY_ADMIN_PORT = 9901
 LLM_D_EPP_KV_EVENTS_PORT = 5557
 # Per-worker proxy listeners, including llm-d decode sidecars; see PROXY_PORTS.
 WORKER_PROXY_PORT_BASE = 9600
+# llm-d listeners, one per SGLang DP rank the EPP routes to; see LLM_D_DP_RANK_PORTS.
+LLM_D_DP_RANK_PORT_BASE = 9700
 
 # TRT-LLM torch.distributed bootstrap, one port per MPI endpoint.
 TRTLLM_DIST_INIT_PORT_BASE = 29500
@@ -60,6 +65,8 @@ TRTLLM_DIST_INIT_PORT_BASE = 29500
 # of the engine's own NCCL free-port scan, which starts 100 to 1000 ports above it.
 TOKENSPEED_PORT_BASE = 10000
 TOKENSPEED_PORT_STRIDE = 1024
+TOKENSPEED_ZMQ_PORT_BASE = 31000
+TOKENSPEED_METRICS_PORT_BASE = 6800
 
 # Mooncake transfer-engine ports (shared by SGLang and vLLM backends).
 MOONCAKE_MASTER_PORT = 8700
@@ -153,6 +160,8 @@ KVBM_ZMQ_PORTS = PortKind("kvbm_zmq", KVBM_ZMQ_PORT_BASE, 2)
 SIDECAR_GRPC_PORTS = PortKind("sidecar_grpc", DYNAMO_SIDECAR_GRPC_PORT)
 # Allocated on each worker's node for Frontend.proxied_worker_modes.
 PROXY_PORTS = PortKind("proxy", WORKER_PROXY_PORT_BASE, per_node=True)
+# Allocated by the llm-d frontend on each SGLang DP server's node (runtime_scripts/llm_d_dp_rank_proxy.py).
+LLM_D_DP_RANK_PORTS = PortKind("llm_d_dp_rank", LLM_D_DP_RANK_PORT_BASE, per_node=True)
 # Engine-specific: the backend allocates these for its own processes.
 NCCL_PORTS = PortKind("nccl", SGLANG_NCCL_PORT_BASE)
 DIST_INIT_PORTS = PortKind("dist_init", SGLANG_DIST_INIT_PORT_BASE, per_node=True)
@@ -163,3 +172,70 @@ MORIIO_HANDSHAKE_PORTS = PortKind("moriio_handshake", VLLM_MORIIO_HANDSHAKE_PORT
 MORIIO_NOTIFY_PORTS = PortKind("moriio_notify", VLLM_MORIIO_NOTIFY_PORT_BASE)
 TRTLLM_DIST_INIT_PORTS = PortKind("trtllm_dist_init", TRTLLM_DIST_INIT_PORT_BASE)
 TOKENSPEED_PORTS = PortKind("tokenspeed", TOKENSPEED_PORT_BASE, TOKENSPEED_PORT_STRIDE, per_node=True)
+# SMG binds one handshake per endpoint on the frontend node, including remote workers.
+TOKENSPEED_ZMQ_PORTS = PortKind("tokenspeed_zmq", TOKENSPEED_ZMQ_PORT_BASE)
+TOKENSPEED_METRICS_PORTS = PortKind("tokenspeed_metrics", TOKENSPEED_METRICS_PORT_BASE, per_node=True)
+
+# Kinds whose first port a cluster may move with ``port_bases`` in srtslurm.yaml, for node
+# images where another service already holds the default. A kind qualifies when the job's
+# allocator hands out every port of it, no consumer reads its base constant directly, and
+# no recipe key already sets its base (tests/test_port_bases.py checks the list). Left out:
+# ``sys`` (a recipe validator recomputes the system ports from the default base), ``dp_rpc``
+# (a vLLM DP worker whose topology allocates no RPC port falls back to the constant) and
+# ``sidecar_grpc`` (``dynamo.sidecar_port`` sets it).
+CONFIGURABLE_PORT_KINDS: tuple[PortKind, ...] = (
+    HTTP_PORTS,
+    BOOTSTRAP_PORTS,
+    KV_EVENTS_PORTS,
+    NIXL_PORTS,
+    KVBM_ZMQ_PORTS,
+    PROXY_PORTS,
+    LLM_D_DP_RANK_PORTS,
+    NCCL_PORTS,
+    DIST_INIT_PORTS,
+    GRPC_HTTP_PORTS,
+    VLLM_SCAN_PORTS,
+    MORIIO_HANDSHAKE_PORTS,
+    MORIIO_NOTIFY_PORTS,
+    TRTLLM_DIST_INIT_PORTS,
+    TOKENSPEED_PORTS,
+    TOKENSPEED_ZMQ_PORTS,
+    TOKENSPEED_METRICS_PORTS,
+)
+
+
+def validate_port_bases(port_bases: Mapping[str, int]) -> dict[str, int]:
+    """Check srtslurm.yaml ``port_bases`` and return it as ``NodePortAllocator`` bases.
+
+    A base must name a configurable kind, lie in 1024-65535, and not be a port this
+    module assigns by default to something else: a fixed port, or the first port of
+    another kind. Two kinds may not be given the same base. A kind may keep its own
+    default.
+
+    This is a guard against an obvious mistake, not an overlap check. It does not look
+    at how far a block grows from its base, at ports defined outside this module, or
+    at what the node already uses; keeping blocks apart is the allocator's job.
+    """
+    configurable = {kind.name: kind for kind in CONFIGURABLE_PORT_KINDS}
+    assigned = {
+        value: constant
+        for constant, value in globals().items()
+        if constant.endswith(("_PORT", "_PORT_BASE")) and isinstance(value, int)
+    }
+    for name, base in port_bases.items():
+        kind = configurable.get(name)
+        if kind is None:
+            raise ValueError(
+                f"port_bases.{name}: not a configurable port kind; srtslurm.yaml port_bases accepts "
+                f"{', '.join(sorted(configurable))}"
+            )
+        if not 1024 <= base <= 65535:
+            raise ValueError(f"port_bases.{name}: {base} is outside 1024-65535")
+        if base != kind.base and base in assigned:
+            raise ValueError(
+                f"port_bases.{name}: {base} is {assigned[base]} in srtctl.ports; "
+                "choose a port srtctl does not assign by default"
+            )
+    if len(set(port_bases.values())) != len(port_bases):
+        raise ValueError(f"port_bases: two kinds share a first port: {dict(port_bases)}")
+    return dict(port_bases)

@@ -65,6 +65,23 @@ def _job_dir(job_id: str, output_dir: str | None) -> Path:
     return outputs_dir(output_dir) / str(job_id)
 
 
+def _apply_records(stdout: str) -> list[dict[str, Any]]:
+    """The JSON records among the lines ``srtctl apply --json`` printed."""
+    records = []
+    for line in stdout.splitlines():
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                records.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+    return records
+
+
+def _accepted_ids(records: list[dict[str, Any]]) -> list[str]:
+    return [r["slurm_job_id"] for r in records if r.get("status") == "accepted"]
+
+
 def submit_job(
     config_path: str,
     *,
@@ -74,7 +91,7 @@ def submit_job(
     serve_only: bool = False,
     output_dir: str | None = None,
 ) -> dict[str, Any]:
-    """Submit a recipe with ``srtctl apply -y --json`` and return the submission record.
+    """Submit a recipe with ``srtctl apply -y --json`` and return the submitted records.
 
     ``set_overrides`` are ``KEY=VALUE`` entries (the CLI's ``--set``), ``unset``
     the keys to drop (``--unset``). The record carries ``slurm_job_id``,
@@ -96,30 +113,37 @@ def submit_job(
         command += ["-o", output_dir]
     try:
         result = _run(command, timeout=SUBMIT_TIMEOUT_SECONDS)
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
+        # On POSIX the output captured before the timeout arrives as bytes even with text=True.
+        stdout = exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else exc.stdout or ""
+        records = _apply_records(stdout)
         return {
             "ok": False,
-            "error": f"srtctl apply did not return within {SUBMIT_TIMEOUT_SECONDS}s",
+            "error": (
+                f"srtctl apply did not return within {SUBMIT_TIMEOUT_SECONDS}s and was stopped; "
+                "`accepted` lists the job IDs it printed, and a job accepted after the last one may be missing"
+            ),
+            "errors": [r for r in records if r.get("status") == "error"],
+            "accepted": _accepted_ids(records),
             "command": command,
         }
-    records = []
-    for line in result.stdout.splitlines():
-        line = line.strip()
-        if line.startswith("{"):
-            try:
-                records.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
+    records = _apply_records(result.stdout)
     if result.returncode != 0 or not records:
         return {
             "ok": False,
             "error": "srtctl apply failed" if result.returncode != 0 else "srtctl apply printed no submission record",
             "exit_code": result.returncode,
+            "errors": [r for r in records if r.get("status") == "error"],
+            "accepted": _accepted_ids(records),
             "stdout": result.stdout[-4000:],
             "stderr": result.stderr[-4000:],
             "command": command,
         }
-    return {"ok": True, "submissions": records, "command": command}
+    return {
+        "ok": True,
+        "submissions": [r for r in records if r.get("status") == "submitted"],
+        "command": command,
+    }
 
 
 def dry_run(
@@ -159,11 +183,15 @@ def _sacct(job_id: str) -> dict[str, Any] | None:
     )
     if result.returncode != 0:
         return {"error": result.stderr.strip() or f"sacct exited {result.returncode}"}
-    for line in result.stdout.splitlines():
-        parts = line.split("|")
-        if len(parts) >= len(SACCT_FIELDS) and parts[0] == job_id:
-            return dict(zip((f.lower() for f in SACCT_FIELDS), parts[: len(SACCT_FIELDS)], strict=True))
-    return None
+    rows: list[dict[str, Any]] = [
+        dict(zip((f.lower() for f in SACCT_FIELDS), parts[: len(SACCT_FIELDS)], strict=True))
+        for parts in (line.split("|") for line in result.stdout.splitlines())
+        if len(parts) >= len(SACCT_FIELDS) and parts[0] == job_id
+    ]
+    # A job shrunk by release_nodes_before_postprocess keeps one RESIZING record per resize, listed
+    # before its current record (sacct prints every RESIZING duplicate, oldest first).
+    current = [row for row in rows if not row["state"].startswith("RESIZING")]
+    return (current or rows)[-1] if rows else None
 
 
 def _tail(path: Path, lines: int) -> list[str]:

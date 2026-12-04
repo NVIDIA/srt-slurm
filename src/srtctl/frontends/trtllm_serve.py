@@ -18,10 +18,12 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 import yaml
 
+from srtctl.contract.failures import Cause, FailureCode, SrtFailure
 from srtctl.core.health import WorkerHealthResult, probe_http_ok, wait_for_health
 from srtctl.core.slurm import get_hostname_ip, start_srun_process
 from srtctl.frontends.base import (
     Frontend,
+    agg_leader_nodes,
     frontend_args_to_cli,
     numactl_prefix,
     register_frontend,
@@ -53,6 +55,9 @@ class TRTLLMServeFrontend(Frontend):
     def worker_api_port(self, mode: str) -> Literal["public", "allocated"]:
         """The aggregate worker is the endpoint; P/D workers sit behind the disaggregated orchestrator."""
         return "public" if mode == "agg" else "allocated"
+
+    def direct_endpoint_nodes(self, processes: list["Process"]) -> list[str]:
+        return agg_leader_nodes(processes)
 
     # The disaggregated orchestrator serves Prometheus text at /prometheus/metrics, as
     # its trtllm-serve workers do (TRTLLMBackend.prometheus_metrics_path).
@@ -190,7 +195,8 @@ class TRTLLMServeFrontend(Frontend):
             ):
                 if stop_event is not None and stop_event.is_set():
                     raise RuntimeError("trtllm-serve worker wait aborted")
-                raise RuntimeError(f"trtllm-serve worker {url} did not become healthy")
+                message = f"trtllm-serve worker {url} did not become healthy"
+                raise SrtFailure(FailureCode.HEALTH_CHECK_TIMEOUT, message, cause=Cause(producer=url))
 
         # Build ser.yaml (host path in log_dir, mounted to /logs in the container).
         ser = self._build_ser(config, prefill_urls, decode_urls, topology.frontend_port)
@@ -217,8 +223,14 @@ class TRTLLMServeFrontend(Frontend):
             nodelist=[frontend_node],
             output=str(orch_log),
             container_image=str(runtime.container_image),
+            reuse_container=runtime.reuse_container,
+            container_prepare_timeout_seconds=runtime.container_prepare_timeout_seconds,
             container_mounts=runtime.container_mounts,
             env_to_set=env_to_set if env_to_set else None,
+            # Same runtime-level Slurm launch options as the workers and services, e.g.
+            # a shared pyxis --container-name: without it the orchestrator unpacks its
+            # own copy of the image on the frontend node.
+            srun_options=runtime.srun_options,
             # trtllm-serve imports tensorrt_llm, which requires an MPI launcher even
             # for the single-rank orchestrator (same reason the dynamo frontend uses it).
             mpi="pmix",

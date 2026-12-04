@@ -12,13 +12,14 @@ import shlex
 import threading
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
+import requests
 import yaml
 
 from srtctl.backends.vllm import VLLMBackend
 from srtctl.core.health import WorkerHealthResult, check_dynamo_health
 from srtctl.core.observability_nsys import wrap_observability_nsys
-from srtctl.core.schema import build_otel_env
-from srtctl.core.slurm import CONTAINER_REMAP_ROOT_EXPORT, start_srun_process
+from srtctl.core.schema import build_otel_env, container_creation_env
+from srtctl.core.slurm import start_srun_process
 from srtctl.frontends.base import logical_health_expectations, numactl_prefix, register_frontend
 from srtctl.frontends.dynamic_frontend import DynamicFrontend
 from srtctl.services.config import ServiceConfig
@@ -42,6 +43,22 @@ logger = logging.getLogger(__name__)
 
 ROUTER_POLICY_CONFIG_FILENAME = "router_policy_config.yaml"
 ROUTER_POLICY_CONFIG_CONTAINER_PATH = f"/logs/{ROUTER_POLICY_CONFIG_FILENAME}"
+# Since ai-dynamo/dynamo#16454 (a789babbe3) /health is status-only unless asked for its instance list.
+HEALTH_INSTANCES_ENDPOINT = "/health?instances=true"
+
+
+def router_policy_config_path(router_policy_config: dict[str, Any] | str | None) -> str | None:
+    """Container path passed as ``--router-policy-config`` for ``frontend.router_policy_config``.
+
+    An inline mapping is the file srtctl writes into the log directory. A string is the
+    user's own file: relative to ``/configs`` (srtctl's ``configs/`` directory), or absolute.
+    """
+    if router_policy_config is None:
+        return None
+    if isinstance(router_policy_config, dict):
+        return ROUTER_POLICY_CONFIG_CONTAINER_PATH
+    path = router_policy_config.strip()
+    return path if path.startswith("/") else f"/configs/{path}"
 
 
 def _vllm_mode_config(backend: VLLMBackend, mode: str) -> dict[str, Any]:
@@ -94,13 +111,34 @@ def vllm_health_entries(
     return logical_workers * dp_size
 
 
+def dynamo_sidecar_health_entries(config: Any, processes: list["Process"]) -> tuple[int, int]:
+    """Return expected Dynamo generate registrations, as (prefill, decode), in sidecar mode.
+
+    Each sidecar registers its own generate instance, so a worker counts once for
+    every process its backend runs a sidecar on: every node that hosts SGLang Rust
+    listeners, or a TensorRT-LLM worker's leader. Aggregate workers count as decode.
+    """
+    endpoints: dict[tuple[str, int], list[Process]] = {}
+    for process in processes:
+        endpoints.setdefault((process.endpoint_mode, process.endpoint_index), []).append(process)
+    n_prefill = n_decode = 0
+    for (mode, _index), endpoint_processes in endpoints.items():
+        backend = config.backend_for_role(mode)
+        sidecars = sum(backend.runs_dynamo_sidecar(process, endpoint_processes) for process in endpoint_processes)
+        if mode == "prefill":
+            n_prefill += sidecars
+        else:
+            n_decode += sidecars
+    return n_prefill, n_decode
+
+
 @register_frontend("dynamo")
 class DynamoFrontend(DynamicFrontend):
     """Dynamo frontend implementation.
 
     Uses dynamo.frontend module with NATS/etcd for worker discovery.
     Health checks via /health endpoint. The dynamo.* recipe rules (sidecar,
-    failover, worker_selection) are dynamo-config validations and stay in the
+    failover, router_policy_config) are dynamo-config validations and stay in the
     schema.
     """
 
@@ -109,7 +147,11 @@ class DynamoFrontend(DynamicFrontend):
     worker_launch: ClassVar[Literal["dynamo", "direct"]] = "dynamo"
 
     def worker_metrics_port(self, process: "Process", runtime: "RuntimeContext") -> int | None:
-        """Every rank runs the Dynamo system status server (health, metrics) on its system port."""
+        """Every rank runs the Dynamo system status server (health, metrics) on its system port.
+
+        A Dynamo sidecar job does not ask this: only some ranks run a sidecar and the native
+        engine serves its own metrics, so the backend answers (``sidecar_worker_metrics_targets``).
+        """
         return process.sys_port if process.sys_port > 0 else None
 
     def worker_endpoint_port(self, process: "Process", config: Any, runtime: "RuntimeContext") -> int | None:
@@ -172,19 +214,40 @@ class DynamoFrontend(DynamicFrontend):
         expected_prefill: int,
         expected_decode: int,
     ) -> WorkerHealthResult:
-        """Parse dynamo /health endpoint response."""
+        """Count the generate instances in a Dynamo /health instance listing (see ``probe_ready``)."""
         return check_dynamo_health(response_json, expected_prefill, expected_decode)
+
+    def probe_ready(
+        self, host: str, port: int, expected_prefill: int, expected_decode: int, config: Any
+    ) -> WorkerHealthResult:
+        """Count instances from ``/health``, asking ``/health?instances=true`` when it answers status-only.
+
+        Frontends before ai-dynamo/dynamo#16454 always list instances in ``/health`` and get the one
+        request they always got; newer ones answer ``{"status": "healthy", "stage": "ready"}`` there.
+        """
+        for endpoint in (self.health_endpoint, HEALTH_INSTANCES_ENDPOINT):
+            response = requests.get(f"http://{host}:{port}{endpoint}", timeout=5.0)
+            if response.status_code != 200:
+                return WorkerHealthResult(ready=False, message=f"{endpoint} returned HTTP {response.status_code}")
+            body = response.json()
+            if "instances" in body:
+                break
+        return self.parse_health(body, expected_prefill, expected_decode)
 
     def health_expectations(self, config: Any, processes: list["Process"] | None) -> tuple[int, int, str]:
         """Dynamo's /health counts registered generate instances.
 
         A vLLM worker registers one per DP rank (per_gpu launch) or one per
-        node-local process (per_node launch); every other engine registers one per
-        logical worker.
+        node-local process (per_node launch). With native-gRPC sidecars, another
+        engine registers one per sidecar (``dynamo_sidecar_health_entries``);
+        otherwise it registers one per logical worker.
         """
         logical_prefill, logical_decode, worker_desc = logical_health_expectations(config)
         if not isinstance(config.backend, VLLMBackend):
-            return logical_prefill, logical_decode, worker_desc
+            if processes is None or not config.dynamo.sidecar:
+                return logical_prefill, logical_decode, worker_desc
+            n_prefill, n_decode = dynamo_sidecar_health_entries(config, processes)
+            return n_prefill, n_decode, f"{n_prefill}P + {n_decode}D Dynamo sidecars; logical workers: {worker_desc}"
         if config.topology.num_agg > 0:
             n_prefill = 0
             n_decode = vllm_health_entries(config, "aggregated", logical_decode, processes)
@@ -211,12 +274,14 @@ class DynamoFrontend(DynamicFrontend):
 
         processes: list[ManagedProcess] = []
         frontend_args = dict(config.frontend.args or {})
-        worker_selection = getattr(config.frontend, "worker_selection", None)
-        if worker_selection is not None:
+        router_policy_config = config.frontend.router_policy_config
+        if isinstance(router_policy_config, dict):
             policy_path = runtime.log_dir / ROUTER_POLICY_CONFIG_FILENAME
-            policy_path.write_text(yaml.safe_dump({"worker_selection": worker_selection}, sort_keys=False))
-            frontend_args["router-policy-config"] = ROUTER_POLICY_CONFIG_CONTAINER_PATH
+            policy_path.write_text(yaml.safe_dump(router_policy_config, sort_keys=False))
             logger.info("Dynamo router policy config written to %s", policy_path)
+        policy_container_path = router_policy_config_path(router_policy_config)
+        if policy_container_path is not None:
+            frontend_args["router-policy-config"] = policy_container_path
 
         for idx, node in enumerate(topology.frontend_nodes):
             logger.info("Starting dynamo frontend %d on %s", idx, node)
@@ -269,12 +334,15 @@ class DynamoFrontend(DynamicFrontend):
                 nodelist=[node],
                 output=str(frontend_log),
                 container_image=str(runtime.container_image),
+                reuse_container=runtime.reuse_container,
+                container_prepare_timeout_seconds=runtime.container_prepare_timeout_seconds,
                 container_mounts=runtime.container_mounts,
                 env_to_set=env_to_set,
                 bash_preamble=bash_preamble,
                 # Frontend container runs the dynamo install (see _build_preamble), whose
                 # cold build needs root inside the container. Remap via enroot env var.
-                srun_export_env=CONTAINER_REMAP_ROOT_EXPORT if config.dynamo.install else None,
+                srun_export_env=container_creation_env(config),
+                srun_options=runtime.srun_options,
                 # TODO(jthomson): I don't have the faintest clue of
                 # why this is needed in later versions of Dynamo, but it is.
                 mpi="pmix",

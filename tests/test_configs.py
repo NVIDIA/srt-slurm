@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from srtctl.backends import SGLangBackend
-from srtctl.core.schema import PlacementConfig, SrtConfig, RoleConfig
+from srtctl.core.schema import PlacementConfig, RoleConfig, SrtConfig
 from srtctl.ports import (
     KV_EVENTS_PORT_BASE,
     SGLANG_HTTP_PORT_BASE,
@@ -73,6 +73,7 @@ class TestConfigLoading:
             "examples/vllm/vllm-router-agg.yaml",
             "examples/vllm/vllm-router-disagg.yaml",
             "examples/vllm/vllm-router-moriio-disagg.yaml",
+            "examples/vllm/vllm-router-mooncake-disagg.yaml",
             "examples/vllm/vllm-direct-agg.yaml",
             "examples/trtllm/dynamo-agg.yaml",
             "examples/trtllm/dynamo-disagg.yaml",
@@ -752,57 +753,61 @@ class TestFrontendConfig:
         assert frontend.type == "dynamo"
         assert frontend.enable_multiple_frontends is True
         assert frontend.nginx_container == "nginx:1.27.4"
-        assert frontend.worker_selection is None
+        assert frontend.router_policy_config is None
         assert frontend.args is None
         assert frontend.env is None
 
-    def test_frontend_worker_selection_deserializes(self):
-        """Inline Dynamo worker-selection policy config is retained as a mapping."""
+    def test_frontend_router_policy_config_deserializes(self):
+        """The inline Dynamo router policy document is retained whole, every section."""
         from srtctl.core.schema import SrtConfig
 
+        router_policy_config = {
+            "worker_selection": {
+                "prefill": {"type": "dynamo-two-tier-cost-fn", "parameters": {"cache_threshold": 0.0}},
+                "decode": "default",
+            },
+            "default_policy_class": "standard",
+            "policy_classes": [{"name": "standard", "quantum": 200, "slo_ttft_ms": 3000}],
+            "router": {"router_ttl_secs": 120},
+        }
         config = SrtConfig.Schema().load(
             {
                 "name": "test",
                 "model": {"path": "/model", "container": "/container.sqsh", "precision": "fp8"},
                 "resources": {"gpu_type": "h100", "gpus_per_node": 8},
                 "roles": {"agg": {"nodes": 1}},
-                "frontend": {
-                    "type": "dynamo",
-                    "worker_selection": {
-                        "prefill": "max-kv-overlap",
-                        "decode": "default",
-                        "instances": [
-                            {
-                                "name": "max-kv-overlap",
-                                "type": "dynamo-two-tier-cost-fn",
-                                "parameters": {"cache_threshold": 0.0},
-                            }
-                        ],
-                    },
-                },
+                "frontend": {"type": "dynamo", "router_policy_config": router_policy_config},
             }
         )
 
-        assert config.frontend.worker_selection == {
-            "prefill": "max-kv-overlap",
-            "decode": "default",
-            "instances": [
-                {
-                    "name": "max-kv-overlap",
-                    "type": "dynamo-two-tier-cost-fn",
-                    "parameters": {"cache_threshold": 0.0},
-                }
-            ],
+        assert config.frontend.router_policy_config == router_policy_config
+
+    def test_frontend_router_policy_config_accepts_a_path(self):
+        """A string is a path to the policy file; a blank one is rejected."""
+        from marshmallow import ValidationError
+
+        from srtctl.core.schema import SrtConfig
+
+        raw = {
+            "name": "test",
+            "model": {"path": "/model", "container": "/container.sqsh", "precision": "fp8"},
+            "resources": {"gpu_type": "h100", "gpus_per_node": 8},
+            "roles": {"agg": {"nodes": 1}},
+            "frontend": {"type": "dynamo", "router_policy_config": "router-policies/two-tier.yaml"},
         }
+        assert SrtConfig.Schema().load(raw).frontend.router_policy_config == "router-policies/two-tier.yaml"
+        raw["frontend"]["router_policy_config"] = " "
+        with pytest.raises(ValidationError, match="non-empty path or a mapping"):
+            SrtConfig.Schema().load(raw)
 
     @pytest.mark.parametrize(
         ("frontend", "environment"),
         [
-            ({"type": "sglang", "worker_selection": {"prefill": "default"}}, None),
+            ({"type": "sglang", "router_policy_config": {"worker_selection": {"prefill": "default"}}}, None),
             (
                 {
                     "type": "dynamo",
-                    "worker_selection": {"prefill": "default"},
+                    "router_policy_config": {"worker_selection": {"prefill": "default"}},
                     "args": {"router-policy-config": "/configs/policy.yaml"},
                 },
                 None,
@@ -810,24 +815,24 @@ class TestFrontendConfig:
             (
                 {
                     "type": "dynamo",
-                    "worker_selection": {"prefill": "default"},
+                    "router_policy_config": {"worker_selection": {"prefill": "default"}},
                     "env": {"DYN_ROUTER_POLICY_CONFIG": "/configs/policy.yaml"},
                 },
                 None,
             ),
             (
-                {"type": "dynamo", "worker_selection": {"prefill": "default"}},
+                {"type": "dynamo", "router_policy_config": {"worker_selection": {"prefill": "default"}}},
                 {"DYN_ROUTER_POLICY_CONFIG": "/configs/policy.yaml"},
             ),
         ],
     )
-    def test_frontend_worker_selection_rejects_ambiguous_configuration(self, frontend, environment):
+    def test_frontend_router_policy_config_rejects_ambiguous_configuration(self, frontend, environment):
         """Inline policy config must target Dynamo and be its only policy source."""
         from marshmallow import ValidationError
 
         from srtctl.core.schema import SrtConfig
 
-        with pytest.raises(ValidationError, match="frontend.worker_selection"):
+        with pytest.raises(ValidationError, match="frontend.router_policy_config"):
             raw_config = {
                 "name": "test",
                 "model": {"path": "/model", "container": "/container.sqsh", "precision": "fp8"},
@@ -2985,9 +2990,7 @@ class TestVLLMDataParallelMode:
         from srtctl.backends import VLLMBackend
         from srtctl.core.topology import Endpoint
 
-        backend = VLLMBackend(
-            roles={"agg": RoleConfig(args={"data-parallel-size": 8, "enable-expert-parallel": True})}
-        )
+        backend = VLLMBackend(roles={"agg": RoleConfig(args={"data-parallel-size": 8, "enable-expert-parallel": True})})
 
         endpoint = Endpoint(
             mode="agg",
@@ -4426,12 +4429,14 @@ class TestHuggingFaceModelSupport:
             (False, "gb200", "decode", None, "dynamo"),
             ("local", "gb200", "decode", "local", "dynamo"),
             ("local", "h100", "agg", "local", "trtllm_serve"),
+            ("preferred", "gb300", "decode", "preferred", "trtllm_serve"),
+            ("preferred", "h100", "agg", "preferred", "dynamo"),
         ],
     )
     def test_trtllm_numa_cpu_bind_selects_memory_policy(
         self, memory_bind, gpu_type, mode, expected_policy, frontend_type
     ):
-        """CPU binding preserves old policies; only local mode binds in the wrapper."""
+        """CPU binding preserves old policies; only local and preferred modes set memory in the wrapper."""
         from pathlib import Path
         from unittest.mock import patch
 
@@ -4458,6 +4463,8 @@ class TestHuggingFaceModelSupport:
         prefix = ["bash", "/configs/numa_cpu_bind.sh"]
         if expected_policy == "local":
             prefix.append("--bind-memory")
+        elif expected_policy == "preferred":
+            prefix.append("--prefer-memory")
         prefix.extend(["nsys", "profile"])
         if expected_policy == "0,1":
             prefix.extend(["numactl", "-m", "0,1"])
@@ -4465,10 +4472,11 @@ class TestHuggingFaceModelSupport:
         assert cmd[: len(prefix)] == prefix
         assert ("numactl" in cmd) is (expected_policy == "0,1")
 
-        env = backend.get_environment_for_mode("decode")
+        # Preserve the launch CPU mask under every memory policy.
+        env = backend.get_environment_for_mode(mode)
         assert env["TLLM_NUMA_AWARE_WORKER_AFFINITY"] == "0"
 
-    def test_trtllm_numa_cpu_bind_wraps_prefill_command_with_taskset(self):
+    def test_trtllm_numa_cpu_bind_wraps_prefill_command(self):
         """numa_cpu_bind=True wraps prefill commands with configs/numa_cpu_bind.sh too."""
         from pathlib import Path
         from unittest.mock import patch
@@ -4492,7 +4500,7 @@ class TestHuggingFaceModelSupport:
         prefill_env = backend.get_environment_for_mode("prefill")
         assert prefill_env["TLLM_NUMA_AWARE_WORKER_AFFINITY"] == "0"
 
-    def test_trtllm_numa_cpu_bind_wraps_agg_command_with_taskset(self):
+    def test_trtllm_numa_cpu_bind_wraps_agg_command(self):
         """numa_cpu_bind=True wraps aggregated-mode commands too."""
         from pathlib import Path
         from unittest.mock import patch
@@ -4539,6 +4547,24 @@ class TestHuggingFaceModelSupport:
         decode_env = backend.get_environment_for_mode("decode")
         assert "TLLM_NUMA_AWARE_WORKER_AFFINITY" not in decode_env
         assert "NUMA_CPU_BIND_RANGES" not in decode_env
+
+    @pytest.mark.parametrize("memory_bind", [None, True, False, "local", "preferred"])
+    @pytest.mark.parametrize("override", ["0", "1"])
+    def test_trtllm_numa_cpu_bind_keeps_role_worker_affinity(self, memory_bind, override):
+        """Explicit worker affinity passes through unchanged under every memory policy."""
+        from srtctl.backends import TRTLLMBackend
+
+        backend = TRTLLMBackend(
+            roles={
+                "prefill": RoleConfig(env={"TLLM_NUMA_AWARE_WORKER_AFFINITY": override}),
+                "decode": RoleConfig(),
+            },
+            numa_cpu_bind=True,
+            numa_memory_bind=memory_bind,
+        )
+
+        assert backend.get_environment_for_mode("prefill")["TLLM_NUMA_AWARE_WORKER_AFFINITY"] == override
+        assert backend.get_environment_for_mode("decode")["TLLM_NUMA_AWARE_WORKER_AFFINITY"] == "0"
 
 
 class TestInfmaxWorkspaceMount:

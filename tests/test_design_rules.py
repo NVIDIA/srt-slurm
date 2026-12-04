@@ -100,6 +100,23 @@ def port_arithmetic(rel: str, tree: ast.Module) -> Iterator[Site]:
                 yield rel, ast.unparse(node)
 
 
+_LAUNCHER_NAMES = ("slurm", "docker")
+
+
+def launcher_name_branches(rel: str, tree: ast.Module) -> Iterator[Site]:
+    if rel in ("core/launcher.py", "core/docker.py"):
+        return
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Compare):
+            continue
+        operands = [node.left, *node.comparators]
+        if not any("launcher" in ast.unparse(o) for o in operands):
+            continue
+        for o in operands:
+            if isinstance(o, ast.Constant) and o.value in _LAUNCHER_NAMES:
+                yield rel, f"launcher vs {o.value!r}"
+
+
 @dataclass(frozen=True)
 class Rule:
     name: str
@@ -119,7 +136,6 @@ RULES = [
         frozenset(
             {
                 ("frontends/base.py", "getattr(frontend, 'numa_bind')"),
-                ("frontends/dynamo.py", "getattr(frontend, 'worker_selection')"),
                 ("frontends/static_router.py", "getattr(frontend, 'container_image')"),
                 ("services/implicit.py", "getattr(frontend, 'type')"),
             }
@@ -145,13 +161,19 @@ RULES = [
         ),
     ),
     Rule(
+        "Names go in tables, never in branches (launchers)",
+        launcher_name_branches,
+        "Ask the Launcher (core/launcher.py, core/docker.py) instead of comparing its name: add a method to the Launcher ABC "
+        "and implement it on SlurmLauncher and DockerLauncher.",
+        frozenset(),
+    ),
+    Rule(
         "Every listener a process opens comes from the allocator",
         port_arithmetic,
         "Allocate the port with NodePortAllocator (a PortKind in ports.py, carried on Process) instead of "
         "deriving it from another port; a derived port collides when two processes share a node.",
         frozenset(
             {
-                ("backends/vllm.py", "grpc_port + 1"),
                 # KVBM_ZMQ_PORTS allocates a two-port block; the ACK port is the block's second port.
                 ("cli/mixins/worker_stage.py", "leader.kvbm_zmq_port + 1"),
             }

@@ -27,7 +27,7 @@ from typing import (
 from marshmallow import Schema
 from marshmallow_dataclass import dataclass
 
-from srtctl.backends.base import Backend, BoundRolesField, RoleSettings
+from srtctl.backends.base import Backend, BoundRolesField, RoleSettings, WorkerMode
 from srtctl.ports import DYN_SYSTEM_PORT_BASE
 
 if TYPE_CHECKING:
@@ -93,6 +93,11 @@ class MockerBackend(Backend):
     roles: Mapping[str, RoleSettings] = field(default_factory=dict, metadata={"marshmallow_field": BoundRolesField()})
 
     Schema: ClassVar[builtins.type[Schema]] = Schema
+    fault_process_targets: ClassVar[Mapping[str, str]] = {
+        "main": "dynamo.mocker",
+        "engine": "dynamo.mocker",
+        "rank": "dynamo.mocker",
+    }
 
     # =========================================================================
     # Backend Implementation
@@ -109,6 +114,7 @@ class MockerBackend(Backend):
         gpus_per_node: int,
         available_nodes: Sequence[str],
         spread_workers: bool = False,
+        gpu_indices_by_mode: Mapping[WorkerMode, Sequence[frozenset[int]]] | None = None,
     ) -> list["Endpoint"]:
         """Allocate endpoints to nodes."""
         from srtctl.core.topology import allocate_endpoints
@@ -123,6 +129,7 @@ class MockerBackend(Backend):
             gpus_per_node=gpus_per_node,
             available_nodes=available_nodes,
             spread_workers=spread_workers,
+            gpu_indices_by_mode=gpu_indices_by_mode,
         )
 
     def endpoints_to_processes(

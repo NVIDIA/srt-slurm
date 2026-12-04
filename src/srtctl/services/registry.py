@@ -41,14 +41,23 @@ class ServiceLaunchContext:
     # The worker this instance is attached to under ``placement.per: worker`` (engine 0 of one
     # endpoint on this node); None for per-node instances and for previews.
     process: Process | None = None
+    # Every worker process of the job, for a kind that needs another worker's port (the llm-d
+    # sidecar reads the prefill bootstrap port); empty in previews.
+    processes: tuple[Process, ...] = ()
     # The whole recipe, for kinds whose launch depends on facts outside their own block
     # (the GMS kind reads ``engine.failover``); None in previews.
     config: SrtConfig | None = None
+    # Public frontend endpoint, when the recipe has a frontend (not ``frontend.type: none``).
+    frontend_node: str | None = None
+    frontend_ip: str | None = None
+    frontend_port: int | None = None
 
     @classmethod
     def preview(cls, node: str = "<node>") -> ServiceLaunchContext:
         """A context for rendering commands without a job (dry-run): placeholders stand in for runtime values."""
         from types import SimpleNamespace
+
+        from srtctl.ports import FRONTEND_PUBLIC_PORT
 
         runtime = SimpleNamespace(
             nodes=SimpleNamespace(head="<head>", infra="<infra>", worker=()),
@@ -64,6 +73,9 @@ class ServiceLaunchContext:
             node_id=0,
             index=0,
             role="<role>",
+            frontend_node="<frontend_node>",
+            frontend_ip="<frontend_ip>",
+            frontend_port=FRONTEND_PUBLIC_PORT,
         )
 
     def template_vars(self) -> dict[str, str]:
@@ -95,6 +107,12 @@ class ServiceLaunchContext:
             "master_port": str(MOONCAKE_MASTER_PORT),
             "metadata_port": str(MOONCAKE_HTTP_METADATA_PORT),
         }
+        if self.frontend_node is not None:
+            values["frontend_node"] = self.frontend_node
+        if self.frontend_ip is not None:
+            values["frontend_ip"] = self.frontend_ip
+        if self.frontend_port is not None:
+            values["frontend_port"] = str(self.frontend_port)
         if self.process is not None:
             # placement.per: worker. The instance runs in this worker's device view, so
             # {worker_gpus} is what its CUDA_VISIBLE_DEVICES is set to.
@@ -131,6 +149,10 @@ class ServiceKind:
     # gives no ``readiness`` (all of them, in order). Empty: launch is enough.
     default_readiness_ports: ClassVar[tuple[int, ...]] = ()
     default_readiness_timeout: ClassVar[int] = 120
+    # Instances launch together and are probed concurrently. True when the others need
+    # instance 0 ready first (a cluster head they join): it launches and passes its probe
+    # before the rest launch together.
+    leader_first: ClassVar[bool] = False
     # How tachometer treats this kind's metrics: the scraper filter (``passthrough``
     # keeps names and labels as served; ``dcgm`` / ``node_exporter`` / ``backend`` are
     # the shaped ones), the endpoint name prefix (default: the service name), and
@@ -145,6 +167,8 @@ class ServiceKind:
     # and may point at an already-running instance (``external``).
     supports_dedicated: ClassVar[bool] = False
     supports_external: ClassVar[bool] = False
+    # Kinds that accept ``host_native: true`` in recipes to run without a container.
+    supports_host_native: ClassVar[bool] = False
     # ``options`` keys this kind understands.
     option_keys: ClassVar[tuple[str, ...]] = ()
     # True when the kind assembles its own command in ``build_command`` (etcd, the

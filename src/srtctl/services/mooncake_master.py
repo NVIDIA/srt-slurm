@@ -9,7 +9,9 @@ and ``MOONCAKE_LOCAL_HOSTNAME`` into every worker (``expand_services`` maps a
 declared entry onto the internal ``engine.mooncake_kv_store`` field so the
 engine-side validation and env injection read one field). vLLM and TRT-LLM
 workers also get ``MOONCAKE_CONFIG_PATH``, a client config srtctl renders from
-``options.store_config`` (TRT-LLM: one per role, with ``roles.<role>.mooncake_store_config``).
+``options.store_config`` (TRT-LLM: one per role, with ``roles.<role>.mooncake_store_config``);
+SGLang workers whose role sets ``hicache-storage-backend: mooncake`` get the same
+render as ``SGLANG_HICACHE_MOONCAKE_CONFIG_PATH``.
 Runs on the infra node, before workers, with the embedded HTTP metadata server
 and the metrics endpoint on, all three ports gated. TRT-LLM's
 ``trtllm-serve mooncake_master`` wraps this same binary, so it is not needed.
@@ -54,7 +56,7 @@ class MooncakeMasterService(ServiceKind):
     default_readiness_ports = (MOONCAKE_MASTER_PORT, MOONCAKE_HTTP_METADATA_PORT, MOONCAKE_METRICS_PORT)
     supports_dedicated = True
     supports_external = True
-    # Worker-side Mooncake client JSON: store_config (vLLM and TRT-LLM), device_names_by_gpu (vLLM).
+    # Worker-side Mooncake client JSON: store_config (vLLM, TRT-LLM, SGLang HiCache), device_names_by_gpu (vLLM).
     option_keys = ("store_config", "device_names_by_gpu")
 
     def build_command(self, service: ServiceConfig, ctx: ServiceLaunchContext) -> list[str]:

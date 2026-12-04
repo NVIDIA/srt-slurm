@@ -7,6 +7,7 @@ Recipes:
 
 - [B200 / NIXL](https://github.com/NVIDIA/srt-slurm/blob/main/examples/tilert/glm5-disagg.yaml)
 - [MI355X / Mooncake](https://github.com/NVIDIA/srt-slurm/blob/main/examples/tilert/glm5-rocm-mooncake-disagg.yaml)
+- [GB300 / TileRT 0.2.0, DEP32 decode and the Rust front](https://github.com/NVIDIA/srt-slurm/blob/main/examples/tilert/dsv41flash-gb300-dep32-decode.yaml)
 
 The supported pairing is **vLLM prefill + TileRT decode + TileRT router**.
 Configuration loading rejects other engine/router combinations before Slurm
@@ -16,9 +17,29 @@ enough. Set the model profile, sequence limit, KV layout, and transport consiste
 in vLLM's `TileRTConnector` and the decode arguments. The configuration checks do
 not verify the connector installed inside the image or prove KV-layout compatibility.
 
-The adapter follows TileRT 0.1.6's
+Single-node decode with one prefill worker follows TileRT 0.1.6's
 [decode server](https://github.com/tile-ai/TileRT/blob/0ea19371f120977761bfa0cf6a2d08415d8fce0e/tilert/pd_vllm/decode_server.py)
 and [router](https://github.com/tile-ai/TileRT/blob/0ea19371f120977761bfa0cf6a2d08415d8fce0e/tilert/pd_vllm/pd_router.py).
+Several prefill workers, [multi-node decode](#multi-node-decode), and the `dsv41`
+profile need TileRT 0.1.8 or later. 0.1.8 is published as the
+[`tilert==0.1.8` wheel on PyPI](https://pypi.org/project/tilert/0.1.8/)
+(`tilert-0.1.8-cp312-cp312-manylinux_2_34_aarch64.whl`, sha256
+`17ae557029a14c2676e20ae5d61c895fb5658a06f0bdd232fe7b21d478f1f838`); its source
+is not on GitHub, whose newest tag is 0.1.6. In that wheel:
+
+- `tilert/pd_vllm/pd_router.py` splits `--vllm-url` on commas and sends each
+  prefill to the URL with the fewest requests in flight. 0.1.6 takes one URL.
+- `tilert/pd_vllm/decode_server.py` `main()` re-executes under
+  `torch.distributed.run` when the profile needs more than one rank per node and
+  `LOCAL_RANK` is unset. With `TILERT_PD_NNODES` > 1 it passes `--nnodes`,
+  `--node-rank` from `TILERT_PD_NODE_RANK`, `--rdzv-backend static`, and
+  `--master-addr`/`--master-port` from `TILERT_PD_RDZV`.
+- The `dsv41` profile (`tilert/pd_vllm/profiles/dsv41.py`, 4 ranks per node) builds
+  the engine on every rank through `start_node`. Followers return before the HTTP
+  socket is bound, so only global rank 0 listens on `--http-port`.
+- `TILERT_MP_GROUP_SIZE` (`tilert/runtime/multiproc.py`) and `TILERT_DSV41_TP8XN`
+  (`tilert/models/deepseek_v4_flash/tp8xn.py`) select the dsv41 TP8 / TP8x3 layouts
+  listed in `tilert/pd_vllm/profiles/dsv41_decode.py`.
 
 ## Images and weights
 
@@ -35,15 +56,71 @@ tokenizer path or Hugging Face model ID, including when `parser: none`.
 
 ## Limits
 
-The router supports one prefill worker and one or more decode workers, each
-decode worker on a single node. TileRT requires transferred KV state and cannot
-serve aggregate requests through this adapter.
+The router supports one or more decode workers. It supports one prefill worker
+with TileRT 0.1.6 and several with TileRT 0.1.8 or later. Each decode worker runs
+on a single node unless [multi-node decode](#multi-node-decode) is enabled. TileRT requires transferred
+KV state and cannot serve aggregate requests through this adapter.
 
 srtctl sets the decode HTTP/control ports and `--engine tilert`; other options
 come from `roles.decode.args`. Workers must pass `/health` before the router
 starts. TileRT decode has no `/metrics`, so only prefill metrics are scraped.
 
 The [role-engine restrictions](topology.md#roles) also apply.
+
+## Multi-node decode
+
+Set `roles.decode.engine.multi_node_launch` to let one decode worker span several
+nodes, for example TP8 across two GB300 NVL72 trays:
+
+- `node-env` (recommended) runs one `python -m tilert.pd_vllm.decode_server` per
+  node with `TILERT_PD_NNODES`, `TILERT_PD_NODE_RANK`, and `TILERT_PD_RDZV`; the
+  server starts that node's ranks.
+- `torchrun` runs `torchrun --nnodes --nproc-per-node --node-rank --master-addr
+  --master-port -m tilert.pd_vllm.decode_server` on each node. Every local rank
+  gets the same `--http-port`, so use it only with a profile whose followers do
+  not bind it, such as `dsv41` in TileRT 0.1.8.
+
+srtctl allocates one rendezvous port on the worker's first node and an HTTP port
+on every node. Only the first node is registered with and health-checked by the
+router. Unset, decode workers must fit on one node. Either way, a multi-node
+decode worker must use whole nodes. Both modes need TileRT 0.1.8 or later.
+
+## TileRT 0.2.0 router
+
+TileRT 0.2.0 is published as the
+[`tilert==0.2.0` wheel on PyPI](https://pypi.org/project/tilert/0.2.0/)
+(`tilert-0.2.0-cp312-cp312-manylinux_2_34_aarch64.whl`, sha256
+`53a7c1511308fc6932b8ab909222091ef301ca475346fb6a2f6fe4eced98e725`). Two things
+change for its router; the
+[GB300 DEP32 recipe](https://github.com/NVIDIA/srt-slurm/blob/main/examples/tilert/dsv41flash-gb300-dep32-decode.yaml)
+uses both.
+
+**Prefill workers.** `tilert/pd_vllm/pd_router.py` still takes `--vllm-url`, but
+sends each prefill straight to a worker through `tilert/pd_vllm/p_direct.py`,
+which reads the workers from `TILERT_ROUTER_P_URLS` and exits with
+`direct P routing needs TILERT_ROUTER_P_URLS` when it is unset. srtctl sets it on
+the router command to the same comma-separated list it passes as `--vllm-url`.
+TileRT 0.1.6 to 0.1.8 do not read the variable. The 0.2.0 router keeps a
+conversation on one worker for its prefix cache and picks one of two data-parallel
+ranks per worker (`X-data-parallel-rank: 0` or `1`), so every prefill worker must
+run `data-parallel-size: 2`.
+
+**Rust front.** `frontend.args.rust-front: true` (default `false`) runs the router
+command under `python -m tilert.pd_vllm.rs_front_sup` instead of passing a flag
+to the router. The supervisor (`tilert/pd_vllm/rs_front_sup.py`) keeps the
+router's `--port` as the client port, moves the router to `127.0.0.1` on the next
+port with `--rs-back-port 24000` (router process `k` reports to the front on
+`127.0.0.1:24000+k`), checks the sha256 of the packaged `tilert/pd_vllm/bin/pd_stream`,
+and serves the client port with it. Its log shows `pd_stream up on :<port>`. If the
+binary is missing, fails its check, does not come up, or exits, the supervisor logs
+`rs_front_sup FALLBACK: <reason>` and relays the client port to the Python router;
+srtctl treats that line as a router failure and stops the run, so a
+`rust-front: true` run only reports numbers served by the Rust front. Those two loopback listeners are opened by the supervisor and
+not allocated by srtctl, so give the router its own node (`frontend.placement.node:
+dedicated`), as the recipe does. Older wheels have no `rs_front_sup` module.
+
+With `parser: deepseek_v41` the 0.2.0 router imports vLLM's DeepSeek-V4.1 parser,
+so its image needs vLLM as well as TileRT (the prefill image works).
 
 ## Benchmarks
 

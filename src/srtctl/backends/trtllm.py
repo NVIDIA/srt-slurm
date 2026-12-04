@@ -1,17 +1,20 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 import builtins
+import copy
 import math
 import re
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple
 
 import yaml
 from marshmallow import Schema
 from marshmallow_dataclass import dataclass
+from pydantic import TypeAdapter
+from pydantic import ValidationError as PydanticValidationError
 
 from srtctl.backends.base import (
     Backend,
@@ -21,6 +24,7 @@ from srtctl.backends.base import (
     WorkerMode,
     role_env,
     role_for_mode,
+    role_kv_events,
     role_mooncake_store_config,
 )
 from srtctl.backends.sidecar import build_sidecar_launch_command, get_dynamo_sidecar_config, sidecar_grpc_port
@@ -31,6 +35,17 @@ if TYPE_CHECKING:
     from srtctl.core.runtime import RuntimeContext
     from srtctl.core.schema import DynamoConfig, ProfilingConfig
     from srtctl.core.topology import Endpoint, NodePortAllocator, Process
+
+
+_PYDANTIC_BOOL = TypeAdapter(bool)
+
+
+def _parse_trtllm_bool(value: Any) -> bool:
+    """Parse a boolean flag using Pydantic v2 coercion, matching TensorRT-LLM's ``LlmArgs`` / ``KVEventsConfig``."""
+    try:
+        return bool(_PYDANTIC_BOOL.validate_python(value))
+    except PydanticValidationError:
+        return False
 
 
 # TRT-LLM's Mooncake Store KV connector: the preset name and the module it resolves to.
@@ -230,6 +245,25 @@ DWDP_RENDEZVOUS_TIMEOUT_S = 3600
 _CONTAINER_LOG_DIR = "/logs"
 
 
+class NumaWrapperPolicy(NamedTuple):
+    """How configs/numa_cpu_bind.sh applies one numa_memory_bind value.
+
+    Attributes:
+        flag: Wrapper flag that selects the memory policy.
+        description: Policy description in dry-run output.
+    """
+
+    flag: str
+    description: str
+
+
+# numa_memory_bind values whose memory policy configs/numa_cpu_bind.sh applies.
+NUMA_WRAPPER_MEMORY_POLICIES: dict[str, NumaWrapperPolicy] = {
+    "local": NumaWrapperPolicy("--bind-memory", "strict GPU-local memory binding (numactl --membind=<node>)"),
+    "preferred": NumaWrapperPolicy("--prefer-memory", "preferred GPU-local memory (numactl --preferred=<node>)"),
+}
+
+
 @dataclass(frozen=True)
 class TRTLLMBackend(Backend):
     """TRTLLM backend configuration and launch implementation.
@@ -328,24 +362,21 @@ class TRTLLMBackend(Backend):
     # numa_cpu_bind=True and strictly binds memory to the task GPU's NUMA node.
     # Local mode fails startup if GPU NUMA affinity is unknown. Local memory
     # exhaustion can fail allocations; existing/shared pages are not migrated.
-    numa_memory_bind: bool | Literal["local"] | None = None
+    # "preferred" also requires numa_cpu_bind=True and launches the worker under
+    # `numactl --cpunodebind=<node> --preferred=<node>`: allocations prefer the
+    # GPU's NUMA node and fall back to other nodes when it is full.
+    numa_memory_bind: bool | Literal["local", "preferred"] | None = None
 
-    # Optional stricter NUMA CPU affinity for the worker process, in addition
-    # to numa_memory_bind. A previous post-hoc `taskset -pc <cpuset> $PPID`
-    # approach (see bind-b300-prefill-cpus.sh) only pins the leader PID
-    # *after* launch, so secondary threads spawned by Python/UCX/MPI/TRT-LLM
-    # can still land cross-socket. When true, srtctl instead:
-    #   1. sets TLLM_NUMA_AWARE_WORKER_AFFINITY=0 (disables TRT-LLM's own
-    #      internal NUMA thread-pinning, which fights with the OS-level mask)
-    #   2. wraps the worker command (prefill/decode/agg) in `taskset -c
-    #      <cpu_list>`, applied *before* exec so every spawned thread
-    #      inherits the mask. The CPU list is discovered at runtime
-    #      (configs/numa_cpu_bind.sh) from the physical GPU this task owns,
-    #      not a static SLURM_LOCALID table — a static table assumes
-    #      SLURM_LOCALID is a node-wide GPU ordinal, which breaks when two
-    #      endpoints share a node (each gets its own srun step, so LOCALID
-    #      restarts at 0 for both).
-    # Set numa_memory_bind="local" to also bind memory to that same NUMA node.
+    # Set worker CPU affinity with `numactl --cpunodebind=<node>` before
+    # exec so child processes and threads inherit it. Requires numactl.
+    # configs/numa_cpu_bind.sh resolves the NUMA node from the task's physical
+    # GPU via CUDA_VISIBLE_DEVICES and SLURM_LOCALID, including colocated workers.
+    # Defaults TLLM_NUMA_AWARE_WORKER_AFFINITY to 0 for every memory policy so
+    # TRT-LLM preserves the launch CPU mask. Explicit roles.<role>.env values
+    # override this default; top-level environment overrides both. Enabling
+    # native worker affinity explicitly may change the CPU mask after launch.
+    # Set numa_memory_bind to "local" for strict memory binding, or "preferred"
+    # for GPU-local memory with fallback.
     numa_cpu_bind: bool = False
 
     Schema: ClassVar[builtins.type[Schema]] = Schema
@@ -355,10 +386,15 @@ class TRTLLMBackend(Backend):
         ProcessGroup("dynamo_trtllm", cmdline=(r"dynamo\.trtllm",)),
         ProcessGroup("trtllm_serve", cmdline=("trtllm-serve",)),
     )
+    fault_process_targets: ClassVar[Mapping[str, str]] = {
+        "main": "dynamo.trtllm",
+        "engine": "tensorrt_llm.llmapi.mgmn_worker_node",
+        "rank": "tensorrt_llm.llmapi.mgmn_worker_node",
+    }
 
     def __post_init__(self) -> None:
-        if self.numa_memory_bind == "local" and not self.numa_cpu_bind:
-            raise ValueError("numa_memory_bind: local requires numa_cpu_bind: true")
+        if self.numa_wrapper_policy is not None and not self.numa_cpu_bind:
+            raise ValueError(f"numa_memory_bind: {self.numa_memory_bind} requires numa_cpu_bind: true")
 
     @property
     def dynamo_metrics_flags(self) -> tuple[str, ...]:
@@ -399,12 +435,29 @@ class TRTLLMBackend(Backend):
         eplb_prefix = f"moe_shared_{uuid.uuid4().hex}"
         env = {**role_env(self.roles, mode), "TRTLLM_EPLB_SHM_NAME": eplb_prefix}
         if self.numa_cpu_bind:
-            env["TLLM_NUMA_AWARE_WORKER_AFFINITY"] = "0"
+            env.setdefault("TLLM_NUMA_AWARE_WORKER_AFFINITY", "0")
         return env
+
+    @property
+    def numa_wrapper_policy(self) -> NumaWrapperPolicy | None:
+        """Resolve the memory policy applied by configs/numa_cpu_bind.sh."""
+        policy = self.numa_memory_bind
+        return NUMA_WRAPPER_MEMORY_POLICIES[policy] if isinstance(policy, str) else None
 
     def get_served_model_name(self, default: str) -> str:
         """Get the configured served model name, or return default."""
         return self.served_model_name or default
+
+    def get_kv_events_config_for_mode(self, mode: WorkerMode) -> dict[str, Any] | None:
+        """``roles.<role>.kv_events`` for a worker mode over TRT-LLM's ZMQ defaults; None when it publishes none."""
+        return role_kv_events(self.roles, mode, {"enable_kv_cache_events": True, "publisher": "zmq"})
+
+    def num_kv_events_publishers(self, mode: WorkerMode) -> int:
+        """Consecutive KV-event ZMQ ports an endpoint reserves (one per attention-DP rank, else one)."""
+        config = self.get_config_for_mode(mode)
+        if not _parse_trtllm_bool(config.get("enable_attention_dp")):
+            return 1
+        return max(1, int(config.get("tensor_parallel_size") or 1))
 
     def dwdp_size(self, mode: WorkerMode) -> int:
         """``dwdp_config.dwdp_size`` of a role's engine args; 0 when the role is not a DWDP group."""
@@ -523,6 +576,7 @@ class TRTLLMBackend(Backend):
         gpus_per_node: int,
         available_nodes: Sequence[str],
         spread_workers: bool = False,
+        gpu_indices_by_mode: Mapping[WorkerMode, Sequence[frozenset[int]]] | None = None,
     ) -> list["Endpoint"]:
         """Allocate endpoints to nodes."""
         from srtctl.core.topology import allocate_endpoints
@@ -537,6 +591,7 @@ class TRTLLMBackend(Backend):
             gpus_per_node=gpus_per_node,
             available_nodes=available_nodes,
             spread_workers=spread_workers,
+            gpu_indices_by_mode=gpu_indices_by_mode,
             pack_multinode_workers=True,
         )
 
@@ -552,13 +607,21 @@ class TRTLLMBackend(Backend):
         from srtctl.core.topology import endpoints_to_processes, port_allocator_for
 
         allocator = port_allocator_for(port_allocator, base_sys_port)
-        processes = endpoints_to_processes(endpoints, port_allocator=allocator, sidecar_grpc=dynamo_sidecar)
+        # TensorRT-LLM attention-DP ranks bind base_port + rank (openengine/kv_events.py:data_parallel_size),
+        # so reserve one port per rank to keep co-located workers disjoint.
+        kv_events_port_sizes = {endpoint.mode: self.num_kv_events_publishers(endpoint.mode) for endpoint in endpoints}
+        processes = endpoints_to_processes(
+            endpoints,
+            port_allocator=allocator,
+            sidecar_grpc=dynamo_sidecar,
+            kv_events_port_sizes=kv_events_port_sizes,
+        )
         # MASTER_PORT for the endpoint is the leader's; every process gets one so
         # the allocation is uniform and any rank could lead.
         return [replace(p, trtllm_dist_init_port=allocator.next(TRTLLM_DIST_INIT_PORTS)) for p in processes]
 
-    def _wrap_with_numa_cpu_bind(self, cmd: list[str], *, bind_memory: bool) -> list[str]:
-        """Wrap ``cmd`` in configs/numa_cpu_bind.sh, which taskset-binds per task.
+    def _wrap_with_numa_cpu_bind(self, cmd: list[str]) -> list[str]:
+        """Wrap ``cmd`` in configs/numa_cpu_bind.sh, which numactl-binds per task.
 
         Applies to all worker modes (prefill/decode/agg) when numa_cpu_bind
         is enabled. The CPU list depends on which physical GPU the task owns
@@ -570,7 +633,8 @@ class TRTLLMBackend(Backend):
         """
         if not self.numa_cpu_bind:
             return cmd
-        memory_args = ["--bind-memory"] if bind_memory else []
+        policy = self.numa_wrapper_policy
+        memory_args = [policy.flag] if policy is not None else []
         return ["bash", "/configs/numa_cpu_bind.sh", *memory_args, *cmd]
 
     def build_worker_command(
@@ -596,8 +660,21 @@ class TRTLLMBackend(Backend):
         if sidecar_config is not None and frontend.worker_launch != "dynamo":
             raise ValueError("TensorRT-LLM sidecar mode requires frontend.type: dynamo")
 
+        kv_cfg = self.get_kv_events_config_for_mode(mode) if sidecar_config is not None else None
+        if kv_cfg is not None:
+            if process.kv_events_port is None:
+                raise ValueError(f"roles.{mode}.kv_events requires an allocated kv_events_port")
+            config = copy.deepcopy(config)
+            kv_cache = dict(config.get("kv_cache_config") or {})
+            kv_cache.setdefault("use_kv_cache_manager_v2", True)
+            kv_cache.setdefault("enable_block_reuse", True)
+            kv_cache["kv_events_config"] = {**kv_cfg, "endpoint": f"tcp://127.0.0.1:{process.kv_events_port}"}
+            config["kv_cache_config"] = kv_cache
+            config_filename = f"trtllm_config_{mode}_w{process.endpoint_index}.yaml"
+        else:
+            config_filename = f"trtllm_config_{mode}.yaml"
+
         # Write config to host path (log_dir)
-        config_filename = f"trtllm_config_{mode}.yaml"
         host_config_path = runtime.log_dir / config_filename
         host_config_path.write_text(yaml.safe_dump(config))
 
@@ -613,8 +690,7 @@ class TRTLLMBackend(Backend):
             use_numactl = runtime.gpu_type in ("gb200", "gb300", "vrnvl72") and mode in ("prefill", "decode")
         else:
             use_numactl = self.numa_memory_bind is True
-        # Only explicit local mode moves the memory policy into the CPU wrapper.
-        bind_local_memory = self.numa_memory_bind == "local"
+        # Explicit local or preferred mode moves the memory policy into the CPU wrapper.
         numactl_prefix = ["numactl", "-m", "0,1"] if use_numactl else []
         base_prefix = list(nsys_prefix or []) + numactl_prefix + ["trtllm-llmapi-launch"]
 
@@ -626,13 +702,13 @@ class TRTLLMBackend(Backend):
             )
             return self._build_sidecar_command(
                 process=process,
+                endpoint_processes=endpoint_processes,
                 config=config,
                 model_arg=model_arg,
                 sidecar_model_arg=sidecar_model_arg,
                 container_config_path=container_config_path,
                 base_prefix=base_prefix,
                 sidecar_config=sidecar_config,
-                bind_memory=bind_local_memory,
             )
 
         # trtllm-serve path: launch an OpenAI-compatible trtllm-serve worker. In
@@ -668,7 +744,7 @@ class TRTLLMBackend(Backend):
             if self.served_model_name:
                 cmd.extend(["--served_model_name", self.served_model_name])
             cmd.extend(self.get_extra_args_for_mode(mode))
-            return self._wrap_with_numa_cpu_bind(cmd, bind_memory=bind_local_memory)
+            return self._wrap_with_numa_cpu_bind(cmd)
 
         # dynamo.trtllm path (default): workers register into etcd/NATS and the dynamo
         # frontend discovers them.
@@ -697,19 +773,79 @@ class TRTLLMBackend(Backend):
 
         cmd.extend(self.dynamo_metrics_flags)
 
-        return self._wrap_with_numa_cpu_bind(cmd, bind_memory=bind_local_memory)
+        return self._wrap_with_numa_cpu_bind(cmd)
+
+    def runs_dynamo_sidecar(self, process: "Process", endpoint_processes: list["Process"]) -> bool:
+        """One serving sidecar per endpoint, on global MPI rank zero (the leader node).
+
+        Multi-node attention DP with ``kv_events`` also spawns a relay-only follower
+        sidecar on each follower node's ``SLURM_LOCALID == 0``; follower sidecars do
+        not register a ``generate`` endpoint, so this stays leader-only.
+
+        The engine's own metrics are a separate listener on the same node
+        (``sidecar_engine_metrics_port``); the sidecar bridges neither them nor the
+        OpenEngine ``GetLoad`` RPC.
+        """
+        return process.is_leader
+
+    @staticmethod
+    def _has_zmq_kv_events(config: Mapping[str, Any]) -> bool:
+        """Whether effective ``kv_cache_config.kv_events_config`` starts TRT-LLM's ZMQ publisher and follower listener.
+
+        Matches TensorRT-LLM ``py_executor_creator.py`` and ``KVEventsConfig.model_post_init``:
+        streaming discovery runs only when ``enable_kv_cache_events`` is truthy and
+        ``publisher`` resolves to ``"zmq"`` (the default when ``publisher`` is unset/None).
+        """
+        kv_cache = config.get("kv_cache_config")
+        if not isinstance(kv_cache, Mapping):
+            return False
+        events = kv_cache.get("kv_events_config")
+        if not isinstance(events, Mapping) or not _parse_trtllm_bool(events.get("enable_kv_cache_events")):
+            return False
+        publisher = events.get("publisher")
+        return publisher is None or publisher == "zmq"
+
+    @staticmethod
+    def _collects_perf_metrics(config: dict[str, Any]) -> bool:
+        """TensorRT-LLM's serving-frontend opt-in for performance metrics.
+
+        ``return_perf_metrics: true`` or a ``perf_metrics_output_dir`` turns on
+        request-metrics collection and, under OpenEngine, the Prometheus listener
+        (``tensorrt_llm/serve/_perf_metrics_config.py``, ``resolve_perf_metrics_config``).
+        """
+        return bool(config.get("return_perf_metrics")) or config.get("perf_metrics_output_dir") is not None
+
+    def sidecar_engine_metrics_port(self, process: "Process", endpoint_processes: list["Process"]) -> int | None:
+        """The leader's HTTP port, where OpenEngine serves ``/prometheus/metrics`` once it collects performance metrics.
+
+        ``tensorrt_llm.commands.serve --grpc --grpc-protocol openengine`` replaces the
+        OpenAI HTTP server, so its ``trtllm_*`` families come from a separate Prometheus
+        listener (``--openengine-metrics-host`` / ``--openengine-metrics-port``,
+        NVIDIA/TensorRT-LLM#21034, ``tensorrt_llm/grpc/openengine/metrics.py``) that the
+        engine starts only with the performance-metrics opt-in (``_collects_perf_metrics``).
+        It serves the shared ``MetricsCollector``: the per-request histograms and counters,
+        plus the iteration gauges (``trtllm_kv_cache_*``) when the role also sets
+        ``enable_iter_perf_stats: true``. Rank zero owns the engine and the listener, so
+        only the endpoint leader's node serves. A container older than that commit rejects
+        the flags, so a recipe for it must leave the opt-in off.
+        """
+        if not self.runs_dynamo_sidecar(process, endpoint_processes) or process.http_port <= 0:
+            return None
+        if not self._collects_perf_metrics(self.get_config_for_mode(process.endpoint_mode)):
+            return None
+        return process.http_port
 
     def _build_sidecar_command(
         self,
         *,
         process: "Process",
+        endpoint_processes: list["Process"],
         config: dict[str, Any],
         model_arg: str,
         sidecar_model_arg: str,
         container_config_path: Path,
         base_prefix: list[str],
         sidecar_config: "DynamoConfig",
-        bind_memory: bool,
     ) -> list[str]:
         """Build a lifecycle-coupled TensorRT-LLM native-gRPC and sidecar launch."""
         grpc_port = sidecar_grpc_port(process)
@@ -730,7 +866,6 @@ class TRTLLMBackend(Backend):
                 "--extra_llm_api_options",
                 str(container_config_path),
             ],
-            bind_memory=bind_memory,
         )
 
         if self.served_model_name:
@@ -742,6 +877,15 @@ class TRTLLMBackend(Backend):
         ):
             if config.get(key) is not None:
                 engine.extend([flag, str(config[key])])
+        metrics_port = self.sidecar_engine_metrics_port(process, endpoint_processes)
+        if metrics_port is not None or self._has_zmq_kv_events(config):
+            # Expose per-rank KV occupancy via OpenEngine GetLoad independently of enable_iter_perf_stats.
+            engine.append("--openengine-enable-load-metrics")
+        if metrics_port is not None:
+            # The listener defaults to --host (loopback here) and port 8001. Bind it on
+            # every interface at the allocated HTTP port so Tachometer and AIPerf reach
+            # it from other nodes and colocated workers never collide.
+            engine.extend(["--openengine-metrics-host", "0.0.0.0", "--openengine-metrics-port", str(metrics_port)])
 
         sidecar = (
             [sidecar_config.sidecar_binary]
@@ -765,11 +909,22 @@ class TRTLLMBackend(Backend):
             sidecar.extend(["--context-length", str(context_length)])
         sidecar.extend(sidecar_config.sidecar_args)
 
+        # Multi-node attention DP publishes each node's KV events locally and exposes a
+        # follower NodeMetadataServer on the same gRPC port, so every node's local rank 0
+        # runs the sidecar (leader serves; followers auto-enter headless KV relay).
+        sidecar_ranks: Literal["global_zero", "local_zero"] = (
+            "local_zero"
+            if self._has_zmq_kv_events(config)
+            and _parse_trtllm_bool(config.get("enable_attention_dp"))
+            and len(endpoint_processes) > 1
+            else "global_zero"
+        )
+
         return build_sidecar_launch_command(
             engine=engine,
             sidecar=sidecar,
             grpc_port=grpc_port,
             engine_name="TensorRT-LLM",
             startup_timeout=sidecar_config.sidecar_startup_timeout,
-            rank_zero_only=True,
+            sidecar_ranks=sidecar_ranks,
         )
