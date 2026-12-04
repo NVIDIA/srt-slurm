@@ -160,6 +160,9 @@ class ServiceKind:
     metrics_filter: ClassVar[str] = "passthrough"
     metrics_endpoint_prefix: ClassVar[str | None] = None
     metrics_gpu_metadata: ClassVar[bool] = False
+    # True for a kind that only observes the job (metrics exporters, the OTLP collector)
+    # rather than serving or driving it; ``srtctl render``'s launch plan leaves it out.
+    telemetry: ClassVar[bool] = False
     # Whether the srun wraps the command in bash (exports, preamble). Distroless
     # images (the exporters) have no shell.
     use_bash_wrapper: ClassVar[bool] = True
