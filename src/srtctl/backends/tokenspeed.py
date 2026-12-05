@@ -72,6 +72,21 @@ class TokenSpeedBackend(Backend):
         """Resolve underscore and kebab-case spellings once for all TokenSpeed consumers."""
         return {key.replace("_", "-"): value for key, value in role_args(self.roles, mode).items()}
 
+    def num_dp_ranks(self, mode: WorkerMode) -> int:
+        """Attention-DP ranks per worker, including TokenSpeed's world-size/TP inference."""
+        args = self.get_config_for_mode(mode)
+        if (dp := _parallel_size(args, mode, "data-parallel-size")) is not None:
+            return dp
+        world = _parallel_size(args, mode, "world-size")
+        # _config_to_cli_args emits --tp after its --tensor-parallel-size alias.
+        tp = _parallel_size(args, mode, "attn-tp-size", "tp", "tensor-parallel-size")
+        if world is None or tp is None:
+            return 1
+        replica_size = tp * (_parallel_size(args, mode, "pipeline-parallel-size") or 1)
+        if world % replica_size:
+            raise ValueError(f"TokenSpeed {mode} --world-size must be divisible by attention TP × pipeline size")
+        return world // replica_size
+
     def prometheus_enabled(self, mode: WorkerMode) -> bool:
         """Whether the role enables TokenSpeed's HTTP Prometheus reporter."""
         args = self.get_config_for_mode(mode)
@@ -269,3 +284,16 @@ class TokenSpeedBackend(Backend):
         config = {key: json.dumps(value) if isinstance(value, dict) else value for key, value in config.items()}
         cmd.extend(_config_to_cli_args(config))
         return cmd
+
+
+def _parallel_size(args: Mapping[str, Any], mode: WorkerMode, *keys: str) -> int | None:
+    """Read the first supplied parallel size in CLI precedence order."""
+    for key in keys:
+        value = args.get(key)
+        if value is None or value is False:
+            continue
+        size = int(str(value))
+        if size <= 0:
+            raise ValueError(f"TokenSpeed {mode} --{key} must be a positive integer")
+        return size
+    return None

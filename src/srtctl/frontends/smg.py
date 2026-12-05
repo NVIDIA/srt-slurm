@@ -11,6 +11,7 @@ itself, so the static-router base covers launch, readiness, and worker shape for
 every backend.
 """
 
+from itertools import pairwise
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from srtctl.backends.tokenspeed import TokenSpeedBackend
@@ -68,6 +69,22 @@ class SMGFrontend(StaticRouterFrontend):
             if self.worker_scheme(backend, process.endpoint_mode) == "tcp"
             else super().worker_bootstrap_port(backend, process)
         )
+
+    def health_expectations(self, config: Any, processes: "list[Process] | None") -> tuple[int, int, str]:
+        """TokenSpeed ZMQ registers each P/D worker's attention-DP ranks unless its role is grouped."""
+        prefill, decode, description = super().health_expectations(config, processes)
+        if not isinstance(config.backend, TokenSpeedBackend) or not config.topology.is_disaggregated:
+            return prefill, decode, description
+        flags = self.get_frontend_args_list(config.frontend.args)
+        dp_aware = {
+            flag: value for flag, value in pairwise(flags) if flag in ("--prefill-dp-aware", "--decode-dp-aware")
+        }
+
+        if dp_aware.get("--prefill-dp-aware") != "false":
+            prefill *= config.backend_for_role("prefill").num_dp_ranks("prefill")
+        if dp_aware.get("--decode-dp-aware") != "false":
+            decode *= config.backend_for_role("decode").num_dp_ranks("decode")
+        return prefill, decode, f"{prefill}P + {decode}D SMG registrations; logical workers: {description}"
 
     def parse_health(self, response_json: dict, expected_prefill: int, expected_decode: int) -> "WorkerHealthResult":
         """Pending registrations count in SMG's stats, but only healthy workers can serve traffic."""
