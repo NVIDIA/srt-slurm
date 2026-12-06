@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from marshmallow import ValidationError
 
-from srtctl.backends import SGLangBackend, TRTLLMBackend, VLLMBackend
+from srtctl.backends import SGLangBackend, TokenSpeedBackend, TRTLLMBackend, VLLMBackend
 from srtctl.core.config import load_config
 from srtctl.core.schema import FrontendConfig, ResourceConfig, RoleConfig, SrtConfig
 from srtctl.core.topology import Process
@@ -171,6 +171,25 @@ def test_readiness_counts_only_healthy_workers(
     assert result.ready is ready
     assert result.prefill_ready == sum(kind == "prefill" and healthy is True for kind, healthy in states)
     assert result.decode_ready == sum(kind in ("regular", "decode") and healthy is True for kind, healthy in states)
+
+
+@pytest.mark.parametrize(
+    "args,expected",
+    [({}, (12, 16)), ({"prefill_dp_aware": "false"}, (3, 16)), ({"decode-dp-aware": "false"}, (12, 1))],
+)
+def test_tokenspeed_pd_health_expectations(args: dict[str, Any], expected: tuple[int, int]) -> None:
+    config = SrtConfig(
+        name="smg",
+        model={"path": "model", "container": "image", "precision": "bf16"},
+        resources=ResourceConfig(gpu_type="gb200", gpus_per_node=4),
+        engine=TokenSpeedBackend(),
+        roles={
+            "prefill": RoleConfig(nodes=3, workers=3, gpus=4, args={"data_parallel_size": 4}),
+            "decode": RoleConfig(nodes=4, workers=1, gpus=16, args={"data-parallel-size": 16}),
+        },
+        frontend=FrontendConfig(type="smg", enable_multiple_frontends=False, args=args),
+    )
+    assert SMGFrontend().health_expectations(config, None)[:2] == expected
 
 
 def test_start_frontends_launches_smg_in_its_own_image(tmp_path: Path) -> None:
