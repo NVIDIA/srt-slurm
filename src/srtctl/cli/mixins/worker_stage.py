@@ -34,6 +34,7 @@ if TYPE_CHECKING:
 
     from srtctl.core.schema import SrtConfig
     from srtctl.core.topology import Endpoint, Process
+    from srtctl.services.mooncake import MooncakeView
 
 logger = logging.getLogger(__name__)
 
@@ -96,6 +97,10 @@ class WorkerStageMixin:
     config: "SrtConfig"
     runtime: "RuntimeContext"
 
+    if TYPE_CHECKING:
+        # Provided by ServiceStageMixin on SweepOrchestrator.
+        def mooncake_view(self, node: str, consumer: str = "worker") -> "str | MooncakeView": ...
+
     @property
     def worker_runtime(self) -> RuntimeContext:
         """Runtime context passed to backend command builders."""
@@ -122,10 +127,10 @@ class WorkerStageMixin:
 
     def _apply_mooncake_process_config(self, process: "Process", environment: dict[str, str]) -> None:
         backend = self.config.backend_for_role(process.endpoint_mode)
-        if not isinstance(backend, VLLMBackend):
+        if not isinstance(backend, VLLMBackend) or backend.mooncake_kv_store is None:
             return
         local_config = backend.build_mooncake_process_config(
-            process, self.runtime.infra_node_ip, self.runtime.gpus_per_node
+            process, self.mooncake_view(process.node, f"{process.endpoint_mode} worker"), self.runtime.gpus_per_node
         )
         if local_config is not None:
             filename, payload = local_config
@@ -452,7 +457,8 @@ class WorkerStageMixin:
             local_hostname = env_to_set.get("MOONCAKE_LOCAL_HOSTNAME") or get_hostname_ip(
                 process.node, self.runtime.network_interface
             )
-            env_to_set.update(backend.get_mooncake_worker_env(self.runtime.infra_node_ip, local_hostname, mode))
+            master = self.mooncake_view(process.node, f"{mode} worker")
+            env_to_set.update(backend.get_mooncake_worker_env(master, local_hostname, mode))
 
         self._apply_mooncake_process_config(process, env_to_set)
 
@@ -685,7 +691,8 @@ class WorkerStageMixin:
             local_hostname = env_to_set.get("MOONCAKE_LOCAL_HOSTNAME") or get_hostname_ip(
                 leader.node, self.runtime.network_interface
             )
-            env_to_set.update(backend.get_mooncake_worker_env(self.runtime.infra_node_ip, local_hostname, mode))
+            master = self.mooncake_view(leader.node, f"{mode} worker")
+            env_to_set.update(backend.get_mooncake_worker_env(master, local_hostname, mode))
 
         # Add profiling environment variables after the worker environment.
         if profiling.enabled and profiling_selects_process:

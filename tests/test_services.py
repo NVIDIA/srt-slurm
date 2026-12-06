@@ -291,7 +291,7 @@ def test_lmcache_server_defaults_and_command() -> None:
 
 
 def test_mooncake_store_defaults_and_requires_master() -> None:
-    with pytest.raises(ValidationError, match="requires engine.mooncake_kv_store"):
+    with pytest.raises(ValidationError, match="needs a mooncake-master service to register with"):
         _load("services:\n  - name: store\n    type: mooncake-store\n    placement:\n      node: workers\n")
 
     config = _load(
@@ -726,6 +726,89 @@ def test_workers_placement_deduplicates_shared_nodes(tmp_path: Path) -> None:
     # Implied Mooncake master on node0, then one store per worker node.
     assert srun.call_count == 4
     assert {p.node for p in procs} == {"node0", "node1", "node2", "node3"}
+
+
+MASTERS_WHERE_THEY_RUN = """
+services:
+  - name: otel-collector
+    type: otel-collector
+    enabled: false
+  - name: mooncake-master
+    type: mooncake-master
+    placement: {node: decode}         # one per decode node; each decode store uses its own
+  - name: mc-head
+    type: mooncake-master
+    placement: {node: head}
+    options: {rpc_port: 8710, metadata_port: 8711, metrics_port: 8712}
+  - name: mc-external
+    type: mooncake-master
+    external: 10.9.9.9:9700
+  - name: decode-store
+    type: mooncake-store
+    placement: {node: decode}
+    options: {master: mooncake-master}
+  - name: prefill-store
+    type: mooncake-store
+    placement: {node: prefill}
+    options: {master: mc-head}
+  - name: external-store
+    type: mooncake-store
+    placement: {node: prefill}
+    args: [--port, "8081"]
+    options: {master: mc-external}
+"""
+
+
+def test_stores_reach_their_master_where_it_runs(tmp_path: Path) -> None:
+    """A master's placement, ports and external address are what its stores are pointed at."""
+    orchestrator = _orchestrator(_load(MASTERS_WHERE_THEY_RUN, head=MOONCAKE_HEAD), tmp_path)
+    ips = {"node0": "10.0.0.10", "node1": "10.0.0.11", "node2": "10.0.0.12", "node3": "10.0.0.13"}
+    with (
+        patch(SRUN, side_effect=lambda **_: _proc()) as srun,
+        patch(HOST_IP, side_effect=lambda node, _iface: ips[node]),
+        patch(WAIT, return_value=True) as wait,
+    ):
+        orchestrator.start_services("before_workers")
+
+    launched = {call.kwargs["step_name"]: call.kwargs for call in srun.call_args_list}
+    assert "service_mc-external" not in launched
+    assert launched["service_mc-head"]["command"][1] == "--port=8710"
+    # Each master gates on its own ports: two decode instances x 3, the head master's 3.
+    assert sorted(call.args[0].port for call in wait.call_args_list)[-3:] == [8710, 8711, 8712]
+    for node in ("node2", "node3"):
+        env = launched[f"service_decode-store_{node}"]["env_to_set"]
+        assert env["MOONCAKE_MASTER"] == f"{ips[node]}:8700"
+        assert env["MOONCAKE_TE_META_DATA_SERVER"] == f"http://{ips[node]}:8701/metadata"
+    env = launched["service_prefill-store"]["env_to_set"]
+    assert env["MOONCAKE_MASTER"] == "10.0.0.10:8710"  # the head node, not the infra node's 8700
+    assert env["MOONCAKE_TE_META_DATA_SERVER"] == "http://10.0.0.10:8711/metadata"
+    env = launched["service_external-store"]["env_to_set"]
+    assert env["MOONCAKE_MASTER"] == "10.9.9.9:9700"
+    assert env["MOONCAKE_TE_META_DATA_SERVER"] == "http://10.9.9.9:8701/metadata"
+
+
+def test_store_without_a_local_master_fails_before_launch(tmp_path: Path) -> None:
+    config = _load(
+        "services:\n  - name: mooncake-master\n    type: mooncake-master\n    placement: {node: decode}\n"
+        "  - name: prefill-store\n    type: mooncake-store\n    placement: {node: prefill}\n",
+        head=MOONCAKE_HEAD,
+    )
+    with (
+        patch(SRUN) as srun,
+        patch(HOST_IP, return_value="10.0.0.11"),
+        pytest.raises(ValueError, match=r"services\[prefill-store\] on node node1 has no local instance of "),
+    ):
+        _orchestrator(config, tmp_path).start_services("infra")
+    srun.assert_not_called()
+
+
+def test_benchmark_service_port_follows_the_master_options(tmp_path: Path) -> None:
+    orchestrator = _orchestrator(_load(MASTERS_WHERE_THEY_RUN, head=MOONCAKE_HEAD), tmp_path)
+    with patch("srtctl.cli.mixins.benchmark_stage.get_hostname_ip", return_value="10.0.0.10"):
+        env = orchestrator._get_service_env()
+    assert env["SRT_SERVICE_MC_HEAD_PORT"] == "8710"
+    assert env["SRT_SERVICE_MOONCAKE_MASTER_PORT"] == "8700"
+    assert "SRT_SERVICE_MC_EXTERNAL_PORT" not in env
 
 
 def test_service_config_direct_construction() -> None:

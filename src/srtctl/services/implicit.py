@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING
 from srtctl.backends.vllm import VLLMBackend, VLLMMooncakeKVStoreConfig
 from srtctl.ports import ETCD_CLIENT_PORT, NATS_PORT
 from srtctl.services.config import ServiceConfig, ServicePlacementConfig
+from srtctl.services.mooncake import MOONCAKE_MASTER_SERVICE_NAME
 
 if TYPE_CHECKING:
     from srtctl.backends.base import WorkerMode
@@ -28,7 +29,6 @@ if TYPE_CHECKING:
 
 ETCD_SERVICE_NAME = "etcd"
 NATS_SERVICE_NAME = "nats"
-MOONCAKE_MASTER_SERVICE_NAME = "mooncake-master"
 GMS_SERVICE_NAME = "gms"
 DCGM_EXPORTER_SERVICE_NAME = "dcgm-exporter"
 NODE_EXPORTER_SERVICE_NAME = "node-exporter"
@@ -138,7 +138,14 @@ def implied_services(config: SrtConfig) -> list[EffectiveService]:
     implied.extend(connector_services(config))
 
     mooncake_cfg = config.backend.mooncake_kv_store
-    if mooncake_cfg is not None:
+    masters = declared_masters(config, enabled_only=False)
+    if mooncake_cfg is not None and masters:
+        # Declared masters of any name (or disabled ones) replace the implied one in its slot,
+        # so they still start before the declared stores that register with them.
+        implied.extend(
+            EffectiveService(master, implicit=False, reason="engine.mooncake_kv_store") for master in masters
+        )
+    elif mooncake_cfg is not None:
         options = {}
         if mooncake_cfg.store_config:
             options["store_config"] = dict(mooncake_cfg.store_config)
@@ -222,6 +229,11 @@ def implied_services(config: SrtConfig) -> list[EffectiveService]:
                 )
             )
     return implied
+
+
+def declared_masters(config: SrtConfig, enabled_only: bool = True) -> list[ServiceConfig]:
+    """The ``mooncake-master`` services the recipe declares, in declaration order."""
+    return [s for s in config.services if s.type == "mooncake-master" and (s.enabled or not enabled_only)]
 
 
 def effective_services(config: SrtConfig) -> list[EffectiveService]:

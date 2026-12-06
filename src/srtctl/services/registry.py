@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, cast
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from srtctl.core.processes import ManagedProcess
     from srtctl.core.runtime import RuntimeContext
     from srtctl.core.schema import SrtConfig
@@ -80,8 +82,14 @@ class ServiceLaunchContext:
 
     def template_vars(self) -> dict[str, str]:
         """Placeholders substituted into command, args, env values, and preamble."""
-        from srtctl.ports import MOONCAKE_HTTP_METADATA_PORT, MOONCAKE_MASTER_PORT
+        from srtctl.services.mooncake import DEFAULT_MASTER_PORTS, MooncakeMasters, master_ports
 
+        # {master_port} / {metadata_port}: the primary mooncake-master's (srtctl.ports defaults without one;
+        # a preview or hand-built runtime has no masters).
+        masters = getattr(self.runtime, "mooncake_masters", None)
+        resolved = isinstance(masters, MooncakeMasters) and masters.primary_name is not None
+        primary = masters.services[masters.primary_name] if resolved else None
+        mooncake_ports = master_ports(primary) if primary is not None else DEFAULT_MASTER_PORTS
         pool_nodes = self.nodes or (self.node,)
         pool_ips = self.node_ips or (self.node_ip,)
         values = {
@@ -104,8 +112,8 @@ class ServiceLaunchContext:
             "pool_node_count": str(len(pool_nodes)),
             # A preview runtime has no GPU count; the placeholder stands in.
             "gpus_per_node": str(getattr(self.runtime, "gpus_per_node", "<gpus_per_node>")),
-            "master_port": str(MOONCAKE_MASTER_PORT),
-            "metadata_port": str(MOONCAKE_HTTP_METADATA_PORT),
+            "master_port": str(mooncake_ports.rpc),
+            "metadata_port": str(mooncake_ports.metadata),
         }
         if self.frontend_node is not None:
             values["frontend_node"] = self.frontend_node
@@ -214,9 +222,27 @@ class ServiceKind:
 
         Kinds whose instances differ (a Ray head answers on its dashboard port, a
         Ray worker only logs that it joined) return the probe for ``ctx``; None
-        falls back to ``default_readiness_ports``.
+        falls back to ``listen_ports``.
         """
         return None
+
+    def listen_ports(self, service: ServiceConfig) -> tuple[int, ...]:
+        """Ports this service binds on each node it runs on, when the recipe gives no ``readiness``.
+
+        The port-collision checks, the TCP readiness fallback (all of them, in order)
+        and ``ServiceConfig.effective_port`` read it. Defaults to
+        ``default_readiness_ports``, also under a recipe ``command``; kinds whose
+        options move a port override it.
+        """
+        return self.default_readiness_ports
+
+    def option_ports(self, service: ServiceConfig) -> dict[str, int]:
+        """The ports among ``listen_ports`` that the recipe chooses through ``options``, by option key.
+
+        ``option_port_problem`` checks them at load against each other and against
+        the blocks the worker port allocator hands out. Empty for most kinds.
+        """
+        return {}
 
     def wait_fleet_ready(self, service: ServiceConfig, runtime: RuntimeContext, procs: list[ManagedProcess]) -> None:
         """Block until every instance is visible to the service as a whole; raise to fail the job.
@@ -245,6 +271,64 @@ class ServiceKind:
     def metrics_scrape(self, service: ServiceConfig) -> tuple[str, str | None, bool]:
         """How tachometer treats this service's metrics: ``(filter, endpoint prefix, gpu metadata)``."""
         return self.metrics_filter, self.metrics_endpoint_prefix, self.metrics_gpu_metadata
+
+
+def option_port_problem(config: SrtConfig, port_bases: Mapping[str, int] | None = None) -> str | None:
+    """Why the services' option ports (``ServiceKind.option_ports``) cannot work, or None.
+
+    A guard against obvious mistakes, like ``validate_port_bases``: an option port
+    may not be another fixed port of ``srtctl.ports`` or fall in a worker port
+    block (``port_kind_ranges``, moved by srtslurm.yaml ``port_bases`` when known),
+    and two services whose placements select the same nodes may not share a port.
+    Placements that may or may not share a node (``head`` and ``infra``) are left
+    to the launch-time collision check.
+    """
+    from srtctl.ports import fixed_ports, port_kind_ranges
+    from srtctl.services.implicit import effective_services
+
+    services = [entry.service for entry in effective_services(config) if not entry.service.external]
+    fixed = fixed_ports()
+    ranges = port_kind_ranges(port_bases)
+    for service in services:
+        for key, port in get_service_kind(service.type).option_ports(service).items():
+            if port in fixed:
+                # The Mooncake ports are these services' own defaults, ports they ran on before any option
+                # (whatever port_bases moves); the clash check below covers them.
+                if fixed[port].startswith("MOONCAKE_"):
+                    continue
+                return f"services[{service.name}].options.{key}={port} is {fixed[port]} in srtctl.ports; choose another port"
+            for kind, block in ranges:
+                if port in block:
+                    return (
+                        f"services[{service.name}].options.{key}={port} overlaps srtctl's {kind.name} worker ports "
+                        f"({block.start}-{block.stop - 1}); choose a port outside them"
+                    )
+
+    def placement(service: ServiceConfig) -> str:
+        if service.effective_pool is not None:
+            where = f"pool {service.effective_pool}"
+        else:
+            where = "infra" if service.effective_placement == "dedicated" else service.effective_placement
+        return where if service.effective_per == "node" else f"{where} per worker"
+
+    owners: dict[tuple[str, int], tuple[ServiceConfig, str | None]] = {}
+    for service in services:
+        kind = get_service_kind(service.type)
+        keys = {port: key for key, port in kind.option_ports(service).items()}
+        probe = service.readiness.probe_port if service.readiness is not None else None
+        ports = dict.fromkeys([*kind.listen_ports(service), *([probe] if probe is not None else [])])
+        for port in ports:
+            other = owners.setdefault((placement(service), port), (service, keys.get(port)))
+            if other[0] is service:
+                continue
+            key = keys.get(port) or other[1]
+            if key is None:
+                continue  # neither port comes from options: the launch-time check owns it
+            return (
+                f"services[{other[0].name}] and services[{service.name}] both use port {port} on every node of "
+                f"placement {placement(service)}; set options.{key} on one of them"
+            )
+    return None
 
 
 _SERVICE_KINDS: dict[str, ServiceKind] = {}

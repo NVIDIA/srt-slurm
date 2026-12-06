@@ -3417,12 +3417,12 @@
               "type": "null"
             }
           ],
-          "description": "For discovery-plane kinds (``etcd``, ``nats``, ``mooncake-master``): use this already-running endpoint and launch nothing; the URL is what the job's processes are pointed at.",
+          "description": "For discovery-plane kinds (``etcd``, ``nats``, ``mooncake-master``): use this already-running endpoint and launch nothing; the URL is what the job's processes are pointed at (``host[:rpc_port]`` for a ``mooncake-master``).",
           "default": null
         },
         "options": {
           "type": "object",
-          "description": "Kind-specific settings (``nats``: ``max_payload_mb``; ``mooncake-master``: ``store_config`` for vLLM, TRT-LLM and SGLang HiCache, ``device_names_by_gpu`` for vLLM; ``mooncake-store``: ``egm``). Unknown keys are rejected by the kind.",
+          "description": "Kind-specific settings (``nats``: ``max_payload_mb``; ``mooncake-master``: ``rpc_port``, ``metadata_port``, ``metrics_port``, and on the primary master ``store_config`` for vLLM, TRT-LLM and SGLang HiCache, ``device_names_by_gpu`` for vLLM; ``mooncake-store``: ``master``, ``egm``). Unknown keys are rejected by the kind.",
           "default": {}
         },
         "metrics": {

@@ -3594,9 +3594,9 @@ class SrtConfig:
 
         Per-entry checks (empty command, moving-branch source rev, ...) live on
         ``ServiceConfig.__post_init__``; a kind's ``validate`` sees the full
-        recipe (a ``mooncake-store`` needs ``engine.mooncake_kv_store``).
+        recipe (a ``mooncake-store`` needs a ``mooncake-master`` to register with).
         """
-        from srtctl.services.registry import get_service_kind
+        from srtctl.services.registry import get_service_kind, option_port_problem
 
         seen: set[str] = set()
         for service in self.services:
@@ -3604,6 +3604,10 @@ class SrtConfig:
                 raise ValidationError(f"services[].name must be unique; duplicate: {service.name!r}")
             seen.add(service.name)
             get_service_kind(service.type).validate(service, self)
+        self._validate_mooncake_masters()
+        problem = option_port_problem(self)
+        if problem is not None:
+            raise ValidationError(problem)
 
         # etcd and nats share the infra node, so they must agree on whether it is dedicated.
         if len({service.effective_placement == "dedicated" for service in self.infra_services}) > 1:
@@ -3626,6 +3630,54 @@ class SrtConfig:
                     f"services[{svc.name}].terminal needs a process to wait for; an external service launches nothing"
                 )
         self._validate_benchmark_target_service()
+
+    def _validate_mooncake_masters(self) -> None:
+        """Several ``mooncake-master`` services: every one has a reader, and an engine that reads one master finds it.
+
+        SGLang, vLLM, TRT-LLM and TokenSpeed read the primary master (the only one, or
+        the one named ``mooncake-master``); the job-wide store config file they read is
+        rendered once, so its master must have one address for the whole job.
+        """
+        from srtctl.services.config import SINGLE_NODE_PLACEMENTS
+        from srtctl.services.mooncake import mooncake_masters_of, primary_master_name, store_master_name
+
+        declared = mooncake_masters_of(self)
+        masters = [m for m in declared if m.enabled]
+        if not masters:
+            return
+        backend = self.backend
+        primary = primary_master_name(masters)
+        names = ", ".join(m.name for m in masters)
+        if backend.mooncake_kv_store is not None and not backend.mooncake_multi_master:
+            if primary is None:
+                raise ValidationError(
+                    f"engine type {backend.type} reads one Mooncake master; name one of ({names}) 'mooncake-master'"
+                )
+            service = next(m for m in masters if m.name == primary)
+            # A role placement on a one-node role runs once, like head or infra.
+            placement = service.effective_placement
+            multi_instance = service.effective_pool is not None or (
+                placement not in SINGLE_NODE_PLACEMENTS
+                and (
+                    placement not in ("prefill", "decode", "agg")
+                    or self.topology.nodes(placement) != 1
+                    or service.effective_per != "node"
+                )
+            )
+            if multi_instance and not service.external and backend.mooncake_store_configs("<infra_ip>", "<model>"):
+                raise ValidationError(
+                    f"engine type {backend.type} writes one Mooncake store config for the whole job; "
+                    f"services[{primary}] runs once per {service.effective_placement} node; give it a single-node "
+                    "placement or external"
+                )
+        bound = {store_master_name(s, declared) for s in self.services if s.enabled and s.type == "mooncake-store"}
+        for master in masters:
+            if master.name in bound or (master.name == primary and backend.mooncake_kv_store is not None):
+                continue
+            raise ValidationError(
+                f"services[{master.name}] (type mooncake-master) has no consumer: no mooncake-store binds to it "
+                "and no engine reads it"
+            )
 
     def resolve_benchmark_target_service(self) -> tuple[ServiceConfig, int] | None:
         """Return ``(service, port)`` when ``benchmark.target_service`` is set, else None."""

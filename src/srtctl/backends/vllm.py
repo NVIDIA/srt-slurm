@@ -47,7 +47,6 @@ from srtctl.ports import (
     KV_EVENTS_PORTS,
     KVBM_ZMQ_PORTS,
     LMCACHE_SERVER_PORT,
-    MOONCAKE_MASTER_PORT,
     MORIIO_HANDSHAKE_PORTS,
     MORIIO_NOTIFY_PORTS,
     NIXL_PORTS,
@@ -65,6 +64,7 @@ if TYPE_CHECKING:
     from srtctl.core.runtime import RuntimeContext
     from srtctl.core.schema import DynamoConfig, ProfilingConfig
     from srtctl.core.topology import Endpoint, NodePortAllocator, Process
+    from srtctl.services.mooncake import MooncakeView
 
 DPLaunchMode = Literal["per_gpu", "per_node"]
 
@@ -718,7 +718,7 @@ class VLLMBackend(Backend):
         return env
 
     def get_mooncake_worker_env(
-        self, infra_node_ip: str, local_hostname: str, mode: WorkerMode | None = None
+        self, master: str | MooncakeView, local_hostname: str, mode: WorkerMode | None = None
     ) -> dict[str, str]:
         """The shared MOONCAKE_* environment plus ``MOONCAKE_CONFIG_PATH``.
 
@@ -728,7 +728,7 @@ class VLLMBackend(Backend):
         ``MOONCAKE_*`` env vars directly. Every mode reads the same file,
         except a role with its own ``roles.<role>.mooncake_store_config``.
         """
-        env = super().get_mooncake_worker_env(infra_node_ip, local_hostname, mode)
+        env = super().get_mooncake_worker_env(master, local_hostname, mode)
         if env:
             env["MOONCAKE_CONFIG_PATH"] = f"/logs/{self.mooncake_store_config_filename(mode)}"
         return env
@@ -748,39 +748,42 @@ class VLLMBackend(Backend):
             return vllm_mooncake_role_config_filename(mode)
         return MOONCAKE_STORE_CONFIG_FILENAME
 
-    def mooncake_store_configs(self, infra_node_ip: str, served_model_name: str) -> dict[str, dict[str, Any]]:
+    def mooncake_store_configs(self, master: str | MooncakeView, served_model_name: str) -> dict[str, dict[str, Any]]:
         """The shared store config, plus one per role with its own keys; process-local device configs are
         written per process."""
         if self.mooncake_kv_store is None:
             return {}
-        configs = {MOONCAKE_STORE_CONFIG_FILENAME: self.build_mooncake_store_config(infra_node_ip)}
+        configs = {MOONCAKE_STORE_CONFIG_FILENAME: self.build_mooncake_store_config(master)}
         for mode in self.mooncake_store_role_modes():
-            configs[vllm_mooncake_role_config_filename(mode)] = self.build_mooncake_store_config(infra_node_ip, mode)
+            configs[vllm_mooncake_role_config_filename(mode)] = self.build_mooncake_store_config(master, mode)
         return configs
 
-    def build_mooncake_store_config(self, infra_node_ip: str, mode: WorkerMode | None = None) -> dict[str, Any]:
+    def build_mooncake_store_config(self, master: str | MooncakeView, mode: WorkerMode | None = None) -> dict[str, Any]:
         """Build the JSON payload for vLLM's ``MooncakeStoreConfig.load_from_config()``.
 
         Pass-through of ``mooncake_kv_store.store_config``, then, for ``mode``,
         its role's ``roles.<role>.mooncake_store_config`` (later wins), with
-        ``master_server_address`` force-overridden to the infra node IP
-        (the user can't know that at config time). srtslurm intentionally
+        ``master_server_address`` force-overridden to the primary master's
+        address (the user can't know that at config time). srtslurm intentionally
         does not provide defaults for the other fields — values like
         ``global_segment_size``, ``protocol``, and ``device_name`` are
         hardware-specific and silently using a default is worse than
         failing loudly. Set them explicitly in YAML; see
         ``docs/mooncake-kv-store.md``.
         """
+        from srtctl.services.mooncake import as_view
+
+        primary = as_view(master).require_primary("engine type vllm")
         result: dict[str, Any] = {}
         if self.mooncake_kv_store is not None and self.mooncake_kv_store.store_config:
             result.update(self.mooncake_kv_store.store_config)
         if mode is not None:
             result.update(role_mooncake_store_config(self.roles, mode))
-        result["master_server_address"] = f"{infra_node_ip}:{MOONCAKE_MASTER_PORT}"
+        result["master_server_address"] = primary.master_server_address
         return result
 
     def build_mooncake_process_config(
-        self, process: Process, infra_node_ip: str, gpus_per_node: int
+        self, process: Process, master: str | MooncakeView, gpus_per_node: int
     ) -> tuple[str, dict[str, Any]] | None:
         """Return an opt-in process-local filename/payload, using physical GPU IDs.
 
@@ -801,7 +804,7 @@ class VLLMBackend(Backend):
         # name when a process spans multiple GPUs mapped to the same HCA.
         process_devices = list(dict.fromkeys(devices[gpu] for gpu in gpu_ids))
         mode = process.endpoint_mode
-        payload = self.build_mooncake_store_config(infra_node_ip, mode)
+        payload = self.build_mooncake_store_config(master, mode)
         payload["device_name"] = ",".join(process_devices)
         role = f"{mode}_" if role_mooncake_store_config(self.roles, mode) else ""
         filename = f"mooncake_store_config_{role}gpu" + "-".join(map(str, gpu_ids)) + ".json"

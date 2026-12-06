@@ -73,12 +73,14 @@ def test_rendered_configs_match_worker_environment(tmp_path):
         infra_node_ip="infra",
         gpus_per_node=4,
         model_path=Path("/model"),
+        nodes=SimpleNamespace(head="n0"),
     )
     context = SimpleNamespace(
         config=SimpleNamespace(backend=b, backend_for_role=lambda _mode: b),
         backend=b,
         runtime=runtime,
         backend_processes=workers,
+        mooncake_view=lambda _node, _consumer="worker": "infra",
     )
     SweepOrchestrator._write_mooncake_store_config(context)
     assert sorted(p.name for p in tmp_path.iterdir()) == [
@@ -100,7 +102,14 @@ def test_default_writer_and_worker_keep_shared_config(tmp_path):
     context = SimpleNamespace(
         config=SimpleNamespace(backend=b, backend_for_role=lambda _mode: b),
         backend=b,
-        runtime=SimpleNamespace(log_dir=tmp_path, infra_node_ip="infra", gpus_per_node=4, model_path=Path("/model")),
+        runtime=SimpleNamespace(
+            log_dir=tmp_path,
+            infra_node_ip="infra",
+            gpus_per_node=4,
+            model_path=Path("/model"),
+            nodes=SimpleNamespace(head="n0"),
+        ),
+        mooncake_view=lambda _node, _consumer="worker": "infra",
     )
     SweepOrchestrator._write_mooncake_store_config(context)
     assert [p.name for p in tmp_path.iterdir()] == ["mooncake_store_config.json"]

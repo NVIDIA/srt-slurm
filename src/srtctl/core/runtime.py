@@ -33,6 +33,7 @@ HF_MODEL_CACHE_MOUNT = Path("/srtctl-model-cache")
 
 if TYPE_CHECKING:
     from srtctl.core.schema import DynamoConfig, SrtConfig
+    from srtctl.services.mooncake import MooncakeMasters
 
 
 @dataclass(frozen=True)
@@ -446,6 +447,8 @@ class RuntimeContext:
     frontend_port: int = FRONTEND_PUBLIC_PORT
     # Listener node from the frontend topology, supplied to worker command builders.
     frontend_node: str | None = None
+    # Where each mooncake-master runs, supplied to service kinds and worker command builders.
+    mooncake_masters: "MooncakeMasters | None" = None
     # Override benchmark endpoint when benchmark.target_service routes requests through a service.
     benchmark_target_host: str | None = None
     benchmark_target_port: int | None = None

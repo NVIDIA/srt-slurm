@@ -1,0 +1,85 @@
+# Two Mooncake masters in one job, each with its own pool and ports.
+#
+# The SGLang workers read the primary master, the one named `mooncake-master`, through
+# MOONCAKE_MASTER and MOONCAKE_TE_META_DATA_SERVER. `mc-master-b` runs next to it on the infra
+# node on its own ports (8710-8712), and a standalone store registers its prefill-node DRAM
+# there, a pool outside the workers' HiCache. With more than one master, every mooncake-store
+# names the one it registers with in `options.master`. See
+# docs/services.md#several-mooncake-master-services.
+#
+# Aliases (`qwen3-0.6b`, `sglang`) resolve through srtslurm.yaml; see examples/README.md.
+
+schema: 2
+name: "qwen3-0.6b-sglang-mooncake-two-masters"
+
+slurm:
+  time_limit: "00:30:00"
+
+model:
+  path: "qwen3-0.6b"
+  container: "sglang"
+  precision: "bf16"
+
+resources:
+  gpu_type: "h100"
+  gpus_per_node: 8
+frontend:
+  type: sglang-router
+  enable_multiple_frontends: false
+
+engine: sglang
+roles:
+  prefill:
+    nodes: 1
+    workers: 1
+    gpus: 1
+    env:
+      MOONCAKE_GLOBAL_SEGMENT_SIZE: "0"
+    args:
+      served-model-name: "Qwen/Qwen3-0.6B"
+      tensor-parallel-size: 1
+      context-length: 4096
+      disaggregation-transfer-backend: mooncake
+      enable-hierarchical-cache: true
+      hicache-storage-backend: mooncake
+  decode:
+    nodes: 1                               # its own node: each python store binds the same REST port
+    workers: 1
+    gpus: 1
+    args:
+      served-model-name: "Qwen/Qwen3-0.6B"
+      tensor-parallel-size: 1
+      context-length: 4096
+      disaggregation-transfer-backend: mooncake
+
+services:
+  - name: mooncake-master                  # the primary: the workers read this one
+    type: mooncake-master
+  - name: mc-master-b                      # a second pool on the same node, on its own ports
+    type: mooncake-master
+    options:
+      rpc_port: 8710
+      metadata_port: 8711
+      metrics_port: 8712
+  - name: decode-dram                      # the workers' HiCache L3 segments
+    type: mooncake-store
+    placement:
+      node: decode
+    env:
+      MOONCAKE_GLOBAL_SEGMENT_SIZE: 100gb
+    options:
+      master: mooncake-master
+  - name: pool-b
+    type: mooncake-store
+    placement:
+      node: prefill
+    env:
+      MOONCAKE_GLOBAL_SEGMENT_SIZE: 100gb
+    options:
+      master: mc-master-b
+
+benchmark:
+  type: "sa-bench"
+  isl: 1024
+  osl: 128
+  concurrencies: "8"

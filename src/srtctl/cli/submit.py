@@ -84,7 +84,7 @@ from srtctl.core.schema import SrtConfig, installs_dynamo
 from srtctl.core.status import create_job_record
 from srtctl.core.validation import preflight_config_variants
 from srtctl.frontends.dynamo import router_policy_config_path
-from srtctl.ports import FRONTEND_PUBLIC_PORT, MOONCAKE_MASTER_PORT
+from srtctl.ports import FRONTEND_PUBLIC_PORT
 from srtctl.runtime_scripts.dynamo_wheels import arch_from_binary, detect_target_arch
 from srtctl.status_server.server import add_arguments as add_status_server_arguments
 from srtctl.status_server.server import serve as serve_status_server
@@ -663,9 +663,11 @@ def show_config_details(config: SrtConfig) -> None:
     # Plain lines, not a Table: repo URLs and long argv overflow a narrow console and a
     # Table would wrap or truncate them. crop=False keeps each value intact on one line.
     from srtctl.services.implicit import effective_services
+    from srtctl.services.mooncake import mooncake_masters_of, store_master_name
     from srtctl.services.registry import get_service_kind
 
     effective = effective_services(config)
+    mooncake_masters = mooncake_masters_of(config)
     if effective:
         console.print("[bold cyan]Services:[/]")
         for entry in effective:
@@ -686,6 +688,8 @@ def show_config_details(config: SrtConfig) -> None:
                 console.print(f"    [yellow]external:[/] {service.external} (not launched)", crop=False)
                 continue
             console.print(f"    [yellow]command:[/] {shlex.join(service.preview_command())}", crop=False)
+            if service.type == "mooncake-store" and sum(m.enabled for m in mooncake_masters) > 1:
+                console.print(f"    [yellow]master:[/] {store_master_name(service, mooncake_masters)}")
             container = service.container or get_service_kind(service.type).container_fallback(config)
             launch_kind = get_service_kind(service.type)
             container_label = "<host-native>" if launch_kind.host_native(service) else container or "<job container>"
@@ -698,8 +702,8 @@ def show_config_details(config: SrtConfig) -> None:
                 console.print(f"    [yellow]build_command:[/] {shlex.join(service.build_command)}", crop=False)
             if service.readiness is not None:
                 console.print(f"    [yellow]readiness:[/] {service.readiness.describe()}")
-            elif get_service_kind(service.type).default_readiness_ports:
-                ports = ", ".join(f"tcp/{p}" for p in get_service_kind(service.type).default_readiness_ports)
+            elif get_service_kind(service.type).listen_ports(service):
+                ports = ", ".join(f"tcp/{p}" for p in get_service_kind(service.type).listen_ports(service))
                 console.print(f"    [yellow]readiness:[/] {ports} (kind default)")
             if service.options:
                 console.print(f"    [yellow]options:[/] {service.options}", crop=False)
@@ -924,7 +928,13 @@ def show_config_details(config: SrtConfig) -> None:
                 details.add_row(
                     "mooncake", "process config", f"/logs/mooncake_store_config{role}_gpu<physical-ids>.json"
                 )
-            details.add_row("mooncake", "master_port", f"{MOONCAKE_MASTER_PORT} (auto)")
+            for name, text in _mooncake_master_rows(config):
+                details.add_row("mooncake", name, text)
+            # The store configs point at the primary master, with placeholder addresses (<infra_ip>).
+            from srtctl.services.mooncake import preview_masters
+
+            preview = preview_masters(config)
+            master = "<infra_ip>" if preview is None else preview.view("<head>", "the job-wide Mooncake store config")
             if mooncake_cfg.master_extra_args:
                 details.add_row("mooncake", "master_extra_args", shlex.join(mooncake_cfg.master_extra_args))
             if isinstance(backend, VLLMBackend):
@@ -933,7 +943,7 @@ def show_config_details(config: SrtConfig) -> None:
                 # so operators can sanity-check protocol/device_name/sizes
                 # before submitting. infra IP is unknown until allocation, so
                 # use a placeholder for master_server_address.
-                store_cfg = backend.build_mooncake_store_config("<infra_ip>")
+                store_cfg = backend.build_mooncake_store_config(master)
                 details.add_row(
                     "mooncake",
                     "store_config",
@@ -951,7 +961,7 @@ def show_config_details(config: SrtConfig) -> None:
                     details.add_row(
                         "mooncake",
                         f"store_config ({mode})",
-                        json.dumps(backend.build_mooncake_store_config("<infra_ip>", mode), indent=2),
+                        json.dumps(backend.build_mooncake_store_config(master, mode), indent=2),
                     )
             elif isinstance(backend, SGLangBackend) and backend.mooncake_store_configs("<infra_ip>", "<model>"):
                 # HiCache Mooncake roles read the client config rendered from options.store_config.
@@ -963,7 +973,7 @@ def show_config_details(config: SrtConfig) -> None:
                         f"{path['SGLANG_HICACHE_MOONCAKE_CONFIG_PATH']} (auto)",
                     )
                 details.add_row(
-                    "mooncake", "store_config", json.dumps(backend.build_mooncake_store_config("<infra_ip>"), indent=2)
+                    "mooncake", "store_config", json.dumps(backend.build_mooncake_store_config(master), indent=2)
                 )
             elif isinstance(backend, TRTLLMBackend):
                 # One client config per role using the mooncake-store connector; the
@@ -976,12 +986,42 @@ def show_config_details(config: SrtConfig) -> None:
                     details.add_row(
                         "mooncake",
                         f"store_config ({mode})",
-                        json.dumps(
-                            backend.build_mooncake_store_config(mode, "<infra_ip>", served_model_name), indent=2
-                        ),
+                        json.dumps(backend.build_mooncake_store_config(mode, master, served_model_name), indent=2),
                     )
 
         console.print(Panel(details, border_style="blue"))
+
+
+def _mooncake_master_rows(config: SrtConfig) -> list[tuple[str, str]]:
+    """Dry-run rows for the mooncake-master services: one ``master_port`` row for the default single master."""
+    from srtctl.services.mooncake import (
+        DEFAULT_MASTER_PORTS,
+        external_address,
+        master_ports,
+        mooncake_masters_of,
+        preview_node,
+        primary_master_name,
+    )
+
+    masters = [m for m in mooncake_masters_of(config) if m.enabled]
+    if not masters:
+        return []
+    only = masters[0]
+    if len(masters) == 1 and not only.external and master_ports(only) == DEFAULT_MASTER_PORTS:
+        return [("master_port", f"{DEFAULT_MASTER_PORTS.rpc} (auto)")]
+    primary = primary_master_name(masters)
+    rows = []
+    for master in masters:
+        ports = master_ports(master)
+        if master.external:
+            host, rpc = external_address(master)
+            where = "external"
+        else:
+            host, rpc = preview_node(master), ports.rpc
+            where = "one per node" if master.effective_placement not in ("head", "infra", "dedicated") else "auto"
+        role = ", primary" if master.name == primary else ""
+        rows.append((f"master {master.name}", f"{host}:{rpc}  metadata :{ports.metadata}  ({where}{role})"))
+    return rows
 
 
 def _cpu_power_exporter_problem(srtctl_source: Path) -> str | None:

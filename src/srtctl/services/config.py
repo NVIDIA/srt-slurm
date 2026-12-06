@@ -349,11 +349,14 @@ class ServiceConfig:
             exporters) declared here by name.
         external: For discovery-plane kinds (``etcd``, ``nats``,
             ``mooncake-master``): use this already-running endpoint and launch
-            nothing; the URL is what the job's processes are pointed at.
+            nothing; the URL is what the job's processes are pointed at
+            (``host[:rpc_port]`` for a ``mooncake-master``).
         options: Kind-specific settings (``nats``: ``max_payload_mb``;
-            ``mooncake-master``: ``store_config`` for vLLM, TRT-LLM and SGLang
-            HiCache, ``device_names_by_gpu`` for vLLM; ``mooncake-store``:
-            ``egm``). Unknown keys are rejected by the kind.
+            ``mooncake-master``: ``rpc_port``, ``metadata_port``,
+            ``metrics_port``, and on the primary master ``store_config`` for
+            vLLM, TRT-LLM and SGLang HiCache, ``device_names_by_gpu`` for vLLM;
+            ``mooncake-store``: ``master``, ``egm``). Unknown keys are rejected
+            by the kind.
         metrics: Prometheus endpoints this service serves: one mapping or a
             list of ``{port, path, nodes, name}`` (``path`` defaults to
             ``/metrics``, ``nodes`` to ``all``). Tachometer scrapes each on every
@@ -541,10 +544,10 @@ class ServiceConfig:
 
     @property
     def effective_port(self) -> int | None:
-        """First declared or kind-default readiness TCP/HTTP port, if any."""
+        """First declared readiness TCP/HTTP port, else the first port the kind listens on, if any."""
         from srtctl.services.registry import get_service_kind
 
         if self.readiness is not None:
             return self.readiness.probe_port
-        ports = get_service_kind(self.type).default_readiness_ports
+        ports = get_service_kind(self.type).listen_ports(self)
         return ports[0] if ports else None

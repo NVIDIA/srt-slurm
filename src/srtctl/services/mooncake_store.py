@@ -6,8 +6,8 @@
 Lets inference workers run embedded Mooncake clients with
 ``MOONCAKE_GLOBAL_SEGMENT_SIZE=0`` while dedicated per-node stores own the DRAM
 segments (decode nodes contribute host memory without an in-process HiCache
-pool). Requires ``engine.mooncake_kv_store``, which is what launches the master
-the store registers with. Starts before workers and is critical by default.
+pool). Registers with a ``mooncake-master`` service: the only one, or the one
+``options.master`` names. Starts before workers and is critical by default.
 
 ``options.egm`` lends each NUMA socket's host DRAM as an EGM segment that
 clients reach over NVLink, through ``runtime_scripts/mooncake_egm_store.py``
@@ -24,9 +24,15 @@ from typing import TYPE_CHECKING, Any
 
 from marshmallow import ValidationError
 
-from srtctl.ports import MOONCAKE_HTTP_METADATA_PORT, MOONCAKE_MASTER_PORT
 from srtctl.runtime_scripts.mooncake_egm_store import P2P_HANDSHAKE, READY_MARKER
 from srtctl.services.config import LogProbe, ServiceReadinessConfig
+from srtctl.services.mooncake import (
+    MooncakeMasterAddress,
+    MooncakeMasters,
+    as_view,
+    mooncake_masters_of,
+    store_master_name,
+)
 from srtctl.services.registry import ServiceKind, ServiceLaunchContext, register_service
 
 if TYPE_CHECKING:
@@ -149,15 +155,11 @@ class MooncakeStoreService(ServiceKind):
     default_start = "before_workers"
     default_critical = True
     # egm: lend each NUMA socket's DRAM as an EGM segment (MooncakeEgmOptions).
-    option_keys = ("egm",)
+    # master: the mooncake-master service to register with; required with several.
+    option_keys = ("egm", "master")
 
     def validate(self, service: ServiceConfig, config: SrtConfig) -> None:
-        store = config.backend.mooncake_kv_store
-        if store is None:
-            raise ValidationError(
-                f"services[{service.name}] (type mooncake-store) requires engine.mooncake_kv_store, "
-                "which launches the master the store registers with"
-            )
+        store_master_name(service, mooncake_masters_of(config))
         if MooncakeEgmOptions.from_service(service) is None:
             return
         label = f"services[{service.name}]"
@@ -170,7 +172,8 @@ class MooncakeStoreService(ServiceKind):
                 f"{label}.readiness.timeout_seconds must exceed {EGM_READINESS_MARGIN_SECONDS}: the EGM launcher's "
                 f"startup timeout is {EGM_READINESS_MARGIN_SECONDS}s shorter, so it fires first"
             )
-        client = store.store_config or {}
+        store = config.backend.mooncake_kv_store
+        client = (store.store_config if store is not None else None) or {}
         mismatched = {key: client.get(key) for key, value in EGM_CLIENT_CONFIG.items() if client.get(key) != value}
         if mismatched:
             raise ValidationError(
@@ -200,12 +203,22 @@ class MooncakeStoreService(ServiceKind):
         # The recipe may pin a specific NIC identity by setting this itself.
         return {"MOONCAKE_LOCAL_HOSTNAME": ctx.node_ip}
 
+    @staticmethod
+    def bound_master(service: ServiceConfig, ctx: ServiceLaunchContext) -> MooncakeMasterAddress:
+        """The master this store registers with, as reached from ``ctx.node``."""
+        # A context built without a job (tests, previews) has no resolved masters: the infra node's.
+        masters = getattr(ctx.runtime, "mooncake_masters", None)
+        if not isinstance(masters, MooncakeMasters):
+            return as_view(ctx.runtime.infra_node_ip).require_primary(f"services[{service.name}]")
+        name = store_master_name(service, list(masters.services.values()))
+        return masters.address(name, ctx.node, f"services[{service.name}]")
+
     def forced_environment(self, service: ServiceConfig, ctx: ServiceLaunchContext) -> dict[str, str]:
-        infra_ip = ctx.runtime.infra_node_ip
-        metadata = f"http://{infra_ip}:{MOONCAKE_HTTP_METADATA_PORT}/metadata"
+        master = self.bound_master(service, ctx)
+        metadata = master.metadata_url
         if MooncakeEgmOptions.from_service(service) is not None:
             metadata = P2P_HANDSHAKE
-        return {"MOONCAKE_MASTER": f"{infra_ip}:{MOONCAKE_MASTER_PORT}", "MOONCAKE_TE_META_DATA_SERVER": metadata}
+        return {"MOONCAKE_MASTER": master.master_server_address, "MOONCAKE_TE_META_DATA_SERVER": metadata}
 
     def readiness(self, service: ServiceConfig, ctx: ServiceLaunchContext) -> ServiceReadinessConfig | None:
         if MooncakeEgmOptions.from_service(service) is None:

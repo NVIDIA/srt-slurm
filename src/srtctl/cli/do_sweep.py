@@ -163,7 +163,7 @@ class SweepOrchestrator(
     def worker_runtime(self) -> RuntimeContext:
         """Give engines the listener node selected by the frontend's topology resolver."""
         topology = self._compute_frontend_topology()
-        return replace(self.runtime, frontend_node=topology.frontend_nodes[0])
+        return replace(self.runtime, frontend_node=topology.frontend_nodes[0], mooncake_masters=self.mooncake_masters)
 
     def start_head_infrastructure(self, registry: ProcessRegistry) -> None:
         """Start the discovery plane (etcd, NATS) as services.
@@ -181,13 +181,17 @@ class SweepOrchestrator(
         HiCache Mooncake client reads ``SGLANG_HICACHE_MOONCAKE_CONFIG_PATH``.
 
         Written into log_dir (mounted at /logs in every worker) before workers
-        start, pointing at the Mooncake master on the infra node.
+        start, pointing at the primary Mooncake master (one file for the whole job,
+        resolved from the head node).
         """
         backend = self.config.backend
         served_model_name = backend.get_served_model_name(self.runtime.model_path.name)
-        for filename, store_cfg in backend.mooncake_store_configs(
-            self.runtime.infra_node_ip, served_model_name
-        ).items():
+        # Ask with a bare host first: a recipe whose engine writes no file needs no single primary.
+        configs = backend.mooncake_store_configs(self.runtime.infra_node_ip, served_model_name)
+        if configs:
+            master = self.mooncake_view(self.runtime.nodes.head, "the job-wide Mooncake store config")
+            configs = backend.mooncake_store_configs(master, served_model_name)
+        for filename, store_cfg in configs.items():
             store_cfg_path = self.runtime.log_dir / filename
             store_cfg_path.write_text(json.dumps(store_cfg, indent=2))
             logger.info("Wrote mooncake_store_config to %s: %s", store_cfg_path, store_cfg)
@@ -199,7 +203,7 @@ class SweepOrchestrator(
         written: set[str] = set()
         for process in self.backend_processes:
             local_config = backend.build_mooncake_process_config(
-                process, self.runtime.infra_node_ip, self.runtime.gpus_per_node
+                process, self.mooncake_view(process.node, f"{process.endpoint_mode} worker"), self.runtime.gpus_per_node
             )
             if local_config is not None:
                 filename, payload = local_config

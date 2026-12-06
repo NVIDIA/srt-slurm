@@ -204,6 +204,42 @@ CONFIGURABLE_PORT_KINDS: tuple[PortKind, ...] = (
 )
 
 
+# Processes per node (per job for a kind that is not per node) ``port_kind_ranges`` assumes a block holds.
+PORT_BLOCK_SLOTS = 64
+
+
+def fixed_ports() -> dict[int, str]:
+    """Every fixed port this module assigns, by value: the name of its ``*_PORT`` constant."""
+    return {
+        value: constant
+        for constant, value in globals().items()
+        if constant.endswith("_PORT") and isinstance(value, int) and not isinstance(value, bool)
+    }
+
+
+def port_kind_ranges(port_bases: Mapping[str, int] | None = None) -> list[tuple[PortKind, range]]:
+    """The block each allocator kind hands out from, sorted by first port.
+
+    A block is ``[base, base + stride * PORT_BLOCK_SLOTS)``, cut at the next kind's base. ``port_bases``
+    (srtslurm.yaml) moves a kind's first port. A guard for ports chosen next to the allocator's (the
+    mooncake services' option ports), not an overlap check: the allocator never hands out past the
+    processes a node runs.
+    """
+    bases = dict(port_bases or {})
+    kinds = {value.name: value for value in globals().values() if isinstance(value, PortKind)}
+    starts = sorted(
+        ((bases.get(name, kind.base), kind) for name, kind in kinds.items()), key=lambda s: (s[0], s[1].name)
+    )
+    ranges = []
+    for i, (start, kind) in enumerate(starts):
+        end = start + kind.stride * PORT_BLOCK_SLOTS
+        following = [other for other, _ in starts[i + 1 :] if other > start]
+        if following:
+            end = min(end, following[0])
+        ranges.append((kind, range(start, end)))
+    return ranges
+
+
 def validate_port_bases(port_bases: Mapping[str, int]) -> dict[str, int]:
     """Check srtslurm.yaml ``port_bases`` and return it as ``NodePortAllocator`` bases.
 

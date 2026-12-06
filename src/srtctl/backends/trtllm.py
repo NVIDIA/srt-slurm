@@ -28,13 +28,14 @@ from srtctl.backends.base import (
     role_mooncake_store_config,
 )
 from srtctl.backends.sidecar import build_sidecar_launch_command, get_dynamo_sidecar_config, sidecar_grpc_port
-from srtctl.ports import DYN_SYSTEM_PORT_BASE, MOONCAKE_MASTER_PORT, TRTLLM_DIST_INIT_PORTS
+from srtctl.ports import DYN_SYSTEM_PORT_BASE, TRTLLM_DIST_INIT_PORTS
 
 if TYPE_CHECKING:
     from srtctl.backends.base import SrunConfig
     from srtctl.core.runtime import RuntimeContext
     from srtctl.core.schema import DynamoConfig, ProfilingConfig
     from srtctl.core.topology import Endpoint, NodePortAllocator, Process
+    from srtctl.services.mooncake import MooncakeView
 
 
 _PYDANTIC_BOOL = TypeAdapter(bool)
@@ -523,44 +524,47 @@ class TRTLLMBackend(Backend):
         return tuple(mode for mode in modes if self.uses_mooncake_store(mode))
 
     def build_mooncake_store_config(
-        self, mode: WorkerMode, infra_node_ip: str, served_model_name: str
+        self, mode: WorkerMode, master: "str | MooncakeView", served_model_name: str
     ) -> dict[str, Any]:
         """The Mooncake client config a ``mode`` worker reads from ``MOONCAKE_CONFIG_PATH``.
 
         Layers, later wins: the role default and ``model_key`` (the served model name;
         the pool belongs to this job alone), the service's ``options.store_config``, then
         ``roles.<mode>.mooncake_store_config``. Keys pass through to TRT-LLM's reader,
-        which supplies its own defaults. ``master_server_address`` is always the master
-        srtslurm launches; a value set by hand is ignored, as for vLLM.
+        which supplies its own defaults. ``master_server_address`` is always the primary
+        master srtslurm launches; a value set by hand is ignored, as for vLLM.
         """
+        from srtctl.services.mooncake import as_view
+
+        primary = as_view(master).require_primary("engine type trtllm")
         payload: dict[str, Any] = {"role": TRTLLM_MOONCAKE_DEFAULT_ROLES[mode], "model_key": served_model_name}
         store = self.mooncake_kv_store
         if store is not None:
             payload.update(store.store_config or {})
         payload.update(role_mooncake_store_config(self.roles, mode))
-        payload["master_server_address"] = f"{infra_node_ip}:{MOONCAKE_MASTER_PORT}"
+        payload["master_server_address"] = primary.master_server_address
         return payload
 
-    def mooncake_store_configs(self, infra_node_ip: str, served_model_name: str) -> dict[str, dict[str, Any]]:
+    def mooncake_store_configs(self, master: "str | MooncakeView", served_model_name: str) -> dict[str, dict[str, Any]]:
         """One client config per role that uses the ``mooncake-store`` connector."""
         if self.mooncake_kv_store is None:
             return {}
         return {
             trtllm_mooncake_store_config_filename(mode): self.build_mooncake_store_config(
-                mode, infra_node_ip, served_model_name
+                mode, master, served_model_name
             )
             for mode in self.mooncake_store_modes()
         }
 
     def get_mooncake_worker_env(
-        self, infra_node_ip: str, local_hostname: str, mode: WorkerMode | None = None
+        self, master: "str | MooncakeView", local_hostname: str, mode: WorkerMode | None = None
     ) -> dict[str, str]:
         """The shared MOONCAKE_* environment plus this role's ``MOONCAKE_CONFIG_PATH``.
 
         Set on the srun task, so every rank ``trtllm-llmapi-launch`` starts inherits
         it; a path exported from inside the engine process would not reach them.
         """
-        env = super().get_mooncake_worker_env(infra_node_ip, local_hostname, mode)
+        env = super().get_mooncake_worker_env(master, local_hostname, mode)
         if env and mode is not None and self.uses_mooncake_store(mode):
             env["MOONCAKE_CONFIG_PATH"] = f"/logs/{trtllm_mooncake_store_config_filename(mode)}"
         return env

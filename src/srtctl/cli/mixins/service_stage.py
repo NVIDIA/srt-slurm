@@ -34,6 +34,7 @@ before the worker-count health gate and telemetry). See ``docs/services.md``.
 
 from __future__ import annotations
 
+import functools
 import logging
 import shlex
 import subprocess
@@ -48,7 +49,14 @@ from srtctl.core.readiness import ProcessDied, wait_until_ready
 from srtctl.core.slurm import get_hostname_ip, start_srun_process
 from srtctl.services.config import ServiceReadinessConfig, TcpProbe
 from srtctl.services.implicit import discovery_env, effective_services
-from srtctl.services.registry import ServiceLaunchContext, get_service_kind
+from srtctl.services.mooncake import (
+    MooncakeMasters,
+    MooncakeView,
+    mooncake_masters_of,
+    resolve_masters,
+    store_master_name,
+)
+from srtctl.services.registry import ServiceLaunchContext, get_service_kind, option_port_problem
 
 if TYPE_CHECKING:
     from srtctl.core.runtime import RuntimeContext
@@ -179,11 +187,11 @@ class ServiceStageMixin:
 
     @staticmethod
     def _readiness_ports(service: ServiceConfig) -> tuple[int, ...]:
-        """Ports the service is known to listen on: its probe's, or the kind's defaults."""
+        """Ports the service is known to listen on: its probe's, or the kind's ``listen_ports``."""
         if service.readiness is not None:
             port = service.readiness.probe_port
             return (port,) if port is not None else ()
-        return get_service_kind(service.type).default_readiness_ports
+        return get_service_kind(service.type).listen_ports(service)
 
     def _check_port_collisions(self, services: list[ServiceConfig]) -> None:
         """Two services that both listen on the same readiness port cannot share a node."""
@@ -198,6 +206,55 @@ class ServiceStageMixin:
                             f"services[{service.name}] and services[{other}] both listen on port "
                             f"{port} on node {node}; give them disjoint placements or ports"
                         )
+
+    # -- Mooncake masters ----------------------------------------------------------
+
+    @functools.cached_property
+    def mooncake_masters(self) -> MooncakeMasters | None:
+        """Where each mooncake-master runs in this allocation; None when the job runs none."""
+        known = {
+            self.runtime.nodes.infra: self.runtime.infra_node_ip,
+            self.runtime.nodes.head: self.runtime.head_node_ip,
+        }
+        return resolve_masters(
+            self.config,
+            self.service_nodes,
+            lambda node: known.get(node) or get_hostname_ip(node, self.runtime.network_interface),
+        )
+
+    @functools.cached_property
+    def service_runtime(self) -> RuntimeContext:
+        """The runtime service kinds see: ``self.runtime`` with the resolved Mooncake masters."""
+        masters = self.mooncake_masters
+        return self.runtime if masters is None else replace(self.runtime, mooncake_masters=masters)
+
+    def mooncake_view(self, node: str, consumer: str = "worker") -> str | MooncakeView:
+        """The masters a consumer on ``node`` reads, for the backend hooks (a bare infra IP without masters)."""
+        masters = self.mooncake_masters
+        return self.runtime.infra_node_ip if masters is None else masters.view(node, consumer)
+
+    def mooncake_preflight(self) -> None:
+        """Resolve every Mooncake consumer's master once, before anything starts, so a bad placement fails fast."""
+        if getattr(self, "_mooncake_preflight_done", False):
+            return
+        self._mooncake_preflight_done = True
+        masters = self.mooncake_masters
+        if masters is None:
+            return
+        problem = option_port_problem(self.config, self.runtime.port_bases)
+        if problem is not None:
+            raise ValueError(problem)
+        declared = mooncake_masters_of(self.config)
+        for entry in effective_services(self.config):
+            store = entry.service
+            if store.type != "mooncake-store" or store.external:
+                continue
+            name = store_master_name(store, declared)
+            for node in self.service_nodes(store):
+                masters.address(name, node, f"services[{store.name}]")
+        for process in self.backend_processes:
+            if self.config.backend_for_role(process.endpoint_mode).mooncake_kv_store is not None:
+                masters.view(process.node, f"{process.endpoint_mode} worker")
 
     # -- one-shot steps (clone, build) ----------------------------------------------
 
@@ -443,13 +500,13 @@ class ServiceStageMixin:
             )
 
     def _wait_service_ready(self, proc: ManagedProcess, service: ServiceConfig, ctx: ServiceLaunchContext) -> None:
-        """The recipe's ``readiness`` probe, else the kind's per-instance probe, else each default port in turn."""
+        """The recipe's ``readiness`` probe, else the kind's per-instance probe, else each listen port in turn."""
         instance_probe = self._instance_readiness(service, ctx)
         if instance_probe is not None:
             self._wait_ready(proc, service, instance_probe)
             return
         kind = get_service_kind(service.type)
-        for port in kind.default_readiness_ports:
+        for port in kind.listen_ports(service):
             probe = ServiceReadinessConfig(tcp=TcpProbe(port=port), timeout_seconds=kind.default_readiness_timeout)
             self._wait_ready(proc, service, probe)
 
@@ -483,6 +540,7 @@ class ServiceStageMixin:
         and raises. The started processes are also returned. A service with
         ``external`` set launches nothing; its address is injected instead.
         """
+        self.mooncake_preflight()
         effective = [entry for entry in effective_services(self.config) if not entry.service.external]
         phase = [entry for entry in effective if entry.service.effective_start == start]
         if not phase:
@@ -524,7 +582,7 @@ class ServiceStageMixin:
                 ip_of = dict(zip(nodes, node_ips, strict=True))
                 contexts = [
                     ServiceLaunchContext(
-                        runtime=self.runtime,
+                        runtime=self.service_runtime,
                         node=node,
                         node_ip=ip_of[node],
                         node_id=worker_order.get(node, index),

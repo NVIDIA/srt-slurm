@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, Optional, TypeAlias
 
 from marshmallow import ValidationError, fields
 
-from srtctl.ports import DYN_SYSTEM_PORT_BASE, MOONCAKE_HTTP_METADATA_PORT, MOONCAKE_MASTER_PORT
+from srtctl.ports import DYN_SYSTEM_PORT_BASE
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from srtctl.core.runtime import RuntimeContext
     from srtctl.core.schema import ProfilingConfig
     from srtctl.core.topology import Endpoint, NodePortAllocator, Process
+    from srtctl.services.mooncake import MooncakeView
 
 
 WorkerMode: TypeAlias = Literal["prefill", "decode", "agg"]
@@ -198,6 +199,10 @@ class Backend(ABC):
         """
         return None
 
+    #: Whether the engine reads several mooncake-master services at once (ATOM's per-NIC pools);
+    #: other engines read one, the primary, through get_mooncake_worker_env and mooncake_store_configs.
+    mooncake_multi_master: ClassVar[bool] = False
+
     @property
     def failover(self) -> "VLLMFailoverConfig | None":
         """Shadow engine recovery, or None when the engine has none.
@@ -315,7 +320,7 @@ class Backend(ABC):
         return None
 
     def get_mooncake_worker_env(
-        self, infra_node_ip: str, local_hostname: str, mode: WorkerMode | None = None
+        self, master: "str | MooncakeView", local_hostname: str, mode: WorkerMode | None = None
     ) -> dict[str, str]:
         """MOONCAKE_* environment for a worker; empty when mooncake_kv_store is None.
 
@@ -323,26 +328,31 @@ class Backend(ABC):
           user can override it in mooncake_kv_store.env if they need something
           custom (e.g. a specific RDMA NIC IP).
         - MOONCAKE_MASTER and MOONCAKE_TE_META_DATA_SERVER are always set by
-          srtslurm to point at the infra-node mooncake_master, and override any
-          user-supplied value (the user can't know the infra IP at config time).
+          srtslurm to point at the primary mooncake-master as the worker's node
+          reaches it, and override any user-supplied value (the user can't know
+          the master's IP at config time).
 
         Args:
-            infra_node_ip: Resolved IP of the infra node where mooncake_master runs.
+            master: The masters the worker's node sees (``services/mooncake.py``); a bare
+                host is the primary master there at the default ports.
             local_hostname: Resolved IP of the worker's own node, for peer-to-peer
                 transfers. Defaults to the worker's primary network interface IP.
             mode: The worker's mode, for engines whose client config differs by role.
         """
+        from srtctl.services.mooncake import as_view
+
         store = self.mooncake_kv_store
         if store is None:
             return {}
+        primary = as_view(master).require_primary(f"engine type {self.type}")
         return {
             "MOONCAKE_LOCAL_HOSTNAME": local_hostname,
             **store.env,
-            "MOONCAKE_MASTER": f"{infra_node_ip}:{MOONCAKE_MASTER_PORT}",
-            "MOONCAKE_TE_META_DATA_SERVER": f"http://{infra_node_ip}:{MOONCAKE_HTTP_METADATA_PORT}/metadata",
+            "MOONCAKE_MASTER": primary.master_server_address,
+            "MOONCAKE_TE_META_DATA_SERVER": primary.metadata_url,
         }
 
-    def mooncake_store_configs(self, infra_node_ip: str, served_model_name: str) -> dict[str, dict[str, Any]]:
+    def mooncake_store_configs(self, master: "str | MooncakeView", served_model_name: str) -> dict[str, dict[str, Any]]:
         """Mooncake client configs to write into log_dir before workers start, by file name.
 
         log_dir is mounted at /logs in every worker, where get_mooncake_worker_env

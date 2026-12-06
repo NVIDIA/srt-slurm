@@ -40,8 +40,6 @@ from srtctl.ports import (
     GRPC_HTTP_PORTS,
     HTTP_PORTS,
     LMCACHE_SERVER_PORT,
-    MOONCAKE_HTTP_METADATA_PORT,
-    MOONCAKE_MASTER_PORT,
     NCCL_PORTS,
     SIDECAR_GRPC_PORTS,
 )
@@ -52,6 +50,7 @@ if TYPE_CHECKING:
     from srtctl.core.runtime import RuntimeContext
     from srtctl.core.schema import DynamoConfig, ProfilingConfig
     from srtctl.core.topology import Endpoint, NodePortAllocator, Process
+    from srtctl.services.mooncake import MooncakeView
 
 
 def _dist_init_port(process: "Process") -> int:
@@ -248,7 +247,7 @@ class SGLangBackend(Backend):
             and mode in self.hicache_mooncake_modes()
         )
 
-    def build_mooncake_store_config(self, infra_node_ip: str) -> dict[str, Any]:
+    def build_mooncake_store_config(self, master: "str | MooncakeView") -> dict[str, Any]:
         """The HiCache Mooncake client config: ``store_config`` with the master srtslurm launches.
 
         SGLang loads it with ``MooncakeStoreConfig.from_file`` when
@@ -263,20 +262,23 @@ class SGLangBackend(Backend):
         registers with the master's HTTP metadata server, so an omitted one is that
         server, the same one the environment path points at.
         """
+        from srtctl.services.mooncake import as_view
+
+        primary = as_view(master).require_primary("engine type sglang")
         store = self.mooncake_kv_store
         payload = dict(store.store_config or {}) if store is not None else {}
-        payload.setdefault("metadata_server", f"http://{infra_node_ip}:{MOONCAKE_HTTP_METADATA_PORT}/metadata")
-        payload["master_server_address"] = f"{infra_node_ip}:{MOONCAKE_MASTER_PORT}"
+        payload.setdefault("metadata_server", primary.metadata_url)
+        payload["master_server_address"] = primary.master_server_address
         return payload
 
-    def mooncake_store_configs(self, infra_node_ip: str, served_model_name: str) -> dict[str, dict[str, Any]]:
+    def mooncake_store_configs(self, master: "str | MooncakeView", served_model_name: str) -> dict[str, dict[str, Any]]:
         """One shared HiCache client config when ``store_config`` is set and a role reads it."""
         if not any(self.renders_hicache_mooncake_config(mode) for mode in self.hicache_mooncake_modes()):
             return {}
-        return {MOONCAKE_STORE_CONFIG_FILENAME: self.build_mooncake_store_config(infra_node_ip)}
+        return {MOONCAKE_STORE_CONFIG_FILENAME: self.build_mooncake_store_config(master)}
 
     def get_mooncake_worker_env(
-        self, infra_node_ip: str, local_hostname: str, mode: WorkerMode | None = None
+        self, master: "str | MooncakeView", local_hostname: str, mode: WorkerMode | None = None
     ) -> dict[str, str]:
         """The shared MOONCAKE_* environment plus, for HiCache Mooncake roles, the rendered client config.
 
@@ -285,7 +287,7 @@ class SGLangBackend(Backend):
         handshake (an EGM store) gets it from the file. SGLang's PD transfer engine reads neither:
         it always uses the P2P handshake and takes its transport from ``MOONCAKE_PROTOCOL``.
         """
-        env = super().get_mooncake_worker_env(infra_node_ip, local_hostname, mode)
+        env = super().get_mooncake_worker_env(master, local_hostname, mode)
         if env and self.renders_hicache_mooncake_config(mode):
             env["SGLANG_HICACHE_MOONCAKE_CONFIG_PATH"] = f"/logs/{MOONCAKE_STORE_CONFIG_FILENAME}"
         return env
