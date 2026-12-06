@@ -32,6 +32,7 @@ First-class support for [Mooncake](https://github.com/kvcache-ai/Mooncake) as th
   - [HiCache client config (SGLang)](#hicache-client-config-sglang)
 - [Quick Start (vLLM)](#quick-start-vllm)
 - [Quick Start (TensorRT-LLM)](#quick-start-tensorrt-llm)
+- [ATOM](#atom)
 - [What srtslurm Owns vs What You Set](#what-srtslurm-owns-vs-what-you-set)
 - [Configuration Reference](#configuration-reference)
 - [Standalone Store Services](#standalone-store-services)
@@ -315,6 +316,76 @@ Keys every server of the pool must agree on (`model_key`, `namespace`, `metadata
 - `global_segment_size` is per rank: a node needs its ranks times the segment size of host memory. TensorRT-LLM refuses `GB`/`MB`, because vLLM's reader of the same file scales them by 1024 and TensorRT-LLM's by 1000; write `GiB` or a byte count.
 - Leave `local_hostname` unset so each rank uses its own address; a value in `store_config` would apply to every rank of the role. TensorRT-LLM does not read `MOONCAKE_LOCAL_HOSTNAME`, `MOONCAKE_MASTER`, or `MOONCAKE_TE_META_DATA_SERVER`; srtslurm still stamps them, and they are inert for these workers.
 - Engine-side limits depend on the TensorRT-LLM build. These examples select KV cache manager v2 and the Python NIXL transceiver with `cache_transceiver_config: {backend: NIXL, transceiver_runtime: PYTHON}`. Check the installed engine's support before enabling attention DP or speculative decoding. On a cluster without GPUDirect RDMA, set `stage_through_host: true`.
+
+## ATOM
+
+ATOM's native Mooncake Store offload (`mooncake_store`, ROCm/ATOM 6858df15e) reads its client settings
+from `mooncake_store.*` keys, not from the `MOONCAKE_*` environment, and its capacity comes from segment
+owners: the worker's own client contributes no segment. With `mooncake-master` services in the recipe,
+srtctl launches the masters and the owners (`mooncake-store` with
+[`options.client`](services.md#per-numa-rdma-owners-optionsclient-optionsnuma)) and fills each opted-in
+role's keys. A prefill or aggregated role opts in one of two ways, never both (ATOM refuses both); the
+names are matched in any case, as ATOM reads them. A decode role may not opt in: ATOM refuses a P/D
+consumer with an offload tier.
+
+- **Connector path**: `roles.<role>.args.extra-kv-connectors` lists `{kv_connector: mooncake_store}`; srtctl
+  fills its `kv_connector_extra_config` (`kv_role` stays ATOM's default, `offload`).
+- **Env path**: `roles.<role>.env.ATOM_KV_OFFLOAD: mooncake_store`; srtctl writes
+  `ATOM_KV_OFFLOAD_EXTRA_CONFIG` (compact JSON), unless the role sets it itself.
+
+The keys are filled only where the recipe leaves them out, later wins:
+
+| Layer | Keys |
+| --- | --- |
+| The primary master's `options.store_config` | Any `mooncake_store.*` key ATOM knows (`protocol`, `load_pool_mib`, `save_pool_mib`, `chunk_tokens`, ...), for every opted-in role |
+| srtctl | `mooncake_store.local_hostname` (the worker's IP); where the Store is: `mooncake_store.pools` when the masters form pools, else `mooncake_store.master` and `mooncake_store.metadata` of the primary master as the worker's node reaches it |
+| The recipe | The connector's `kv_connector_extra_config`; a recipe that names `master`, `metadata` or `pools` (there or in `store_config`) keeps its own and gets none from srtctl |
+
+```yaml
+roles:
+  agg:
+    env:
+      ATOM_KV_OFFLOAD: mooncake_store     # srtctl writes ATOM_KV_OFFLOAD_EXTRA_CONFIG
+services:
+  - name: mooncake-master
+    type: mooncake-master
+    placement: {node: head}
+    options:
+      numa: 1
+      store_config: {mooncake_store.protocol: rdma, mooncake_store.load_pool_mib: 1024}
+  - name: mc-owner-numa0
+    type: mooncake-store
+    placement: {node: head}
+    options: {numa: 0, client: {port: 8720, device_names: [rdma0, rdma1, rdma2, rdma3], global_segment_size: 274877906944}}
+```
+
+- **Pools.** With two or more masters that have RDMA devices (`options.rdma_device`, else the
+  `device_names` of the `mooncake_client` owners registered with them), each opted-in worker gets
+  `mooncake_store.pools`: RDMA device -> that master as the worker's node reaches it. A master placed on a
+  role (`placement.node: prefill`) runs once per node of it, and each worker gets its own node's masters
+  ([`examples/atom/atomesh-disagg-mooncake-pools.yaml`](https://github.com/NVIDIA/srt-slurm/blob/main/examples/atom/atomesh-disagg-mooncake-pools.yaml)).
+  ATOM requires every worker's NIC to have a pool, which srtctl cannot check: list the rails the workers'
+  GPUs use. Pools need `protocol: rdma`, and `dp-load-balance: share_cache` or `prefix_spread` needs one
+  shared pool, so both are refused with pools. Only a role that reads the pools (one that names no
+  `master`, `metadata` or `pools` itself) resolves them, so only its nodes need a master per device. One master is one shared pool
+  ([`examples/atom/atom-mooncake-store-numa.yaml`](https://github.com/NVIDIA/srt-slurm/blob/main/examples/atom/atom-mooncake-store-numa.yaml)).
+- **`MC_NUM_QP_PER_EP`.** ATOM's Store refuses any value but `1` in every Mooncake process. srtctl sets it
+  on opted-in roles, the masters and the stores (with `HIP_VISIBLE_DEVICES=-1` and
+  `CUDA_VISIBLE_DEVICES=-1` on the latter two, as ATOM's own launcher does); set it yourself on a P/D peer
+  role that does not opt in, such as decode, whose transfer engine must match. Another value, or
+  `MC_MS_AUTO_DISC=1`, on an opted-in role (its `env`, or a schema-1 `engine.mooncake_kv_store.env`) is
+  refused at load.
+- **Validation.** Also refused at load: a `store_config` key ATOM does not know, masters no role reads,
+  `options.device_names_by_gpu` (vLLM only), and an opted-in role that needs one master when none is the
+  primary and the masters form no pools.
+- **Without a `mooncake-master` service** nothing changes: a recipe that launches its own Mooncake
+  processes as `generic` services and writes the connector config by hand runs as before.
+
+The InferenceX `dsv41flash` ATOM agentic recipe (`override_dep8_c128`) hand-writes a master and two
+NUMA-bound owners as `generic` services plus the worker's `ATOM_KV_OFFLOAD_EXTRA_CONFIG`; the
+single-node example above is the same shape with every address left to srtctl. Its ports (26051 and up)
+fall in srtctl's MoRI-IO handshake block (26000-26063), which the option ports may not use; the defaults
+(8700-8702 for a master, 8720 for an owner) are clear of every block.
 
 ## What srtslurm Owns vs What You Set
 

@@ -3683,8 +3683,12 @@ class SrtConfig:
                 if other != name:
                     raise ValidationError(f"services[{other}] and services[{name}] both pool RDMA device {device}")
         bound = {store_master_name(s, declared) for s in self.services if s.enabled and s.type == "mooncake-store"}
+        # ATOM reads masters only on the roles that enable its Store offload: the primary, or the pools.
+        engine_reads = backend.mooncake_kv_store is not None and (
+            not isinstance(backend, AtomBackend) or bool(backend.mooncake_store_modes())
+        )
         for master in masters:
-            if master.name in bound or (master.name == primary and backend.mooncake_kv_store is not None):
+            if master.name in bound or (engine_reads and (master.name == primary or master.name in devices)):
                 continue
             raise ValidationError(
                 f"services[{master.name}] (type mooncake-master) has no consumer: no mooncake-store binds to it "
@@ -4147,6 +4151,9 @@ class SrtConfig:
         if isinstance(self.backend, TRTLLMBackend):
             self._validate_trtllm_mooncake_store(self.backend)
             return
+        if isinstance(self.backend, AtomBackend):
+            self._validate_atom_mooncake_store(self.backend)
+            return
         if isinstance(self.backend, VLLMBackend):
             self._validate_vllm_role_mooncake_store(self.backend)
         mooncake_cfg = self.backend.mooncake_kv_store
@@ -4226,6 +4233,106 @@ class SrtConfig:
                     "one) so workers actually use the mooncake master srtslurm launches "
                     "for you."
                 )
+
+    def _validate_atom_mooncake_store(self, backend: AtomBackend) -> None:
+        """ATOM's Mooncake Store offload against the masters srtctl launches.
+
+        What ATOM would refuse at engine start (``atom/model_engine/arg_utils.py``,
+        ``atom/kv_transfer/offload/mooncake_store/``, ``factory.py`` at ROCm/ATOM
+        6858df15e) fails at load instead.
+        """
+        from srtctl.backends.atom import ATOM_QP_ENV, ATOM_STORE_ADDRESS_KEYS, ATOM_STORE_KEYS, ATOM_STORE_PROTOCOL_KEY
+        from srtctl.services.implicit import declared_masters
+        from srtctl.services.mooncake import mooncake_masters_of, pool_devices, primary_master_name
+
+        store = backend.mooncake_kv_store
+        if store is None:
+            return
+        masters = [m for m in mooncake_masters_of(self) if m.enabled]
+        if not masters:
+            return
+        primary = primary_master_name(masters)
+        # Where the recipe wrote the master: a services: entry, or the schema-1 engine block.
+        declared = bool(declared_masters(self, enabled_only=False))
+        store_config = dict(store.store_config or {})
+        unknown = sorted(set(store_config) - ATOM_STORE_KEYS)
+        if unknown:
+            where = f"services[{primary or masters[0].name}].options" if declared else "engine.mooncake_kv_store"
+            raise ValidationError(
+                f"{where}.store_config.{unknown[0]} is not a mooncake_store key ATOM knows "
+                f"({', '.join(sorted(ATOM_STORE_KEYS))})"
+            )
+        modes = backend.mooncake_store_modes()
+        if not modes:
+            what = f"services[{masters[0].name}] (type mooncake-master)" if declared else "engine.mooncake_kv_store"
+            raise ValidationError(
+                f"{what}: no atom role reads it; add extra-kv-connectors [{{kv_connector: mooncake_store}}] or env "
+                "ATOM_KV_OFFLOAD: mooncake_store to a role"
+            )
+        if "decode" in modes:
+            raise ValidationError(
+                "roles.decode: ATOM refuses a P/D consumer with an offload tier (multi_connector.py, "
+                "validate_multi_config); enable mooncake_store on prefill only"
+            )
+        # MC_NUM_QP_PER_EP: "1", in every Mooncake process of the job.
+        ((qp_key, qp_value),) = ATOM_QP_ENV.items()
+        for service in self.services:
+            value = service.env.get(qp_key)
+            if (
+                service.enabled
+                and service.type in ("mooncake-master", "mooncake-store")
+                and value not in (None, qp_value)
+            ):
+                raise ValidationError(
+                    f'services[{service.name}].env.{qp_key} must be "{qp_value}" with ATOM\'s Mooncake store '
+                    "(ATOM refuses other values)"
+                )
+        pools = pool_devices(self)
+        for mode in modes:
+            role = self.roles[mode]
+            ways = backend.mooncake_store_opt_ins(mode)
+            if len(ways) > 1:
+                raise ValidationError(
+                    f"roles.{mode}: ATOM_KV_OFFLOAD and extra-kv-connectors mooncake_store are two ways to enable the "
+                    "same store; ATOM refuses both (atom/model_engine/arg_utils.py), keep one"
+                )
+            # The role's workers get engine.mooncake_kv_store.env over the default, then their own env.
+            env = {**ATOM_QP_ENV, **store.env, **role.env}
+            sources = {key: f"roles.{mode}.env" if key in role.env else "engine.mooncake_kv_store.env" for key in env}
+            if str(env[qp_key]).strip() != qp_value:
+                raise ValidationError(
+                    f'{sources[qp_key]}.{qp_key} must be "{qp_value}" with ATOM\'s Mooncake store (ATOM refuses other '
+                    "values)"
+                )
+            if str(env.get("MC_MS_AUTO_DISC", "")).strip() == "1":
+                raise ValidationError(
+                    f"{sources['MC_MS_AUTO_DISC']}.MC_MS_AUTO_DISC=1 is refused by ATOM's Mooncake store"
+                )
+            recipe = backend.mooncake_store_recipe(mode)
+            if recipe is None:
+                continue  # the recipe's own ATOM_KV_OFFLOAD_EXTRA_CONFIG: srtctl writes none
+            keys = {**store_config, **recipe}
+            if ATOM_STORE_ADDRESS_KEYS & set(keys):
+                continue  # the recipe names the Store itself
+            if not pools:
+                if primary is None:
+                    raise ValidationError(
+                        f"roles.{mode}: engine type atom reads one Mooncake master here, and none of "
+                        f"({', '.join(m.name for m in masters)}) is the primary; name one 'mooncake-master', or give "
+                        "the masters RDMA devices (options.rdma_device, or mooncake_client owners) to form pools"
+                    )
+                continue
+            args = {
+                key.lstrip("-").replace("_", "-"): value for key, value in backend.get_config_for_mode(mode).items()
+            }
+            # Both shared-prefix DP routers ask the factory for the offload tier, which refuses pools.
+            if args.get("dp-load-balance") in ("share_cache", "prefix_spread"):
+                raise ValidationError(
+                    f"roles.{mode}: dp-load-balance {args['dp-load-balance']} needs one shared Mooncake pool; ATOM "
+                    "refuses mooncake_store.pools with it (factory.py, offload_tier); use one master"
+                )
+            if keys.get(ATOM_STORE_PROTOCOL_KEY, "rdma") != "rdma":
+                raise ValidationError(f"roles.{mode}: mooncake_store.pools requires protocol rdma")
 
     def _validate_role_mooncake_store_config(self) -> None:
         """``roles.<role>.mooncake_store_config`` is read by a TRT-LLM or vLLM role's engine only."""

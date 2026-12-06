@@ -1,0 +1,77 @@
+# ATOM P/D with four Mooncake masters per prefill node, one pool per RDMA rail, each with a
+# NUMA-bound mooncake_client owner on that rail. srtctl fills each prefill worker's
+# mooncake_store connector with mooncake_store.pools (rail -> its own node's master) and
+# local_hostname. Each pipeline stage's Store client uses its GPU's NIC and that NIC's pool,
+# so the stages' rails must be among the pools. See docs/mooncake-kv-store.md#atom.
+# Configure visible_devices_env: ROCR_VISIBLE_DEVICES in the cluster srtslurm.yaml.
+schema: 2
+name: atomesh-disagg-mooncake-pools
+model:
+  path: hf:Qwen/Qwen3-0.6B
+  container: rocm/atom:latest
+  precision: bf16
+resources:
+  gpu_type: mi355x
+  gpus_per_node: 8
+engine:
+  type: atom
+frontend:
+  type: atomesh
+  enable_multiple_frontends: false
+roles:
+  prefill:
+    nodes: 2
+    workers: 2
+    gpus: 8
+    args:
+      pipeline-parallel-size: 4
+      extra-kv-connectors:
+        - kv_connector: mooncake_store         # the connector-path opt-in
+          kv_connector_extra_config:
+            mooncake_store.protocol: rdma      # recipe keys win over store_config and srtctl's
+  decode:
+    nodes: 1
+    workers: 1
+    gpus: 8
+    env:
+      MC_NUM_QP_PER_EP: "1"                    # must match prefill; srtctl defaults it on opted-in roles only
+services:
+  - &master
+    name: mc-master-rdma0
+    type: mooncake-master
+    placement: {node: prefill}                 # one instance per prefill node
+    args:
+      - --rpc_thread_num=32
+      - --eviction_ratio=0.05
+      - --allocation_strategy=random
+      - --memory_allocator=offset
+      - --client_ttl=10
+    options: {numa: 1, rdma_device: rdma0, rpc_port: 8700, metadata_port: 8701, metrics_port: 8702}
+  - <<: *master
+    name: mc-master-rdma1
+    options: {numa: 1, rdma_device: rdma1, rpc_port: 8703, metadata_port: 8704, metrics_port: 8705}
+  - <<: *master
+    name: mc-master-rdma2
+    options: {numa: 1, rdma_device: rdma2, rpc_port: 8706, metadata_port: 8707, metrics_port: 8708}
+  - <<: *master
+    name: mc-master-rdma3
+    options: {numa: 1, rdma_device: rdma3, rpc_port: 8709, metadata_port: 8710, metrics_port: 8711}
+  - &owner
+    name: mc-owner-rdma0
+    type: mooncake-store
+    placement: {node: prefill}
+    options: {master: mc-master-rdma0, numa: 0, client: {port: 8720, global_segment_size: 374735896576}}
+  - <<: *owner
+    name: mc-owner-rdma1
+    options: {master: mc-master-rdma1, numa: 0, client: {port: 8721, global_segment_size: 374735896576}}
+  - <<: *owner
+    name: mc-owner-rdma2
+    options: {master: mc-master-rdma2, numa: 1, client: {port: 8722, global_segment_size: 374735896576}}
+  - <<: *owner
+    name: mc-owner-rdma3
+    options: {master: mc-master-rdma3, numa: 1, client: {port: 8723, global_segment_size: 374735896576}}
+benchmark:
+  type: sa-bench
+  isl: 128
+  osl: 128
+  concurrencies: "4x8"

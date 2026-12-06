@@ -39,7 +39,7 @@ from rich.table import Table
 from rich.text import Text
 from ruamel.yaml.error import YAMLError as RuamelYAMLError
 
-from srtctl.backends import SGLangBackend, VLLMBackend, VLLMMooncakeKVStoreConfig
+from srtctl.backends import AtomBackend, SGLangBackend, VLLMBackend, VLLMMooncakeKVStoreConfig
 from srtctl.backends.base import WorkerMode
 from srtctl.cli.apply_report import ApplyReport
 from srtctl.contract.failures import FailureCode, InvocationError, SrtFailure, reraise_as
@@ -983,6 +983,25 @@ def show_config_details(config: SrtConfig) -> None:
                 details.add_row(
                     "mooncake", "store_config", json.dumps(backend.build_mooncake_store_config(master), indent=2)
                 )
+            elif isinstance(backend, AtomBackend) and preview is not None:
+                from srtctl.backends.atom import ATOM_OFFLOAD_CONFIG_ENV
+
+                # The mooncake_store keys each opted-in role's workers get: the connector's
+                # kv_connector_extra_config, or ATOM_KV_OFFLOAD_EXTRA_CONFIG.
+                for mode in backend.mooncake_store_modes():
+                    recipe = backend.mooncake_store_recipe(mode)
+                    if recipe is None:
+                        details.add_row(
+                            "mooncake",
+                            f"mooncake_store ({mode})",
+                            f"{ATOM_OFFLOAD_CONFIG_ENV}: recipe-provided (not filled)",
+                        )
+                        continue
+                    connector = "connector" in backend.mooncake_store_opt_ins(mode)
+                    where = "extra-kv-connectors" if connector else ATOM_OFFLOAD_CONFIG_ENV
+                    view = preview.view(f"<{mode}>", f"{mode} worker", backend.reads_mooncake_pools(mode))
+                    fill = backend.mooncake_store_fill(view, "<worker_ip>", recipe)
+                    details.add_row("mooncake", f"mooncake_store ({mode})", f"{where}: {json.dumps(fill, indent=2)}")
             elif isinstance(backend, TRTLLMBackend):
                 # One client config per role using the mooncake-store connector; the
                 # role's workers read it through MOONCAKE_CONFIG_PATH. model_key defaults

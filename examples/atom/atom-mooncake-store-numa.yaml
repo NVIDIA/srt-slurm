@@ -1,0 +1,73 @@
+# ATOM with a managed Mooncake store on one 2-socket node: one master, one NUMA-bound
+# mooncake_client owner per socket, the shape of ROCm ATOM's atomesh launcher
+# (MOONCAKE_STORE=1). srtctl writes the workers' ATOM_KV_OFFLOAD_EXTRA_CONFIG (the
+# master, its metadata server, this node's IP) over the master's options.store_config,
+# defaults MC_NUM_QP_PER_EP=1 on the role, and gives the masters and owners ATOM's
+# Mooncake process env. See docs/mooncake-kv-store.md#atom.
+# Configure visible_devices_env: ROCR_VISIBLE_DEVICES in the cluster srtslurm.yaml.
+schema: 2
+name: atom-mooncake-store-numa
+model:
+  path: hf:Qwen/Qwen3-0.6B
+  container: rocm/atom:latest
+  precision: bf16
+resources:
+  gpu_type: mi355x
+  gpus_per_node: 8
+engine:
+  type: atom
+frontend:
+  type: atomesh
+  enable_multiple_frontends: false
+roles:
+  agg:
+    nodes: 1
+    workers: 1
+    gpus: 8
+    env:
+      ATOM_KV_OFFLOAD: mooncake_store       # the env-path opt-in
+      ATOM_FRONTEND_PREFIX_HASH: "1"        # share_cache routes by the frontend's prompt hash chain
+    args:
+      enable-dp-attention: true
+      enable_prefix_caching: true
+      dp-load-balance: share_cache          # one master, so one shared pool: allowed
+services:
+  - name: mooncake-master                   # declared first: services start in order
+    type: mooncake-master
+    placement: {node: head}
+    # ATOM's master flags (pd_server_atom.sh); a flag given twice takes its last value.
+    args:
+      - --rpc_thread_num=32
+      - --eviction_ratio=0.05
+      - --allocation_strategy=random
+      - --memory_allocator=offset
+      - --client_ttl=10
+    options:
+      numa: 1
+      store_config:                         # the other mooncake_store.* keys, for every opted-in role
+        mooncake_store.protocol: rdma
+        mooncake_store.load_pool_mib: 1024
+        mooncake_store.save_pool_mib: 256
+  - name: mc-owner-numa0
+    type: mooncake-store
+    placement: {node: head}
+    options:
+      numa: 0
+      client:
+        port: 8720
+        device_names: [rdma0, rdma1, rdma2, rdma3, rdma4, rdma5, rdma6, rdma7]
+        global_segment_size: 274877906944   # 256 GiB
+  - name: mc-owner-numa1
+    type: mooncake-store
+    placement: {node: head}
+    options:
+      numa: 1
+      client:
+        port: 8721
+        device_names: [rdma0, rdma1, rdma2, rdma3, rdma4, rdma5, rdma6, rdma7]
+        global_segment_size: 274877906944
+benchmark:
+  type: sa-bench
+  isl: 128
+  osl: 128
+  concurrencies: "4x8"

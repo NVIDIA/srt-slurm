@@ -553,8 +553,8 @@ services:
 
 `options.client` runs Mooncake's C++ real client, `mooncake_client`, instead of the Python store
 service: a segment owner that lends `global_segment_size` bytes of the node's DRAM to its master's pool
-over RDMA, the shape ATOM's Mooncake Store offload reads from. `options.numa` binds a store or a
-master to one NUMA node:
+over RDMA, the shape ATOM's Mooncake Store offload reads from (see [ATOM](mooncake-kv-store.md#atom)).
+`options.numa` binds a store or a master to one NUMA node:
 
 ```yaml
 services:

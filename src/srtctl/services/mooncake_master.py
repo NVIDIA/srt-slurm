@@ -126,6 +126,10 @@ class MooncakeMasterService(ServiceKind):
             return [*numa_command(service), *service.effective_command]
         return [*numa_command(service), *mooncake_master_command(service.args, master_ports(service))]
 
+    def default_environment(self, service: ServiceConfig, ctx: ServiceLaunchContext) -> dict[str, str]:
+        # What the engine's Mooncake processes need (ATOM: no GPU, one QP per endpoint).
+        return ctx.config.backend.mooncake_process_env() if ctx.config is not None else {}
+
     def container_fallback(self, config: SrtConfig) -> str | None:
         mooncake_cfg = config.backend.mooncake_kv_store
         return mooncake_cfg.container if mooncake_cfg is not None else None

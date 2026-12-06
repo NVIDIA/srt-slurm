@@ -376,7 +376,8 @@ class MooncakeStoreService(ServiceKind):
             # The transfer engine binds the node's job IP, not whatever interface it would pick.
             return {**CLIENT_DEFAULT_ENV, "MC_TCP_BIND_ADDRESS": ctx.node_ip}
         # The recipe may pin a specific NIC identity by setting this itself.
-        return {"MOONCAKE_LOCAL_HOSTNAME": ctx.node_ip}
+        engine = ctx.config.backend.mooncake_process_env() if ctx.config is not None else {}
+        return {**engine, "MOONCAKE_LOCAL_HOSTNAME": ctx.node_ip}
 
     def listen_ports(self, service: ServiceConfig) -> tuple[int, ...]:
         client = MooncakeClientOptions.from_service(service, None)

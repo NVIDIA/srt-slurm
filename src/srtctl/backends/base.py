@@ -352,6 +352,21 @@ class Backend(ABC):
             "MOONCAKE_TE_META_DATA_SERVER": primary.metadata_url,
         }
 
+    def reads_mooncake_masters(self, mode: WorkerMode) -> bool:
+        """Whether a ``mode`` worker reads the mooncake-master services: every worker when ``mooncake_kv_store`` is set."""
+        return self.mooncake_kv_store is not None
+
+    def reads_mooncake_pools(self, mode: WorkerMode) -> bool:
+        """Whether a ``mode`` worker reads the masters' per-device pools (``mooncake_multi_master`` engines only)."""
+        return False
+
+    def mooncake_process_env(self) -> dict[str, str]:
+        """Default environment of the mooncake-master and mooncake-store services; the service ``env`` wins.
+
+        Empty for engines whose Mooncake processes need nothing beyond the kinds' own.
+        """
+        return {}
+
     def mooncake_store_configs(self, master: "str | MooncakeView", served_model_name: str) -> dict[str, dict[str, Any]]:
         """Mooncake client configs to write into log_dir before workers start, by file name.
 

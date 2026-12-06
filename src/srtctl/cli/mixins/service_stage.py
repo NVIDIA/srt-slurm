@@ -228,10 +228,10 @@ class ServiceStageMixin:
         masters = self.mooncake_masters
         return self.runtime if masters is None else replace(self.runtime, mooncake_masters=masters)
 
-    def mooncake_view(self, node: str, consumer: str = "worker") -> str | MooncakeView:
+    def mooncake_view(self, node: str, consumer: str = "worker", pools: bool = False) -> str | MooncakeView:
         """The masters a consumer on ``node`` reads, for the backend hooks (a bare infra IP without masters)."""
         masters = self.mooncake_masters
-        return self.runtime.infra_node_ip if masters is None else masters.view(node, consumer)
+        return self.runtime.infra_node_ip if masters is None else masters.view(node, consumer, pools)
 
     def mooncake_preflight(self) -> None:
         """Resolve every Mooncake consumer's master once, before anything starts, so a bad placement fails fast."""
@@ -253,8 +253,10 @@ class ServiceStageMixin:
             for node in self.service_nodes(store):
                 masters.address(name, node, f"services[{store.name}]")
         for process in self.backend_processes:
-            if self.config.backend_for_role(process.endpoint_mode).mooncake_kv_store is not None:
-                masters.view(process.node, f"{process.endpoint_mode} worker")
+            backend = self.config.backend_for_role(process.endpoint_mode)
+            if backend.reads_mooncake_masters(process.endpoint_mode):
+                pools = backend.reads_mooncake_pools(process.endpoint_mode)
+                masters.view(process.node, f"{process.endpoint_mode} worker", pools)
 
     # -- one-shot steps (clone, build) ----------------------------------------------
 

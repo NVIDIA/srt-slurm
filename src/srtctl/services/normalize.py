@@ -79,6 +79,8 @@ def expand_services(config: dict[str, Any]) -> dict[str, Any]:
                 mapped["store_config"] = store_config
             options = primary.get("options") or {}
             if "device_names_by_gpu" in options:
+                if engine.get("type") == "atom":
+                    raise ValueError(f"services[{primary.get('name')}].options.device_names_by_gpu is vLLM-only")
                 mapped["device_names_by_gpu"] = options["device_names_by_gpu"]
         engine["mooncake_kv_store"] = mapped
     return config

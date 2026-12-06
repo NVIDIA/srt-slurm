@@ -360,6 +360,9 @@ both in ATOM's `multi` connector. An aggregate role with one extra connector run
 on its own. An `lmcache_mp` connector (ATOM's client for the `lmcache-server`
 service) dials the server on its own node, port 8750, unless its
 `kv_connector_extra_config` sets `lmcache.mp.port` or `lmcache.mp.server_urls`.
+A `mooncake_store` connector (ATOM's native Mooncake Store offload) gets its
+master or per-NIC pools filled from the recipe's `mooncake-master` services; see
+[ATOM](mooncake-kv-store.md#atom).
 
 ```yaml
 roles:

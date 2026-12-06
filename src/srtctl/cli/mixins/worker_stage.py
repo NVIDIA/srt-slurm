@@ -27,6 +27,7 @@ from srtctl.core.slurm import get_hostname_ip, start_srun_process
 from srtctl.core.supervisor import EndpointKey, WorkerSupervisor
 from srtctl.frontends import get_frontend
 from srtctl.services.implicit import discovery_env
+from srtctl.services.mooncake import MooncakeView
 from srtctl.services.otel import lifecycle_otel_env
 
 if TYPE_CHECKING:
@@ -34,7 +35,6 @@ if TYPE_CHECKING:
 
     from srtctl.core.schema import SrtConfig
     from srtctl.core.topology import Endpoint, Process
-    from srtctl.services.mooncake import MooncakeView
 
 logger = logging.getLogger(__name__)
 
@@ -99,7 +99,7 @@ class WorkerStageMixin:
 
     if TYPE_CHECKING:
         # Provided by ServiceStageMixin on SweepOrchestrator.
-        def mooncake_view(self, node: str, consumer: str = "worker") -> "str | MooncakeView": ...
+        def mooncake_view(self, node: str, consumer: str = "worker", pools: bool = False) -> "str | MooncakeView": ...
 
     @property
     def worker_runtime(self) -> RuntimeContext:
@@ -457,7 +457,12 @@ class WorkerStageMixin:
             local_hostname = env_to_set.get("MOONCAKE_LOCAL_HOSTNAME") or get_hostname_ip(
                 process.node, self.runtime.network_interface
             )
-            master = self.mooncake_view(process.node, f"{mode} worker")
+            # A worker that reads no master (an ATOM role without the Store offload) sees none.
+            master = (
+                self.mooncake_view(process.node, f"{mode} worker", backend.reads_mooncake_pools(mode))
+                if backend.reads_mooncake_masters(mode)
+                else MooncakeView(None)
+            )
             env_to_set.update(backend.get_mooncake_worker_env(master, local_hostname, mode))
 
         self._apply_mooncake_process_config(process, env_to_set)
@@ -691,7 +696,11 @@ class WorkerStageMixin:
             local_hostname = env_to_set.get("MOONCAKE_LOCAL_HOSTNAME") or get_hostname_ip(
                 leader.node, self.runtime.network_interface
             )
-            master = self.mooncake_view(leader.node, f"{mode} worker")
+            master = (
+                self.mooncake_view(leader.node, f"{mode} worker", backend.reads_mooncake_pools(mode))
+                if backend.reads_mooncake_masters(mode)
+                else MooncakeView(None)
+            )
             env_to_set.update(backend.get_mooncake_worker_env(master, local_hostname, mode))
 
         # Add profiling environment variables after the worker environment.
