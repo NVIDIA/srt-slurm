@@ -245,3 +245,34 @@ def test_sglang_dp_workers_sharing_a_node_get_disjoint_kv_events_blocks(dp_args:
             bound[(process.node, process.kv_events_port + rank)] += 1
     duplicates = {key: count for key, count in bound.items() if count > 1}
     assert not duplicates, f"KV-event ports bound twice on one node: {duplicates}"
+
+
+def _mooncake_example_recipes() -> list[Path]:
+    """Every single-job example that declares a Mooncake service."""
+    not_a_job = {"examples/features/override.yaml", "examples/features/sweep.yaml"}
+    return sorted(
+        path
+        for path in Path("examples").rglob("*.yaml")
+        if path.as_posix() not in not_a_job and "type: mooncake-" in path.read_text()
+    )
+
+
+@pytest.mark.parametrize("recipe", _mooncake_example_recipes(), ids=lambda path: str(path))
+def test_mooncake_service_ports_outside_allocator_blocks(recipe: Path):
+    """The ports a recipe gives its Mooncake services stay out of every worker port block and port."""
+    from srtctl.ports import port_kind_ranges
+    from srtctl.services import get_service_kind
+    from srtctl.services.implicit import effective_services
+
+    config = SrtConfig.from_yaml(recipe)
+    worker_ports = {
+        value
+        for process in _example_processes(config)
+        for key, value in vars(process).items()
+        if key.endswith("_port") and isinstance(value, int)
+    }
+    for entry in effective_services(config):
+        for key, port in get_service_kind(entry.service.type).option_ports(entry.service).items():
+            assert port not in worker_ports, f"{recipe}: services[{entry.service.name}].options.{key}"
+            blocks = [kind.name for kind, block in port_kind_ranges() if port in block]
+            assert not blocks, f"{recipe}: services[{entry.service.name}].options.{key}={port} in {blocks}"

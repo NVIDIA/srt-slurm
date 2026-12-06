@@ -453,7 +453,7 @@ services:
       port: 8800
 ```
 
-The worker side stays in the roles' `env` (`roles.prefill.env` / `roles.decode.env`). See [Services](services.md#example-standalone-mooncake-stores) for the full shape, per-role entries, and the co-location rules.
+The worker side stays in the roles' `env` (`roles.prefill.env` / `roles.decode.env`). See [Services](services.md#example-standalone-mooncake-stores) for the full shape, per-role entries, and the co-location rules. `options.client` runs Mooncake's C++ `mooncake_client` as the owner instead, and `options.numa` binds a store or master to one NUMA node; see [Per-NUMA RDMA owners](services.md#per-numa-rdma-owners-optionsclient-optionsnuma).
 
 ### Decode-DRAM store (EGM)
 

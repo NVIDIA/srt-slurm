@@ -55,11 +55,15 @@ class ServiceLaunchContext:
     frontend_port: int | None = None
 
     @classmethod
-    def preview(cls, node: str = "<node>") -> ServiceLaunchContext:
-        """A context for rendering commands without a job (dry-run): placeholders stand in for runtime values."""
+    def preview(cls, node: str = "<node>", config: SrtConfig | None = None) -> ServiceLaunchContext:
+        """A context for rendering commands without a job (dry-run): placeholders stand in for runtime values.
+
+        With ``config``, the recipe's mooncake-masters resolve to placeholder nodes (``<infra>``).
+        """
         from types import SimpleNamespace
 
         from srtctl.ports import FRONTEND_PUBLIC_PORT
+        from srtctl.services.mooncake import preview_masters
 
         runtime = SimpleNamespace(
             nodes=SimpleNamespace(head="<head>", infra="<infra>", worker=()),
@@ -67,6 +71,7 @@ class ServiceLaunchContext:
             infra_node_ip="<infra_ip>",
             job_id="<job_id>",
             log_dir=Path("<log_dir>"),
+            mooncake_masters=preview_masters(config) if config is not None else None,
         )
         return cls(
             runtime=cast("RuntimeContext", runtime),
@@ -75,6 +80,7 @@ class ServiceLaunchContext:
             node_id=0,
             index=0,
             role="<role>",
+            config=config,
             frontend_node="<frontend_node>",
             frontend_ip="<frontend_ip>",
             frontend_port=FRONTEND_PUBLIC_PORT,

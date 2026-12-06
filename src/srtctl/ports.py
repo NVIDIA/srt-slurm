@@ -75,6 +75,10 @@ MOONCAKE_HTTP_METADATA_PORT = 8701
 # Mooncake's compile-time default is 9003; we pass --metrics_port explicitly so
 # the master lives entirely inside our consolidated 8700-range.
 MOONCAKE_METRICS_PORT = 8702
+# A mooncake-store's mooncake_client (options.client) RPC listener; it also names the client's
+# abstract socket, so it must differ per node. Upstream's default, 50052, sits in Linux's
+# ephemeral range (32768-60999).
+MOONCAKE_CLIENT_PORT = 8720
 
 # LMCache multiprocess server (services[].type: lmcache-server), one per worker node,
 # reached by that node's vLLM ranks over localhost. LMCache's own defaults (5555, 8080)

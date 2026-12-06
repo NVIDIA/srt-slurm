@@ -21,6 +21,7 @@ change, not a code change.
 - [Example: a router from a PR](#example-a-router-from-a-pr)
 - [Example: standalone Mooncake stores](#example-standalone-mooncake-stores)
 - [Several mooncake-master services](#several-mooncake-master-services)
+- [Per-NUMA RDMA owners (options.client, options.numa)](#per-numa-rdma-owners-optionsclient-optionsnuma)
 - [Example: decode-node DRAM as EGM segments](#example-decode-node-dram-as-egm-segments)
 - [Validation](#validation)
 - [Limitations](#limitations)
@@ -64,8 +65,8 @@ services:
     env:                         # environment for the service process (and build_command)
       MY_FLAG: "1"
     options:                     # kind-specific knobs (nats: max_payload_mb; exporters: port, collect_interval_ms;
-                                 # mooncake-master: rpc_port, metadata_port, metrics_port, store_config;
-                                 # mooncake-store: master, egm)
+                                 # mooncake-master: rpc_port, metadata_port, metrics_port, rdma_device, numa,
+                                 # store_config; mooncake-store: master, client, numa, egm)
       max_payload_mb: 24
     placement:
       node: head                 # head | infra | dedicated | prefill | decode | agg | workers | compute | all
@@ -100,7 +101,7 @@ services:
 | `type` | `generic` | Selects a [service type](#service-types) that supplies defaults, and for the typed kinds the command. |
 | `enabled` | `true` | `false` drops the service. Declaring an implied name with `enabled: false` switches it off. |
 | `external` | none | `etcd`, `nats`, `mooncake-master` only: an address of an already-running instance. Nothing launches; the address is injected where the job's own would have been. |
-| `options` | `{}` | Kind-specific knobs; unknown keys are rejected. `nats`: `max_payload_mb`. `dcgm-exporter`, `node-exporter`: `port`, `collect_interval_ms`. `mooncake-master`: `rpc_port`, `metadata_port`, `metrics_port` (8700, 8701, 8702), and on the primary master only `store_config` (vLLM, TRT-LLM, SGLang HiCache) and `device_names_by_gpu` (vLLM). `mooncake-store`: `master`, `egm`. |
+| `options` | `{}` | Kind-specific knobs; unknown keys are rejected. `nats`: `max_payload_mb`. `dcgm-exporter`, `node-exporter`: `port`, `collect_interval_ms`. `mooncake-master`: `rpc_port`, `metadata_port`, `metrics_port` (8700, 8701, 8702), `rdma_device`, `numa`, and on the primary master only `store_config` (vLLM, TRT-LLM, SGLang HiCache) and `device_names_by_gpu` (vLLM). `mooncake-store`: `master`, `client`, `numa`, `egm`. |
 | `command` | type default | Argv passed directly to the process. `generic` has no default, so it is required there. |
 | `args` | `[]` | Appended to `command`. Handy with typed services that supply the command. |
 | `container` | type fallback, then job container | Aliases resolve through `srtslurm.yaml` like every other container key. Cannot be combined with `host_native: true`. |
@@ -203,7 +204,7 @@ per distinct node that role's workers use, so two TP1 decode workers on one node
 When a service launches on more than one node its processes and logs get a node suffix:
 `service_<name>_<node>`. Two services that listen on the same port (their `readiness.port`, or the
 kind's ports) and land on the same node are rejected before anything launches; give them disjoint
-placements or ports. Ports a recipe picks through `options` (a `mooncake-master`'s) are also checked
+placements or ports. Ports a recipe picks through `options` (a `mooncake-master`'s, a `mooncake_client` store's) are also checked
 at load: two services with the same placement may not share one, and none may be another fixed port
 of `srtctl.ports` or fall in a block the worker port allocator hands out.
 
@@ -307,11 +308,14 @@ The service process environment is built in layers, later ones winning:
 1. Discovery env, when `inherit_discovery_env` is true: `ETCD_ENDPOINTS=http://<infra>:2379`,
    `NATS_SERVER=nats://<infra>:4222` (or the `external` addresses). etcd and NATS themselves never get
    it.
-2. The type's defaults (`mooncake-store` sets `MOONCAKE_LOCAL_HOSTNAME` to the node's IP).
+2. The type's defaults (`mooncake-store` sets `MOONCAKE_LOCAL_HOSTNAME` to the node's IP; with
+   `options.client`, `HIP_VISIBLE_DEVICES=-1`, `CUDA_VISIBLE_DEVICES=-1`, `MC_NUM_QP_PER_EP=1`,
+   `GLIBC_TUNABLES=glibc.malloc.hugetlb=1`, `MC_MAX_MR_SIZE=68719476736` and `MC_TCP_BIND_ADDRESS` set to the
+   node's IP instead).
 3. The recipe's `env`, with placeholders substituted.
 4. Values srtctl owns for the type (`mooncake-store`: `MOONCAKE_MASTER`, `MOONCAKE_TE_META_DATA_SERVER`
-   of the master it registers with, the latter `P2PHANDSHAKE` with `options.egm`). A recipe value for
-   these is ignored.
+   of the master it registers with, the latter `P2PHANDSHAKE` with `options.egm`; nothing with
+   `options.client`, whose master is on the command line). A recipe value for these is ignored.
 
 ## Building From Source
 
@@ -347,7 +351,7 @@ environment its process needs; the launch path is shared by every kind. Register
 | `dcgm-exporter` | `dcgm-exporter --collect-interval=<ms> --address :9401` in `nvcr.io/nvidia/k8s/dcgm-exporter` | `after_frontend` | `false` | Implied on worker nodes while tachometer runs. Shell-less (distroless image). `options`: `port`, `collect_interval_ms`. |
 | `node-exporter` | `/bin/node_exporter` with the cpu, infiniband, and meminfo collectors on 9101 in `quay.io/prometheus/node-exporter` | `after_frontend` | `false` | Implied on worker nodes while tachometer runs. Shell-less. `options`: `port`. |
 | `process-exporter` | `configs/process-exporter -config.path <log_dir>/process-exporter.yml -web.listen-address=:9256 -threads=true ...` on the bare node | `after_frontend` | `false` | Implied on every allocated node (`placement.node: all`) while tachometer runs. Host-native from the static binary `make setup` installs; skipped with a warning when it is missing. A declared `container` switches to the image's `/bin/process-exporter` with the group file under `/logs`. `options`: `port`, `binary`. `args` are appended after the default flags (`-threads=true -children=false -recheck=false -gather-smaps=false`) and a flag's last value wins, so `args: ["-gather-smaps=true"]` restores PSS; see [observability](observability.md#observability). |
-| `mooncake-store` | `python -m mooncake.mooncake_store_service`; with `options.egm`, `python3 /srtctl-runtime/mooncake_egm_store.py supervise ...` | `before_workers` | `true` | Requires a `mooncake-master` entry; with several, `options.master` names the one to register with. Container falls back to the master's. Injects that master's address as the store's node reaches it. `options.egm` lends each NUMA socket's host DRAM as an EGM segment reached over NVLink, ready when every socket has mounted; see [Example: decode-node DRAM as EGM segments](#example-decode-node-dram-as-egm-segments). |
+| `mooncake-store` | `python -m mooncake.mooncake_store_service`; with `options.client`, `mooncake_client ...`; with `options.egm`, `python3 /srtctl-runtime/mooncake_egm_store.py supervise ...` | `before_workers` | `true` | Requires a `mooncake-master` entry; with several, `options.master` names the one to register with. `options.client` and `options.numa`: see [Per-NUMA RDMA owners](#per-numa-rdma-owners-optionsclient-optionsnuma). Container falls back to the master's. Injects that master's address as the store's node reaches it. `options.egm` lends each NUMA socket's host DRAM as an EGM segment reached over NVLink, ready when every socket has mounted; see [Example: decode-node DRAM as EGM segments](#example-decode-node-dram-as-egm-segments). |
 | `lmcache-server` | `lmcache server` bound to the RPC and HTTP ports srtctl owns (8750, 8751) | `before_workers` | `true` | One per worker node (`placement.node: workers`); vLLM ranks reach it over localhost with `connector: lmcache-mp`, which implies it. SGLang workers started with `enable-lmcache` get `LMCACHE_MP_HOST`/`LMCACHE_MP_PORT` pointing at it unless the recipe sets `lmcache-config-file` or `LMCACHE_MP_HOST`. Services do not inherit the top-level `environment:`, so set `PYTHONHASHSEED` in its `env:` when the workers set it. `args` are appended (`--l1-size-gb`, `--chunk-size`, `--max-workers`, ...). Ready when `GET /healthcheck` answers; LMCache must be installed in the job container. |
 | `ray` | `ray start --head ...` on the first instance, `ray start --address=<head>:6379 ...` on the rest, both `--block` | `before_workers` | `true` | One Ray cluster across the service's nodes; see [Ray cluster](#ray-cluster). Placement `workers` (default), `head`, or `all`. `options`: `port` (GCS, 6379), `dashboard_port` (8265), `num_gpus` (the node's count). `args` are appended to every `ray start`. |
 | `llm-d-sidecar` | `pd-sidecar --port=<proxy port> --model-server-port=<worker port> --kv-connector=<protocol> --secure-proxy=false` in `frontend.container_image`, else the job container | `before_workers` | `true` | Implied by `frontend.type: llm-d` for prefill/decode; see [llm-d Router](llm-d.md). `placement.per: worker` on decode: one instance per routable decode worker, bound to its allocated `Process.proxy_port`. `command` replaces the executable, `args` are appended. Ready when `GET /health` on its port answers. |
@@ -545,6 +549,61 @@ services:
 - **Every master has a reader**: a `mooncake-store` registered with it, or the engine reading the
   primary. All masters share the master container (`container` set on one of them, or the job's).
 
+## Per-NUMA RDMA owners (options.client, options.numa)
+
+`options.client` runs Mooncake's C++ real client, `mooncake_client`, instead of the Python store
+service: a segment owner that lends `global_segment_size` bytes of the node's DRAM to its master's pool
+over RDMA, the shape ATOM's Mooncake Store offload reads from. `options.numa` binds a store or a
+master to one NUMA node:
+
+```yaml
+services:
+  - name: mooncake-master
+    type: mooncake-master
+    placement: {node: head}
+    options: {numa: 1}
+  - name: mc-owner-numa0
+    type: mooncake-store
+    placement: {node: head}
+    options:
+      numa: 0                                # or {node: 0, membind: false}: CPUs only
+      client:
+        port: 8720                           # default 8720; one per owner on a node
+        device_names: [rdma0, rdma1, rdma2, rdma3]
+        global_segment_size: 274877906944    # bytes; required
+        # protocol: rdma                     # or tcp
+        # local_buffer_size: 0
+        # threads: 4
+  - name: mc-owner-numa1
+    type: mooncake-store
+    placement: {node: head}
+    options:
+      numa: 1
+      client: {port: 8721, device_names: [rdma4, rdma5, rdma6, rdma7], global_segment_size: 274877906944}
+```
+
+- srtctl writes `--host` (the node's IP), `--port`, `--master_server_address` and `--metadata_server` (the
+  bound master as the node reaches it), `--protocol`, `--device_names`, `--global_segment_size`,
+  `--local_buffer_size` and `--threads`; `args` are appended and may not repeat them. `device_names`
+  defaults to the bound master's `options.rdma_device`, and is required for `rdma` otherwise.
+- The client's `port` is its RPC listener and names its abstract socket, so owners on one node need
+  different ports; they are checked at load like the master's. The default is 8720, not upstream's
+  50052, which sits in Linux's ephemeral port range.
+- An owner is ready when its log says `Starting real client service on`, which Mooncake prints once the
+  segment is mounted (timeout 1800 s: registering a few hundred GiB takes minutes). A mount that fails
+  ends the process, which fails the job at once. Services start one after another, so declare the masters
+  before their owners, and each owner mounts before the next starts.
+- Each owner runs `ulimit -l unlimited` (or the hard limit) first, and gets the environment above.
+- `options.numa` runs the command under `python3 /srtctl-runtime/numa_exec.py N` (`runtime_scripts/numa_exec.py`,
+  standard library only, so images without numactl work): it pins the CPUs of node N that the process may
+  use, sets an `MPOL_BIND` memory policy, and execs the command. `set_mempolicy` needs `CAP_SYS_NICE`
+  under Docker's default seccomp profile, which srtctl's docker launcher adds; where it is refused,
+  `numa: {node: N, membind: false}` binds the CPUs only. A `mooncake_client` keeps its RDMA segment on
+  the bound node from Mooncake 206d634 on, when the node's NICs allow it: with NICs on several nodes it
+  drops those outside the binding.
+- `options.client` excludes `options.egm`, `command` and `placement.per: worker`; `options.numa`
+  excludes `options.egm`, which binds every socket itself.
+
 ## Example: decode-node DRAM as EGM segments
 
 On GB200/GB300-class nodes with extended GPU memory (EGM) enabled, a socket's host DRAM can be a Mooncake
@@ -626,6 +685,11 @@ Rejected at load time, so `srtctl dry-run` catches them:
 - A `mooncake-master` port option outside 1024-65535, two equal port options, a port flag in its
   `args`, an `external` with a scheme; an option port that another service with the same placement
   uses, that is another fixed port in `srtctl.ports`, or that falls in a worker port block.
+- `options.numa` that is not a node number or `{node, membind}`; `options.client` with an unknown key,
+  no `global_segment_size`, a protocol other than `rdma` or `tcp`, no RDMA device under `rdma`, devices
+  that leave out the bound master's `rdma_device`, a flag srtctl writes in `args`, or together with
+  `options.egm`, `command` or `placement.per: worker`; with an engine that reads pools (ATOM), two
+  masters on the same placement that pool the same RDMA device.
 - `options.egm` with an unknown key, a non-integer or out-of-range size, `lend_gib_per_socket` below
   `min_lend_gib`, `command`, `args`, `placement.per: worker` or a `readiness.timeout_seconds` of 60 or
   less, or a master whose `options.store_config` does not set `metadata_server: P2PHANDSHAKE` and

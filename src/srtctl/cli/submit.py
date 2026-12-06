@@ -664,7 +664,7 @@ def show_config_details(config: SrtConfig) -> None:
     # Table would wrap or truncate them. crop=False keeps each value intact on one line.
     from srtctl.services.implicit import effective_services
     from srtctl.services.mooncake import mooncake_masters_of, store_master_name
-    from srtctl.services.registry import get_service_kind
+    from srtctl.services.registry import ServiceLaunchContext, get_service_kind
 
     effective = effective_services(config)
     mooncake_masters = mooncake_masters_of(config)
@@ -687,7 +687,7 @@ def show_config_details(config: SrtConfig) -> None:
             if service.external:
                 console.print(f"    [yellow]external:[/] {service.external} (not launched)", crop=False)
                 continue
-            console.print(f"    [yellow]command:[/] {shlex.join(service.preview_command())}", crop=False)
+            console.print(f"    [yellow]command:[/] {shlex.join(service.preview_command(config))}", crop=False)
             if service.type == "mooncake-store" and sum(m.enabled for m in mooncake_masters) > 1:
                 console.print(f"    [yellow]master:[/] {store_master_name(service, mooncake_masters)}")
             container = service.container or get_service_kind(service.type).container_fallback(config)
@@ -700,8 +700,16 @@ def show_config_details(config: SrtConfig) -> None:
                     console.print(f"    [yellow]source.path:[/] {service.source.path}")
             if service.build_command:
                 console.print(f"    [yellow]build_command:[/] {shlex.join(service.build_command)}", crop=False)
+            # A mooncake-store's probe depends on its mode (an EGM or mooncake_client store logs when mounted).
+            kind_readiness = (
+                get_service_kind(service.type).readiness(service, ServiceLaunchContext.preview(config=config))
+                if service.type == "mooncake-store"
+                else None
+            )
             if service.readiness is not None:
                 console.print(f"    [yellow]readiness:[/] {service.readiness.describe()}")
+            elif kind_readiness is not None:
+                console.print(f"    [yellow]readiness:[/] {kind_readiness.describe()} (kind default)")
             elif get_service_kind(service.type).listen_ports(service):
                 ports = ", ".join(f"tcp/{p}" for p in get_service_kind(service.type).listen_ports(service))
                 console.print(f"    [yellow]readiness:[/] {ports} (kind default)")

@@ -3639,7 +3639,7 @@ class SrtConfig:
         rendered once, so its master must have one address for the whole job.
         """
         from srtctl.services.config import SINGLE_NODE_PLACEMENTS
-        from srtctl.services.mooncake import mooncake_masters_of, primary_master_name, store_master_name
+        from srtctl.services.mooncake import mooncake_masters_of, pool_devices, primary_master_name, store_master_name
 
         declared = mooncake_masters_of(self)
         masters = [m for m in declared if m.enabled]
@@ -3670,6 +3670,18 @@ class SrtConfig:
                     f"services[{primary}] runs once per {service.effective_placement} node; give it a single-node "
                     "placement or external"
                 )
+        # Pools are read by an engine that reads several masters at once (ATOM) only.
+        devices = pool_devices(self) if backend.mooncake_multi_master else {}
+        where = {
+            m.name: m.effective_pool or ("infra" if m.effective_placement == "dedicated" else m.effective_placement)
+            for m in masters
+        }
+        owners: dict[tuple[str, str], str] = {}
+        for name, pooled in devices.items():
+            for device in pooled:
+                other = owners.setdefault((where[name], device), name)
+                if other != name:
+                    raise ValidationError(f"services[{other}] and services[{name}] both pool RDMA device {device}")
         bound = {store_master_name(s, declared) for s in self.services if s.enabled and s.type == "mooncake-store"}
         for master in masters:
             if master.name in bound or (master.name == primary and backend.mooncake_kv_store is not None):

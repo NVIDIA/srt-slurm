@@ -19,6 +19,8 @@ and the metrics endpoint on, all three ports gated. TRT-LLM's
 A recipe may declare several masters, each with its own ports (``options.rpc_port``,
 ``metadata_port``, ``metrics_port``) and placement; those engines read the primary one,
 and a ``mooncake-store`` picks its own with ``options.master`` (``services/mooncake.py``).
+``options.rdma_device`` names the RDMA device a master pools for, ``options.numa``
+binds it to a NUMA node (``services/numa.py``).
 """
 
 from __future__ import annotations
@@ -38,9 +40,11 @@ from srtctl.services.mooncake import (
     MasterPorts,
     external_address,
     master_ports,
+    master_rdma_device,
     mooncake_masters_of,
     primary_master_name,
 )
+from srtctl.services.numa import NumaBinding, numa_command
 from srtctl.services.registry import ServiceKind, ServiceLaunchContext, register_service
 
 if TYPE_CHECKING:
@@ -78,9 +82,9 @@ class MooncakeMasterService(ServiceKind):
     default_readiness_ports = astuple(DEFAULT_MASTER_PORTS)
     supports_dedicated = True
     supports_external = True
-    # rpc_port / metadata_port / metrics_port move the master's ports; worker-side Mooncake
-    # client JSON, primary master only: store_config (vLLM, TRT-LLM, SGLang HiCache),
-    # device_names_by_gpu (vLLM).
+    # rpc_port / metadata_port / metrics_port move the master's ports; rdma_device is the
+    # device it pools for; numa binds it; worker-side Mooncake client JSON, primary master
+    # only: store_config (vLLM, TRT-LLM, SGLang HiCache), device_names_by_gpu (vLLM).
     option_keys = MASTER_OPTION_KEYS
 
     def validate(self, service: ServiceConfig, config: SrtConfig) -> None:
@@ -100,6 +104,8 @@ class MooncakeMasterService(ServiceKind):
                 )
         if service.external:
             external_address(service)
+        master_rdma_device(service)
+        NumaBinding.from_service(service)
         if service.enabled and service.name != primary_master_name(mooncake_masters_of(config)):
             for key in PRIMARY_ONLY_OPTION_KEYS:
                 if key in service.options:
@@ -117,8 +123,8 @@ class MooncakeMasterService(ServiceKind):
 
     def build_command(self, service: ServiceConfig, ctx: ServiceLaunchContext) -> list[str]:
         if service.command is not None:
-            return list(service.effective_command)
-        return mooncake_master_command(service.args, master_ports(service))
+            return [*numa_command(service), *service.effective_command]
+        return [*numa_command(service), *mooncake_master_command(service.args, master_ports(service))]
 
     def container_fallback(self, config: SrtConfig) -> str | None:
         mooncake_cfg = config.backend.mooncake_kv_store

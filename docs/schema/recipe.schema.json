@@ -3422,7 +3422,7 @@
         },
         "options": {
           "type": "object",
-          "description": "Kind-specific settings (``nats``: ``max_payload_mb``; ``mooncake-master``: ``rpc_port``, ``metadata_port``, ``metrics_port``, and on the primary master ``store_config`` for vLLM, TRT-LLM and SGLang HiCache, ``device_names_by_gpu`` for vLLM; ``mooncake-store``: ``master``, ``egm``). Unknown keys are rejected by the kind.",
+          "description": "Kind-specific settings (``nats``: ``max_payload_mb``; ``mooncake-master``: ``rpc_port``, ``metadata_port``, ``metrics_port``, ``rdma_device``, ``numa``, and on the primary master ``store_config`` for vLLM, TRT-LLM and SGLang HiCache, ``device_names_by_gpu`` for vLLM; ``mooncake-store``: ``master``, ``client``, ``numa``, ``egm``). Unknown keys are rejected by the kind.",
           "default": {}
         },
         "metrics": {

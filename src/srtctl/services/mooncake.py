@@ -16,12 +16,18 @@ on, in this order:
 
 The primary master is the only one, or the one named ``mooncake-master``: the one
 SGLang, vLLM, TRT-LLM and TokenSpeed workers read through ``MOONCAKE_MASTER``.
+With two or more masters that have RDMA devices (``options.rdma_device``, else the
+``device_names`` of the ``mooncake_client`` stores registered with them), a
+consumer of an engine that reads several masters (ATOM's ``mooncake_store.pools``)
+can also ask for them as pools, RDMA device -> master: per device, the master
+pooling it by the same rules 1-3 (one on the consumer's node before a
+single-instance one).
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from marshmallow import ValidationError
@@ -48,7 +54,8 @@ MASTER_PORT_FLAGS: dict[str, str] = {
 }
 # Engine-wide options: one engine reads them, from its primary master.
 PRIMARY_ONLY_OPTION_KEYS = ("store_config", "device_names_by_gpu")
-MASTER_OPTION_KEYS = (*MASTER_OPTION_PORTS, *PRIMARY_ONLY_OPTION_KEYS)
+# rdma_device: the RDMA device this master pools for; numa: services/numa.py.
+MASTER_OPTION_KEYS = (*MASTER_OPTION_PORTS, "rdma_device", "numa", *PRIMARY_ONLY_OPTION_KEYS)
 
 
 @dataclass(frozen=True)
@@ -75,6 +82,16 @@ def _port_option(service: ServiceConfig, key: str, default: int) -> int:
 def master_ports(service: ServiceConfig) -> MasterPorts:
     """A master's ports: its options, else the ``srtctl.ports`` defaults."""
     return MasterPorts(*(_port_option(service, key, default) for key, default in MASTER_OPTION_PORTS.items()))
+
+
+def master_rdma_device(service: ServiceConfig) -> str | None:
+    """A master's ``options.rdma_device``, validated."""
+    device = service.options.get("rdma_device")
+    if device is not None and (not isinstance(device, str) or not device.strip() or "," in device):
+        raise ValidationError(
+            f"services[{service.name}].options.rdma_device must be one RDMA device name; got {device!r}"
+        )
+    return device
 
 
 def external_address(service: ServiceConfig) -> tuple[str, int]:
@@ -110,9 +127,10 @@ class MooncakeMasterAddress:
 
 @dataclass(frozen=True)
 class MooncakeView:
-    """What one consumer node sees: the primary master, if the recipe has one."""
+    """What one consumer node sees: the primary master, if the recipe has one, and the pools by RDMA device."""
 
     primary: MooncakeMasterAddress | None
+    pools: Mapping[str, MooncakeMasterAddress] = field(default_factory=dict)
 
     def require_primary(self, consumer: str) -> MooncakeMasterAddress:
         if self.primary is None:
@@ -141,6 +159,9 @@ class MooncakeMasters:
     # The enabled masters, in declaration order.
     services: Mapping[str, ServiceConfig]
     primary_name: str | None
+    # Master -> the RDMA devices it pools for; empty unless the engine reads several masters
+    # and two or more masters have some.
+    pool_devices: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
 
     def address(self, name: str, consumer_node: str, consumer: str) -> MooncakeMasterAddress:
         """Master ``name`` as ``consumer`` on ``consumer_node`` reaches it (rules in the module docstring)."""
@@ -161,9 +182,35 @@ class MooncakeMasters:
             )
         return MooncakeMasterAddress(name, self.ips[node], ports.rpc, ports.metadata)
 
-    def view(self, consumer_node: str, consumer: str) -> MooncakeView:
+    def view(self, consumer_node: str, consumer: str, pools: bool = False) -> MooncakeView:
+        """The primary master as ``consumer`` reaches it, and the pools when it reads them (``pools``)."""
         primary = None if self.primary_name is None else self.address(self.primary_name, consumer_node, consumer)
-        return MooncakeView(primary)
+        return MooncakeView(primary, self.pools(consumer_node, consumer) if pools else {})
+
+    def pools(self, consumer_node: str, consumer: str) -> dict[str, MooncakeMasterAddress]:
+        """RDMA device -> the one master pooling it that ``consumer`` reaches: external or on its node first,
+        else a single-instance one."""
+        by_device: dict[str, list[str]] = {}
+        for name, devices in self.pool_devices.items():
+            for device in devices:
+                by_device.setdefault(device, []).append(name)
+        pools = {}
+        for device, names in by_device.items():
+            local = [n for n in names if self.services[n].external or consumer_node in self.instances[n]]
+            candidates = local or [n for n in names if len(self.instances[n]) == 1]
+            if len(candidates) > 1:
+                raise ValueError(
+                    f"{consumer} on node {consumer_node} reaches {len(candidates)} masters pooling RDMA device "
+                    f"{device} ({', '.join(candidates)}); place them on nodes no consumer shares"
+                )
+            if not candidates:
+                raise ValueError(
+                    f"{consumer} on node {consumer_node} has no local instance of the masters pooling RDMA device "
+                    f"{device} ({', '.join(f'services[{n}]' for n in names)}); place them on the same nodes or give "
+                    "one a single-node placement"
+                )
+            pools[device] = self.address(candidates[0], consumer_node, consumer)
+        return pools
 
 
 def primary_of(names: Sequence[str]) -> str | None:
@@ -220,7 +267,33 @@ def resolve_masters(
         return None
     instances = {m.name: () if m.external else tuple(nodes_of(m)) for m in masters}
     ips = {node: ip_of(node) for nodes in instances.values() for node in nodes}
-    return MooncakeMasters(instances, ips, {m.name: m for m in masters}, primary_master_name(masters))
+    # Only an engine that reads several masters at once (ATOM) sees pools.
+    pools = pool_devices(config) if config.backend.mooncake_multi_master else {}
+    return MooncakeMasters(instances, ips, {m.name: m for m in masters}, primary_master_name(masters), pools)
+
+
+def pool_devices(config: SrtConfig) -> dict[str, tuple[str, ...]]:
+    """Master -> the RDMA devices it pools for: ``options.rdma_device``, else the ``device_names`` of the
+    rdma ``mooncake_client`` stores registered with it. Empty unless two or more masters have devices:
+    one master is one shared pool, not one per NIC."""
+    from srtctl.services.mooncake_store import MooncakeClientOptions
+
+    declared = mooncake_masters_of(config)
+    masters = {m.name: m for m in declared if m.enabled}
+    devices: dict[str, dict[str, None]] = {name: {} for name in masters}
+    for name, master in masters.items():
+        device = master_rdma_device(master)
+        if device is not None:
+            devices[name][device] = None
+    for store in config.services:
+        if not store.enabled or store.type != "mooncake-store":
+            continue
+        name = store_master_name(store, declared)
+        client = MooncakeClientOptions.from_service(store, masters[name])
+        if client is not None and client.protocol == "rdma" and master_rdma_device(masters[name]) is None:
+            devices[name].update(dict.fromkeys(client.device_names))
+    pooled = {name: tuple(found) for name, found in devices.items() if found}
+    return pooled if len(pooled) > 1 else {}
 
 
 def preview_node(service: ServiceConfig) -> str:

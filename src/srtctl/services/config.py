@@ -353,10 +353,11 @@ class ServiceConfig:
             (``host[:rpc_port]`` for a ``mooncake-master``).
         options: Kind-specific settings (``nats``: ``max_payload_mb``;
             ``mooncake-master``: ``rpc_port``, ``metadata_port``,
-            ``metrics_port``, and on the primary master ``store_config`` for
-            vLLM, TRT-LLM and SGLang HiCache, ``device_names_by_gpu`` for vLLM;
-            ``mooncake-store``: ``master``, ``egm``). Unknown keys are rejected
-            by the kind.
+            ``metrics_port``, ``rdma_device``, ``numa``, and on the primary
+            master ``store_config`` for vLLM, TRT-LLM and SGLang HiCache,
+            ``device_names_by_gpu`` for vLLM; ``mooncake-store``: ``master``,
+            ``client``, ``numa``, ``egm``). Unknown keys are rejected by the
+            kind.
         metrics: Prometheus endpoints this service serves: one mapping or a
             list of ``{port, path, nodes, name}`` (``path`` defaults to
             ``/metrics``, ``nodes`` to ``all``). Tachometer scrapes each on every
@@ -494,11 +495,14 @@ class ServiceConfig:
         base = self.command if self.command is not None else list(get_service_kind(self.type).default_command or ())
         return [*base, *self.args]
 
-    def preview_command(self) -> list[str]:
-        """The command as the kind would launch it, with placeholders for runtime values (dry-run)."""
+    def preview_command(self, config: Any = None) -> list[str]:
+        """The command as the kind would launch it, with placeholders for runtime values (dry-run).
+
+        ``config`` (the whole recipe) lets a kind name the service it talks to (a store's master).
+        """
         from srtctl.services.registry import ServiceLaunchContext, get_service_kind
 
-        return get_service_kind(self.type).build_command(self, ServiceLaunchContext.preview())
+        return get_service_kind(self.type).build_command(self, ServiceLaunchContext.preview(config=config))
 
     @property
     def effective_start(self) -> str:

@@ -14,25 +14,34 @@ clients reach over NVLink, through ``runtime_scripts/mooncake_egm_store.py``
 instead of ``mooncake.mooncake_store_service`` (which cannot mount EGM; see the
 script). Starting before the workers matters here: the stores size their
 segments from free memory before the workers load weights.
+
+``options.client`` runs Mooncake's C++ real client, ``mooncake_client``, instead:
+a segment owner that takes the master's address as flags
+(``mooncake-store/src/real_client_main.cpp``), the per-NUMA RDMA owners ATOM's
+Mooncake Store offload reads from. ``options.numa`` binds a store to a NUMA node
+(``services/numa.py``).
 """
 
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from marshmallow import ValidationError
 
+from srtctl.ports import MOONCAKE_CLIENT_PORT
 from srtctl.runtime_scripts.mooncake_egm_store import P2P_HANDSHAKE, READY_MARKER
 from srtctl.services.config import LogProbe, ServiceReadinessConfig
 from srtctl.services.mooncake import (
     MooncakeMasterAddress,
     MooncakeMasters,
     as_view,
+    master_rdma_device,
     mooncake_masters_of,
     store_master_name,
 )
+from srtctl.services.numa import NumaBinding, numa_command
 from srtctl.services.registry import ServiceKind, ServiceLaunchContext, register_service
 
 if TYPE_CHECKING:
@@ -49,6 +58,36 @@ EGM_STARTUP_TIMEOUT_SECONDS = 600
 # The readiness probe outlasts the launcher's startup timeout by this much, so the launcher's own timeout
 # fires first: it logs the sockets still pending and stops their stores before the job gives up.
 EGM_READINESS_MARGIN_SECONDS = 60
+# options.client: Mooncake's C++ real client.
+CLIENT_BINARY = "mooncake_client"
+# Logged once its segment is mounted, right before the RPC server starts (real_client_main.cpp);
+# a mount that fails is LOG(FATAL) "Failed to setup client", which ends the process.
+CLIENT_READY_PATTERN = "Starting real client service on "
+# Registering a few hundred GiB of hugetlb-backed segment takes minutes.
+CLIENT_READY_TIMEOUT_SECONDS = 1800
+# What ATOM's atomesh launcher gives its owners (.github/scripts/atomesh/pd_server_atom.sh, 6858df15e):
+# no GPU (a process that sees one probes every buffer through HIP), one QP per endpoint (ATOM's Store
+# offload refuses another count), glibc's THP malloc so the NICs register the segment in 64 GiB MRs.
+CLIENT_DEFAULT_ENV = {
+    "HIP_VISIBLE_DEVICES": "-1",
+    "CUDA_VISIBLE_DEVICES": "-1",
+    "MC_NUM_QP_PER_EP": "1",
+    "GLIBC_TUNABLES": "glibc.malloc.hugetlb=1",
+    "MC_MAX_MR_SIZE": "68719476736",
+}
+# RDMA registration pins the whole segment.
+CLIENT_PREAMBLE = 'ulimit -l unlimited 2>/dev/null || ulimit -l "$(ulimit -H -l)"'
+# Flags srtctl writes from options.client and the bound master; args may not repeat them.
+CLIENT_FLAGS = (
+    "--host",
+    "--port",
+    "--master_server_address",
+    "--metadata_server",
+    "--protocol",
+    "--device_names",
+    "--global_segment_size",
+)
+_CLIENT_KEYS = ("global_segment_size", "port", "protocol", "device_names", "local_buffer_size", "threads")
 _EGM_KEYS = (
     "lend_gib_per_socket",
     "reserve_gib_per_socket",
@@ -147,6 +186,93 @@ class MooncakeEgmOptions:
         return command
 
 
+@dataclass(frozen=True)
+class MooncakeClientOptions:
+    """``options.client`` of a ``mooncake-store`` service: run ``mooncake_client`` as the node's segment owner.
+
+    Attributes:
+        global_segment_size: Bytes of DRAM the client mounts as its segment.
+        port: The client's RPC port; it also names its abstract socket, so it must differ per node.
+        protocol: ``rdma`` or ``tcp``.
+        device_names: RDMA devices; default: the bound master's ``options.rdma_device``.
+        local_buffer_size: Bytes of the client's local buffer.
+        threads: RPC server threads.
+    """
+
+    global_segment_size: int
+    port: int = MOONCAKE_CLIENT_PORT
+    protocol: Literal["rdma", "tcp"] = "rdma"
+    device_names: tuple[str, ...] = ()
+    local_buffer_size: int = 0
+    threads: int = 4
+
+    @classmethod
+    def from_service(cls, service: ServiceConfig, master: ServiceConfig | None) -> MooncakeClientOptions | None:
+        """The service's ``options.client``, validated; None when the service has none.
+
+        ``master`` is the master the store registers with; without one (a store's ports
+        alone are asked for) the RDMA device rules are not checked.
+        """
+        raw = service.options.get("client")
+        if raw is None:
+            return None
+        label = f"services[{service.name}].options.client"
+        if not isinstance(raw, dict):
+            raise ValidationError(f"{label} must be a mapping with at least global_segment_size")
+        unknown = sorted(set(raw) - set(_CLIENT_KEYS))
+        if unknown:
+            raise ValidationError(f"{label} has unknown keys {unknown}; known: {', '.join(_CLIENT_KEYS)}")
+        port = _int(raw, "port", cls.port, 1024, label)
+        if port > 65535:
+            raise ValidationError(f"{label}.port must be an integer port in 1024-65535; got {port!r}")
+        protocol = raw.get("protocol", cls.protocol)
+        if protocol not in ("rdma", "tcp"):
+            raise ValidationError(f"{label}.protocol must be rdma or tcp; got {protocol!r}")
+        devices_raw = raw.get("device_names")
+        if devices_raw is not None and (
+            not isinstance(devices_raw, list)
+            or any(not isinstance(d, str) or not d.strip() or "," in d for d in devices_raw)
+        ):
+            raise ValidationError(f"{label}.device_names must be a list of RDMA device names; got {devices_raw!r}")
+        devices = tuple(devices_raw or ())
+        rail = master_rdma_device(master) if master is not None else None
+        if master is not None and protocol == "rdma":
+            if not devices and rail is None:
+                raise ValidationError(
+                    f"{label}.device_names is required with protocol rdma unless services[{master.name}] sets "
+                    "options.rdma_device"
+                )
+            if devices and rail is not None and rail not in devices:
+                raise ValidationError(
+                    f"{label}.device_names must include {rail}, the rdma_device of services[{master.name}]"
+                )
+        if not devices and rail is not None and protocol == "rdma":
+            devices = (rail,)
+        return cls(
+            global_segment_size=_int(raw, "global_segment_size", None, 1, label),
+            port=port,
+            protocol=protocol,
+            device_names=devices,
+            local_buffer_size=_int(raw, "local_buffer_size", cls.local_buffer_size, 0, label),
+            threads=_int(raw, "threads", cls.threads, 1, label),
+        )
+
+    def command(self, node_ip: str, master: MooncakeMasterAddress) -> list[str]:
+        """The ``mooncake_client`` argv; the flags are ``real_client_main.cpp``'s."""
+        return [
+            CLIENT_BINARY,
+            f"--host={node_ip}",
+            f"--port={self.port}",
+            f"--master_server_address={master.master_server_address}",
+            f"--metadata_server={master.metadata_url}",
+            f"--protocol={self.protocol}",
+            *([f"--device_names={','.join(self.device_names)}"] if self.device_names else []),
+            f"--global_segment_size={self.global_segment_size}",
+            f"--local_buffer_size={self.local_buffer_size}",
+            f"--threads={self.threads}",
+        ]
+
+
 @register_service("mooncake-store")
 class MooncakeStoreService(ServiceKind):
     """Standalone Mooncake Store; one instance per placed node, started before workers."""
@@ -156,13 +282,36 @@ class MooncakeStoreService(ServiceKind):
     default_critical = True
     # egm: lend each NUMA socket's DRAM as an EGM segment (MooncakeEgmOptions).
     # master: the mooncake-master service to register with; required with several.
-    option_keys = ("egm", "master")
+    # client: run mooncake_client instead (MooncakeClientOptions); numa: services/numa.py.
+    option_keys = ("egm", "master", "client", "numa")
 
     def validate(self, service: ServiceConfig, config: SrtConfig) -> None:
-        store_master_name(service, mooncake_masters_of(config))
-        if MooncakeEgmOptions.from_service(service) is None:
-            return
+        masters = mooncake_masters_of(config)
+        name = store_master_name(service, masters)
+        master = next(m for m in masters if m.name == name)
         label = f"services[{service.name}]"
+        egm = MooncakeEgmOptions.from_service(service)
+        if egm is not None and "client" in service.options:
+            raise ValidationError(f"{label}.options: client and egm are different store modes; set one")
+        if egm is not None and "numa" in service.options:
+            raise ValidationError(f"{label}.options.numa: egm binds each socket itself; drop numa")
+        NumaBinding.from_service(service)
+        if MooncakeClientOptions.from_service(service, master) is not None:
+            if service.command is not None:
+                raise ValidationError(
+                    f"{label}: options.client builds the mooncake_client command; drop command (use args to "
+                    "append flags)"
+                )
+            if service.effective_per != "node":
+                raise ValidationError(
+                    f"{label}: options.client runs one mooncake_client per node; placement.per: worker is not supported"
+                )
+            for arg in service.args:
+                flag = str(arg).split("=", 1)[0]
+                if flag in CLIENT_FLAGS:
+                    raise ValidationError(f"{label}.args: {flag} is set from options.client / the bound master")
+        if egm is None:
+            return
         if service.command is not None or service.args:
             raise ValidationError(f"{label}: options.egm runs srtctl's EGM store launcher; drop command and args")
         if service.effective_per != "node":
@@ -193,15 +342,49 @@ class MooncakeStoreService(ServiceKind):
             return EGM_STARTUP_TIMEOUT_SECONDS
         return service.readiness.timeout_seconds - EGM_READINESS_MARGIN_SECONDS
 
+    @staticmethod
+    def _client(service: ServiceConfig, ctx: ServiceLaunchContext | None = None) -> MooncakeClientOptions | None:
+        """``options.client`` with the bound master's ``rdma_device`` default, when ``ctx`` knows the master."""
+        master = None
+        masters = getattr(ctx.runtime, "mooncake_masters", None) if ctx is not None else None
+        if isinstance(masters, MooncakeMasters):
+            master = masters.services[store_master_name(service, list(masters.services.values()))]
+        elif ctx is not None and ctx.config is not None:
+            declared = mooncake_masters_of(ctx.config)
+            name = store_master_name(service, declared)
+            master = next(m for m in declared if m.name == name)
+        return MooncakeClientOptions.from_service(service, master)
+
     def build_command(self, service: ServiceConfig, ctx: ServiceLaunchContext) -> list[str]:
         egm = MooncakeEgmOptions.from_service(service)
-        if egm is None:
-            return list(service.effective_command)
-        return egm.launcher_command(self._startup_timeout(service))
+        if egm is not None:
+            return egm.launcher_command(self._startup_timeout(service))
+        client = self._client(service, ctx)
+        if client is not None:
+            return [
+                *numa_command(service),
+                *client.command(ctx.node_ip, self.bound_master(service, ctx)),
+                *service.args,
+            ]
+        return [*numa_command(service), *service.effective_command]
+
+    def preamble(self, service: ServiceConfig, ctx: ServiceLaunchContext) -> str | None:
+        return CLIENT_PREAMBLE if "client" in service.options else None
 
     def default_environment(self, service: ServiceConfig, ctx: ServiceLaunchContext) -> dict[str, str]:
+        if "client" in service.options:
+            # The transfer engine binds the node's job IP, not whatever interface it would pick.
+            return {**CLIENT_DEFAULT_ENV, "MC_TCP_BIND_ADDRESS": ctx.node_ip}
         # The recipe may pin a specific NIC identity by setting this itself.
         return {"MOONCAKE_LOCAL_HOSTNAME": ctx.node_ip}
+
+    def listen_ports(self, service: ServiceConfig) -> tuple[int, ...]:
+        client = MooncakeClientOptions.from_service(service, None)
+        return (client.port,) if client is not None else self.default_readiness_ports
+
+    def option_ports(self, service: ServiceConfig) -> dict[str, int]:
+        client = MooncakeClientOptions.from_service(service, None)
+        return {"client.port": client.port} if client is not None else {}
 
     @staticmethod
     def bound_master(service: ServiceConfig, ctx: ServiceLaunchContext) -> MooncakeMasterAddress:
@@ -214,6 +397,8 @@ class MooncakeStoreService(ServiceKind):
         return masters.address(name, ctx.node, f"services[{service.name}]")
 
     def forced_environment(self, service: ServiceConfig, ctx: ServiceLaunchContext) -> dict[str, str]:
+        if "client" in service.options:
+            return {}  # mooncake_client reads no MOONCAKE_* environment: its master is on the command line
         master = self.bound_master(service, ctx)
         metadata = master.metadata_url
         if MooncakeEgmOptions.from_service(service) is not None:
@@ -221,6 +406,10 @@ class MooncakeStoreService(ServiceKind):
         return {"MOONCAKE_MASTER": master.master_server_address, "MOONCAKE_TE_META_DATA_SERVER": metadata}
 
     def readiness(self, service: ServiceConfig, ctx: ServiceLaunchContext) -> ServiceReadinessConfig | None:
+        if "client" in service.options:
+            return ServiceReadinessConfig(
+                log=LogProbe(pattern=re.escape(CLIENT_READY_PATTERN)), timeout_seconds=CLIENT_READY_TIMEOUT_SECONDS
+            )
         if MooncakeEgmOptions.from_service(service) is None:
             return None
         return ServiceReadinessConfig(
