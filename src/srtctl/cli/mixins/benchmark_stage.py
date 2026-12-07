@@ -295,9 +295,28 @@ class BenchmarkStageMixin:
 
         return list(dict.fromkeys(endpoints))
 
-    def _wait_for_service_ready(self, stop_event: threading.Event) -> bool:
-        """Wait for frontend counts and any adapter-specific backend barrier."""
+    def _wait_for_service_ready(self, stop_event: threading.Event, registry: "ProcessRegistry | None" = None) -> bool:
+        """Wait for frontend counts and any adapter-specific backend barrier.
+
+        With ``registry``, the wait ends as soon as a critical process has exited,
+        whatever its exit code: a worker that died while loading never becomes
+        healthy, and the process monitor does not act on a clean exit, so without
+        this the run sat out the whole ``health_check`` budget.
+        """
         from srtctl.core import health as health_utils
+
+        def exited_before_ready() -> str | None:
+            if registry is None:
+                return None
+            exits = registry.early_exits()
+            if not exits:
+                return None
+            for name, code in exits:
+                registry.record_failure(name, f"exited with code {code} before the server became healthy")
+            return (
+                ", ".join(f"{name} exited with code {code}" for name, code in exits)
+                + " before the server became healthy"
+            )
 
         if self.config.frontend.type == "none":
             # Services-only job: every service already passed its readiness probe in
@@ -320,6 +339,7 @@ class BenchmarkStageMixin:
             frontend_type=self.config.frontend.type,
             stop_event=stop_event,
             config=self.config,
+            abort_when=exited_before_ready,
         ):
             return False
 
@@ -402,7 +422,7 @@ class BenchmarkStageMixin:
         serve_only = bool(getattr(self, "serve_only", False))
         logger.info("Waiting for workers to be ready...")
 
-        if not self._wait_for_service_ready(stop_event):
+        if not self._wait_for_service_ready(stop_event, registry):
             message = "Server did not become healthy"
             logger.error(message)
             self.failures.write_unless_process_failed(SrtFailure(FailureCode.HEALTH_CHECK_TIMEOUT, message))

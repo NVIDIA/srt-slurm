@@ -1631,7 +1631,7 @@ class TestBenchmarkWindowTachometerLifecycle:
         stage.config = _make_config(benchmark=BenchmarkConfig(type="custom", command="echo load", concurrencies=[1]))
         stage.runtime = MagicMock()
         stage.runtime.log_dir = tmp_path
-        stage._wait_for_service_ready = lambda stop_event: True
+        stage._wait_for_service_ready = lambda stop_event, registry=None: True
         scraper = ManagedProcess(name="tachometer", popen=_running_exporter(), critical=False)
         stage.start_tachometer = MagicMock(side_effect=lambda: (calls.append("start"), [scraper])[1])
         stage.stop_tachometer = MagicMock(side_effect=lambda procs: calls.append("stop"))

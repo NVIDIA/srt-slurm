@@ -477,6 +477,7 @@ def wait_for_model(
     stop_event: threading.Event | None = None,
     *,
     config: Any,
+    abort_when: Callable[[], str | None] | None = None,
 ) -> bool:
     """Wait for the public endpoint to report every expected worker.
 
@@ -497,6 +498,9 @@ def wait_for_model(
         report_every: Log progress every N seconds
         frontend_type: Frontend whose probe_ready decides readiness
         stop_event: Optional threading.Event to abort waiting
+        abort_when: Asked before every poll; a non-empty string is the reason the
+            wait is pointless (a worker that already exited, say) and ends it with
+            False at once instead of at ``timeout``
 
     Returns:
         True if model is ready with expected workers, False if timeout/aborted
@@ -522,6 +526,12 @@ def wait_for_model(
         if stop_event and stop_event.is_set():
             logger.warning("Wait for model aborted by stop event")
             return False
+
+        if abort_when is not None:
+            reason = abort_when()
+            if reason:
+                logger.error("Not waiting for the model to get healthy: %s", reason)
+                return False
 
         # Check timeout
         elapsed = time.time() - start_time
