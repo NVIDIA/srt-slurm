@@ -1692,6 +1692,8 @@ class ProfilingConfig:
     # Non-TRT-LLM Nsight activity domains. ``cuda-sw`` can be selected
     # explicitly where software tracing is preferred over hardware tracing.
     nsys_trace: str = "cuda,nvtx"
+    # Export a compact SQLite kernel trace after explicit Nsight profiling.
+    nsys_export: Literal["sqlite", "none"] = "sqlite"
 
     # None preserves the existing Dynamo-specific default. Set explicitly for
     # worker launchers that require or cannot tolerate child-process injection.

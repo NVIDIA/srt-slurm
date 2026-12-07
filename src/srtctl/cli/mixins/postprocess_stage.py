@@ -376,6 +376,9 @@ class PostProcessStageMixin:
         # rewrites; the upload and AI analysis below run on the retained node.
         self.release_idle_nodes(received_signal)
 
+        if self.config.profiling.is_nsys and self.config.profiling.nsys_export == "sqlite":
+            self._export_nsys_kernels()
+
         # Upload the log directory to S3 (if configured)
         s3_url = self._run_postprocess_container()
 
@@ -394,6 +397,43 @@ class PostProcessStageMixin:
             if ai_config and ai_config.enabled:
                 logger.info("Running AI-powered failure analysis...")
                 self._run_ai_analysis(ai_config)
+
+    def _export_nsys_kernels(self) -> None:
+        node, het_group = self._postprocess_node()
+        profiles = self.runtime.log_dir / "profiles"
+        found = False
+        for role in self.config.roles:
+            if not any((profiles / role).rglob("*.nsys-rep")):
+                continue
+            found = True
+            image = (
+                self.config.worker_container_for_role(role)
+                if role in self.config.role_containers
+                else str(self.runtime.container_image)
+            )
+            try:
+                proc = start_srun_process(
+                    command=[
+                        "python3",
+                        "/srtctl-runtime/nsys_export.py",
+                        self.config.profiling.nsys_binary,
+                        str(self.runtime.container_log_dir / "profiles" / role),
+                    ],
+                    step_name=f"nsys-export-{role}",
+                    nodelist=[node],
+                    het_group=het_group,
+                    output=str(self.runtime.log_dir / f"nsys-export-{role}.log"),
+                    container_image=image,
+                    container_mounts=self.runtime.container_mounts,
+                    reuse_container=self.runtime.reuse_container,
+                    container_prepare_timeout_seconds=self.runtime.container_prepare_timeout_seconds,
+                )
+                if proc.wait():
+                    logger.warning("Nsight kernel export failed for %s; see its export log", role)
+            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                logger.warning("Could not run Nsight kernel export for %s: %s", role, exc)
+        if not found:
+            logger.warning("Nsight kernel export skipped: no native worker reports found in %s", profiles)
 
     def _build_power_energy_report(self) -> None:
         """Best-effort CPU/GPU trapezoidal energy report, written next to the samples.

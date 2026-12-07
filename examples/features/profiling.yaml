@@ -22,6 +22,7 @@ resources:
   gpu_type: "h100"
   gpus_per_node: 8
 profiling:
+  # For type: nsys, nsys_export defaults to sqlite; use none to skip kernel export.
   type: "torch"
   aggregated:
     start_step: 0
