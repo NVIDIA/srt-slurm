@@ -5,6 +5,7 @@
 
 import logging
 import os
+import re
 import threading
 from pathlib import Path
 
@@ -17,6 +18,15 @@ from srtctl.core.schema import ReportingConfig, ReportingFailuresConfig
 logger = logging.getLogger(__name__)
 
 FAILURES_FILE = "failures.jsonl"
+CAUSE_TAIL_LINES = 20
+CAUSE_MAX_CHARS = 4000
+_ANSI_RE = re.compile(r"\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
+
+
+def _cause_message(detail: str) -> str | None:
+    """A process's log excerpt as a record field: terminal escapes removed, the end kept within the cap."""
+    text = _ANSI_RE.sub("", detail).strip()
+    return text[-CAUSE_MAX_CHARS:] or None
 
 
 class FailureLog:
@@ -81,9 +91,10 @@ class FailureLog:
         if self.registry.received_signal is None and not stopping:
             # A process can die between monitor ticks; once shutdown starts, exits are cleanup's.
             self.registry.check_failures()
-        for name, code, exit_code, detail in self.registry.failures(skip=self._written_processes):
+        failed = self.registry.failures(tail_lines=CAUSE_TAIL_LINES, skip=self._written_processes)
+        for name, code, exit_code, detail in failed:
             self._written_processes.add(name)
-            cause = Cause(producer=name, return_code=exit_code, message=detail or None)
+            cause = Cause(producer=name, return_code=exit_code, message=_cause_message(detail))
             self.write(SrtFailure(code, f"Process {name} failed", cause=cause))
         return bool(self._written_processes)
 

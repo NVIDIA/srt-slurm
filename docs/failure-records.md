@@ -14,7 +14,7 @@ Writing never raises: if the file cannot be written or rotated, a warning is log
 
 Each record has `schema_version`, `status` (`error`), `code`, optional `subcode`, `error`, and optional `cause` and `issues`, as described in the CLI guide. The coordinator identifies the job attempt with `slurm_job_id` and `restart_count` (`SLURM_RESTART_COUNT`) instead of `output_dir`. Values that were not observed are omitted.
 
-For a process failure, `cause.producer` is the process name as it appears in the sweep log; a worker's name includes its node, such as `agg_0_<node>`. `cause.message` is the fatal line the process logged or, failing that, the last 50 lines of its log. In a tail, the last lines are usually the most specific, such as an exception or an argument error after a usage message. It is copied from the log without redaction, so handle `failures.jsonl` like the job's logs.
+For a process failure, `cause.producer` is the process name as it appears in the sweep log; a worker's name includes its node, such as `agg_0_<node>`. `cause.message` is the fatal line the process logged or, failing that, the last 20 lines of its log, with terminal colour codes removed and at most 4000 characters (the end is kept). The full output is in the process's log file under `logs/`. In a tail, the last lines are usually the most specific, such as an exception or an argument error after a usage message. It is copied from the log without redaction, so handle `failures.jsonl` like the job's logs.
 
 ## Ordering
 

@@ -189,6 +189,25 @@ def test_registry_failures_tail_reads_only_the_end_of_a_large_log(tmp_path):
     assert all(line.startswith("line ") and len(line) == 92 for line in window.splitlines())  # no partial line
 
 
+def test_cause_message_is_a_plain_capped_log_tail(tmp_path):
+    log_file = tmp_path / "w.log"
+    log_file.write_text("".join(f"\x1b[2m{i:03d}\x1b[0m \x1b[32m INFO\x1b[0m {'x' * 300}\n" for i in range(100)))
+    registry = ProcessRegistry("1")
+    registry.add_process(ManagedProcess(name="w", popen=SimpleNamespace(pid=1, poll=lambda: 137), log_file=log_file))
+    registry.record_failure("w")
+    log = FailureLog(tmp_path, slurm_job_id="42", restart_count=0)
+    log.registry = registry
+
+    log.flush_process_failures()
+
+    (record,) = _lines(tmp_path / "failures.jsonl")
+    message = record["cause"]["message"]
+    assert "\x1b" not in message
+    assert len(message) <= 4000
+    assert len(message.splitlines()) <= 20
+    assert message.endswith(f"099  INFO {'x' * 300}")
+
+
 def test_registry_failures_detail_prefers_fatal_line_then_tail(tmp_path):
     registry = ProcessRegistry("1")
     log_file = tmp_path / "w.log"
