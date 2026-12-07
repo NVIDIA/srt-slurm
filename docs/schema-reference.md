@@ -401,6 +401,7 @@ Reporting configuration for status updates, AI analysis, and log exports.
 | `ai_analysis` | [AIAnalysisConfig](#aianalysisconfig) \| None | `None` | Failure analysis run after a failed job. Unset disables it. |
 | `s3` | [S3Config](#s3config) \| None | `None` | Upload of the log directory to S3-compatible storage after the run. Unset disables it. |
 | `failures` | [ReportingFailuresConfig](#reportingfailuresconfig) \| None | `None` | Structured failure records written by the in-job coordinator. Unset uses the defaults. |
+| `events` | [ReportingEventsConfig](#reportingeventsconfig) \| None | `None` | Runtime events written by the in-job coordinator. Unset uses the defaults. |
 
 ### RestartPolicy
 
@@ -676,6 +677,15 @@ Where the coordinator writes structured failure records.
 |---|---|---|---|
 | `file` | bool | `True` | Append failure records to `<job output dir>/logs/failures.jsonl` (created on the first failure). |
 | `stdout` | bool | `False` | Also print each record to the sweep log as a line starting with `SRT_FAILURE `. |
+
+### ReportingEventsConfig
+
+Where the coordinator writes runtime events.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `file` | bool | `True` | Append runtime events to `<job output dir>/logs/events.jsonl`. |
+| `stdout` | bool | `False` | Also print each event to the sweep log as a line starting with `SRT_EVENT `. |
 
 ### GpuLabelsConfig
 

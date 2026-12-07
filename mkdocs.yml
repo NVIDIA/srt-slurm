@@ -97,6 +97,7 @@ nav:
   - Run and Operate:
       - Monitoring: monitoring.md
       - Failure Records: failure-records.md
+      - Runtime Events: runtime-events.md
       - SLURM FAQ: slurm-faq.md
       - Status API: status-api-spec.md
   - Analyze:

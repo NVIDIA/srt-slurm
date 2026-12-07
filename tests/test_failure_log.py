@@ -14,7 +14,7 @@ import pytest
 
 from srtctl.contract.failures import FailureCode, SrtFailure
 from srtctl.core.config import resolve_config_with_defaults
-from srtctl.core.failure_log import FailureLog
+from srtctl.core.failure_log import FailureLog, _cause_message
 from srtctl.core.processes import ManagedProcess, ProcessRegistry, setup_signal_handlers
 from srtctl.core.schema import ReportingConfig
 
@@ -189,6 +189,40 @@ def test_registry_failures_tail_reads_only_the_end_of_a_large_log(tmp_path):
     assert all(line.startswith("line ") and len(line) == 92 for line in window.splitlines())  # no partial line
 
 
+def test_cause_message_is_a_plain_capped_log_tail(tmp_path):
+    log_file = tmp_path / "w.log"
+    log_file.write_text("".join(f"\x1b[2m{i:03d}\x1b[0m \x1b[32m INFO\x1b[0m {'x' * 300}\n" for i in range(100)))
+    registry = ProcessRegistry("1")
+    registry.add_process(ManagedProcess(name="w", popen=SimpleNamespace(pid=1, poll=lambda: 137), log_file=log_file))
+    registry.record_failure("w")
+    log = FailureLog(tmp_path, slurm_job_id="42", restart_count=0)
+    log.registry = registry
+
+    log.flush_process_failures()
+
+    (record,) = _lines(tmp_path / "failures.jsonl")
+    message = record["cause"]["message"]
+    assert "\x1b" not in message
+    assert len(message) <= 4000
+    assert len(message.splitlines()) <= 20
+    assert all(line.endswith(f"  INFO {'x' * 300}") for line in message.splitlines())  # whole lines only
+    assert message.endswith(f"099  INFO {'x' * 300}")
+
+
+@pytest.mark.parametrize(
+    ("detail", "expected"),
+    [
+        ("see \x1b]8;;https://x.example/a\x07docs\x1b]8;;\x07 here", "see docs here"),
+        ("\x1b]0;title\x1b\\\x1b[31merror\x1b[0m", "error"),
+        ("y" * 5000, "y" * 4000),
+        ("\x1b[2m\x1b[0m", None),
+    ],
+    ids=["osc-bel", "osc-st-and-csi", "one-long-line", "only-escapes"],
+)
+def test_cause_message_strips_escapes_and_caps(detail, expected):
+    assert _cause_message(detail) == expected
+
+
 def test_registry_failures_detail_prefers_fatal_line_then_tail(tmp_path):
     registry = ProcessRegistry("1")
     log_file = tmp_path / "w.log"
@@ -280,3 +314,29 @@ def test_raising_signal_hook_does_not_skip_cleanup(restore_signal_handlers):
     with pytest.raises(SystemExit):
         signal.raise_signal(signal.SIGTERM)
     assert order == ["cleanup"] and stop.is_set()
+
+
+def test_primary_is_the_first_written_failure(tmp_path):
+    first, second = _failure(), SrtFailure(FailureCode.UNKNOWN, "later")
+    log = FailureLog(tmp_path, slurm_job_id="42", restart_count=0)
+    log.write(first)
+    log.write(second)
+    assert log.primary is first
+
+    quiet = FailureLog(tmp_path, slurm_job_id="42", restart_count=0, file=False)
+    quiet.write(first)
+    assert quiet.primary is first
+    assert FailureLog.disabled().primary is None
+
+
+def test_record_exception_writes_once_per_exception(tmp_path):
+    log = FailureLog(tmp_path, slurm_job_id="42", restart_count=0)
+    exc = SrtFailure(FailureCode.UNKNOWN, "boom")
+    log.record_exception(exc)
+    log.record_exception(exc)
+    assert len(_lines(tmp_path / "failures.jsonl")) == 1
+
+    other = FailureLog(tmp_path / "other", slurm_job_id="42", restart_count=0)
+    other.record_exception(ValueError("x"))
+    (record,) = _lines(tmp_path / "other" / "failures.jsonl")
+    assert (record["code"], record["error"]) == ("unknown", "x")

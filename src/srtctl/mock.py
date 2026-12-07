@@ -499,6 +499,7 @@ def run_mock_sweep(
     """
     from srtctl.cli.do_sweep import SweepOrchestrator
     from srtctl.core.config import load_config
+    from srtctl.core.event_log import EventLog
     from srtctl.core.failure_log import FailureLog
     from srtctl.core.runtime import RuntimeContext
 
@@ -518,7 +519,9 @@ def run_mock_sweep(
             runtime = RuntimeContext.from_config(config, job_id=job_id)
             failures = FailureLog(log_dir, slurm_job_id=job_id, restart_count=0)
             failures.configure(config.reporting)
-            orchestrator = SweepOrchestrator(config=config, runtime=runtime, failures=failures)
+            events = EventLog(failures)
+            events.configure(config.reporting)
+            orchestrator = SweepOrchestrator(config=config, runtime=runtime, failures=failures, events=events)
 
             # Run the orchestrator in a thread so we can insert explicit phase
             # pauses from the outside (the orchestrator itself is synchronous

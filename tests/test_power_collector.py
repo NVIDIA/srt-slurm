@@ -1238,6 +1238,7 @@ class TestRequiredReadinessGate:
             patch.object(SweepOrchestrator, "start_tachometer", return_value=[]) as start_tachometer,
             patch.object(SweepOrchestrator, "start_power_telemetry") as start_power,
             patch.object(SweepOrchestrator, "run_benchmark") as run_benchmark,
+            patch.object(SweepOrchestrator, "_wait_for_eval_ready", return_value=True),
             patch.object(SweepOrchestrator, "_run_post_eval", return_value=0),
             patch.object(SweepOrchestrator, "start_all_workers", return_value={}),
             patch.object(SweepOrchestrator, "start_frontend", return_value=[]),
