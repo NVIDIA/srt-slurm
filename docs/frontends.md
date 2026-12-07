@@ -31,18 +31,17 @@ frontend:
     policy: "cache_aware"             # sglang-router: policy
     no-kv-events: true                # boolean flags
 
-  # Dynamo only: inline worker-selection policy config. srtctl writes the
-  # router policy YAML and passes --router-policy-config automatically.
-  worker_selection:
-    prefill: max-kv-overlap
-    decode: default
-    instances:
-      - name: max-kv-overlap
+  # Dynamo only: the --router-policy-config document, as a path (under configs/,
+  # or absolute in the container) or inline as here.
+  router_policy_config:
+    worker_selection:
+      prefill:
         type: dynamo-two-tier-cost-fn
         parameters:
           cache_threshold: 0.0
           balance_abs_threshold: 1000000000
           balance_rel_threshold: 1000000000.0
+      decode: default
 
   # Environment variables for frontend processes
   env:
@@ -52,7 +51,45 @@ frontend:
   # container_image: vllm-router
 ```
 
-Fields: [FrontendConfig](schema-reference.md#frontendconfig), [PlacementConfig](schema-reference.md#placementconfig). `worker_selection` is written to `/logs/router_policy_config.yaml` and passed with `--router-policy-config`, so it cannot be combined with a policy-config argument or environment variable of your own.
+Fields: [FrontendConfig](schema-reference.md#frontendconfig), [PlacementConfig](schema-reference.md#placementconfig).
+
+#### Dynamo router policy
+
+`frontend.router_policy_config` is the file Dynamo's `--router-policy-config` reads, given as a path or written inline. srtctl does not interpret it: Dynamo validates it at startup, so every section Dynamo accepts works.
+
+```yaml
+frontend:
+  router_policy_config: router-policies/two-tier.yaml   # under configs/, or an absolute container path
+```
+
+```yaml
+frontend:
+  router_policy_config:                                 # the document itself
+    worker_selection:
+      aggregated: dynamo-two-tier-cost-fn
+```
+
+| Value | What the frontend gets |
+| --- | --- |
+| A relative path | `--router-policy-config /configs/<path>`: a file under srtctl's `configs/` directory, which every container mounts |
+| An absolute path | `--router-policy-config <path>`: a file inside the container; mount it with `extra_mount` if it is not already there |
+| A mapping | The mapping is written unchanged to `/logs/router_policy_config.yaml` and that path is passed. The run's log directory keeps the file |
+
+The document's sections:
+
+| Top-level key | Configures |
+| --- | --- |
+| `worker_selection` | The worker-selection policy per role (`aggregated`, `prefill`, `decode`, `encode`): a bare type name, or a mapping with `type` and `parameters` |
+| `request_classifier` | Request classifier plugins (admission control) |
+| `default_policy_class`, `policy_classes` | Policy-class queues: quantum, TTFT SLO, busy thresholds, queue limits |
+| `models` | Per-model policy-class profiles |
+| `router` | Process-wide router settings such as `use_kv_events` and `router_ttl_secs` |
+
+The sections are described in Dynamo's [router configuration guide](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md). The policy types Dynamo ships (`dynamo-two-tier-cost-fn`, `dynamo-sticky-min-load`, `kvcr`, `least-loaded`, ...) need no rebuild; to run a policy of your own, see [Custom routing strategies](#custom-routing-strategies).
+
+An inline document is part of the recipe, so it can be overridden and swept like any other field, for example `--set frontend.router_policy_config.worker_selection.aggregated.parameters.cache_threshold=0.5`. A path keeps one policy file shared by several recipes.
+
+`router_policy_config` cannot be combined with `frontend.args.router-policy-config` or a `DYN_ROUTER_POLICY_CONFIG` environment variable.
 
 See [SGLang Router](sglang-router.md) for detailed architecture.
 
@@ -60,7 +97,7 @@ See [SGLang Router](sglang-router.md) for detailed architecture.
 
 `type: trtllm_serve` runs the `trtllm-serve disaggregated` orchestrator as the router (for `engine: trtllm`). Instead of the dynamo request plane, srtctl collects the prefill/decode worker addresses and writes a static `ser.yaml` (`context_servers` = prefill, `generation_servers` = decode), then launches the orchestrator on the head node. The trtllm workers are started as `trtllm-serve` OpenAI servers rather than `dynamo.trtllm`.
 
-Because the orchestrator is a single process, set `enable_multiple_frontends: false` (the nginx + multi-router path is not supported). A configuration can be switched between the two TRT-LLM serving stacks by changing only `frontend.type` between `dynamo` and `trtllm_serve`; start from the `examples/trtllm/dynamo-disagg.yaml` and `examples/trtllm/trtllm-serve-disagg.yaml` examples.
+Because the orchestrator is a single process, set `enable_multiple_frontends: false` (the nginx + multi-router path is not supported). A configuration can be switched between the two TRT-LLM serving stacks by changing `frontend.type` between `dynamo` and `trtllm_serve` and, for `trtllm_serve`, removing the roles' `sidecar: true` (sidecar mode requires the Dynamo frontend); start from the `examples/trtllm/dynamo-disagg.yaml` and `examples/trtllm/trtllm-serve-disagg.yaml` examples.
 
 **Worker metrics default.** srtctl sets `return_perf_metrics: true` in the `args` of every role a `trtllm_serve` recipe uses (prefill and decode, or agg), creating the mapping when the recipe has none. This is a setdefault: an explicit `return_perf_metrics: false` in the recipe wins and is warned about. trtllm-serve mounts a worker's `/prometheus/metrics` route only when the engine runs with that flag, and TensorRT-LLM's own default is `false`, so without it Tachometer's `backend_*` endpoints answer HTTP 404 and the capture has no worker-level data. The route carries the per-request series (request latency, TTFT, TPOT, queue/prefill/decode time, token counters); it applies independently of `observability.enabled`, which keeps its own expansion. The same load step also sets `enable_iter_perf_stats: false` unless the recipe or observability says otherwise (see [Iteration statistics default](engines.md#trt-llm-metrics-publication)), so the route carries the per-request series only and the workers skip TensorRT-LLM's per-iteration statistics.
 
@@ -201,6 +238,7 @@ Fields: [DynamoConfig](schema-reference.md#dynamoconfig), [DynamoSourceConfig](s
 | `wheel` | An exact `ai-dynamo` nightly version installed from staged wheels; the matching `ai-dynamo-runtime` wheel is installed automatically |
 | `git` + `rev` | Clone and build with maturin. `git` defaults to the upstream repository when only `rev` is given, so a fork is `git: https://github.com/<you>/dynamo` |
 | `patches` | With `git`: Cargo dependency replacements applied tree-wide before the build. Each entry is a full `<crate> = <spec>` TOML line |
+| `router_plugin_crate` | With `git`: a Rust crate of router plugins linked into the frontend build. See [Custom routing strategies](#custom-routing-strategies) |
 | `sha` | Written by `srtctl apply`; the commit `rev` resolved to |
 
 **Notes**:
@@ -211,6 +249,55 @@ Fields: [DynamoConfig](schema-reference.md#dynamoconfig), [DynamoSourceConfig](s
 - `rev` must be immutable: a commit SHA, a tag such as `v1.4.2`, or `refs/pull/<n>/head` for an unmerged PR. `main`, `master`, and `HEAD` are rejected; pin the commit you mean.
 - `srtctl apply` resolves a non-commit `rev` with `git ls-remote`, writes the commit as `source.sha` into the submitted `config.yaml` (comments preserved, the recipe on disk is untouched), and echoes it as `pinned_sources` in `--json` output. The job builds that commit and the `/configs/dynamo-wheels` cache is keyed by it, so two runs of one recipe cannot silently build different code because the PR moved. If the login node cannot reach the remote, the submit continues with a warning and the compute node fetches the ref by name.
 - `srtctl dry-run` prints the resolved Dynamo source.
+
+### Custom routing strategies
+
+Dynamo's frontend picks a worker for each request with a worker-selection policy: a filter, one or more scorers, and a picker, written in Rust against `dynamo_kv_router::plugins` ([Write Custom Routing Strategies](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/developer-guide/knowledge-base/modular-components/router/custom-worker-selection.mdx)). A policy is compiled into the frontend, so trying one normally means a private Dynamo build. `dynamo.source.router_plugin_crate` does that build inside the job:
+
+```yaml
+dynamo:
+  source:
+    git: https://github.com/ai-dynamo/dynamo
+    rev: 08cfa4ff200168975ddb902f2d25ceb02be888fa
+    router_plugin_crate: router-plugins/least-active   # under configs/, or an absolute container path
+
+frontend:
+  type: dynamo
+  router_policy_config:
+    worker_selection:
+      aggregated:
+        type: srtctl-example-least-active              # a type the crate registers
+        parameters:
+          active_request_weight: 1.0
+```
+
+```mermaid
+flowchart LR
+    Crate["router_plugin_crate<br/>(configs/router-plugins/...)"] --> Copy["copied into the Dynamo checkout<br/>lib/router-plugins/srtctl-plugin"]
+    Copy --> Link["cargo add: fills the bindings'<br/>plugin catalog slot"]
+    Link --> Build["maturin build<br/>ai-dynamo-runtime wheel"]
+    Build --> Cache["/configs/dynamo-wheels/<br/>&lt;rev&gt;-plugin-&lt;crate digest&gt;"]
+    Cache --> Frontend["dynamo.frontend<br/>--router-policy-config"]
+    WS["frontend.router_policy_config"] --> Frontend
+```
+
+The crate:
+
+- is one Rust library crate with `pub fn register(registry: &mut RouterPluginRegistry) -> Result<(), ...>` at its root, registering each policy type (and any request classifier) by name. That is the signature of Dynamo's plugin catalog, so the crate fills the catalog slot directly, and its policies are added beside the ones Dynamo ships.
+- depends on `dynamo-kv-router` in whatever way lets it compile where you write it: a `git` + `rev` dependency (as the example does, so `cargo check` and `cargo test` run in the crate directory on their own), or a `path` into a local Dynamo checkout as Dynamo's guide shows. In the job, srtctl replaces that one line in the crate's top-level `Cargo.toml` with the kv-router of the checkout it builds, because a plugin must be built against the same Dynamo as the frontend that links it. Other dependencies are used as written.
+- lives under srtctl's `configs/` directory (mounted at `/configs` in every container), or at an absolute container path that the recipe mounts with `extra_mount`.
+
+To write a strategy, copy [`configs/router-plugins/least-active`](https://github.com/NVIDIA/srt-slurm/tree/main/configs/router-plugins/least-active) (one scorer, one picker, one YAML parameter), change the package name, the policy type name and the logic, and point the recipe at the copy. [`examples/features/dynamo-router-plugin.yaml`](https://github.com/NVIDIA/srt-slurm/blob/main/examples/features/dynamo-router-plugin.yaml) runs it against two `dynamo.mocker` workers, so a job needs no model weights.
+
+To iterate, edit the crate and resubmit. The build cache directory is `/configs/dynamo-wheels/<rev>-plugin-<digest>`, where the digest covers every file in the crate except `target/` and `.git/` and is computed on the node when the job installs Dynamo. An edited crate therefore builds once, on the first job that sees it, and an unchanged crate reuses its wheel in about ten seconds. Changing only `frontend.router_policy_config` never rebuilds. Each crate version leaves one cache directory behind; delete old `*-plugin-*` directories when they add up.
+
+Limits:
+
+- A git source only (`source.git` + `rev`). The Dynamo at `rev` must have the plugin catalog slot ([ai-dynamo/dynamo#12536](https://github.com/ai-dynamo/dynamo/pull/12536)); the build stops with an error otherwise. The plugin API changed in Dynamo 1.7, so build against the `rev` you wrote the crate for.
+- Every rebuild is a full release build of the Python bindings (several minutes); nothing is reused between crate versions.
+- A compile error in the crate fails the Dynamo install, so the job fails at frontend start. Run `cargo check` in the crate first.
+- An unknown policy type or invalid `parameters` stops the frontend at startup.
+- Workers install the same wheel as the frontend; only the frontend uses the plugins.
 
 The v1 spelling of this (`dynamo.version`, `dynamo.hash`, `dynamo.top_of_tree`, `dynamo.wheel`, `dynamo.cargo_patches`) is documented in [legacy-v1.md](legacy-v1.md); `srtctl migrate` rewrites it.
 

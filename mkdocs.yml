@@ -86,6 +86,7 @@ nav:
           - Mooncake KV Store: mooncake-kv-store.md
       - Config Overrides: overrides.md
       - Parameter Sweeps: sweeps.md
+      - Chaos Fault Injection: chaos.md
       - Workloads:
           - Native Sidecars: sidecars.md
           - TileRT: tilert.md
@@ -95,6 +96,7 @@ nav:
           - Miles RL Post-Training: miles.md
   - Run and Operate:
       - Monitoring: monitoring.md
+      - Failure Records: failure-records.md
       - SLURM FAQ: slurm-faq.md
       - Status API: status-api-spec.md
   - Analyze:

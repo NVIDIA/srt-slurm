@@ -598,6 +598,30 @@
           "description": "Extra environment variables for the benchmark client (custom, agentperf).",
           "default": {}
         },
+        "target_service": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Name of a services[] entry the benchmark client sends requests to instead of the frontend (targets instance 0).",
+          "default": null
+        },
+        "target_port": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Port on target_service to send benchmark requests to; defaults to that service's tcp/http readiness port.",
+          "default": null
+        },
         "aiperf_package": {
           "anyOf": [
             {
@@ -641,6 +665,321 @@
         }
       },
       "description": "Benchmark configuration."
+    },
+    "ChaosConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "events": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ChaosEventConfig"
+          },
+          "description": "Ordered list of fault events to execute during the benchmark.",
+          "default": []
+        },
+        "schedule": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ChaosScheduleConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional stochastic soak schedule (MTBF + minimum gap) that repeatedly injects faults until the benchmark finishes or ``max_events`` is reached.",
+          "default": null
+        },
+        "leashed": {
+          "type": "boolean",
+          "description": "Dry-run mode on a live cluster. Runs target selection, ``min_healthy`` checks, and on-node process discovery, logging what would be signalled into ``chaos_events.json`` with status ``leashed`` without sending any signals.",
+          "default": false
+        },
+        "min_healthy": {
+          "type": "integer",
+          "description": "Blast-radius guard: minimum number of workers in the targeted role that must remain healthy and running after a fault. Events that would drop healthy capacity below ``min_healthy`` are skipped (or, for ``rolling_restart``, deferred until enough workers are ready). ``0`` disables the guard.",
+          "default": 0
+        },
+        "seed": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional RNG seed for deterministic ``workers: random``, ``rank: random``, and stochastic schedule draws.",
+          "default": null
+        },
+        "hot_metric": {
+          "type": "string",
+          "description": "Primary Prometheus metric scraped from candidate workers when resolving ``workers: hottest``. Falls back to engine running-request gauges, then worker index order.",
+          "default": "dynamo_component_inflight_requests"
+        }
+      },
+      "description": "Concurrent fault injection timeline executed while the benchmark runs."
+    },
+    "ChaosEventConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "enum": [
+            "kill",
+            "freeze",
+            "rolling_restart"
+          ],
+          "description": "Fault action to run: ``kill`` (signal the worker step, or a matched subprocess when ``process`` is set), ``freeze`` (SIGSTOP, verify ``/proc/<pid>/stat`` state ``T``, hold, then SIGCONT), or ``rolling_restart`` (restart every worker of ``role`` in sliding ``max_unavailable`` waves)."
+        },
+        "after_seconds": {
+          "type": "number",
+          "description": "Delay in seconds after the previous event (or benchmark start for the first event) before running this event.",
+          "default": 0.0
+        },
+        "role": {
+          "enum": [
+            "prefill",
+            "decode",
+            "agg"
+          ],
+          "description": "Worker role to target (``prefill``, ``decode``, or ``agg``).",
+          "default": "agg"
+        },
+        "workers": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "integer"
+              }
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "Which worker endpoint(s) of ``role`` to target on ``kill`` or ``freeze``: a zero-based index (``0``), list of indices (``[0, 1]``), ``all``, ``hottest`` / ``hottest:<N>``, or ``random`` / ``random:<N>``.",
+          "default": 0
+        },
+        "process": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional process selector on the worker node. Omit on ``kill`` to signal the whole worker step. Set to a semantic alias (``main``, ``engine``, or ``rank`` \u2014 resolved from the role backend's ``fault_process_targets``) or any literal cmdline substring to target subprocesses inside the worker. On ``freeze``, defaults to ``engine``.",
+          "default": null
+        },
+        "rank": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "enum": [
+                "random",
+                "all"
+              ]
+            }
+          ],
+          "description": "Which matched subprocess (sorted by PID) to signal inside each targeted worker when ``process`` is active: a zero-based integer index, ``random``, or ``all``.",
+          "default": 0
+        },
+        "signal": {
+          "type": "string",
+          "description": "Signal sent by ``kill`` (e.g. ``KILL``, ``TERM``, ``SIGKILL``).",
+          "default": "KILL"
+        },
+        "duration_seconds": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Hold duration in seconds for ``freeze`` before sending ``SIGCONT``. Omit to hold until the benchmark finishes and teardown resumes the process.",
+          "default": null
+        },
+        "respawn": {
+          "type": "boolean",
+          "description": "When true on ``kill``, hand the targeted endpoint to the worker supervisor so it relaunches in place even when ``roles.<role>.restart`` is ``never``.",
+          "default": false
+        },
+        "wait_ready": {
+          "type": "boolean",
+          "description": "When true on ``kill``, wait up to ``timeout_seconds`` for the worker supervisor's ``/health`` probe on the relaunched worker(s) before advancing to the next event. Requires ``respawn: true`` or ``roles.<role>.restart`` enabled.",
+          "default": false
+        },
+        "max_unavailable": {
+          "type": "integer",
+          "description": "Maximum number of worker endpoints taken down at once during ``rolling_restart``.",
+          "default": 1
+        },
+        "graceful": {
+          "type": "boolean",
+          "description": "When true on ``rolling_restart``, stop workers with ``SIGTERM`` instead of ``SIGKILL``.",
+          "default": true
+        },
+        "timeout_seconds": {
+          "type": "number",
+          "description": "Maximum time in seconds for ``rolling_restart`` or ``kill`` with ``wait_ready: true``.",
+          "default": 600.0
+        },
+        "name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional label recorded in ``chaos_events.json``.",
+          "default": null
+        }
+      },
+      "description": "One scheduled fault injection event executed alongside the benchmark.",
+      "required": [
+        "type"
+      ]
+    },
+    "ChaosScheduleConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mean_interval_seconds": {
+          "type": "number",
+          "description": "Mean time between faults in seconds (must be > 0)."
+        },
+        "min_interval_seconds": {
+          "type": "number",
+          "description": "Minimum enforced delay in seconds between consecutive faults (must satisfy ``0 <= min_interval_seconds <= mean_interval_seconds``).",
+          "default": 0.0
+        },
+        "initial_delay_seconds": {
+          "type": "number",
+          "description": "Warmup delay in seconds after benchmark start before the first scheduled fault.",
+          "default": 0.0
+        },
+        "max_events": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional cap on total scheduled faults. Omit to run for the entire benchmark duration.",
+          "default": null
+        },
+        "type": {
+          "enum": [
+            "kill",
+            "freeze"
+          ],
+          "description": "Fault action fired each tick (``kill`` or ``freeze``).",
+          "default": "kill"
+        },
+        "role": {
+          "enum": [
+            "prefill",
+            "decode",
+            "agg"
+          ],
+          "description": "Worker role to target (``prefill``, ``decode``, or ``agg``).",
+          "default": "agg"
+        },
+        "workers": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "integer"
+              }
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "Worker selector within ``role`` (default ``random``).",
+          "default": "random"
+        },
+        "process": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional process selector (``main``, ``engine``, ``rank``, or literal cmdline substring). On ``freeze``, defaults to ``engine``.",
+          "default": null
+        },
+        "rank": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "enum": [
+                "random",
+                "all"
+              ]
+            }
+          ],
+          "description": "Which matched subprocess rank to signal inside the targeted worker.",
+          "default": 0
+        },
+        "signal": {
+          "type": "string",
+          "description": "Signal sent when ``type`` is ``kill``.",
+          "default": "KILL"
+        },
+        "duration_seconds": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Hold duration in seconds when ``type`` is ``freeze``.",
+          "default": null
+        },
+        "respawn": {
+          "type": "boolean",
+          "description": "Hand killed endpoints to the worker supervisor for in-place relaunch (default true for soak schedules).",
+          "default": true
+        },
+        "wait_ready": {
+          "type": "boolean",
+          "description": "Wait for the relaunched worker's readiness probe before drawing the next interval.",
+          "default": false
+        },
+        "timeout_seconds": {
+          "type": "number",
+          "description": "Maximum wait in seconds when ``wait_ready`` is true.",
+          "default": 600.0
+        }
+      },
+      "description": "Stochastic soak schedule (MTBF ``mean_interval_seconds`` with minimum gap ``min_interval_seconds``).",
+      "required": [
+        "mean_interval_seconds"
+      ]
     },
     "CpuPowerConfig": {
       "type": "object",
@@ -860,6 +1199,18 @@
           "description": "Cargo dependency replacements applied tree-wide before the build.",
           "default": null
         },
+        "router_plugin_crate": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Rust crate of custom router plugins (worker-selection policies, request classifiers) to link into the Dynamo frontend built from ``git``. A path under srtctl's ``configs/`` directory, or an absolute path inside the container. The crate exposes ``pub fn register(&mut RouterPluginRegistry)``; select its policy types under ``frontend.router_policy_config.worker_selection``. The build cache is keyed by the crate's contents, so an edited crate is rebuilt on the next job.",
+          "default": null
+        },
         "pypi": {
           "anyOf": [
             {
@@ -945,16 +1296,19 @@
           "description": "Idle timeout for client and upstream keepalive connections in the generated nginx.conf (default \"600s\"). nginx's own default is 75s, which closes a session's connection during the long recorded think-time of an agentic replay; the client's next write on that pooled socket then fails with \"broken pipe\" / \"server disconnected\" and nothing is logged server-side.",
           "default": "600s"
         },
-        "worker_selection": {
+        "router_policy_config": {
           "anyOf": [
             {
               "type": "object"
             },
             {
+              "type": "string"
+            },
+            {
               "type": "null"
             }
           ],
-          "description": "Inline Dynamo worker-selection policy configuration. srtctl writes this mapping under the top-level ``worker_selection`` key in a generated router policy YAML and passes it to the Dynamo frontend via ``--router-policy-config``.",
+          "description": "Dynamo's ``--router-policy-config`` document, as a path or inline. A string is a path to the YAML file: relative to srtctl's ``configs/`` directory (mounted at ``/configs``), or an absolute path inside the container. A mapping is the document itself (``worker_selection``, ``request_classifier``, ``policy_classes`` / ``default_policy_class``, ``models``, ``router``); srtctl writes it unchanged to ``/logs/router_policy_config.yaml``. Either way the Dynamo frontend is started with ``--router-policy-config`` and validates the file.",
           "default": null
         },
         "epp_config": {
@@ -2037,6 +2391,10 @@
           "$ref": "#/$defs/HostSetupConfig",
           "description": "Commands run on each node's bare host, outside the container, before any worker starts. Cluster-wide default lives in srtslurm.yaml as default_host_setup; a recipe that sets this block replaces that default."
         },
+        "chaos": {
+          "$ref": "#/$defs/ChaosConfig",
+          "description": "Concurrent fault injection timeline (kill/freeze/rolling_restart) run alongside the benchmark; recorded in `chaos_events.json`. See docs/chaos.md."
+        },
         "services": {
           "type": "array",
           "items": {
@@ -2262,6 +2620,10 @@
           "$ref": "#/$defs/HostSetupConfig",
           "description": "Commands run on each node's bare host, outside the container, before any worker starts. Cluster-wide default lives in srtslurm.yaml as default_host_setup; a recipe that sets this block replaces that default."
         },
+        "chaos": {
+          "$ref": "#/$defs/ChaosConfig",
+          "description": "Concurrent fault injection timeline (kill/freeze/rolling_restart) run alongside the benchmark; recorded in `chaos_events.json`. See docs/chaos.md."
+        },
         "services": {
           "type": "array",
           "items": {
@@ -2339,9 +2701,38 @@
           ],
           "description": "Upload of the log directory to S3-compatible storage after the run. Unset disables it.",
           "default": null
+        },
+        "failures": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReportingFailuresConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Structured failure records written by the in-job coordinator. Unset uses the defaults.",
+          "default": null
         }
       },
       "description": "Reporting configuration for status updates, AI analysis, and log exports."
+    },
+    "ReportingFailuresConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "file": {
+          "type": "boolean",
+          "description": "Append failure records to `<job output dir>/logs/failures.jsonl` (created on the first failure).",
+          "default": true
+        },
+        "stdout": {
+          "type": "boolean",
+          "description": "Also print each record to the sweep log as a line starting with `SRT_FAILURE `.",
+          "default": false
+        }
+      },
+      "description": "Where the coordinator writes structured failure records."
     },
     "ReportingStatusConfig": {
       "type": "object",
@@ -2858,6 +3249,11 @@
           "description": "Container image or ``srtslurm.yaml`` alias. Defaults to the kind's fallback image, then the job container.",
           "default": null
         },
+        "host_native": {
+          "type": "boolean",
+          "description": "Run the service (and its ``build_command``, if any) directly on the bare host node without a container image or container mounts. Cannot be combined with ``container``.",
+          "default": false
+        },
         "env": {
           "type": "object",
           "additionalProperties": {
@@ -3031,7 +3427,7 @@
         },
         "options": {
           "type": "object",
-          "description": "Kind-specific settings (``nats``: ``max_payload_mb``; ``mooncake-master``: ``store_config`` for vLLM and TRT-LLM, ``device_names_by_gpu`` for vLLM). Unknown keys are rejected by the kind.",
+          "description": "Kind-specific settings (``nats``: ``max_payload_mb``; ``mooncake-master``: ``store_config`` for vLLM, TRT-LLM and SGLang HiCache, ``device_names_by_gpu`` for vLLM; ``mooncake-store``: ``egm``). Unknown keys are rejected by the kind.",
           "default": {}
         },
         "metrics": {

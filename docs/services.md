@@ -20,6 +20,7 @@ change, not a code change.
 - [Service Types](#service-types)
 - [Example: a router from a PR](#example-a-router-from-a-pr)
 - [Example: standalone Mooncake stores](#example-standalone-mooncake-stores)
+- [Example: decode-node DRAM as EGM segments](#example-decode-node-dram-as-egm-segments)
 - [Validation](#validation)
 - [Limitations](#limitations)
 
@@ -58,9 +59,11 @@ services:
     args:                        # appended to command
       - --flag
     container: my-image          # image or srtslurm.yaml alias; default: job container
-    env:                         # environment for the service process
+    host_native: false           # true runs command (and build_command) on the bare host without a container
+    env:                         # environment for the service process (and build_command)
       MY_FLAG: "1"
-    options:                     # kind-specific knobs (nats: max_payload_mb; exporters: port, collect_interval_ms)
+    options:                     # kind-specific knobs (nats: max_payload_mb; exporters: port, collect_interval_ms;
+                                 # mooncake-store: egm)
       max_payload_mb: 24
     placement:
       node: head                 # head | infra | dedicated | prefill | decode | agg | workers | compute | all
@@ -95,11 +98,12 @@ services:
 | `type` | `generic` | Selects a [service type](#service-types) that supplies defaults, and for the typed kinds the command. |
 | `enabled` | `true` | `false` drops the service. Declaring an implied name with `enabled: false` switches it off. |
 | `external` | none | `etcd`, `nats`, `mooncake-master` only: an address of an already-running instance. Nothing launches; the address is injected where the job's own would have been. |
-| `options` | `{}` | Kind-specific knobs; unknown keys are rejected. `nats`: `max_payload_mb`. `dcgm-exporter`, `node-exporter`: `port`, `collect_interval_ms`. `mooncake-master`: `store_config` (vLLM, TRT-LLM), `device_names_by_gpu` (vLLM). |
+| `options` | `{}` | Kind-specific knobs; unknown keys are rejected. `nats`: `max_payload_mb`. `dcgm-exporter`, `node-exporter`: `port`, `collect_interval_ms`. `mooncake-master`: `store_config` (vLLM, TRT-LLM, SGLang HiCache), `device_names_by_gpu` (vLLM). `mooncake-store`: `egm`. |
 | `command` | type default | Argv passed directly to the process. `generic` has no default, so it is required there. |
 | `args` | `[]` | Appended to `command`. Handy with typed services that supply the command. |
-| `container` | type fallback, then job container | Aliases resolve through `srtslurm.yaml` like every other container key. |
-| `env` | `{}` | Merged over the type's defaults; see [Environment](#environment). |
+| `container` | type fallback, then job container | Aliases resolve through `srtslurm.yaml` like every other container key. Cannot be combined with `host_native: true`. |
+| `host_native` | `false` | Run the service (and its `build_command`, if any) directly on the bare host node without a container image or mounts. Useful for daemons that need host sockets, cgroups, or devices (such as a sandbox service). |
+| `env` | `{}` | Merged over the type's defaults and passed to both `build_command` and `command`; see [Environment](#environment). |
 | `placement.node` | type default | `generic`: `head`. See [Placement](#placement). `compute` is every engine worker node plus every pool; `all` adds the head, infra and client nodes. |
 | `placement.pool` | none | Run on the nodes another service owns, one instance per node of that pool. Replaces `node`. See [pools.md](pools.md). |
 | `placement.per` | `node` | `worker`: one instance per engine worker on each placed node instead of one per node, attached to that worker (its `CUDA_VISIBLE_DEVICES`, the `{worker_*}` placeholders). See [Placement](#placement). |
@@ -115,9 +119,10 @@ services:
 | `source`, `build_command` | none | See [Building From Source](#building-from-source). |
 | `build_timeout_seconds` | `1800` | `build_command` is killed when this runs out, so a hung build cannot hold the allocation. |
 
-`command`, `args`, `env` values, and `preamble` may use these placeholders: `{node}`, `{node_ip}`,
+`command`, `args`, `build_command`, `env` values, and `preamble` may use these placeholders: `{node}`, `{node_ip}`,
 `{node_id}` (position in the worker list), `{index}` (instance index within the service), `{role}`
 (the `placement.node` value), `{head_node}`, `{head_ip}`, `{infra_node}`, `{infra_ip}`,
+`{frontend_node}`, `{frontend_ip}`, `{frontend_port}` (when `frontend.type` is not `none`; a `before_workers` service sees the planned frontend address before the frontend starts),
 `{master_port}`, `{metadata_port}`, `{gpus_per_node}`, and the service's own node set: `{pool_node}` /
 `{pool_ip}` (its first node), `{pool_nodes}` / `{pool_ips}` (every node, comma-separated, in order),
 `{pool_node_count}`. Only those names are substituted; other braces (JSON in an env value) are left alone.
@@ -222,8 +227,7 @@ declaration order:
 - `infra`: the discovery plane (etcd, NATS). Nothing else should need this phase.
 - `before_workers`: after the discovery plane, before any worker. The Mooncake master, standalone
   stores, anything workers connect to at startup.
-- `after_frontend`: once workers and the frontend are healthy, before the scraper. The exporters,
-  sidecars that register into a running job.
+- `after_frontend`: launched right after the frontend process starts (overlapping worker model load, before the worker-count health gate and the scraper). The exporters, gateways, and sidecars that sit beside or in front of the frontend.
 
 Within a phase, services start one after another. The instances of one service launch together, and a
 service with `readiness` blocks until its probe passes on every instance; the probes run concurrently,
@@ -298,8 +302,8 @@ The service process environment is built in layers, later ones winning:
    it.
 2. The type's defaults (`mooncake-store` sets `MOONCAKE_LOCAL_HOSTNAME` to the node's IP).
 3. The recipe's `env`, with placeholders substituted.
-4. Values srtctl owns for the type (`mooncake-store`: `MOONCAKE_MASTER`, `MOONCAKE_TE_META_DATA_SERVER`).
-   A recipe value for these is ignored.
+4. Values srtctl owns for the type (`mooncake-store`: `MOONCAKE_MASTER`, `MOONCAKE_TE_META_DATA_SERVER`,
+   which is `P2PHANDSHAKE` with `options.egm`). A recipe value for these is ignored.
 
 ## Building From Source
 
@@ -331,11 +335,11 @@ environment its process needs; the launch path is shared by every kind. Register
 | `otel-collector` | `configs/otelcol-contrib --config <log_dir>/otel-collector.yaml` on the bare node | `before_workers` | `true` | Implied only by Dynamo, independent of observability. Head node, OTLP/gRPC port 4317. `options`: `binary`, `port`. Writes DSight-compatible OTLP JSONL and stops after workers. |
 | `etcd` | `/configs/etcd` from the job container, advertising the node's IP | `infra` | `true` | Implied by the Dynamo frontend. Placement `head`, `infra`, or `dedicated`; supports `external`. Fresh data dir on node-local `/tmp` each job. |
 | `nats` | `/configs/nats-server -js` from the job container | `infra` | `true` | Implied by the Dynamo frontend. `options.max_payload_mb` writes a server config. Same placements as etcd; supports `external`. |
-| `mooncake-master` | `mooncake_master` with the RPC, HTTP metadata, and metrics ports srtctl owns | `before_workers` | `true` | Declared by name; see [Mooncake KV Store](mooncake-kv-store.md). `args` are appended; `options.store_config` is the vLLM or TRT-LLM connector JSON (a TRT-LLM role layers its own keys in `roles.<role>.mooncake_store_config`). Container falls back to the job container. Supports `dedicated` and `external`. |
+| `mooncake-master` | `mooncake_master` with the RPC, HTTP metadata, and metrics ports srtctl owns | `before_workers` | `true` | Declared by name; see [Mooncake KV Store](mooncake-kv-store.md). `args` are appended; `options.store_config` is the vLLM or TRT-LLM connector JSON (a TRT-LLM role layers its own keys in `roles.<role>.mooncake_store_config`) or SGLang's HiCache client config. Container falls back to the job container. Supports `dedicated` and `external`. |
 | `dcgm-exporter` | `dcgm-exporter --collect-interval=<ms> --address :9401` in `nvcr.io/nvidia/k8s/dcgm-exporter` | `after_frontend` | `false` | Implied on worker nodes while tachometer runs. Shell-less (distroless image). `options`: `port`, `collect_interval_ms`. |
 | `node-exporter` | `/bin/node_exporter` with the cpu, infiniband, and meminfo collectors on 9101 in `quay.io/prometheus/node-exporter` | `after_frontend` | `false` | Implied on worker nodes while tachometer runs. Shell-less. `options`: `port`. |
 | `process-exporter` | `configs/process-exporter -config.path <log_dir>/process-exporter.yml -web.listen-address=:9256 -threads=true ...` on the bare node | `after_frontend` | `false` | Implied on every allocated node (`placement.node: all`) while tachometer runs. Host-native from the static binary `make setup` installs; skipped with a warning when it is missing. A declared `container` switches to the image's `/bin/process-exporter` with the group file under `/logs`. `options`: `port`, `binary`. `args` are appended after the default flags (`-threads=true -children=false -recheck=false -gather-smaps=false`) and a flag's last value wins, so `args: ["-gather-smaps=true"]` restores PSS; see [observability](observability.md#observability). |
-| `mooncake-store` | `python -m mooncake.mooncake_store_service` | `before_workers` | `true` | Requires a `mooncake-master` entry. Container falls back to the master's. Injects the master's address. |
+| `mooncake-store` | `python -m mooncake.mooncake_store_service`; with `options.egm`, `python3 /srtctl-runtime/mooncake_egm_store.py supervise ...` | `before_workers` | `true` | Requires a `mooncake-master` entry. Container falls back to the master's. Injects the master's address. `options.egm` lends each NUMA socket's host DRAM as an EGM segment reached over NVLink, ready when every socket has mounted; see [Example: decode-node DRAM as EGM segments](#example-decode-node-dram-as-egm-segments). |
 | `lmcache-server` | `lmcache server` bound to the RPC and HTTP ports srtctl owns (8750, 8751) | `before_workers` | `true` | One per worker node (`placement.node: workers`); vLLM ranks reach it over localhost with `connector: lmcache-mp`, which implies it. SGLang workers started with `enable-lmcache` get `LMCACHE_MP_HOST`/`LMCACHE_MP_PORT` pointing at it unless the recipe sets `lmcache-config-file` or `LMCACHE_MP_HOST`. Services do not inherit the top-level `environment:`, so set `PYTHONHASHSEED` in its `env:` when the workers set it. `args` are appended (`--l1-size-gb`, `--chunk-size`, `--max-workers`, ...). Ready when `GET /healthcheck` answers; LMCache must be installed in the job container. |
 | `ray` | `ray start --head ...` on the first instance, `ray start --address=<head>:6379 ...` on the rest, both `--block` | `before_workers` | `true` | One Ray cluster across the service's nodes; see [Ray cluster](#ray-cluster). Placement `workers` (default), `head`, or `all`. `options`: `port` (GCS, 6379), `dashboard_port` (8265), `num_gpus` (the node's count). `args` are appended to every `ray start`. |
 | `llm-d-sidecar` | `pd-sidecar --port=<proxy port> --model-server-port=<worker port> --kv-connector=<protocol> --secure-proxy=false` in `frontend.container_image`, else the job container | `before_workers` | `true` | Implied by `frontend.type: llm-d` for prefill/decode; see [llm-d Router](llm-d.md). `placement.per: worker` on decode: one instance per routable decode worker, bound to its allocated `Process.proxy_port`. `command` replaces the executable, `args` are appended. Ready when `GET /health` on its port answers. |
@@ -497,6 +501,70 @@ share a node, the two entries above collide on port 8800 and the job fails befor
 entry with `placement.node: workers` and a single segment size instead. See
 [Mooncake KV Store](mooncake-kv-store.md) for the worker side.
 
+## Example: decode-node DRAM as EGM segments
+
+On GB200/GB300-class nodes with extended GPU memory (EGM) enabled, a socket's host DRAM can be a Mooncake
+segment that clients on other nodes read and write over NVLink. `options.egm` makes a `mooncake-store`
+lend every NUMA socket of each placed node this way, typically the decode nodes, whose DRAM then backs
+the prefill workers' HiCache L3:
+
+```yaml
+services:
+  - name: mooncake-master
+    type: mooncake-master
+    args: ["--allocation_strategy=free_ratio_first"]
+    options:
+      store_config:            # what the workers' Mooncake clients read; must match the stores
+        metadata_server: P2PHANDSHAKE
+        protocol: nvlink
+        global_segment_size: "0gb"
+  - name: decode-dram
+    type: mooncake-store
+    placement:
+      node: decode
+    options:
+      egm:
+        lend_gib_per_socket: 400       # required
+        reserve_gib_per_socket: 64     # default 64
+        min_lend_gib: 32               # default 32
+        sockets: auto                  # default: every NUMA node with CPUs; or [0, 1]
+        reclaim_page_cache: true       # default true
+        local_buffer_size: 16777216    # bytes, default 16 MiB
+```
+
+One instance runs per placed node (`placement.per: worker` is refused) and runs
+`runtime_scripts/mooncake_egm_store.py`, mounted at `/srtctl-runtime`, in place of
+`mooncake.mooncake_store_service`, which cannot mount EGM. Per socket it:
+
+1. Lends `min(lend_gib_per_socket, available - reserve_gib_per_socket)` GiB, where available is
+   `MemFree + FilePages - Shmem` of that NUMA node: page cache can be reclaimed, shared memory cannot.
+   A socket that would lend less than `min_lend_gib` fails the launch before any store starts.
+2. With `reclaim_page_cache`, touches an anonymous buffer 3% larger than the segment (at most half of
+   `reserve_gib_per_socket` larger) under `numactl --cpunodebind=<s> --membind=<s>` and frees it. The EGM allocation does not evict page cache
+   itself, so a socket full of cached checkpoint files would otherwise fail it.
+3. Mounts the segment from a process bound to the socket's CPUs (`numactl --cpunodebind=<s>`), with
+   `protocol: nvlink`, `enable_egm_store_pool: true` and `egm_numa_nodes: <s>`. A failed mount is retried
+   once at the smaller of the planned size and 80% of the node's `MemFree` (rounded down to 16 MiB), unless
+   that is below `min_lend_gib`.
+
+The instance is ready when its log says `Mooncake EGM store ready:`, after every socket mounted. A socket
+that cannot mount fails the readiness probe and so the job. A store process exiting later ends the
+service, which is critical by default. On SIGTERM every store closes its segment. The sockets get 600 s to
+mount and the readiness probe waits 660 s, so the launcher's own timeout fires first: it logs the sockets
+still pending and stops their stores. To change the wait, give the whole probe, since `readiness` needs
+one: `readiness: {log: {pattern: "Mooncake EGM store ready:"}, timeout_seconds: N}` gives the sockets
+`N - 60` s, so `N` must exceed 60.
+
+Because the stores start before the workers, available memory excludes the model the workers load. The
+stores register through the P2P handshake, so the load-time check requires the master's
+`options.store_config` to set `metadata_server: P2PHANDSHAKE` and `protocol: nvlink`, the keys the
+workers' clients read (SGLang: see
+[HiCache client config](mooncake-kv-store.md#hicache-client-config-sglang)). The container needs
+`numactl` and a Mooncake whose `MooncakeDistributedStore.setup` takes `enable_egm_store_pool` (v0.3.14
+or later, built with MNNVL); the store refuses to start otherwise. The service step sees every GPU of
+the node (Mooncake allocates EGM through the CUDA driver of the node's GPUs) and inherits the job's
+`srun_options`; size `srun_options.mem` so the step can hold its segments.
+
 ## Validation
 
 Rejected at load time, so `srtctl dry-run` catches them:
@@ -507,6 +575,10 @@ Rejected at load time, so `srtctl dry-run` catches them:
   not support them; an `options` key the kind does not know.
 - `source` with a moving `rev`, or with a multi-node placement.
 - `type: mooncake-store` without a `mooncake-master` entry; two `mooncake-master` entries.
+- `options.egm` with an unknown key, a non-integer or out-of-range size, `lend_gib_per_socket` below
+  `min_lend_gib`, `command`, `args`, `placement.per: worker` or a `readiness.timeout_seconds` of 60 or
+  less, or a master whose `options.store_config` does not set `metadata_server: P2PHANDSHAKE` and
+  `protocol: nvlink`.
 - `etcd` and `nats` disagreeing on `dedicated` (they share the infra node).
 
 Rejected at launch, before any service starts: two services listening on the same port on one node.

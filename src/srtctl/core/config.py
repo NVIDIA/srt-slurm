@@ -22,6 +22,9 @@ from typing import Any
 import yaml
 from ruamel.yaml.comments import CommentedMap
 
+from srtctl.contract.failures import InvocationError, RecipeInvalidError, UnsupportedRecipeSchemaError
+from srtctl.ports import validate_port_bases
+
 from .lockfile import verify_lock_integrity
 from .roles import ROLE_NAMES
 from .schema import ClusterConfig, SrtConfig
@@ -176,18 +179,18 @@ def require_current_schema(config: Mapping[str, Any]) -> None:
 
     version = config.get("schema")
     if version is None:
-        raise ValueError(
+        raise UnsupportedRecipeSchemaError(
             "recipe has no `schema:` key, which marks the pre-2.0 layout; schema 1 recipes no longer load. "
             f"Declare `schema: {CURRENT_SCHEMA_VERSION}` or {MIGRATE_HINT}"
         )
     if isinstance(version, bool) or not isinstance(version, int) or version not in SUPPORTED_SCHEMA_VERSIONS:
-        raise ValueError(
+        raise UnsupportedRecipeSchemaError(
             f"schema {version!r} is not supported; this srtctl loads schema {CURRENT_SCHEMA_VERSION} only. "
             f"For an older recipe, {MIGRATE_HINT}"
         )
     legacy = legacy_keys_present(config)
     if legacy:
-        raise ValueError(
+        raise UnsupportedRecipeSchemaError(
             f"recipe uses the pre-2.0 (v1) layout: {', '.join(legacy)}. These keys no longer load; {MIGRATE_HINT}"
         )
 
@@ -456,7 +459,7 @@ def _expand_wildcard(
     matched = [k for k in all_keys if fnmatch.fnmatch(k, pattern)]
     if not matched:
         available = ", ".join([*override_keys, *[f"{k}[i]" for k in zip_keys]]) or "(none)"
-        raise ValueError(f"No variants match '{pattern}'. Available: {available}")
+        raise InvocationError(f"No variants match '{pattern}'. Available: {available}")
 
     configs: list[tuple[str, dict[str, Any]]] = []
     for key in matched:
@@ -514,11 +517,15 @@ def _expand_override_variants(
         List of (suffix, config_dict) tuples.
 
     Raises:
-        ValueError: If selector specifies a non-existent key or out-of-range index.
+        InvocationError: If selector specifies a non-existent key or out-of-range index.
+        RecipeInvalidError: If ``base`` or an override section is not a mapping.
     """
     base = raw_config["base"]
     override_keys = sorted(k for k in raw_config if k.startswith("override_"))
     zip_keys = sorted(k for k in raw_config if k.startswith("zip_override_"))
+    for key in ("base", *override_keys, *zip_keys):
+        if not isinstance(raw_config[key], dict):
+            raise RecipeInvalidError(f"{key}: expected a mapping, got {type(raw_config[key]).__name__}")
 
     if selector is not None:
         # zip_override_foo[N] — single variant by index
@@ -527,11 +534,11 @@ def _expand_override_variants(
             zip_key, idx = m.group(1), int(m.group(2))
             if zip_key not in raw_config:
                 available = ", ".join(f"{k}[i]" for k in zip_keys) or "(none)"
-                raise ValueError(f"'{zip_key}' not found in config. Available zip groups: {available}")
+                raise InvocationError(f"'{zip_key}' not found in config. Available zip groups: {available}")
             group_name = zip_key[len("zip_override_") :]
             variants = expand_zip_override(group_name, raw_config[zip_key], base)
             if idx >= len(variants):
-                raise ValueError(
+                raise InvocationError(
                     f"Index [{idx}] out of range for '{zip_key}' "
                     f"(has {len(variants)} variants, valid: 0–{len(variants) - 1})"
                 )
@@ -548,14 +555,14 @@ def _expand_override_variants(
         if selector.startswith("zip_override_"):
             if selector not in raw_config:
                 available = ", ".join(zip_keys) or "(none)"
-                raise ValueError(f"'{selector}' not found in config. Available: {available}")
+                raise InvocationError(f"'{selector}' not found in config. Available: {available}")
             group_name = selector[len("zip_override_") :]
             return expand_zip_override(group_name, raw_config[selector], base)
 
         # override_foo — single override variant
         if selector not in raw_config:
             all_selectors = ", ".join([*override_keys, *[f"{k}[i]" for k in zip_keys]]) or "(none)"
-            raise ValueError(f"Override '{selector}' not found in config. Available: {all_selectors}")
+            raise InvocationError(f"Override '{selector}' not found in config. Available: {all_selectors}")
         suffix = selector[len("override_") :]
         override_dict = raw_config[selector]
         merged = deep_merge(base, override_dict)
@@ -727,6 +734,11 @@ def get_srtslurm_setting(key: str, default: Any = None) -> Any:
     return default
 
 
+def cluster_port_bases() -> dict[str, int]:
+    """srtslurm.yaml ``port_bases`` as ``NodePortAllocator`` bases; empty when unset, ``ValueError`` when invalid."""
+    return validate_port_bases(get_srtslurm_setting("port_bases") or {})
+
+
 def git_clone_command_prefix() -> list[str]:
     """Return the ``git`` invocation every clone/fetch in srtctl should start from.
 
@@ -881,33 +893,38 @@ def expand_observability(cfg: dict) -> dict:
 
 
 def expand_trtllm_serve_defaults(cfg: dict) -> dict:
-    """Bake the trtllm-serve worker-metrics default into the TRT-LLM roles' args.
+    """Bake the TRT-LLM worker-metrics default into direct and Dynamo-sidecar TRT-LLM roles.
 
-    trtllm-serve registers a worker's Prometheus route (``/prometheus/metrics``)
-    only when the engine runs with ``return_perf_metrics: true`` (TensorRT-LLM
-    ``serve/openai_server.py``, ``register_routes``); TensorRT-LLM's own default
-    is ``false``. Tachometer scrapes that route on every run, so without this
-    default every trtllm-serve worker endpoint answers HTTP 404 and the capture
-    silently has no worker-level data.
+    trtllm-serve and OpenEngine gRPC register a worker's Prometheus route
+    (``/prometheus/metrics``) only when the engine runs with
+    ``return_perf_metrics: true`` (TensorRT-LLM ``serve/openai_server.py`` and
+    ``grpc/openengine/metrics.py``, NVIDIA/TensorRT-LLM#21034, 1.4.0rc3+);
+    TensorRT-LLM's own default is ``false``. Tachometer scrapes that route on
+    every run, so without this default those workers have no engine-level data.
 
-    Applies to every recipe whose frontend launches ``direct`` workers (the
-    engine's own server: ``trtllm_serve``, or a router such as ``smg`` in front
-    of trtllm-serve), to each role that runs TRT-LLM, independent of
-    ``observability.enabled``. ``roles.<role>.args``
-    is created when absent, so a role with no engine arguments gets the default
-    too. Every write is a ``setdefault``: an explicit ``return_perf_metrics:
-    false`` in the recipe wins, but is reported loudly. Mutates ``cfg`` in place
-    and returns it.
+    Applies to every TRT-LLM role under a ``direct`` frontend (``trtllm_serve``,
+    ``smg``) or a Dynamo sidecar job (``dynamo.sidecar: true`` / ``roles.*.sidecar: true``),
+    independent of ``observability.enabled``. ``roles.<role>.args`` is created
+    when absent. Every write is a ``setdefault``: an explicit
+    ``return_perf_metrics: false`` in the recipe wins, and is logged as a
+    warning. Mutates ``cfg`` in place and returns it.
     """
     from srtctl.core.schema import TRTLLM_SERVE_ENGINE_DEFAULTS
     from srtctl.frontends import FRONTEND_NONE, get_frontend, list_frontend_types
 
     frontend = cfg.get("frontend")
     frontend_type = frontend.get("type") if isinstance(frontend, dict) else None
-    # An unset type is Dynamo; an unknown one is reported by schema validation.
-    if frontend_type in (None, FRONTEND_NONE) or frontend_type not in list_frontend_types():
+    if frontend_type == FRONTEND_NONE or (frontend_type is not None and frontend_type not in list_frontend_types()):
         return cfg
-    if get_frontend(frontend_type).worker_launch != "direct":
+    effective_type = "dynamo" if frontend_type is None else frontend_type
+    worker_launch = get_frontend(effective_type).worker_launch
+    dynamo = cfg.get("dynamo")
+    roles = cfg.get("roles")
+    is_sidecar = (isinstance(dynamo, dict) and dynamo.get("sidecar") is True) or (
+        isinstance(roles, dict)
+        and any(isinstance(spec, dict) and spec.get("sidecar") is True for spec in roles.values())
+    )
+    if worker_launch != "direct" and not (worker_launch == "dynamo" and is_sidecar):
         return cfg
 
     sections = _setdefault_trtllm_role_args(cfg, TRTLLM_SERVE_ENGINE_DEFAULTS)
@@ -915,10 +932,10 @@ def expand_trtllm_serve_defaults(cfg: dict) -> dict:
     if opted_out:
         logger.warning(
             "frontend.type: %s with return_perf_metrics: false on %s — those "
-            "trtllm-serve workers will NOT mount /prometheus/metrics (HTTP 404), so the "
-            "Tachometer backend_* endpoints and the per-request Prometheus histograms "
+            "TRT-LLM workers will NOT mount /prometheus/metrics, so the "
+            "Tachometer engine metrics endpoints and per-request Prometheus histograms "
             "will be empty for them. Remove the line to keep the default.",
-            frontend_type,
+            effective_type,
             ", ".join(opted_out),
         )
     return cfg
@@ -1011,7 +1028,7 @@ def load_config(path: Path | str) -> SrtConfig:
     if user_config is None:
         raise ValueError(f"Invalid config in {path}: YAML file is empty")
     if not isinstance(user_config, dict):
-        raise TypeError(f"Invalid config in {path}: top-level YAML must be a mapping")
+        raise RecipeInvalidError(f"Invalid config in {path}: top-level YAML must be a mapping")
 
     # Strip lock: section if present (lockfiles are valid recipes)
     # Preserved for comparison after the new run completes
