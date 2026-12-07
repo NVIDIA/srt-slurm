@@ -2156,6 +2156,38 @@ class TestRunPostEval:
                 result = orch._run_post_eval(stop)
         assert result == 1
 
+    def test_readiness_wait_ends_when_a_critical_process_has_exited(self, caplog):
+        """A worker that exits with code 0 while loading fails the wait at once, not at the health budget."""
+        import threading
+        from subprocess import Popen
+        from unittest.mock import MagicMock, patch
+
+        from srtctl.core.processes import ManagedProcess, ProcessRegistry
+
+        orch = self._make_orchestrator()
+        registry = ProcessRegistry(job_id="12345")
+        popen = MagicMock(spec=Popen)
+        popen.poll.return_value = 0
+        popen.pid = 1
+        registry.add_process(ManagedProcess(name="agg_0_node0", popen=popen, critical=True))
+
+        polls = 0
+
+        def never_ready(*args, **kwargs):
+            nonlocal polls
+            polls += 1
+            raise ConnectionError("refused")
+
+        with (
+            patch("srtctl.frontends.get_frontend") as get_frontend,
+            caplog.at_level("ERROR", logger="srtctl.core.health"),
+        ):
+            get_frontend.return_value.probe_ready.side_effect = never_ready
+            assert orch._wait_for_service_ready(threading.Event(), registry) is False
+        assert polls == 0  # the wait ended before the first probe, not after max_attempts of them
+        assert "agg_0_node0 exited with code 0 before the server became healthy" in caplog.text
+        assert registry.has_failures
+
     def test_runner_not_available(self):
         """Returns 1 when lm-eval runner is not registered."""
         import os

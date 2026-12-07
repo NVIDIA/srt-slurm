@@ -436,6 +436,23 @@ class ProcessRegistry:
 
             return len(self._failed_processes) > 0
 
+    def early_exits(self) -> list[tuple[str, int | None]]:
+        """``(name, exit code)`` of every critical, unsupervised process that has exited, whatever the code.
+
+        For the readiness wait. ``check_failures`` counts only non-zero exits,
+        because a clean exit during the benchmark may be a step finishing; before
+        the server is healthy no critical process has a reason to exit, so an
+        exit with code 0 is as fatal as a crash (an engine that kills its own
+        process tree reports 0). A supervised step is left to its supervisor,
+        which hands it back once it gives up on relaunching.
+        """
+        with self._lock:
+            return [
+                (name, proc.exit_code)
+                for name, proc in self._processes.items()
+                if proc.critical and not proc.supervised and not proc.is_running
+            ]
+
     def record_failure(self, name: str, reason: str | None = None) -> None:
         """Mark ``name`` failed from outside ``check_failures`` (a supervisor that gave up on a fatal marker)."""
         with self._lock:

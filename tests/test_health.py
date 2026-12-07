@@ -613,6 +613,30 @@ class TestWaitForModel:
             is False
         )
 
+    def test_abort_when_ends_the_wait_with_its_reason(self, monkeypatch, caplog):
+        import itertools
+
+        from srtctl.core.health import wait_for_model
+
+        self._stub(monkeypatch, itertools.repeat(WorkerHealthResult(ready=False, message="waiting")))
+        reasons = iter([None, "agg_0 exited with code 0 before the server became healthy"])
+        with caplog.at_level("ERROR", logger="srtctl.core.health"):
+            assert (
+                wait_for_model(
+                    "router",
+                    8000,
+                    1,
+                    1,
+                    poll_interval=0.001,
+                    timeout=5,
+                    frontend_type="stub",
+                    config=_config(),
+                    abort_when=lambda: next(reasons),
+                )
+                is False
+            )
+        assert "agg_0 exited with code 0" in caplog.text
+
     def test_stop_event_aborts(self, monkeypatch):
         import itertools
         import threading

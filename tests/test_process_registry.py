@@ -243,6 +243,28 @@ class TestProcessRegistry:
         mp.supervised = False
         assert registry.check_failures()
 
+    def test_early_exits_counts_a_clean_exit_of_a_critical_process(self):
+        """Before the server is healthy a critical process has no reason to exit, code 0 included."""
+        registry = ProcessRegistry(job_id="test_job")
+
+        def proc(name, poll, **kw):
+            popen = MagicMock(spec=Popen)
+            popen.poll.return_value = poll
+            popen.pid = 1
+            p = ManagedProcess(name=name, popen=popen, **kw)
+            registry.add_process(p)
+            return p
+
+        proc("agg_0", 0, critical=True)  # the engine killed its own tree and the container exited 0
+        proc("frontend_0", None, critical=True)  # still up
+        proc("service_etcd.clone", 0, critical=False)  # a one-shot step is meant to finish
+        supervised = proc("decode_0", 1, critical=True, supervised=True)  # the supervisor's to relaunch
+
+        assert not registry.check_failures()  # exit 0 is invisible to the monitor
+        assert registry.early_exits() == [("agg_0", 0)]
+        supervised.supervised = False
+        assert registry.early_exits() == [("agg_0", 0), ("decode_0", 1)]
+
     def test_pop_process(self):
         registry = ProcessRegistry(job_id="test_job")
         mock_popen = MagicMock(spec=Popen)
