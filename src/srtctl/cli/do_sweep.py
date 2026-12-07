@@ -1030,7 +1030,8 @@ class SweepOrchestrator(
                     SrtFailure(FailureCode.UNKNOWN, f"Sweep failed with exit code {exit_code}")
                 )
             with self.events.stage(EventStage.CLEANUP, record_failures=False) as cleanup:
-                cleanup.exit_code = 1 if registry.received_signal else exit_code
+                # A signal or an exception during teardown ends the coordinator with 1.
+                cleanup.exit_code = 1
                 stop_event.set()
                 registry.cleanup()
                 # After cleanup so the GPUs are idle before node state is reverted.
@@ -1055,6 +1056,7 @@ class SweepOrchestrator(
                 # push logs_url to the status API. Runs before report_completed so
                 # the final PUT can reassert the artifact pointer.
                 self.run_postprocess(exit_code, reporter=reporter, received_signal=registry.received_signal)
+                cleanup.exit_code = 1 if registry.received_signal else exit_code
             if log_streamer is not None:
                 log_streamer.stop()
             reporter.report_completed(

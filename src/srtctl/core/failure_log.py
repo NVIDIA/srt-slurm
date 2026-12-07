@@ -20,13 +20,17 @@ logger = logging.getLogger(__name__)
 FAILURES_FILE = "failures.jsonl"
 CAUSE_TAIL_LINES = 20
 CAUSE_MAX_CHARS = 4000
-_ANSI_RE = re.compile(r"\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
+_ANSI_RE = re.compile(r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 
 
 def _cause_message(detail: str) -> str | None:
     """A process's log excerpt as a record field: terminal escapes removed, the end kept within the cap."""
     text = _ANSI_RE.sub("", detail).strip()
-    return text[-CAUSE_MAX_CHARS:] or None
+    if len(text) > CAUSE_MAX_CHARS:
+        tail = text[-CAUSE_MAX_CHARS:]
+        # Start at a whole line, unless the last line alone exceeds the cap.
+        text = tail.partition("\n")[2] or tail
+    return text or None
 
 
 class FailureLog:

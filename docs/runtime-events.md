@@ -50,7 +50,7 @@ Values that were not observed are omitted.
 | `code`, `error` | failed finish | Copied from the attempt's primary failure record (the first line of `failures.jsonl`) when one exists at that moment. |
 | `exit_code`, `completed_at` | cleanup finish | The coordinator's exit code and the UTC time the cleanup stage finished. Neither is the job result nor the Slurm release time. |
 
-`outcome` is `success` when the stage's work returned normally and reported success, and `failed` when it raised, reported failure, or was ended by a shutdown signal. `unknown` means the outcome was not observed; readers must accept it.
+`outcome` is `success` when the stage's work returned normally and reported success, and `failed` when it raised, reported failure, or was ended by a shutdown signal. `unknown` is reserved for an outcome that was not observed; nothing emits it today, but readers must accept it.
 
 The primary failure is copied because a stage often fails because of an earlier process failure. When a worker dies during the benchmark, `failures.jsonl` holds `worker_failed` and skips `benchmark_failed`, while the `benchmark` stage still finishes `failed` with the code `worker_failed`.
 
@@ -63,7 +63,7 @@ A stage is emitted only when its work runs, except `workers` and `frontend`, whi
 | `preflight` | Host setup and clock sync. Only when either has work. |
 | `head_infrastructure` | Starting etcd and NATS and waiting for etcd. Only with a discovery plane. |
 | `services` | Starting `services[]` before the workers, and again after the frontend. Each occurrence is emitted only when that phase has services. |
-| `model` | Hugging Face cache warm-up and model staging. Only when either runs. |
+| `model` | Hugging Face cache warm-up and model staging. Only when either runs. The warm-up is best-effort: when it fails, a warning is logged, the workers download the model themselves, and the stage still finishes `success`. |
 | `workers` | Launching the workers. Launch only, except TRT-LLM `sequential_node_start`, which waits for each batch on a shared node. |
 | `frontend` | Starting the frontend or router. |
 | `readiness` | Waiting for the service to answer. `success` means it became ready. |

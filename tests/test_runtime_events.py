@@ -196,9 +196,20 @@ def test_cleanup_exception_marks_cleanup_failed_without_code(tmp_path):
 
     log_dir = tmp_path / "outputs" / "4242" / "logs"
     last = _events(log_dir)[-1]
-    assert (last["stage"], last["phase"], last["outcome"], last["exit_code"]) == ("cleanup", "finished", "failed", 0)
+    assert (last["stage"], last["phase"], last["outcome"], last["exit_code"]) == ("cleanup", "finished", "failed", 1)
     assert "code" not in last
     assert not (log_dir / "failures.jsonl").exists()
+
+
+def test_sigterm_during_cleanup_reports_exit_code_1(tmp_path, restore_signal_handlers):
+    with (
+        patch.object(SweepOrchestrator, "run_postprocess", lambda self, *a, **kw: signal.raise_signal(signal.SIGTERM)),
+        pytest.raises(SystemExit),
+    ):
+        _mock_sweep(tmp_path)
+
+    last = _events(tmp_path / "outputs" / "4242" / "logs")[-1]
+    assert (last["stage"], last["phase"], last["outcome"], last["exit_code"]) == ("cleanup", "finished", "failed", 1)
 
 
 def test_readiness_timeout_finish_carries_the_code(tmp_path):

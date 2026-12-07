@@ -14,7 +14,7 @@ import pytest
 
 from srtctl.contract.failures import FailureCode, SrtFailure
 from srtctl.core.config import resolve_config_with_defaults
-from srtctl.core.failure_log import FailureLog
+from srtctl.core.failure_log import FailureLog, _cause_message
 from srtctl.core.processes import ManagedProcess, ProcessRegistry, setup_signal_handlers
 from srtctl.core.schema import ReportingConfig
 
@@ -205,7 +205,22 @@ def test_cause_message_is_a_plain_capped_log_tail(tmp_path):
     assert "\x1b" not in message
     assert len(message) <= 4000
     assert len(message.splitlines()) <= 20
+    assert all(line.endswith(f"  INFO {'x' * 300}") for line in message.splitlines())  # whole lines only
     assert message.endswith(f"099  INFO {'x' * 300}")
+
+
+@pytest.mark.parametrize(
+    ("detail", "expected"),
+    [
+        ("see \x1b]8;;https://x.example/a\x07docs\x1b]8;;\x07 here", "see docs here"),
+        ("\x1b]0;title\x1b\\\x1b[31merror\x1b[0m", "error"),
+        ("y" * 5000, "y" * 4000),
+        ("\x1b[2m\x1b[0m", None),
+    ],
+    ids=["osc-bel", "osc-st-and-csi", "one-long-line", "only-escapes"],
+)
+def test_cause_message_strips_escapes_and_caps(detail, expected):
+    assert _cause_message(detail) == expected
 
 
 def test_registry_failures_detail_prefers_fatal_line_then_tail(tmp_path):
