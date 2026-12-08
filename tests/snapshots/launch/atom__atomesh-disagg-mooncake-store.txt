@@ -1,0 +1,314 @@
+# examples/atom/atomesh-disagg-mooncake-store.yaml
+# exit_code: 0
+# srun calls: 19
+
+## service_mooncake-master
+nodelist: node-01
+output: <output>/logs/service_mooncake-master.out
+container_image: rocm/atom:latest
+container_mounts:
+    <repo>/src/srtctl/benchmarks/scripts: /srtctl-benchmarks
+    <repo>/src/srtctl/runtime_scripts: /srtctl-runtime
+    <model>: /model
+    <output>/logs: /logs
+env_to_set:
+    ETCD_ENDPOINTS: http://127.0.0.1:2379
+use_bash_wrapper: True
+command: |
+    mooncake_master --port=8700 --enable_http_metadata_server=true --http_metadata_server_port=8701 --eviction_high_watermark_ratio=0.9 --default_kv_lease_ttl=10000 --rpc_thread_num=16 --enable_metric_reporting=true --metrics_port=8702
+
+## service_store-owner_node-01
+nodelist: node-01
+output: <output>/logs/service_store-owner_node-01.out
+container_image: rocm/atom:latest
+container_mounts:
+    <repo>/src/srtctl/benchmarks/scripts: /srtctl-benchmarks
+    <repo>/src/srtctl/runtime_scripts: /srtctl-runtime
+    <model>: /model
+    <output>/logs: /logs
+env_to_set:
+    ETCD_ENDPOINTS: http://127.0.0.1:2379
+    MOONCAKE_LOCAL_HOSTNAME: 127.0.0.1
+    MOONCAKE_MASTER: 127.0.0.1:8700
+    MOONCAKE_TE_META_DATA_SERVER: http://127.0.0.1:8701/metadata
+use_bash_wrapper: True
+command: |
+    mooncake_client --host=127.0.0.1 --port=8800 --master_server_address=127.0.0.1:8700 --metadata_server=http://127.0.0.1:8701/metadata --protocol=tcp --global_segment_size=64GB --local_buffer_size=0
+
+## service_store-owner_node-02
+nodelist: node-02
+output: <output>/logs/service_store-owner_node-02.out
+container_image: rocm/atom:latest
+container_mounts:
+    <repo>/src/srtctl/benchmarks/scripts: /srtctl-benchmarks
+    <repo>/src/srtctl/runtime_scripts: /srtctl-runtime
+    <model>: /model
+    <output>/logs: /logs
+env_to_set:
+    ETCD_ENDPOINTS: http://127.0.0.1:2379
+    MOONCAKE_LOCAL_HOSTNAME: 127.0.0.1
+    MOONCAKE_MASTER: 127.0.0.1:8700
+    MOONCAKE_TE_META_DATA_SERVER: http://127.0.0.1:8701/metadata
+use_bash_wrapper: True
+command: |
+    mooncake_client --host=127.0.0.1 --port=8800 --master_server_address=127.0.0.1:8700 --metadata_server=http://127.0.0.1:8701/metadata --protocol=tcp --global_segment_size=64GB --local_buffer_size=0
+
+## prefill_0_node-01
+nodelist: node-01
+output: <output>/logs/node-01_prefill_w0.out
+container_image: rocm/atom:latest
+container_mounts:
+    <repo>/src/srtctl/benchmarks/scripts: /srtctl-benchmarks
+    <repo>/src/srtctl/runtime_scripts: /srtctl-runtime
+    <model>: /model
+    <output>/logs: /logs
+env_to_set:
+    ATOM_KV_OFFLOAD: mooncake_store
+    ATOM_KV_OFFLOAD_EXTRA_CONFIG: {"mooncake_store.protocol":"tcp","mooncake_store.load_pool_mib":1024,"mooncake_store.local_hostname":"127.0.0.1","mooncake_store.master":"127.0.0.1:8700","mooncake_store.metadata":"http://127.0.0.1:8701/metadata"}
+    CUDA_VISIBLE_DEVICES: 0
+    HEAD_NODE_IP: 127.0.0.1
+    MOONCAKE_LOCAL_HOSTNAME: 127.0.0.1
+    MOONCAKE_MASTER: 127.0.0.1:8700
+    MOONCAKE_TE_META_DATA_SERVER: http://127.0.0.1:8701/metadata
+bash_preamble: |
+    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    <fingerprint script>
+    __FINGERPRINT_EOF__
+    ) || true )
+command: |
+    env ATOM_HOST_IP=127.0.0.1 python3 -m atom.entrypoints.openai_server --model /model --host 0.0.0.0 --server-port 6100 -tp 1 --kv-transfer-config '{"kv_role":"kv_producer","kv_connector":"mooncake","proxy_ip":"127.0.0.1","handshake_port":5400,"protocol":"tcp"}'
+
+## prefill_1_node-02
+nodelist: node-02
+output: <output>/logs/node-02_prefill_w1.out
+container_image: rocm/atom:latest
+container_mounts:
+    <repo>/src/srtctl/benchmarks/scripts: /srtctl-benchmarks
+    <repo>/src/srtctl/runtime_scripts: /srtctl-runtime
+    <model>: /model
+    <output>/logs: /logs
+env_to_set:
+    ATOM_KV_OFFLOAD: mooncake_store
+    ATOM_KV_OFFLOAD_EXTRA_CONFIG: {"mooncake_store.protocol":"tcp","mooncake_store.load_pool_mib":1024,"mooncake_store.local_hostname":"127.0.0.1","mooncake_store.master":"127.0.0.1:8700","mooncake_store.metadata":"http://127.0.0.1:8701/metadata"}
+    CUDA_VISIBLE_DEVICES: 0
+    HEAD_NODE_IP: 127.0.0.1
+    MOONCAKE_LOCAL_HOSTNAME: 127.0.0.1
+    MOONCAKE_MASTER: 127.0.0.1:8700
+    MOONCAKE_TE_META_DATA_SERVER: http://127.0.0.1:8701/metadata
+bash_preamble: |
+    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    <fingerprint script>
+    __FINGERPRINT_EOF__
+    ) || true )
+command: |
+    env ATOM_HOST_IP=127.0.0.1 python3 -m atom.entrypoints.openai_server --model /model --host 0.0.0.0 --server-port 6100 -tp 1 --kv-transfer-config '{"kv_role":"kv_producer","kv_connector":"mooncake","proxy_ip":"127.0.0.1","handshake_port":5401,"protocol":"tcp"}'
+
+## decode_0_node-03
+nodelist: node-03
+output: <output>/logs/node-03_decode_w0.out
+container_image: rocm/atom:latest
+container_mounts:
+    <repo>/src/srtctl/benchmarks/scripts: /srtctl-benchmarks
+    <repo>/src/srtctl/runtime_scripts: /srtctl-runtime
+    <model>: /model
+    <output>/logs: /logs
+env_to_set:
+    CUDA_VISIBLE_DEVICES: 0
+    HEAD_NODE_IP: 127.0.0.1
+    MOONCAKE_LOCAL_HOSTNAME: 127.0.0.1
+    MOONCAKE_MASTER: 127.0.0.1:8700
+    MOONCAKE_TE_META_DATA_SERVER: http://127.0.0.1:8701/metadata
+bash_preamble: |
+    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    <fingerprint script>
+    __FINGERPRINT_EOF__
+    ) || true )
+command: |
+    env ATOM_HOST_IP=127.0.0.1 python3 -m atom.entrypoints.openai_server --model /model --host 0.0.0.0 --server-port 6100 -tp 1 --kv-transfer-config '{"kv_role":"kv_consumer","kv_connector":"mooncake","proxy_ip":"127.0.0.1","handshake_port":5402,"protocol":"tcp"}'
+
+## atomesh_0
+nodelist: node-01
+output: <output>/logs/node-01_atomesh_0.out
+container_image: rocm/atom:latest
+container_mounts:
+    <repo>/src/srtctl/benchmarks/scripts: /srtctl-benchmarks
+    <repo>/src/srtctl/runtime_scripts: /srtctl-runtime
+    <model>: /model
+    <output>/logs: /logs
+command: |
+    atomesh launch --pd-disaggregation --prefill http://127.0.0.1:6100 --prefill http://127.0.0.1:6100 --decode http://127.0.0.1:6100 --host 0.0.0.0 --port 8000 --backend atom
+
+## service_dcgm-exporter_node-01
+nodelist: node-01
+output: <output>/logs/service_dcgm-exporter_node-01.out
+container_image: nvcr.io#nvidia/k8s/dcgm-exporter:3.3.9-3.6.1-ubuntu22.04
+container_mounts:
+    <repo>/src/srtctl/benchmarks/scripts: /srtctl-benchmarks
+    <repo>/src/srtctl/runtime_scripts: /srtctl-runtime
+    <model>: /model
+    <output>/logs: /logs
+srun_export_env:
+    ETCD_ENDPOINTS: http://127.0.0.1:2379
+use_bash_wrapper: False
+command: |
+    dcgm-exporter --collect-interval=1000 --address :9401
+
+## service_dcgm-exporter_node-02
+nodelist: node-02
+output: <output>/logs/service_dcgm-exporter_node-02.out
+container_image: nvcr.io#nvidia/k8s/dcgm-exporter:3.3.9-3.6.1-ubuntu22.04
+container_mounts:
+    <repo>/src/srtctl/benchmarks/scripts: /srtctl-benchmarks
+    <repo>/src/srtctl/runtime_scripts: /srtctl-runtime
+    <model>: /model
+    <output>/logs: /logs
+srun_export_env:
+    ETCD_ENDPOINTS: http://127.0.0.1:2379
+use_bash_wrapper: False
+command: |
+    dcgm-exporter --collect-interval=1000 --address :9401
+
+## service_dcgm-exporter_node-03
+nodelist: node-03
+output: <output>/logs/service_dcgm-exporter_node-03.out
+container_image: nvcr.io#nvidia/k8s/dcgm-exporter:3.3.9-3.6.1-ubuntu22.04
+container_mounts:
+    <repo>/src/srtctl/benchmarks/scripts: /srtctl-benchmarks
+    <repo>/src/srtctl/runtime_scripts: /srtctl-runtime
+    <model>: /model
+    <output>/logs: /logs
+srun_export_env:
+    ETCD_ENDPOINTS: http://127.0.0.1:2379
+use_bash_wrapper: False
+command: |
+    dcgm-exporter --collect-interval=1000 --address :9401
+
+## service_dcgm-exporter_node-04
+nodelist: node-04
+output: <output>/logs/service_dcgm-exporter_node-04.out
+container_image: nvcr.io#nvidia/k8s/dcgm-exporter:3.3.9-3.6.1-ubuntu22.04
+container_mounts:
+    <repo>/src/srtctl/benchmarks/scripts: /srtctl-benchmarks
+    <repo>/src/srtctl/runtime_scripts: /srtctl-runtime
+    <model>: /model
+    <output>/logs: /logs
+srun_export_env:
+    ETCD_ENDPOINTS: http://127.0.0.1:2379
+use_bash_wrapper: False
+command: |
+    dcgm-exporter --collect-interval=1000 --address :9401
+
+## service_dcgm-exporter_node-05
+nodelist: node-05
+output: <output>/logs/service_dcgm-exporter_node-05.out
+container_image: nvcr.io#nvidia/k8s/dcgm-exporter:3.3.9-3.6.1-ubuntu22.04
+container_mounts:
+    <repo>/src/srtctl/benchmarks/scripts: /srtctl-benchmarks
+    <repo>/src/srtctl/runtime_scripts: /srtctl-runtime
+    <model>: /model
+    <output>/logs: /logs
+srun_export_env:
+    ETCD_ENDPOINTS: http://127.0.0.1:2379
+use_bash_wrapper: False
+command: |
+    dcgm-exporter --collect-interval=1000 --address :9401
+
+## service_node-exporter_node-01
+nodelist: node-01
+output: <output>/logs/service_node-exporter_node-01.out
+container_image: quay.io#prometheus/node-exporter:v1.8.2
+container_mounts:
+    <repo>/src/srtctl/benchmarks/scripts: /srtctl-benchmarks
+    <repo>/src/srtctl/runtime_scripts: /srtctl-runtime
+    <model>: /model
+    <output>/logs: /logs
+srun_export_env:
+    ETCD_ENDPOINTS: http://127.0.0.1:2379
+use_bash_wrapper: False
+command: |
+    /bin/node_exporter --web.listen-address=:9101 --collector.disable-defaults --collector.cpu --collector.infiniband --collector.meminfo --collector.processes --collector.stat --collector.vmstat --collector.pressure --collector.meminfo_numa '--collector.vmstat.fields=^(oom_kill|pgpg|pswp|pgsteal|pg.*fault).*'
+
+## service_node-exporter_node-02
+nodelist: node-02
+output: <output>/logs/service_node-exporter_node-02.out
+container_image: quay.io#prometheus/node-exporter:v1.8.2
+container_mounts:
+    <repo>/src/srtctl/benchmarks/scripts: /srtctl-benchmarks
+    <repo>/src/srtctl/runtime_scripts: /srtctl-runtime
+    <model>: /model
+    <output>/logs: /logs
+srun_export_env:
+    ETCD_ENDPOINTS: http://127.0.0.1:2379
+use_bash_wrapper: False
+command: |
+    /bin/node_exporter --web.listen-address=:9101 --collector.disable-defaults --collector.cpu --collector.infiniband --collector.meminfo --collector.processes --collector.stat --collector.vmstat --collector.pressure --collector.meminfo_numa '--collector.vmstat.fields=^(oom_kill|pgpg|pswp|pgsteal|pg.*fault).*'
+
+## service_node-exporter_node-03
+nodelist: node-03
+output: <output>/logs/service_node-exporter_node-03.out
+container_image: quay.io#prometheus/node-exporter:v1.8.2
+container_mounts:
+    <repo>/src/srtctl/benchmarks/scripts: /srtctl-benchmarks
+    <repo>/src/srtctl/runtime_scripts: /srtctl-runtime
+    <model>: /model
+    <output>/logs: /logs
+srun_export_env:
+    ETCD_ENDPOINTS: http://127.0.0.1:2379
+use_bash_wrapper: False
+command: |
+    /bin/node_exporter --web.listen-address=:9101 --collector.disable-defaults --collector.cpu --collector.infiniband --collector.meminfo --collector.processes --collector.stat --collector.vmstat --collector.pressure --collector.meminfo_numa '--collector.vmstat.fields=^(oom_kill|pgpg|pswp|pgsteal|pg.*fault).*'
+
+## service_node-exporter_node-04
+nodelist: node-04
+output: <output>/logs/service_node-exporter_node-04.out
+container_image: quay.io#prometheus/node-exporter:v1.8.2
+container_mounts:
+    <repo>/src/srtctl/benchmarks/scripts: /srtctl-benchmarks
+    <repo>/src/srtctl/runtime_scripts: /srtctl-runtime
+    <model>: /model
+    <output>/logs: /logs
+srun_export_env:
+    ETCD_ENDPOINTS: http://127.0.0.1:2379
+use_bash_wrapper: False
+command: |
+    /bin/node_exporter --web.listen-address=:9101 --collector.disable-defaults --collector.cpu --collector.infiniband --collector.meminfo --collector.processes --collector.stat --collector.vmstat --collector.pressure --collector.meminfo_numa '--collector.vmstat.fields=^(oom_kill|pgpg|pswp|pgsteal|pg.*fault).*'
+
+## service_node-exporter_node-05
+nodelist: node-05
+output: <output>/logs/service_node-exporter_node-05.out
+container_image: quay.io#prometheus/node-exporter:v1.8.2
+container_mounts:
+    <repo>/src/srtctl/benchmarks/scripts: /srtctl-benchmarks
+    <repo>/src/srtctl/runtime_scripts: /srtctl-runtime
+    <model>: /model
+    <output>/logs: /logs
+srun_export_env:
+    ETCD_ENDPOINTS: http://127.0.0.1:2379
+use_bash_wrapper: False
+command: |
+    /bin/node_exporter --web.listen-address=:9101 --collector.disable-defaults --collector.cpu --collector.infiniband --collector.meminfo --collector.processes --collector.stat --collector.vmstat --collector.pressure --collector.meminfo_numa '--collector.vmstat.fields=^(oom_kill|pgpg|pswp|pgsteal|pg.*fault).*'
+
+## tachometer
+nodelist: node-01
+output: <output>/logs/tachometer.out
+srun_export_env:
+    POLARS_MAX_THREADS: 4
+use_bash_wrapper: False
+command: |
+    tachometer-scraper --config <output>/logs/tachometer_config.toml --local-dir <output>/logs/tachometer/local --sync-interval 120
+
+## benchmark
+nodelist: node-01
+output: <output>/logs/benchmark.out
+container_image: rocm/atom:latest
+container_mounts:
+    <repo>/src/srtctl/benchmarks/scripts: /srtctl-benchmarks
+    <repo>/src/srtctl/runtime_scripts: /srtctl-runtime
+    <model>: /model
+    <output>/logs: /logs
+env_to_set:
+    SRTCTL_FRONTEND_TYPE: atomesh
+    SRT_FRONTEND_HOST: 127.0.0.1
+    SRT_FRONTEND_PORT: 8000
+command: |
+    bash /srtctl-benchmarks/sa-bench/bench.sh http://localhost:8000 128 128 4x8 inf /model /model true 3 2 1 0.8 10 2 '' true random '' false

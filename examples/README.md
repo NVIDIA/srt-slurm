@@ -121,3 +121,8 @@ for image and weight requirements.
 [`atom/atomesh-disagg.yaml`](atom/atomesh-disagg.yaml) launches native ATOM prefill
 and decode workers with the AToMesh router. Each logical worker fits on one node;
 the cluster configuration selects ROCm device visibility.
+
+[`atom/atomesh-disagg-mooncake-store.yaml`](atom/atomesh-disagg-mooncake-store.yaml) adds
+ATOM's Mooncake Store KV offload on two prefill nodes that share one `mooncake-master` service and
+one pool, with a `mooncake_client` owner on each prefill node
+(see [Mooncake KV Store](../docs/mooncake-kv-store.md#quick-start-atom)).

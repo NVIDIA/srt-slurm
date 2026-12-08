@@ -4104,6 +4104,12 @@ class SrtConfig:
         if isinstance(self.backend, TRTLLMBackend):
             self._validate_trtllm_mooncake_store(self.backend)
             return
+        if isinstance(self.backend, AtomBackend):
+            external = any(s.enabled and s.type == "mooncake-master" and s.external for s in self.services)
+            problem = self.backend.mooncake_store_problem(external)
+            if problem is not None:
+                raise ValidationError(problem)
+            return
         if isinstance(self.backend, VLLMBackend):
             self._validate_vllm_role_mooncake_store(self.backend)
         mooncake_cfg = self.backend.mooncake_kv_store

@@ -23,7 +23,7 @@ This mapping is indexed by **physical GPU ID on each node**, not by the CUDA ord
 
 This is **process-local**, not nested-rank-local: all TP ranks spawned inside one process still inherit its subset. A one-HCA-per-nested-rank policy requires separate connector support. This option does not patch vLLM, set private vLLM environment variables, or change store capacity. Use homogeneous mappings across nodes, and verify device locality on the target cluster. Restricting a process to its assigned HCAs can avoid unnecessary RDMA registration fanout; performance equivalence to other HCA policies must be measured, not assumed.
 
-First-class support for [Mooncake](https://github.com/kvcache-ai/Mooncake) as the KV transfer backend for prefill-decode disaggregation. A `mooncake-master` entry under `services:` in an SGLang, vLLM, or TensorRT-LLM recipe makes srtslurm launch and configure the mooncake master automatically and wire up worker env vars so peer-to-peer transfers work across multiple nodes.
+First-class support for [Mooncake](https://github.com/kvcache-ai/Mooncake) as the KV transfer backend for prefill-decode disaggregation. A `mooncake-master` entry under `services:` in an SGLang, vLLM, TensorRT-LLM, or ATOM recipe makes srtslurm launch and configure the mooncake master automatically and wire up worker env vars so peer-to-peer transfers work across multiple nodes.
 
 ## Table of Contents
 
@@ -32,6 +32,7 @@ First-class support for [Mooncake](https://github.com/kvcache-ai/Mooncake) as th
   - [HiCache client config (SGLang)](#hicache-client-config-sglang)
 - [Quick Start (vLLM)](#quick-start-vllm)
 - [Quick Start (TensorRT-LLM)](#quick-start-tensorrt-llm)
+- [Quick Start (ATOM)](#quick-start-atom)
 - [What srtslurm Owns vs What You Set](#what-srtslurm-owns-vs-what-you-set)
 - [Configuration Reference](#configuration-reference)
 - [Standalone Store Services](#standalone-store-services)
@@ -312,6 +313,51 @@ Keys every server of the pool must agree on (`model_key`, `namespace`, `metadata
 - Leave `local_hostname` unset so each rank uses its own address; a value in `store_config` would apply to every rank of the role. TensorRT-LLM does not read `MOONCAKE_LOCAL_HOSTNAME`, `MOONCAKE_MASTER`, or `MOONCAKE_TE_META_DATA_SERVER`; srtslurm still stamps them, and they are inert for these workers.
 - Engine-side limits depend on the TensorRT-LLM build. These examples select KV cache manager v2 and the Python NIXL transceiver with `cache_transceiver_config: {backend: NIXL, transceiver_runtime: PYTHON}`. Check the installed engine's support before enabling attention DP or speculative decoding. On a cluster without GPUDirect RDMA, set `stage_through_host: true`.
 
+## Quick Start (ATOM)
+
+ATOM's Mooncake Store KV offload (`ATOM_KV_OFFLOAD=mooncake_store`) reads its master from the `mooncake_store.*` keys of the JSON object in `ATOM_KV_OFFLOAD_EXTRA_CONFIG`. With a `mooncake-master` service, srtslurm fills those keys on every role that sets `ATOM_KV_OFFLOAD: mooncake_store` in its `env`, so prefill workers on different nodes share one pool instead of each node running its own master:
+
+```yaml
+engine: atom
+roles:
+  prefill:
+    nodes: 2
+    env:
+      ATOM_KV_OFFLOAD: mooncake_store
+      ATOM_KV_OFFLOAD_EXTRA_CONFIG: '{{"mooncake_store.rdma_devices":"rdma0"}}'   # optional, kept
+services:
+  - name: mooncake-master
+    type: mooncake-master
+    options:
+      store_config:              # mooncake_store.<key> for every offload role
+        protocol: rdma
+  - name: store-owner            # the pool's DRAM, on the nodes that run inference workers
+    type: mooncake-store
+    placement:
+      node: prefill
+    command: [mooncake_client, "--host={node_ip}", --port=8800,
+              "--master_server_address={infra_ip}:{master_port}",
+              "--metadata_server=http://{infra_ip}:{metadata_port}/metadata",
+              --protocol=rdma, --global_segment_size=256GB, --local_buffer_size=0]
+    readiness:
+      log:
+        pattern: Starting real client service
+```
+
+Each opted-in worker's `ATOM_KV_OFFLOAD_EXTRA_CONFIG` is built from, later wins:
+
+1. `options.store_config`, each key written as `mooncake_store.<key>` (`protocol`, `rdma_devices`, `chunk_tokens`, ...);
+2. the role's own `ATOM_KV_OFFLOAD_EXTRA_CONFIG` keys, all of them, including keys outside `mooncake_store.*`;
+3. `mooncake_store.local_hostname`: the worker's IP (a `MOONCAKE_LOCAL_HOSTNAME` in the role `env` pins it), unless step 1 or 2 set it;
+4. `mooncake_store.master: <infra_node_ip>:8700` and `mooncake_store.metadata: http://<infra_node_ip>:8701/metadata`.
+
+Notes:
+
+- A role's `ATOM_KV_OFFLOAD_EXTRA_CONFIG` is role `env`, so write `{{` and `}}` for literal braces; srtslurm reads it the same way before merging.
+- `mooncake_store.master`, `mooncake_store.metadata` and `mooncake_store.pools` in a role's value, and `master`, `metadata`, `pools` or `local_hostname` in `store_config`, are refused at load: the service owns the master, and ATOM refuses `pools` next to a master.
+- At least one role must set `ATOM_KV_OFFLOAD: mooncake_store`, and `external` on the service is refused. Roles without it, and recipes without the service, are unchanged.
+- The master holds no KV. The pool's memory comes from `mooncake-store` services such as the `mooncake_client` owners above, placed on the inference nodes; `{infra_ip}`, `{master_port}` and `{metadata_port}` name the service's master. See [`examples/atom/atomesh-disagg-mooncake-store.yaml`](https://github.com/NVIDIA/srt-slurm/blob/main/examples/atom/atomesh-disagg-mooncake-store.yaml).
+
 ## What srtslurm Owns vs What You Set
 
 | Concern                                         | Owner     | Notes                                                                                                |
@@ -325,6 +371,7 @@ Keys every server of the pool must agree on (`model_key`, `namespace`, `metadata
 | `master_server_address` in `store_config`       | srtslurm  | (vLLM, TensorRT-LLM, SGLang) Always overridden with `<infra_node_ip>:8700`. User values are ignored.  |
 | `role` in the TensorRT-LLM client config        | srtslurm  | Defaults to `both` for prefill and agg and `capacity` for decode; set it in `roles.<role>.mooncake_store_config` to override. |
 | `model_key` in the TensorRT-LLM client config   | srtslurm  | Defaults to the served model name; set it in `options.store_config` to override. |
+| `mooncake_store.master` / `.metadata` in `ATOM_KV_OFFLOAD_EXTRA_CONFIG` | srtslurm | (ATOM) On roles with `ATOM_KV_OFFLOAD: mooncake_store`; merged with the role's own keys, `local_hostname` defaults to the worker IP. |
 | `MOONCAKE_PROTOCOL`, `MOONCAKE_DEVICE`, etc.    | User      | Set in `roles.prefill.env` and `roles.decode.env`.                                                    |
 | `disaggregation-transfer-backend: mooncake`     | User      | (SGLang only) Set in `roles.prefill.args` and `roles.decode.args`. srtslurm validates this is present. |
 | `disaggregation-ib-device`                      | User      | (SGLang only) Set in `roles.prefill.args` and `roles.decode.args`. Format: `"mlx5_0,mlx5_1"` or JSON map. |

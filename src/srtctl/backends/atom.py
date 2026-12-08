@@ -15,13 +15,33 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal
 from marshmallow import Schema
 from marshmallow_dataclass import dataclass
 
-from srtctl.backends.base import Backend, BoundRolesField, RoleSettings, WorkerMode, role_args
-from srtctl.ports import DYN_SYSTEM_PORT_BASE, LMCACHE_SERVER_PORT
+from srtctl.backends.base import Backend, BoundRolesField, RoleSettings, WorkerMode, role_args, role_env
+from srtctl.backends.sglang import MooncakeKVStoreConfig
+from srtctl.ports import DYN_SYSTEM_PORT_BASE, LMCACHE_SERVER_PORT, MOONCAKE_HTTP_METADATA_PORT, MOONCAKE_MASTER_PORT
 
 if TYPE_CHECKING:
     from srtctl.core.runtime import RuntimeContext
     from srtctl.core.schema import ProfilingConfig
     from srtctl.core.topology import Endpoint, NodePortAllocator, Process
+
+# ATOM's Mooncake Store KV offload: ``ATOM_KV_OFFLOAD=mooncake_store`` selects the connector and
+# ``ATOM_KV_OFFLOAD_EXTRA_CONFIG`` (a JSON object) carries its ``mooncake_store.*`` settings
+# (ROCm/ATOM ``atom/model_engine/arg_utils.py`` and ``atom/kv_transfer/offload/mooncake_store/config.py``).
+ATOM_KV_OFFLOAD_ENV = "ATOM_KV_OFFLOAD"
+ATOM_KV_OFFLOAD_EXTRA_CONFIG_ENV = "ATOM_KV_OFFLOAD_EXTRA_CONFIG"
+ATOM_MOONCAKE_STORE_OFFLOAD = "mooncake_store"
+ATOM_MOONCAKE_STORE_KEY_PREFIX = "mooncake_store."
+# Settings srtslurm fills from the mooncake-master service (``master``, ``metadata``); ``pools`` names other
+# masters, which ATOM refuses next to them. A recipe that sets any of them is refused at load.
+ATOM_MOONCAKE_STORE_MANAGED_KEYS = ("master", "metadata", "pools")
+_WORKER_MODES: tuple[WorkerMode, ...] = ("prefill", "decode", "agg")
+
+
+class _KeepPlaceholders(dict):
+    """``str.format_map`` mapping that leaves every ``{name}`` as written, like the worker stage's env templating."""
+
+    def __missing__(self, key: str) -> str:
+        return "{" + key + "}"
 
 
 @dataclass(frozen=True)
@@ -37,8 +57,115 @@ class AtomBackend(Backend):
     connector: Literal["mooncake"] = "mooncake"
     # Mooncake transport; unset lets ATOM choose.
     mooncake_protocol: Literal["rdma", "tcp"] | None = None
+    # Set by a `mooncake-master` service. Roles whose env sets `ATOM_KV_OFFLOAD: mooncake_store` get the
+    # master in `ATOM_KV_OFFLOAD_EXTRA_CONFIG`; `store_config` keys are `mooncake_store.*` settings for them.
+    mooncake_kv_store: MooncakeKVStoreConfig | None = None
 
     Schema: ClassVar[builtins.type[Schema]] = Schema
+
+    def mooncake_store_modes(self) -> tuple[WorkerMode, ...]:
+        """The worker modes whose role env turns on ATOM's Mooncake Store offload (``ATOM_KV_OFFLOAD``)."""
+        return tuple(
+            mode
+            for mode in _WORKER_MODES
+            if role_env(self.roles, mode).get(ATOM_KV_OFFLOAD_ENV, "").strip().lower() == ATOM_MOONCAKE_STORE_OFFLOAD
+        )
+
+    def role_offload_extra_config(self, mode: WorkerMode) -> dict[str, Any]:
+        """The role's own ``ATOM_KV_OFFLOAD_EXTRA_CONFIG``, parsed; empty when the role sets none.
+
+        The value is read the way the worker stage templates role env: ``{{`` and ``}}`` stand for
+        literal braces. Raises ``ValueError`` when it is not a JSON object.
+        """
+        raw = role_env(self.roles, mode).get(ATOM_KV_OFFLOAD_EXTRA_CONFIG_ENV, "")
+        if not raw.strip():
+            return {}
+        try:
+            extra = json.loads(raw.format_map(_KeepPlaceholders()))
+        except (ValueError, IndexError, AttributeError) as exc:
+            raise ValueError(f"roles.{mode}.env.{ATOM_KV_OFFLOAD_EXTRA_CONFIG_ENV} is not valid JSON: {exc}") from exc
+        if not isinstance(extra, dict):
+            # A bad recipe value, reported like the parse error above.
+            raise ValueError(f"roles.{mode}.env.{ATOM_KV_OFFLOAD_EXTRA_CONFIG_ENV} must be a JSON object")  # noqa: TRY004
+        return extra
+
+    def build_mooncake_store_extra_config(
+        self, mode: WorkerMode, infra_node_ip: str, local_hostname: str
+    ) -> dict[str, Any]:
+        """``ATOM_KV_OFFLOAD_EXTRA_CONFIG`` for a role on the job's shared Mooncake Store, later wins.
+
+        ``options.store_config`` keys (as ``mooncake_store.<key>``), the role's own
+        ``ATOM_KV_OFFLOAD_EXTRA_CONFIG`` keys, ``mooncake_store.local_hostname`` defaulting to the
+        worker's IP, then ``mooncake_store.master`` / ``mooncake_store.metadata`` naming the master.
+        """
+        store = self.mooncake_kv_store
+        shared = (store.store_config if store is not None else None) or {}
+        extra: dict[str, Any] = {f"{ATOM_MOONCAKE_STORE_KEY_PREFIX}{key}": value for key, value in shared.items()}
+        extra.update(self.role_offload_extra_config(mode))
+        extra.setdefault(f"{ATOM_MOONCAKE_STORE_KEY_PREFIX}local_hostname", local_hostname)
+        extra[f"{ATOM_MOONCAKE_STORE_KEY_PREFIX}master"] = f"{infra_node_ip}:{MOONCAKE_MASTER_PORT}"
+        extra[f"{ATOM_MOONCAKE_STORE_KEY_PREFIX}metadata"] = (
+            f"http://{infra_node_ip}:{MOONCAKE_HTTP_METADATA_PORT}/metadata"
+        )
+        return extra
+
+    def get_mooncake_worker_env(
+        self, infra_node_ip: str, local_hostname: str, mode: WorkerMode | None = None
+    ) -> dict[str, str]:
+        """The shared MOONCAKE_* environment plus, for Store offload roles, the master in the offload config."""
+        env = super().get_mooncake_worker_env(infra_node_ip, local_hostname, mode)
+        if env and mode in self.mooncake_store_modes():
+            extra = self.build_mooncake_store_extra_config(mode, infra_node_ip, local_hostname)
+            env[ATOM_KV_OFFLOAD_EXTRA_CONFIG_ENV] = json.dumps(extra, separators=(",", ":"))
+        return env
+
+    def mooncake_store_problem(self, external_master: bool) -> str | None:
+        """Why the recipe's mooncake-master service cannot serve these ATOM roles, or None."""
+        store = self.mooncake_kv_store
+        if store is None:
+            return None
+        modes = self.mooncake_store_modes()
+        if not modes:
+            return (
+                "a mooncake-master service is configured but no ATOM role sets "
+                f"'{ATOM_KV_OFFLOAD_ENV}: {ATOM_MOONCAKE_STORE_OFFLOAD}' in roles.<role>.env, so no worker would "
+                "use the master. Set it on the roles that offload KV to the Mooncake Store."
+            )
+        if external_master:
+            return (
+                "an external mooncake-master is not supported for ATOM: srtslurm writes the job's infra node "
+                f"into {ATOM_KV_OFFLOAD_EXTRA_CONFIG_ENV}'s mooncake_store.master"
+            )
+        for key in store.store_config or {}:
+            if key.startswith(ATOM_MOONCAKE_STORE_KEY_PREFIX):
+                return (
+                    f"mooncake-master options.store_config key {key!r}: write ATOM settings without the "
+                    f"'{ATOM_MOONCAKE_STORE_KEY_PREFIX}' prefix; srtslurm adds it"
+                )
+            if key in (*ATOM_MOONCAKE_STORE_MANAGED_KEYS, "local_hostname"):
+                # local_hostname differs per worker; the others name the job's one master.
+                return (
+                    f"mooncake-master options.store_config must not set {key!r}: srtslurm points every worker at "
+                    "the service's master and its own IP (set a per-role value in roles.<role>.env."
+                    f"{ATOM_KV_OFFLOAD_EXTRA_CONFIG_ENV} instead for local_hostname)"
+                )
+        for mode in modes:
+            try:
+                extra = self.role_offload_extra_config(mode)
+            except ValueError as exc:
+                return str(exc)
+            managed = [
+                f"{ATOM_MOONCAKE_STORE_KEY_PREFIX}{key}"
+                for key in ATOM_MOONCAKE_STORE_MANAGED_KEYS
+                if f"{ATOM_MOONCAKE_STORE_KEY_PREFIX}{key}" in extra
+            ]
+            if managed:
+                return (
+                    f"roles.{mode}.env.{ATOM_KV_OFFLOAD_EXTRA_CONFIG_ENV} sets {managed}, but with a "
+                    "mooncake-master service srtslurm points mooncake_store.master and mooncake_store.metadata "
+                    "at the job's shared master; drop them"
+                )
+        return None
 
     def get_served_model_name(self, default: str) -> str:
         """The name ATOM serves: a role's ``served-model-name``, else its literal ``--model``."""

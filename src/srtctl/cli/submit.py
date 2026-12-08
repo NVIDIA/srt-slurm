@@ -39,7 +39,7 @@ from rich.table import Table
 from rich.text import Text
 from ruamel.yaml.error import YAMLError as RuamelYAMLError
 
-from srtctl.backends import SGLangBackend, VLLMBackend, VLLMMooncakeKVStoreConfig
+from srtctl.backends import AtomBackend, SGLangBackend, VLLMBackend, VLLMMooncakeKVStoreConfig
 from srtctl.backends.base import WorkerMode
 from srtctl.cli.apply_report import ApplyReport
 from srtctl.contract.failures import FailureCode, InvocationError, SrtFailure, reraise_as
@@ -967,6 +967,15 @@ def show_config_details(config: SrtConfig) -> None:
                 details.add_row(
                     "mooncake", "store_config", json.dumps(backend.build_mooncake_store_config("<infra_ip>"), indent=2)
                 )
+            elif isinstance(backend, AtomBackend):
+                # Store offload roles read the shared master from ATOM_KV_OFFLOAD_EXTRA_CONFIG.
+                for mode in backend.mooncake_store_modes():
+                    env = backend.get_mooncake_worker_env("<infra_ip>", "<worker_ip>", mode)
+                    details.add_row(
+                        "mooncake",
+                        f"ATOM_KV_OFFLOAD_EXTRA_CONFIG ({mode})",
+                        json.dumps(json.loads(env["ATOM_KV_OFFLOAD_EXTRA_CONFIG"]), indent=2),
+                    )
             elif isinstance(backend, TRTLLMBackend):
                 # One client config per role using the mooncake-store connector; the
                 # role's workers read it through MOONCAKE_CONFIG_PATH. model_key defaults

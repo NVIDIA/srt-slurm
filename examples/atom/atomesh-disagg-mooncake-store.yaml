@@ -1,0 +1,68 @@
+# Native ATOM prefill/decode behind AToMesh, with every prefill worker offloading prefix KV to ONE
+# Mooncake Store pool: the mooncake-master service runs once per job, and each prefill node lends
+# its host DRAM through a mooncake_client owner registered with that master. A prefix stored by one
+# prefill node is a hit for the others.
+# Configure visible_devices_env: ROCR_VISIBLE_DEVICES in the cluster srtslurm.yaml.
+# The container must include atom.entrypoints.openai_server, atomesh and the Mooncake binaries.
+schema: 2
+name: qwen3-0.6b-atomesh-disagg-mooncake-store
+model:
+  path: hf:Qwen/Qwen3-0.6B
+  container: rocm/atom:latest
+  precision: bf16
+resources:
+  gpu_type: mi300x
+  gpus_per_node: 8
+  # One prefill worker per node.
+  spread_workers: true
+engine:
+  type: atom
+  mooncake_protocol: tcp
+frontend:
+  type: atomesh
+  enable_multiple_frontends: false
+roles:
+  prefill:
+    nodes: 2
+    workers: 2
+    gpus: 1
+    env:
+      # srtslurm adds mooncake_store.master / .metadata (the job's master) and
+      # mooncake_store.local_hostname (the worker's IP) to ATOM_KV_OFFLOAD_EXTRA_CONFIG.
+      ATOM_KV_OFFLOAD: mooncake_store
+      # Optional keys of your own are kept; '{{' and '}}' are literal braces in role env.
+      ATOM_KV_OFFLOAD_EXTRA_CONFIG: '{{"mooncake_store.load_pool_mib":1024}}'
+  decode:
+    nodes: 1
+    workers: 1
+    gpus: 1
+services:
+  # One master on the infra node; it holds no KV itself.
+  - name: mooncake-master
+    type: mooncake-master
+    options:
+      store_config:            # mooncake_store.* settings of every offload role
+        protocol: tcp
+  # The pool's DRAM: one mooncake_client owner on each prefill node, registered with the master.
+  - name: store-owner
+    type: mooncake-store
+    placement:
+      node: prefill
+    command:
+      - mooncake_client
+      - --host={node_ip}
+      - --port=8800
+      - --master_server_address={infra_ip}:{master_port}
+      - --metadata_server=http://{infra_ip}:{metadata_port}/metadata
+      - --protocol=tcp
+      - --global_segment_size=64GB
+      - --local_buffer_size=0
+    readiness:
+      log:
+        pattern: Starting real client service
+      timeout_seconds: 600
+benchmark:
+  type: sa-bench
+  isl: 128
+  osl: 128
+  concurrencies: "4x8"
