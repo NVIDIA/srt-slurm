@@ -23,6 +23,7 @@ import subprocess
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 
 from srtctl.benchmarks.base import SCRIPTS_DIR
@@ -403,35 +404,42 @@ class PostProcessStageMixin:
         profiles = self.runtime.log_dir / "profiles"
         found = False
         for role in self.config.roles:
-            if not any((profiles / role).rglob("*.nsys-rep")):
-                continue
-            found = True
-            image = (
-                self.config.worker_container_for_role(role)
-                if role in self.config.role_containers
-                else str(self.runtime.container_image)
-            )
-            try:
-                proc = start_srun_process(
-                    command=[
-                        "python3",
-                        "/srtctl-runtime/nsys_export.py",
-                        self.config.profiling.nsys_binary,
-                        str(self.runtime.container_log_dir / "profiles" / role),
-                    ],
-                    step_name=f"nsys-export-{role}",
-                    nodelist=[node],
-                    het_group=het_group,
-                    output=str(self.runtime.log_dir / f"nsys-export-{role}.log"),
-                    container_image=image,
-                    container_mounts=self.runtime.container_mounts,
-                    reuse_container=self.runtime.reuse_container,
-                    container_prepare_timeout_seconds=self.runtime.container_prepare_timeout_seconds,
-                )
-                if proc.wait():
-                    logger.warning("Nsight kernel export failed for %s; see its export log", role)
-            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
-                logger.warning("Could not run Nsight kernel export for %s: %s", role, exc)
+            for report in sorted((profiles / role).rglob("*.nsys-rep")):
+                found = True
+                target = report.with_suffix(".kernels.sqlite")
+                container_dir = self.runtime.container_log_dir / report.parent.relative_to(self.runtime.log_dir)
+                try:
+                    with TemporaryDirectory(dir=report.parent) as tmp:
+                        output = Path(tmp) / target.name
+                        proc = start_srun_process(
+                            command=[
+                                self.config.profiling.nsys_binary,
+                                "export",
+                                "--type=sqlite",
+                                "--tables=^StringIds$,^CUPTI_ACTIVITY_KIND_KERNEL$",
+                                "-o",
+                                str(container_dir / output.relative_to(report.parent)),
+                                str(container_dir / report.name),
+                            ],
+                            step_name=f"nsys-export-{role}",
+                            nodelist=[node],
+                            het_group=het_group,
+                            output=str(report.with_suffix(".export.log")),
+                            container_image=(
+                                self.config.worker_container_for_role(role)
+                                if role in self.config.role_containers
+                                else str(self.runtime.container_image)
+                            ),
+                            container_mounts=self.runtime.container_mounts,
+                            reuse_container=self.runtime.reuse_container,
+                            container_prepare_timeout_seconds=self.runtime.container_prepare_timeout_seconds,
+                        )
+                        if proc.wait():
+                            logger.warning("Kernel export failed for %s; see its .export.log", report)
+                            continue
+                        output.replace(target)
+                except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                    logger.warning("Could not export kernels for %s: %s", report, exc)
         if not found:
             logger.warning("Nsight kernel export skipped: no native worker reports found in %s", profiles)
 

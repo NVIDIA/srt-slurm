@@ -1,13 +1,38 @@
-from srtctl.runtime_scripts.nsys_export import export_reports
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+from srtctl.cli.mixins.postprocess_stage import PostProcessStageMixin
 
 
 def test_partial_failure_preserves_other_reports(tmp_path):
-    nsys = tmp_path / "nsys"
-    nsys.write_text(
-        '#!/bin/sh\n[ "$1 $2 $3 $4" = "export --type=sqlite --tables=^StringIds$,^CUPTI_ACTIVITY_KIND_KERNEL$ -o" ] || exit 2\necho result > "$5"\ncase "$6" in *bad.nsys-rep) exit 1;; esac\n'
-    )
-    nsys.chmod(0o755)
+    stage = PostProcessStageMixin()
+    stage.config = MagicMock(roles={"agg": object()}, role_containers={})
+    stage.runtime = MagicMock(log_dir=tmp_path, container_log_dir=Path("/logs"))
+    stage.config.profiling.nsys_binary = "/opt/nsys"
+    directory = tmp_path / "profiles/agg"
+    directory.mkdir(parents=True)
     for name in ("bad", "good"):
-        (tmp_path / f"{name}.nsys-rep").touch()
-    assert export_reports(str(nsys), tmp_path) == 1
-    assert sorted(p.name for p in tmp_path.rglob("*.sqlite")) == ["good.kernels.sqlite"]
+        (directory / f"{name}.nsys-rep").touch()
+
+    def launch(command, **kwargs):
+        assert command[:5] == [
+            "/opt/nsys",
+            "export",
+            "--type=sqlite",
+            "--tables=^StringIds$,^CUPTI_ACTIVITY_KIND_KERNEL$",
+            "-o",
+        ]
+        output, report = map(Path, command[5:])
+        assert (tmp_path / report.relative_to("/logs")).is_file()
+        (tmp_path / output.relative_to("/logs")).write_bytes(b"export")
+        proc = MagicMock()
+        proc.wait.return_value = int(report.stem == "bad")
+        return proc
+
+    with (
+        patch.object(stage, "_postprocess_node", return_value=("node", None)),
+        patch("srtctl.cli.mixins.postprocess_stage.start_srun_process", side_effect=launch) as srun,
+    ):
+        stage._export_nsys_kernels()
+    assert srun.call_count == 2
+    assert sorted(p.name for p in directory.rglob("*.sqlite")) == ["good.kernels.sqlite"]
