@@ -50,9 +50,24 @@ class AtomBackend(Backend):
         return default
 
     def is_grpc_mode(self, mode: WorkerMode) -> bool:
-        """``roles.<role>.args.grpc-mode: true`` serves ATOM's gRPC API (``--grpc-port``) on the worker port."""
+        """``roles.<role>.args.grpc-mode`` serves ATOM's gRPC API (``--grpc-port``) on the worker port.
+
+        Any truthy value enables it, as for ``SGLangBackend.is_grpc_mode``.
+        """
         config = self.get_config_for_mode(mode)
-        return any(_canonical_arg_key(key) == "grpc-mode" and value is True for key, value in config.items())
+        return any(_canonical_arg_key(key) == "grpc-mode" and bool(value) for key, value in config.items())
+
+    def validate_grpc_mode(self, mode: WorkerMode) -> None:
+        """Reject a gRPC-mode role ATOM cannot serve; ``--grpc-port`` runs in the engine process only."""
+        if not self.is_grpc_mode(mode):
+            return
+        api_servers = [
+            value
+            for key, value in self.get_config_for_mode(mode).items()
+            if _canonical_arg_key(key) == "api-server-count"
+        ]
+        if any(int(value) > 1 for value in api_servers if value is not None and value is not False):
+            raise ValueError(f"roles.{mode}: ATOM grpc-mode needs api-server-count 1 (ATOM's --grpc-port requires it)")
 
     def allocate_endpoints(
         self,
@@ -163,9 +178,8 @@ class AtomBackend(Backend):
             raise ValueError(f"ATOM config cannot override srtctl-managed argument(s): {sorted(overlap)}")
         server_port = process.http_port
         if grpc_mode:
-            api_servers = [value for key, value in config.items() if _canonical_arg_key(key) == "api-server-count"]
-            if any(int(value) > 1 for value in api_servers if value is not None and value is not False):
-                raise ValueError("ATOM grpc-mode needs api-server-count 1 (ATOM's --grpc-port requires it)")
+            # Config validation reports this first (AtomeshFrontend.validate); kept for direct callers.
+            self.validate_grpc_mode(process.endpoint_mode)
             if process.grpc_http_port is None:
                 raise ValueError("ATOM gRPC-mode worker is missing its HTTP port")
             server_port = process.grpc_http_port
