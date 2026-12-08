@@ -205,3 +205,10 @@ def test_subagent_affinity_needs_sidecar_auth_key():
     dst["roles"]["prefill"]["env"]["TRTLLM_SUBAGENT_AFFINITY_AUTH_KEY"] = "<KEY>"
     dst["roles"]["prefill"]["args"]["internal_request_auth_key"] = "<KEY>"
     assert ("WARN", "subagents") not in findings(dst, src)
+
+
+def test_source_without_request_timeout_warns():
+    assert ("WARN", "source") in findings(GOOD)
+    src = copy.deepcopy(SOURCE)
+    src["frontend"]["args"] = {"request_timeout": 7200}
+    assert ("WARN", "source") not in findings(GOOD, src)

@@ -29,6 +29,7 @@ Collect, and record where each item came from:
 | Context (prefill) engine args | `ctx_config.yaml` / `worker_config.ctx` / `--extra_llm_api_options` file |
 | Generation (decode) engine args | `gen_config.yaml` / `worker_config.gen` |
 | Orchestrator config | `server_config.yaml`, the `trtllm-serve disaggregated -c` YAML: `context_servers`, `generation_servers`, their `router` blocks, top-level server keys |
+| Orchestrator CLI flags | the `trtllm-serve disaggregated` command line in the launch script: `--request_timeout`, `--server_start_timeout` and others. If you cannot read the script, say so in the report |
 | Topology | number of ctx and gen instances, GPUs and nodes per instance, TP/EP/attention DP |
 | Environment | per-worker env and orchestrator env, split by process (`env_vars.json`, `worker_env_var` in a harness config, `start_server_cmds.sh`) |
 | Image and versions | container image, TRT-LLM version (`pip show tensorrt_llm` in the image) |
@@ -49,8 +50,12 @@ srt-slurm source recipe. Write one as `source.yaml` with
 `frontend.type: trtllm_serve` so `check_port.py` and the parity A/B have a
 baseline, and say in the report that it approximates the harness run.
 
-When writing `source.yaml`, set every engine key the harness relied on a
-default for. srtctl's defaults for `trtllm_serve` roles differ from the
+When writing `source.yaml`, put the orchestrator's CLI flags in
+`frontend.args`. `--request_timeout` defaults to 180 s and cancels every
+long-context request in flight at once: an AgentX c7000 baseline without it
+failed in warmup. If the launch script is unreadable, set it to at least the
+client's request timeout (for example `request_timeout: 7200`). Also set every
+engine key the harness relied on a default for. srtctl's defaults for `trtllm_serve` roles differ from the
 harness's: for example, set `return_perf_metrics: false` if the harness never
 set it, or srtctl turns it on. Variables only the harness itself reads (its own
 prefixes, client settings with no `agentx.sh` equivalent) go in the report, not

@@ -225,6 +225,12 @@ def check(src: dict, dst: dict, trtllm_src: Path | None, dynamo_src: Path | None
             rep.add(
                 "WARN", "orchestrator", f"frontend.{block}.{k}={v!r} has no Dynamo equivalent; state what replaces it"
             )
+    if get(src, "frontend.type") == "trtllm_serve" and not (get(src, "frontend.args") or {}).get("request_timeout"):
+        rep.add(
+            "WARN",
+            "source",
+            "source frontend.args has no request_timeout; trtllm-serve's orchestrator cancels requests after 180 s, so a long-context baseline fails; copy the harness value or set it to the client's timeout",
+        )
     for k, v in (get(src, "frontend.args") or {}).items():
         if v is not None:
             rep.add("INFO", "orchestrator", f"frontend.args.{k}={v!r} was a trtllm-serve orchestrator option")
