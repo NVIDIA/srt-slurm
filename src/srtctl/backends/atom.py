@@ -8,7 +8,7 @@ from __future__ import annotations
 import builtins
 import json
 from collections.abc import Mapping, Sequence
-from dataclasses import field
+from dataclasses import field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
@@ -16,7 +16,7 @@ from marshmallow import Schema
 from marshmallow_dataclass import dataclass
 
 from srtctl.backends.base import Backend, BoundRolesField, RoleSettings, WorkerMode, role_args
-from srtctl.ports import DYN_SYSTEM_PORT_BASE, LMCACHE_SERVER_PORT
+from srtctl.ports import DYN_SYSTEM_PORT_BASE, GRPC_HTTP_PORTS, LMCACHE_SERVER_PORT
 
 if TYPE_CHECKING:
     from srtctl.core.runtime import RuntimeContext
@@ -48,6 +48,11 @@ class AtomBackend(Backend):
             if name:
                 return name
         return default
+
+    def is_grpc_mode(self, mode: WorkerMode) -> bool:
+        """``roles.<role>.args.grpc-mode: true`` serves ATOM's gRPC API (``--grpc-port``) on the worker port."""
+        config = self.get_config_for_mode(mode)
+        return any(_canonical_arg_key(key) == "grpc-mode" and value is True for key, value in config.items())
 
     def allocate_endpoints(
         self,
@@ -87,9 +92,17 @@ class AtomBackend(Backend):
     ) -> list[Process]:
         if dynamo_sidecar:
             raise ValueError("ATOM does not support Dynamo sidecars")
-        from srtctl.core.topology import endpoints_to_processes
+        from srtctl.core.topology import endpoints_to_processes, port_allocator_for
 
-        return endpoints_to_processes(endpoints, base_sys_port=base_sys_port, port_allocator=port_allocator)
+        allocator = port_allocator_for(port_allocator, base_sys_port)
+        processes = endpoints_to_processes(endpoints, port_allocator=allocator)
+        # A gRPC-mode worker serves gRPC on its worker port; ATOM's HTTP server (/health, metrics) moves here.
+        return [
+            replace(process, grpc_http_port=allocator.next(GRPC_HTTP_PORTS, process.node))
+            if process.is_leader and self.is_grpc_mode(process.endpoint_mode)
+            else process
+            for process in processes
+        ]
 
     def _kv_transfer_config(
         self, process: Process, worker_ip: str, extra_connectors: list[dict[str, Any]]
@@ -137,12 +150,25 @@ class AtomBackend(Backend):
         from srtctl.core.slurm import get_hostname_ip
 
         worker_ip = get_hostname_ip(process.node, runtime.network_interface)
-        config = self.get_config_for_mode(process.endpoint_mode)
+        grpc_mode = self.is_grpc_mode(process.endpoint_mode)
+        config = {
+            key: value
+            for key, value in self.get_config_for_mode(process.endpoint_mode).items()
+            if _canonical_arg_key(key) != "grpc-mode"
+        }
         extra_connectors = config.pop("extra-kv-connectors", [])
-        reserved = {"model", "host", "server-port", "tp", "tensor-parallel-size", "kv-transfer-config"}
+        reserved = {"model", "host", "server-port", "grpc-port", "tp", "tensor-parallel-size", "kv-transfer-config"}
         overlap = reserved.intersection(_canonical_arg_key(key) for key in config)
         if overlap:
             raise ValueError(f"ATOM config cannot override srtctl-managed argument(s): {sorted(overlap)}")
+        server_port = process.http_port
+        if grpc_mode:
+            api_servers = [value for key, value in config.items() if _canonical_arg_key(key) == "api-server-count"]
+            if any(int(value) > 1 for value in api_servers if value is not None and value is not False):
+                raise ValueError("ATOM grpc-mode needs api-server-count 1 (ATOM's --grpc-port requires it)")
+            if process.grpc_http_port is None:
+                raise ValueError("ATOM gRPC-mode worker is missing its HTTP port")
+            server_port = process.grpc_http_port
 
         command = ["env", f"ATOM_HOST_IP={worker_ip}", *(nsys_prefix or [])]
         command.extend(
@@ -155,11 +181,13 @@ class AtomBackend(Backend):
                 "--host",
                 "0.0.0.0",
                 "--server-port",
-                str(process.http_port),
+                str(server_port),
                 "-tp",
                 str(_tensor_parallel_size(len(process.gpu_indices), config)),
             ]
         )
+        if grpc_mode:
+            command.extend(["--grpc-port", str(process.http_port)])
         kv_transfer_config = self._kv_transfer_config(process, worker_ip, extra_connectors)
         if kv_transfer_config is not None:
             command.extend(["--kv-transfer-config", kv_transfer_config])

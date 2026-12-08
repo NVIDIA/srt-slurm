@@ -365,3 +365,42 @@ def test_atomesh_worker_metrics_are_not_scraped() -> None:
     """The frontend owns scrape targets; ATOM has no worker metrics endpoint."""
     process = Process("node0", frozenset(range(8)), 7500, 6100, "agg", 0)
     assert AtomeshFrontend().worker_metrics_port(process, _runtime()) is None
+
+
+def test_atom_grpc_mode_serves_grpc_on_the_worker_port() -> None:
+    """grpc-mode moves ATOM's HTTP server to grpc_http_port and serves --grpc-port on the advertised worker port."""
+    backend = AtomBackend(roles={"prefill": RoleConfig(args={"grpc-mode": True}), "decode": RoleConfig(args={})})
+    endpoints = backend.allocate_endpoints(1, 1, 0, 8, 8, 0, 8, ["node0", "node1"])
+    prefill, decode = backend.endpoints_to_processes(endpoints)
+
+    assert prefill.grpc_http_port is not None and decode.grpc_http_port is None
+    command = _build(backend, prefill)
+    assert command[command.index("--grpc-port") + 1] == str(prefill.http_port)
+    assert command[command.index("--server-port") + 1] == str(prefill.grpc_http_port)
+    assert "--grpc-mode" not in command
+    assert "--grpc-port" not in _build(backend, decode)
+
+    with patch("srtctl.frontends.static_router.get_hostname_ip", side_effect=["10.0.0.20", "10.0.0.21"]):
+        workers = AtomeshFrontend().collect_workers(backend, [prefill, decode])
+    assert [worker.url for worker in workers] == [
+        f"grpc://10.0.0.20:{prefill.http_port}",
+        f"http://10.0.0.21:{decode.http_port}",
+    ]
+
+
+@pytest.mark.parametrize("key", ["api-server-count", "api_server_count"])
+def test_atom_grpc_mode_rejects_several_api_servers(key: str) -> None:
+    """ATOM serves --grpc-port from the engine process only, so it refuses --api-server-count > 1."""
+    backend = AtomBackend(roles={"decode": RoleConfig(args={"grpc-mode": True, key: 4})})
+    process = Process("node0", frozenset(range(8)), 7500, 6100, "decode", 0, nixl_port=6302, grpc_http_port=6200)
+
+    with pytest.raises(ValueError, match="api-server-count 1"):
+        _build(backend, process)
+
+
+def test_atom_rejects_recipe_grpc_port() -> None:
+    backend = AtomBackend(roles={"agg": RoleConfig(args={"grpc_port": 9000})})
+    process = Process("node0", frozenset(range(8)), 7500, 6100, "agg", 0)
+
+    with pytest.raises(ValueError, match="srtctl-managed argument"):
+        _build(backend, process)
