@@ -22,9 +22,12 @@ import json
 import logging
 import os
 import re
+import shlex
 import signal
+import subprocess
 import sys
 import tempfile
+import threading
 from collections import defaultdict
 from collections.abc import Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -40,6 +43,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "LAUNCH_PLAN_FILENAME",
+    "RANDOM_VALUES",
     "SCHEMA_VERSION",
     "Launch",
     "LaunchPlanError",
@@ -59,8 +63,8 @@ LAUNCH_PLAN_FILENAME = "launch_plan.yaml"
 # The job id the plan is recorded under, written as <job_id>. Long enough to never be a port.
 PLAN_JOB_ID = "987654321"
 
-# Values generated fresh on every launch, written as <random>.
-_RANDOM_VALUES = (
+# Values generated fresh on every launch, written as <random>. The launch snapshots reuse them.
+RANDOM_VALUES = (
     re.compile(r"(?<=moe_shared_)[0-9a-f]{32}"),
     # Observability nsys: a fresh control-step id and report barrier per wrapped launch.
     re.compile(r'(?<="step": ")[0-9a-f]{32}'),
@@ -70,6 +74,15 @@ _RANDOM_VALUES = (
 
 class LaunchPlanError(RuntimeError):
     """The recipe's launch could not be written as a launch plan."""
+
+
+# Slurm commands that start, change or cancel jobs. Recording runs in the user's own
+# process (often on a login node), so one that gets past the mock must not run.
+_SLURM_COMMANDS = frozenset({"srun", "sbatch", "salloc", "scancel", "scontrol", "sattach"})
+
+# Recording changes process-wide state (working directory, os.environ, signal handlers,
+# logging), so two recordings in one process run one after the other.
+_RECORD_LOCK = threading.Lock()
 
 
 # ---------------------------------------------------------------------------
@@ -353,7 +366,7 @@ class _Tokens:
         for pattern, token in [*self._paths, *self._ips]:
             text = pattern.sub(token, text)
         text = self._job_id.sub("<job_id>", text)
-        for pattern in _RANDOM_VALUES:
+        for pattern in RANDOM_VALUES:
             text = pattern.sub("<random>", text)
         return text
 
@@ -678,6 +691,29 @@ def _job_start(srtctl_source: Path, environment: Mapping[str, str]) -> Generator
 
 
 @contextlib.contextmanager
+def _no_real_slurm(escaped: list[str]) -> Generator[None]:
+    """Refuse to start a Slurm command the mock did not replace, and keep its name in ``escaped``.
+
+    The mock replaces ``start_srun_process`` in the modules it knows. A launch from
+    any other module reaches ``subprocess.Popen``; it is refused here and the
+    recording fails, even when the orchestrator catches the error.
+    """
+    real_popen = subprocess.Popen
+
+    class _Guarded(real_popen):  # type: ignore[valid-type, misc]
+        def __init__(self, args: Any, *rest: Any, **kwargs: Any) -> None:
+            argv = args.split() if isinstance(args, str) else [str(arg) for arg in args]
+            program = Path(argv[0]).name if argv else ""
+            if program in _SLURM_COMMANDS:
+                escaped.append(program)
+                raise LaunchPlanError(f"the recording tried to run a real {program}: {shlex.join(argv)}")
+            super().__init__(args, *rest, **kwargs)
+
+    with patch.object(subprocess, "Popen", _Guarded):
+        yield
+
+
+@contextlib.contextmanager
 def _as_given_paths() -> Generator[None]:
     """Write model and image paths as given when they do not exist here (``srtctl dry-run`` does the same)."""
     from srtctl.core import runtime
@@ -814,6 +850,7 @@ def _record(config_path: Path, *, srtctl_source: Path, serve_only: bool) -> Reco
     checkout = package_dir.parent.parent
 
     calls: list[dict[str, Any]] = []
+    escaped: list[str] = []
     orchestrators: list[SweepOrchestrator] = []
     supervisors: dict[str, Supervisor] = {}
     errors: list[str] = []
@@ -829,7 +866,7 @@ def _record(config_path: Path, *, srtctl_source: Path, serve_only: bool) -> Reco
         ).name
         calls.append(call)
 
-    with _quiet(errors), _as_given_paths():
+    with _RECORD_LOCK, _quiet(errors), _no_real_slurm(escaped), _as_given_paths():
         config = load_config(config_path)
         placement = render_placement(config)
         if placement["heterogeneous"]:
@@ -862,6 +899,8 @@ def _record(config_path: Path, *, srtctl_source: Path, serve_only: bool) -> Reco
                     on_orchestrator=orchestrators.append,
                 ),
             )
+            if escaped:
+                raise LaunchPlanError(f"the recording tried to run a real {escaped[0]}; the mock does not cover it")
             if exit_code != 0:
                 detail = f": {errors[-1]}" if errors else ""
                 raise LaunchPlanError(f"the orchestrator exited with code {exit_code} under the mock{detail}")

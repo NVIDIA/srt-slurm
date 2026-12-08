@@ -19,7 +19,12 @@ launch change shows in review as a plan diff.
 every wait faked (`srtctl.mock`, the layer the launch snapshot tests use), on an
 allocation of the planned size: `total_nodes` nodes (the value in `render.json`)
 named `node0` to `node<N-1>` in allocation order. Each srun step it starts is
-recorded. Nothing is submitted and no process starts.
+recorded. Nothing is submitted and no process starts: while it records, any call
+to `srun`, `sbatch`, `salloc`, `scancel`, `scontrol` or `sattach` that the mock
+does not replace is refused, and the plan fails instead of starting a real job
+step. Recording changes process-wide state (working directory, environment,
+signal handlers, logging) and restores it afterwards, so recordings in one
+process run one at a time.
 
 - `--serve-only` gives the plan of the serve-only job, which has no benchmark.
 - Cluster defaults (`srtslurm.yaml`) apply as they do for the script. A model or

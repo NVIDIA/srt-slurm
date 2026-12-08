@@ -43,13 +43,6 @@ NOT_A_JOB = {"examples/features/override.yaml", "examples/features/sweep.yaml"}
 # Environment required to exercise an example's documented launch mode.
 EXAMPLE_ENV = {"examples/trtllm/trtllm-serve-disagg-eval-only.yaml": {"EVAL_ONLY": "true"}}
 
-# Values generated fresh on every run, replaced by a stable placeholder.
-_RANDOM_VALUES = (
-    re.compile(r"moe_shared_[0-9a-f]{32}"),
-    # Observability nsys: a fresh control-step id and report barrier per wrapped launch.
-    re.compile(r'(?<="step": ")[0-9a-f]{32}'),
-    re.compile(r"(?<=/profiles/\.stopped/)[0-9a-f]{32}"),
-)
 # The worker fingerprint script (core/fingerprint.py) is inlined into every worker preamble; keep one line.
 _FINGERPRINT_SCRIPT = re.compile(r"(<<'__FINGERPRINT_EOF__'\n).*?(__FINGERPRINT_EOF__\n)", re.DOTALL)
 
@@ -184,7 +177,9 @@ def _render_call(call: dict[str, Any]) -> str:
 def _normalize(text: str, replacements: dict[str, str]) -> str:
     for needle, placeholder in sorted(replacements.items(), key=lambda kv: -len(kv[0])):
         text = text.replace(needle, placeholder)
-    for pattern in _RANDOM_VALUES:
+    from srtctl.launch_plan import RANDOM_VALUES
+
+    for pattern in RANDOM_VALUES:
         text = pattern.sub("<random>", text)
     return text
 

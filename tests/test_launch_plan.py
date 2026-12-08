@@ -10,6 +10,7 @@ result. The rule tests build plans from hand-made recordings (``docs/launch-plan
 
 from __future__ import annotations
 
+import contextlib
 import difflib
 import logging
 import os
@@ -670,3 +671,35 @@ def test_a_failing_job_reports_its_last_error(tmp_path: Path, source: Path) -> N
         pytest.raises(LaunchPlanError, match="exited with code 1 under the mock: frontend never became healthy"),
     ):
         generate_launch_plan(_write_recipe(tmp_path), srtctl_source=source)
+
+
+def test_a_launch_the_mock_misses_never_reaches_slurm(tmp_path: Path, source: Path) -> None:
+    from srtctl.core import slurm
+
+    real_start_srun = slurm.start_srun_process  # captured before the mock replaces it
+
+    def run(self: Any) -> int:
+        # An orchestrator that swallows the error still fails the recording.
+        with contextlib.suppress(LaunchPlanError):
+            real_start_srun(["python3", "-m", "engine"], nodelist=["node0"])
+        return 0
+
+    with (
+        clean_checkout(),
+        patch("srtctl.cli.do_sweep.SweepOrchestrator.run", run),
+        pytest.raises(LaunchPlanError, match="tried to run a real srun"),
+    ):
+        generate_launch_plan(_write_recipe(tmp_path), srtctl_source=source)
+
+
+def test_recording_runs_other_programs() -> None:
+    import subprocess
+
+    from srtctl.launch_plan import _no_real_slurm
+
+    escaped: list[str] = []
+    with _no_real_slurm(escaped):
+        assert subprocess.run(["python3", "-c", "pass"], check=False).returncode == 0
+        with pytest.raises(LaunchPlanError):
+            subprocess.Popen(["/usr/bin/sbatch", "job.sh"])
+    assert escaped == ["sbatch"]
