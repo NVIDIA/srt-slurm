@@ -244,3 +244,13 @@ def test_rejects_vllm_kv_events() -> None:
 @pytest.mark.parametrize(("args", "port"), [(None, 29000), ({"prometheus-port": 29100}, 29100)])
 def test_router_metrics_are_scraped_on_the_prometheus_listener(args: dict | None, port: int) -> None:
     assert AtomeshFrontend().frontend_metrics_port(args) == port
+
+
+def test_setup_script_runs_in_the_atomesh_container() -> None:
+    """A recipe can install ATOMesh into the model image with its setup script."""
+    frontend = AtomeshFrontend()
+    assert frontend.build_bash_preamble(SimpleNamespace(setup_script=None)) is None
+    preamble = frontend.build_bash_preamble(SimpleNamespace(setup_script="atomesh-router.sh"))
+    assert preamble is not None
+    assert preamble.startswith("setup_script=atomesh-router.sh && ")
+    assert 'bash "${script_path}"' in preamble

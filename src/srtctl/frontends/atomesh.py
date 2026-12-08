@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal
 from srtctl.backends.atom import AtomBackend
 from srtctl.backends.vllm import VLLMBackend
 from srtctl.frontends.base import register_frontend
-from srtctl.frontends.static_router import StaticRouterFrontend
+from srtctl.frontends.static_router import StaticRouterFrontend, setup_script_preamble
 from srtctl.frontends.vllm_common import validate_mooncake_workers
 
 if TYPE_CHECKING:
@@ -42,6 +42,14 @@ class AtomeshFrontend(StaticRouterFrontend):
     pd_flag: ClassVar[str] = "--pd-disaggregation"
     process_name: ClassVar[str] = "atomesh"
     wait_for_workers_before_start: ClassVar[bool] = True
+
+    def build_bash_preamble(self, config: Any) -> str | None:
+        """Run the recipe setup script in the router container.
+
+        A recipe can then install ATOMesh into the model image (``pip install``)
+        instead of running the router in a separate ATOM image.
+        """
+        return setup_script_preamble(config)
 
     def validate(self, config: Any) -> None:
         backend = config.backend
