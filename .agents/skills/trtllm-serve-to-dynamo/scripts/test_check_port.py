@@ -1,0 +1,207 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Tests for check_port.py. Run: uv run pytest .agents/skills/trtllm-serve-to-dynamo/scripts"""
+
+from __future__ import annotations
+
+import copy
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+
+from check_port import check
+
+SOURCE = {
+    "model": {"path": "m", "container": "img"},
+    "resources": {"gpu_type": "gb300"},
+    "frontend": {
+        "type": "trtllm_serve",
+        "ctx_router": {"type": "conversation"},
+        "gen_router": {"type": "conversation", "late_bind": True},
+        "server_config_extra": {"gen_strip_message_history": True},
+    },
+    "roles": {
+        "prefill": {
+            "workers": 1,
+            "nodes": 1,
+            "gpus": 4,
+            "env": {"TRTLLM_ENABLE_PDL": "1"},
+            "args": {"max_batch_size": 8, "cache_transceiver_config": {"backend": "NIXL"}},
+            "extra_args": ["--tool_parser", "deepseek_v3"],
+        },
+        "decode": {
+            "workers": 1,
+            "nodes": 1,
+            "gpus": 4,
+            "env": {"TRTLLM_ENABLE_PDL": "1"},
+            "args": {"max_batch_size": 1},
+        },
+    },
+    "benchmark": {"type": "agentperf"},
+}
+
+GOOD = {
+    "model": {"path": "m", "container": "img"},
+    "resources": {"gpu_type": "gb300"},
+    "dynamo": {"install": True, "source": {"wheel": "1.7.0.dev20261120"}},
+    "engine": {"type": "trtllm"},
+    "frontend": {
+        "type": "dynamo",
+        "args": {
+            "router-mode": "kv",
+            "no-kv-events": True,
+            "router-session-affinity-ttl-secs": "14400",
+            "no-router-track-prefill-tokens": True,
+        },
+    },
+    "roles": {
+        "prefill": {
+            "workers": 1,
+            "nodes": 1,
+            "gpus": 4,
+            "sidecar": True,
+            "env": {"TRTLLM_ENABLE_PDL": "1", "DYN_TOOL_CALL_PARSER": "deepseek_v3"},
+            "args": {
+                "max_batch_size": 8,
+                "cache_transceiver_config": {"backend": "NIXL", "max_tokens_in_buffer": 1048576},
+            },
+        },
+        "decode": {
+            "workers": 1,
+            "nodes": 1,
+            "gpus": 4,
+            "sidecar": True,
+            "env": {"TRTLLM_ENABLE_PDL": "1"},
+            "args": {"max_batch_size": 1},
+        },
+    },
+    "benchmark": {"type": "agentperf", "env": {"AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID": "true"}},
+}
+
+
+def findings(dst, src=SOURCE):
+    return {(level, chk) for level, chk, _ in check(src, dst, None, None).items}
+
+
+def messages(dst, src=SOURCE):
+    return [m for _, _, m in check(src, dst, None, None).items]
+
+
+def test_good_port_has_no_errors_and_flags_unported_orchestrator_keys():
+    f = findings(GOOD)
+    assert not any(level == "ERROR" for level, _ in f)
+    msgs = messages(GOOD)
+    assert any("late_bind" in m for m in msgs)
+    assert any("gen_strip_message_history" in m for m in msgs)
+
+
+def test_missing_frontend_ttl_is_an_error_in_sidecar_mode():
+    dst = copy.deepcopy(GOOD)
+    del dst["frontend"]["args"]["router-session-affinity-ttl-secs"]
+    dst["roles"]["prefill"]["env"]["DYN_ROUTER_SESSION_AFFINITY_TTL_SECS"] = "14400"
+    f = findings(dst)
+    assert ("ERROR", "routing") in f
+    assert ("WARN", "sidecar-env") in f
+
+
+def test_python_worker_only_env_flagged_in_sidecar_mode():
+    dst = copy.deepcopy(GOOD)
+    dst["roles"]["prefill"]["env"]["DYN_ENGINE_CONV_AFFINITY"] = "1"
+    assert any("read only by the Python worker" in m for m in messages(dst))
+
+
+def test_prefill_token_tracking_warning():
+    dst = copy.deepcopy(GOOD)
+    del dst["frontend"]["args"]["no-router-track-prefill-tokens"]
+    assert any("no-router-track-prefill-tokens" in m for m in messages(dst))
+
+
+def test_parser_mismatch_and_extra_parser():
+    dst = copy.deepcopy(GOOD)
+    dst["roles"]["prefill"]["env"]["DYN_TOOL_CALL_PARSER"] = "other"
+    dst["roles"]["decode"]["env"]["DYN_REASONING_PARSER"] = "deepseek_v3"
+    f = findings(dst)
+    assert ("ERROR", "parsers") in f
+    assert ("WARN", "parsers") in f
+
+
+def test_engine_arg_drift_and_allowed_changes():
+    dst = copy.deepcopy(GOOD)
+    dst["roles"]["decode"]["args"]["max_batch_size"] = 4
+    msgs = messages(dst)
+    assert any("roles.decode.args.max_batch_size" in m for m in msgs)
+    assert not any("max_tokens_in_buffer" in m for m in msgs)
+
+
+def test_topology_and_image_must_match():
+    dst = copy.deepcopy(GOOD)
+    dst["roles"]["decode"]["workers"] = 2
+    dst["model"]["container"] = "other"
+    f = findings(dst)
+    assert ("ERROR", "topology") in f
+    assert ("ERROR", "same-setup") in f
+
+
+def test_overhead_and_kv_event_hash():
+    dst = copy.deepcopy(GOOD)
+    dst["engine"]["publish_events_and_metrics"] = True
+    dst["roles"]["prefill"]["kv_events"] = True
+    msgs = messages(dst)
+    assert any("iteration stats" in m for m in msgs)
+    assert any("v2_sha256" in m for m in msgs)
+
+
+def test_version_gates():
+    dst = copy.deepcopy(GOOD)
+    dst["dynamo"]["source"]["wheel"] = "1.6.0.dev20261010"
+    assert ("ERROR", "versions") in findings(dst)
+    dst["dynamo"]["source"]["wheel"] = "1.7.0.dev20261028"
+    assert any("529" in m for m in messages(dst))
+    for r in ("prefill", "decode"):
+        dst["roles"][r].pop("sidecar")
+    assert any("per-request perf metrics" in m for m in messages(dst))
+
+
+def test_extra_args_dropped_on_dynamo():
+    dst = copy.deepcopy(GOOD)
+    dst["roles"]["prefill"]["extra_args"] = ["--tool_parser", "deepseek_v3"]
+    assert ("ERROR", "extra-args") in findings(dst)
+
+
+def test_single_prefill_with_load_balanced_decode_warns_on_ttl():
+    src = copy.deepcopy(SOURCE)
+    src["frontend"]["gen_router"] = {"type": "load_balancing"}
+    assert any("least-loaded without a TTL" in m for m in messages(GOOD, src))
+
+
+def test_single_prefill_rule_suppresses_conversation_errors():
+    src = copy.deepcopy(SOURCE)
+    src["frontend"]["gen_router"] = {"type": "load_balancing"}
+    dst = copy.deepcopy(GOOD)
+    dst["frontend"]["args"] = {"router-mode": "least-loaded"}
+    f = findings(dst, src)
+    assert ("ERROR", "routing") not in f
+
+
+def test_mapped_orchestrator_keys_are_info_and_session_table_size_warns():
+    src = copy.deepcopy(SOURCE)
+    src["roles"]["prefill"]["workers"] = 2
+    src["frontend"]["server_config_extra"]["gen_tokids_ctxbytes"] = True
+    dst = copy.deepcopy(GOOD)
+    dst["roles"]["prefill"]["workers"] = 2
+    items = check(src, dst, None, None).items
+    assert any(lvl == "INFO" and "gen_tokids_ctxbytes" in m for lvl, _, m in items)
+    assert any("Dynamo rejects new sessions" in m for _, _, m in items)
+    dst["frontend"]["args"]["router-session-affinity-max-entries"] = "100000"
+    assert not any("Dynamo rejects new sessions" in m for m in messages(dst, src))
+
+
+def test_subagent_affinity_needs_sidecar_auth_key():
+    src = copy.deepcopy(SOURCE)
+    src["frontend"]["server_config_extra"]["conversation_affinity_header_for_subagents"] = "X-Dynamo-Parent-Session-ID"
+    assert ("WARN", "subagents") in findings(GOOD, src)
+    dst = copy.deepcopy(GOOD)
+    dst["roles"]["prefill"]["env"]["TRTLLM_SUBAGENT_AFFINITY_AUTH_KEY"] = "<KEY>"
+    dst["roles"]["prefill"]["args"]["internal_request_auth_key"] = "<KEY>"
+    assert ("WARN", "subagents") not in findings(dst, src)

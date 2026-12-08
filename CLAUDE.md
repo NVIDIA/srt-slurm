@@ -128,7 +128,7 @@ This file holds the rules for every change. Subsystem rules live next to the cod
 | Documentation | `docs/AGENTS.md` | `docs/README.md` |
 | Recipe fields | `docs/schema-reference.md` (generated) | `docs/config-reference.md` |
 
-Procedures that recur are skills under `.agents/skills/` (`add-config-field`, `validate-without-cluster`, `design-rule-sweep`). Review criteria are in `REVIEW.md`.
+Procedures that recur are skills under `.agents/skills/` (`add-config-field`, `validate-without-cluster`, `design-rule-sweep`, `trtllm-serve-to-dynamo`). Review criteria are in `REVIEW.md`.
 
 When asked to write or refine a performance benchmark or optimization goal, use
 [perf-goal-writer](.agents/skills/perf-goal-writer/SKILL.md)
