@@ -85,6 +85,15 @@ and `DYN_SIDECAR_*` variables on the workers. Worker `DYN_ROUTER_*` and the
 Python worker's `DYN_ENGINE_CONV_AFFINITY*` and `DYN_TRTLLM_*` variables do
 nothing there.
 
+Sidecar caution: on Dynamo 1.7.0.dev20261110 with TRT-LLM
+1.4.0rc5.dev202611240007, a DSv4.1-Flash AgentX c7000 port failed three times
+at the warmup cache-pressure burst (zero idle delay, `max_tokens=1`). The
+prefill sidecars returned `Generate: CANCELLED`, the frontend dropped every
+endpoint as `cannot_connect`, and the client saw thousands of HTTP 500s while
+the engines stayed healthy. The Python-worker port of the same recipe passed
+and matched trtllm-serve within 1%. If a sidecar port fails this way, rerun
+in Python-worker mode before changing engine args.
+
 Python-worker cautions:
 
 - Before ai-dynamo/dynamo#18170 (first nightly `1.7.0.dev20261110`),
