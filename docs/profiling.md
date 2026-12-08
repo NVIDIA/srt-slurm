@@ -332,6 +332,7 @@ profiling:
 ```
 
 Use YAML `null` for a full SQLite export. Empty or whitespace-only filters are invalid.
+Only the filename is used; the extract is written beside its native report.
 A literal filename works for a single report per directory. Use `{stem}` when multiple
 reports share a directory so each extract has a unique filename.
 

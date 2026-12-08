@@ -409,9 +409,11 @@ class PostProcessStageMixin:
             logger.warning("Nsight extract skipped: no native worker reports found in %s", profiles)
             return
 
-        targets = [
-            report.parent / settings.nsys_extract_output_file.replace("{stem}", report.stem) for report in reports
-        ]
+        filename = Path(settings.nsys_extract_output_file).name
+        if filename in {"", ".."}:
+            logger.warning("Nsight extract skipped: missing output filename")
+            return
+        targets = [report.with_name(filename.replace("{stem}", report.stem)) for report in reports]
         inputs = {report.resolve() for report in reports}
         destinations = Counter(target.resolve() for target in targets)
         command = [settings.nsys_binary, "export", "--type=sqlite"]
@@ -450,12 +452,7 @@ class PostProcessStageMixin:
                     if proc.wait():
                         logger.warning("Nsight extract failed for %s; see its .export.log", report)
                         continue
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    # The configured destination can be on a different filesystem from the report mount.
-                    with TemporaryDirectory(dir=target.parent) as staging:
-                        staged = Path(staging) / "extract.sqlite"
-                        shutil.move(output, staged)
-                        staged.replace(target)
+                    output.replace(target)
             except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
                 logger.warning("Could not extract Nsight data for %s: %s", report, exc)
 
