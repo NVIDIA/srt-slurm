@@ -31,7 +31,13 @@ from srtctl.benchmarks.base import SCRIPTS_DIR
 from srtctl.core.config import load_cluster_config
 from srtctl.core.git_state import GIT_STATE_FILENAME
 from srtctl.core.lockfile import collect_worker_fingerprints, generate_reproduction_report, write_lockfile
-from srtctl.core.schema import DEFAULT_S3_ARCHIVE, DEFAULT_S3_EXCLUDE, AIAnalysisConfig, S3Config, container_creation_env
+from srtctl.core.schema import (
+    DEFAULT_S3_ARCHIVE,
+    DEFAULT_S3_EXCLUDE,
+    AIAnalysisConfig,
+    S3Config,
+    container_creation_env,
+)
 from srtctl.core.slurm import AllocationShrink, get_batch_host, shrink_job_allocation, start_srun_process
 
 if TYPE_CHECKING:
@@ -120,6 +126,10 @@ class PostProcessStageMixin:
     # Type hints for mixin dependencies
     config: "SrtConfig"
     runtime: "RuntimeContext"
+
+    if TYPE_CHECKING:
+
+        def _build_worker_preamble(self) -> str | None: ...
 
     # Node the allocation was shrunk to by release_idle_nodes(); None while the job keeps every node.
     _retained_node: str | None = None
@@ -424,39 +434,44 @@ class PostProcessStageMixin:
             if destination in inputs or destinations[destination] > 1:
                 logger.warning("Skipping conflicting Nsight extract destination %s for %s", target, report)
                 continue
-            role = report.relative_to(profiles).parts[0]
-            container_dir = self.runtime.container_log_dir / report.parent.relative_to(self.runtime.log_dir)
-            try:
-                with TemporaryDirectory(dir=report.parent) as tmp:
-                    output = Path(tmp) / "extract.sqlite"
-                    proc = start_srun_process(
-                        command=[
-                            *command,
-                            "-o",
-                            str(container_dir / output.relative_to(report.parent)),
-                            str(container_dir / report.name),
-                        ],
-                        step_name=f"nsys-export-{role}",
-                        nodelist=[node],
-                        het_group=het_group,
-                        output=str(report.with_suffix(".export.log")),
-                        container_image=(
-                            self.config.worker_container_for_role(role)
-                            if role in self.config.role_containers
-                            else str(self.runtime.container_image)
-                        ),
-                        container_mounts=self.runtime.container_mounts,
-                        bash_preamble=self._build_worker_preamble(),
-                        srun_export_env=container_creation_env(self.config),
-                        reuse_container=self.runtime.reuse_container,
-                        container_prepare_timeout_seconds=self.runtime.container_prepare_timeout_seconds,
-                    )
-                    if proc.wait():
-                        logger.warning("Nsight extract failed for %s; see its .export.log", report)
-                        continue
-                    output.replace(target)
-            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
-                logger.warning("Could not extract Nsight data for %s: %s", report, exc)
+            self._export_nsys_report(report, target, command, node, het_group)
+
+    def _export_nsys_report(
+        self, report: Path, target: Path, command: list[str], node: str, het_group: int | None
+    ) -> None:
+        role = report.relative_to(self.runtime.log_dir / "profiles").parts[0]
+        container_dir = self.runtime.container_log_dir / report.parent.relative_to(self.runtime.log_dir)
+        try:
+            with TemporaryDirectory(dir=report.parent) as tmp:
+                output = Path(tmp) / "extract.sqlite"
+                proc = start_srun_process(
+                    command=[
+                        *command,
+                        "-o",
+                        str(container_dir / output.relative_to(report.parent)),
+                        str(container_dir / report.name),
+                    ],
+                    step_name=f"nsys-export-{role}",
+                    nodelist=[node],
+                    het_group=het_group,
+                    output=str(report.with_suffix(".export.log")),
+                    container_image=(
+                        self.config.worker_container_for_role(role)
+                        if role in self.config.role_containers
+                        else str(self.runtime.container_image)
+                    ),
+                    container_mounts=self.runtime.container_mounts,
+                    bash_preamble=self._build_worker_preamble(),
+                    srun_export_env=container_creation_env(self.config),
+                    reuse_container=self.runtime.reuse_container,
+                    container_prepare_timeout_seconds=self.runtime.container_prepare_timeout_seconds,
+                )
+                if proc.wait():
+                    logger.warning("Nsight extract failed for %s; see its .export.log", report)
+                    return
+                output.replace(target)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            logger.warning("Could not extract Nsight data for %s: %s", report, exc)
 
     def _build_power_energy_report(self) -> None:
         """Best-effort CPU/GPU trapezoidal energy report, written next to the samples.

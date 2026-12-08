@@ -4,8 +4,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 from marshmallow import ValidationError
 
-from srtctl.cli.mixins.postprocess_stage import PostProcessStageMixin
 from srtctl.cli.do_sweep import SweepOrchestrator
+from srtctl.cli.mixins.postprocess_stage import PostProcessStageMixin
 from srtctl.core.schema import ProfilingConfig
 
 
@@ -31,7 +31,7 @@ def test_partial_failure_preserves_other_reports(tmp_path, settings, flags, name
     stage.config.profiling.nsys_extract_output_file = settings.nsys_extract_output_file
     directory = tmp_path / "profiles/agg"
     directory.mkdir(parents=True)
-    for stem in ("bad", "good"):
+    for stem in ("bad", "unlaunchable", "good"):
         (directory / f"{stem}.nsys-rep").touch()
 
     def launch(command, **kwargs):
@@ -45,6 +45,8 @@ def test_partial_failure_preserves_other_reports(tmp_path, settings, flags, name
         ]
         output, report = map(Path, command[-2:])
         assert (tmp_path / report.relative_to("/logs")).is_file()
+        if report.stem == "unlaunchable":
+            raise OSError("cannot launch export")
         (tmp_path / output.relative_to("/logs")).write_bytes(b"export")
         proc = MagicMock()
         proc.wait.return_value = int(report.stem == "bad")
@@ -56,7 +58,7 @@ def test_partial_failure_preserves_other_reports(tmp_path, settings, flags, name
     ):
         stage._dump_nsys_extract()
     assert (directory / name).is_file()
-    assert srun.call_count == 2
+    assert srun.call_count == 3
     assert sorted(p.name for p in directory.rglob("*") if p.is_file() and p.suffix != ".nsys-rep") == [name]
 
 
@@ -66,8 +68,16 @@ def test_reject_empty_table_filter(tables):
         ProfilingConfig.Schema().load({"nsys_extract_tables": tables})
 
 
-@pytest.mark.parametrize("filename", ["shared.sqlite", "{stem}.nsys-rep"])
-def test_extract_preserves_reports_on_destination_collision(tmp_path, filename):
+@pytest.mark.parametrize(
+    "filename,stems",
+    [
+        ("shared.sqlite", ("worker", "another")),
+        ("{stem}.nsys-rep", ("worker",)),
+        ("", ("worker",)),
+        ("{stem}.sqlite", ()),
+    ],
+)
+def test_extract_skips_unusable_destinations_or_missing_reports(tmp_path, filename, stems):
     stage = PostProcessStageMixin()
     stage.config = MagicMock(roles={"prefill": object(), "decode": object()})
     stage.config.profiling.nsys_extract_output_file = filename
@@ -75,8 +85,8 @@ def test_extract_preserves_reports_on_destination_collision(tmp_path, filename):
     for role in stage.config.roles:
         directory = tmp_path / "profiles" / role
         directory.mkdir(parents=True)
-        (directory / "worker.nsys-rep").touch()
-        (directory / "another.nsys-rep").touch()
+        for stem in stems:
+            (directory / f"{stem}.nsys-rep").touch()
     with (
         patch.object(stage, "_postprocess_node", return_value=("node", None)),
         patch("srtctl.cli.mixins.postprocess_stage.start_srun_process") as launch,
