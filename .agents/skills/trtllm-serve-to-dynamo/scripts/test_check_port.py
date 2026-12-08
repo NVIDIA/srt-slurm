@@ -212,3 +212,12 @@ def test_source_without_request_timeout_warns():
     src = copy.deepcopy(SOURCE)
     src["frontend"]["args"] = {"request_timeout": 7200}
     assert ("WARN", "source") not in findings(GOOD, src)
+
+
+def test_python_worker_rejects_auth_key_arg():
+    dst = copy.deepcopy(GOOD)
+    dst["roles"]["prefill"]["args"]["internal_request_auth_key"] = "<KEY>"
+    assert ("ERROR", "engine-args") not in findings(dst)
+    for r in ("prefill", "decode"):
+        dst["roles"][r].pop("sidecar")
+    assert ("ERROR", "engine-args") in findings(dst)

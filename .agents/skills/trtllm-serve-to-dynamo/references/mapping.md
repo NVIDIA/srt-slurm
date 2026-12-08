@@ -29,6 +29,7 @@ compares serving stacks and not engine settings. Record each one in the report.
 | `kv_cache_config.block_reuse_config.policy: per_conversation` | Keep it, and make sure every request carries a session ID | The sidecar passes `X-Dynamo-Session-ID` to the engine as `conversation_id`; without the header, nothing is reused |
 | `custom_tokenizer` | Keep it, but check the Dynamo tokenizer | Dynamo tokenizes in the frontend from the model path (`DYN_TOKENIZER`), not with the engine's custom tokenizer. Compare token counts in the smoke run |
 | `num_serve_frontends` | Sidecar: keep it. Python worker: remove it | TRT-LLM's OpenEngine gRPC server runs that many frontends on one port, and the sidecar opens 32 gRPC connections by default (`DYN_SIDECAR_GRPC_CONNECTIONS`), so it spreads the load. The Python worker runs no serve frontends. Confirm in the smoke run that every frontend starts |
+| `internal_request_auth_key` | Sidecar: keep it. Python worker: remove it, and drop `TRTLLM_INTERNAL_REQUEST_AUTH_KEY` | Only `trtllm-serve` reads it. The Python worker passes engine args to the LLM API, which rejects it (`ConfigInputError: ... not supported by the PyTorch backend: ['internal_request_auth_key']`) and the worker exits at startup |
 | `prompt_token_cache_config` | Remove; list in the report | trtllm-serve server-layer cache with no Dynamo equivalent. Dynamo's frontend tokenizes and caches prompts itself |
 | `max_seq_len` | Keep it. The sidecar derives the context length from it (override with `dynamo.sidecar_context_length`) | — |
 

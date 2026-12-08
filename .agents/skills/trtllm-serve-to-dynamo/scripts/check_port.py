@@ -320,6 +320,14 @@ def check(src: dict, dst: dict, trtllm_src: Path | None, dynamo_src: Path | None
                 "subagents",
                 "source places subagents by parent; on a Python worker set DYN_ENGINE_CONV_AFFINITY_DP_RANK_SOURCE=dynamo",
             )
+    if not sidecar:
+        for r in ("prefill", "decode"):
+            if get(dst, f"roles.{r}.args.internal_request_auth_key"):
+                rep.add(
+                    "ERROR",
+                    "engine-args",
+                    f"roles.{r}.args.internal_request_auth_key: only trtllm-serve reads it; the Python worker's LLM API rejects it and the worker exits at startup",
+                )
     if "kv_cache_aware" in types and router_mode != "kv":
         rep.add("ERROR", "routing", f"source uses kv_cache_aware; target router-mode is {router_mode!r}")
     if router_mode == "kv":
