@@ -361,7 +361,7 @@ class VLLMBackend(Backend):
 
     # Default KV connector: "nixl", "lmcache", "lmcache-mp", "kvbm", "moriio", "mooncake", or a raw JSON string for
     # --kv-transfer-config. Can be overridden per role by setting "connector" in roles.<role>.args; connector_for_mode
-    # resolves it. "moriio" (ROCm MoRI-IO) registers workers with the vLLM Router and needs frontend.type: vllm-router.
+    # resolves it. "moriio" (ROCm MoRI-IO) uses vLLM Router discovery or ATOMesh static MoRI routing.
     # "mooncake" (vLLM MooncakeConnector) runs the vLLM Router in --kv-connector mooncake mode.
     # dynamo 1.0.0+: translated to --kv-transfer-config (--connector was removed).
     connector: str | None = "nixl"
@@ -542,11 +542,10 @@ class VLLMBackend(Backend):
         )
 
     def discovers_workers(self) -> bool:
-        """Whether the prefill/decode workers register with the router over its discovery endpoint.
+        """Whether either role uses a connector with allocated peer metadata listeners.
 
-        True when either role runs a discovery connector (MoRI-IO); the router then learns
-        its workers by registration instead of from URLs on its command line, and the
-        vLLM Router's ``validate`` requires both roles to agree.
+        MoRI-IO uses vLLM Router registration or ATOMesh static URLs. The
+        frontend selects that behavior and requires both roles to agree.
         """
         return any(row is not None and row.discovery for row in map(self.kv_connector_for_mode, ("prefill", "decode")))
 
@@ -570,6 +569,7 @@ class VLLMBackend(Backend):
         runtime: RuntimeContext | None = None,
         *,
         use_default: bool = True,
+        register_with_router: bool = True,
     ) -> str | None:
         """``--kv-transfer-config`` JSON for a worker mode, or None when the mode has no connector.
 
@@ -593,11 +593,13 @@ class VLLMBackend(Backend):
             return _connector_to_kv_transfer_config(connector, mode)
         if process is None or runtime is None:
             raise ValueError(
-                f"connector {connector!r} registers workers with the vLLM Router and needs the worker topology; "
-                "it is only available with frontend.type: vllm-router"
+                f"connector {connector!r} needs the worker topology for peer metadata; "
+                "it is only available with frontend.type: vllm-router or atomesh"
             )
         payload, extra = self._discovery_template(mode, connector, row)
-        for key, value in self._discovery_extra_config(process, runtime).items():
+        for key, value in self._discovery_extra_config(
+            process, runtime, register_with_router=register_with_router
+        ).items():
             configured = extra.get(key, value)
             if key.endswith("_port") and type(configured) is int:
                 configured = str(configured)
@@ -654,7 +656,9 @@ class VLLMBackend(Backend):
             raise TypeError("discovery read_mode must be a JSON boolean")
         return payload, extra
 
-    def _discovery_extra_config(self, process: Process, runtime: RuntimeContext) -> dict[str, Any]:
+    def _discovery_extra_config(
+        self, process: Process, runtime: RuntimeContext, *, register_with_router: bool = True
+    ) -> dict[str, Any]:
         """MoRI-IO's ``kv_connector_extra_config`` (the keys ``moriio_common.py`` reads, vllm-project/vllm 9679173788)."""
         from srtctl.core.slurm import get_hostname_ip
 
@@ -664,7 +668,7 @@ class VLLMBackend(Backend):
                 "the topology was built without a discovery connector"
             )
         return {
-            "proxy_ip": runtime.head_node_ip,
+            "proxy_ip": runtime.head_node_ip if register_with_router else "",
             "proxy_ping_port": str(VLLM_DISCOVERY_PORT),
             "http_port": str(process.http_port),
             # Upstream falls back to its own interface guess, which is the wrong NIC on multi-homed nodes.
@@ -959,6 +963,30 @@ class VLLMBackend(Backend):
             )
         return local_gpu_count // model_parallel_size
 
+    def parallel_size(self, mode: WorkerMode, name: str) -> int:
+        """A role's vLLM parallel dimension (``tensor-parallel-size``, ``data-parallel-size``, ...), default one."""
+        return self._get_parallel_size(mode, name)
+
+    def local_dp_size(self, mode: WorkerMode, local_gpu_count: int) -> int:
+        """The complete DP replicas ``local_gpu_count`` GPUs of one node hold for a role."""
+        return self._get_local_dp_size(mode, local_gpu_count)
+
+    def moriio_peer(self, process: Process, runtime: RuntimeContext) -> dict[str, Any]:
+        """MoRI-IO listener metadata of one API process, for a router that addresses peers statically.
+
+        The values are the ones the worker's ``--kv-transfer-config`` carries when it does not
+        register with a router (``register_with_router=False``).
+        """
+        extra = self._discovery_extra_config(process, runtime, register_with_router=False)
+        mode = process.endpoint_mode
+        return {
+            "host": extra["host_ip"],
+            "handshake_port": int(extra["handshake_port"]),
+            "notify_port": int(extra["notify_port"]),
+            "tp_size": self.parallel_size(mode, "tensor-parallel-size"),
+            "dp_size": self.parallel_size(mode, "data-parallel-size"),
+        }
+
     def _validate_endpoint_parallelism(self, endpoint: Endpoint) -> tuple[int, int]:
         """Validate vLLM's configured world size against an endpoint allocation."""
         configured_dp_size = self._get_dp_size(endpoint.mode)
@@ -1107,14 +1135,23 @@ class VLLMBackend(Backend):
         return [self._with_connector_ports(process, allocator) for process in processes]
 
     def _with_bootstrap_ports(self, processes: list[Process], allocator: NodePortAllocator) -> list[Process]:
-        """Allocate on each prefill engine's leader; its other nodes register at that same port."""
+        """Allocate on each prefill engine's leader; its other nodes register at that same port.
+
+        With ``data-parallel-external-lb`` every DP rank is a server of its own and
+        vLLM starts one bootstrap server per rank (``local_engines_only``), each
+        registering at ``127.0.0.1``, so every rank process gets its own port
+        (vllm-project/vllm@647a76866, the base of the DSv4.1 MI355X image's vLLM
+        0.34.0rc1.dev1133: ``should_launch_bootstrap_server`` and
+        ``get_mooncake_bootstrap_addr`` in ``mooncake_connector.py``).
+        """
         if self.bootstrap_port_env("prefill") is None:
             return processes
-        ports: dict[tuple[int, int], int] = {}
+        per_rank = self.is_external_lb("prefill")
+        ports: dict[tuple[int, int, int | None], int] = {}
         result = []
         for process in processes:
             if process.endpoint_mode == "prefill":
-                key = (process.endpoint_index, process.engine_id)
+                key = (process.endpoint_index, process.engine_id, process.dp_rank if per_rank else None)
                 if key not in ports:
                     ports[key] = allocator.next(BOOTSTRAP_PORTS, process.node)
                 process = replace(process, bootstrap_port=ports[key])
@@ -1384,7 +1421,13 @@ class VLLMBackend(Backend):
 
             # A prefill/decode worker gets its KV connector. An aggregate worker gets
             # only the one its role names (e.g. lmcache-mp offload), not the P/D default.
-            kv_transfer_config = self.kv_transfer_config(mode, process, runtime, use_default=mode != "agg")
+            kv_transfer_config = self.kv_transfer_config(
+                mode,
+                process,
+                runtime,
+                use_default=mode != "agg",
+                register_with_router=frontend.moriio_routing != "static",
+            )
             for key in ("connector", "kv-transfer-config", "kv_transfer_config"):
                 config.pop(key, None)
             if kv_transfer_config is not None:

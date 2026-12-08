@@ -1,0 +1,382 @@
+schema_version: 1
+srtctl: <version>
+job:
+  name: dsv41flash-atomesh-vllm-mooncake-pdep4-ddep8
+  total_nodes: 2
+processes:
+  atomesh/0/0:
+    command:
+    - atomesh launch
+    - --backend vllm
+    - --decode http://<ip:node1>:6100
+    - --decode-policy least_load
+    - --host 0.0.0.0
+    - --model-path /model
+    - --pd-disaggregation
+    - --port 8000
+    - --prefill http://<ip:node0>:6100 7200
+    - --prefill http://<ip:node0>:6132 7201
+    - --prefill http://<ip:node0>:6164 7202
+    - --prefill http://<ip:node0>:6196 7203
+    - --prefill-policy cache_aware
+    - --request-timeout-secs 1800
+    env:
+      PYTHONHASHSEED: '0'
+      VLLM_ENGINE_READY_TIMEOUT_S: '7260'
+      VLLM_MOONCAKE_CONNECTOR_TIMEOUT: '600'
+      VLLM_ROCM_USE_AITER: '1'
+      VLLM_ROCM_USE_AITER_MOE: '1'
+      VLLM_USE_RUST_FRONTEND: '0'
+    gpus: null
+    node: node0
+    paths:
+      container: null
+      image: atomesh
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - dsv41flash:/model
+    ports:
+      flag:--decode: <ip:node1>:6100 -> decode/0/0 flag:--port (http)
+      flag:--port: 8000 (serves, frontend_public)
+      flag:--prefill[0]: <ip:node0>:6100 -> prefill/0/0/dp0 flag:--port (http)
+      flag:--prefill[1]: <ip:node0>:6132 -> prefill/0/0/dp1 flag:--port (http)
+      flag:--prefill[2]: <ip:node0>:6164 -> prefill/0/0/dp2 flag:--port (http)
+      flag:--prefill[3]: <ip:node0>:6196 -> prefill/0/0/dp3 flag:--port (http)
+  benchmark/0/0:
+    command:
+    - bash -lc echo "Configure a workload for the selected model"
+    env:
+      AIPERF_SERVER_METRICS_URLS: http://<ip:node0>:6100/metrics,http://<ip:node1>:6100/metrics
+      PYTHONHASHSEED: '0'
+      SRTCTL_FRONTEND_TYPE: atomesh
+      SRT_DECODE_ENDPOINTS: <ip:node1>:6100
+      SRT_DECODE_IPS: <ip:node1>
+      SRT_FRONTEND_HOST: <ip:node0>
+      SRT_FRONTEND_PORT: '8000'
+      SRT_GPUS_PER_NODE: '8'
+      SRT_PREFILL_ENDPOINTS: <ip:node0>:6100
+      SRT_PREFILL_IPS: <ip:node0>
+      SRT_SERVICE_DCGM_EXPORTER_IPS: <ip:node0>,<ip:node1>
+      SRT_SERVICE_DCGM_EXPORTER_NODES: node0,node1
+      SRT_SERVICE_DCGM_EXPORTER_NODE_COUNT: '2'
+      SRT_SERVICE_NODE_EXPORTER_IPS: <ip:node0>,<ip:node1>
+      SRT_SERVICE_NODE_EXPORTER_NODES: node0,node1
+      SRT_SERVICE_NODE_EXPORTER_NODE_COUNT: '2'
+      SRT_SERVICE_PROCESS_EXPORTER_IPS: <ip:node0>,<ip:node1>
+      SRT_SERVICE_PROCESS_EXPORTER_NODES: node0,node1
+      SRT_SERVICE_PROCESS_EXPORTER_NODE_COUNT: '2'
+      SRT_WORKER_NODES: node0,node1
+      VLLM_ENGINE_READY_TIMEOUT_S: '7260'
+      VLLM_MOONCAKE_CONNECTOR_TIMEOUT: '600'
+      VLLM_ROCM_USE_AITER: '1'
+      VLLM_ROCM_USE_AITER_MOE: '1'
+      VLLM_USE_RUST_FRONTEND: '0'
+    gpus: null
+    node: node0
+    paths:
+      container: null
+      image: vllm
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - dsv41flash:/model
+    ports:
+      env:AIPERF_SERVER_METRICS_URLS[0]: <ip:node0>:6100 -> prefill/0/0/dp0 flag:--port (http)
+      env:AIPERF_SERVER_METRICS_URLS[1]: <ip:node1>:6100 -> decode/0/0 flag:--port (http)
+      env:SRT_DECODE_ENDPOINTS: <ip:node1>:6100 -> decode/0/0 flag:--port (http)
+      env:SRT_FRONTEND_PORT: 8000 (frontend_public)
+      env:SRT_PREFILL_ENDPOINTS: <ip:node0>:6100 -> prefill/0/0/dp0 flag:--port (http)
+  decode/0/0:
+    command:
+    - vllm serve /model
+    - --api-server-count 4
+    - --block-size 128
+    - --data-parallel-size 8
+    - --device-ids 0,1,2,3,4,5,6,7
+    - --enable-expert-parallel
+    - --host 0.0.0.0
+    - --kv-cache-dtype fp8_e4m3
+    - '--kv-transfer-config {"kv_connector": "MooncakeConnector", "kv_role": "kv_consumer", "kv_connector_extra_config": {"mooncake_protocol": "rdma"}}'
+    - --max-model-len 1048576
+    - --max-num-seqs 96
+    - --moe-backend aiter
+    - --port 6100
+    - --served-model-name deepseek-ai/DeepSeek-V4.1-Flash
+    - --speculative-config {"method":"dspark","num_speculative_tokens":5}
+    - --tensor-parallel-size 1
+    - --tokenizer-mode deepseek_v41
+    env:
+      DYN_VLLM_KV_EVENT_PORT: '3004'
+      HEAD_NODE_IP: <ip:node0>
+      PYTHONHASHSEED: '0'
+      VLLM_ENGINE_READY_TIMEOUT_S: '7260'
+      VLLM_MOONCAKE_CONNECTOR_TIMEOUT: '600'
+      VLLM_NIXL_SIDE_CHANNEL_HOST: <ip:node1>
+      VLLM_NIXL_SIDE_CHANNEL_PORT: '5404'
+      VLLM_PORT: '20200'
+      VLLM_ROCM_USE_AITER: '1'
+      VLLM_ROCM_USE_AITER_MOE: '1'
+      VLLM_USE_RUST_FRONTEND: '0'
+    gpus:
+    - 0
+    - 1
+    - 2
+    - 3
+    - 4
+    - 5
+    - 6
+    - 7
+    node: node1
+    paths:
+      container: null
+      image: vllm
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - dsv41flash:/model
+    ports:
+      env:DYN_VLLM_KV_EVENT_PORT: 3004 (serves, kv_events)
+      env:VLLM_NIXL_SIDE_CHANNEL_PORT: 5404 (serves, nixl)
+      env:VLLM_PORT: 20200 (serves, vllm_scan)
+      flag:--port: 6100 (serves, http)
+  prefill/0/0/dp0:
+    command:
+    - vllm serve /model
+    - --block-size 128
+    - --data-parallel-address <ip:node0>
+    - --data-parallel-external-lb
+    - --data-parallel-rank 0
+    - --data-parallel-rpc-port 8400
+    - --data-parallel-size 4
+    - --device-ids 0
+    - --enable-expert-parallel
+    - --enable-prefix-caching
+    - --host 0.0.0.0
+    - --kv-cache-dtype fp8_e4m3
+    - '--kv-transfer-config {"kv_connector": "MultiConnector", "kv_role": "kv_both", "kv_connector_extra_config": {"connectors": [{"kv_connector": "MooncakeConnector", "kv_role": "kv_producer", "kv_connector_extra_config": {"mooncake_protocol": "rdma"}}, {"kv_connector": "SimpleCPUOffloadConnector", "kv_role": "kv_both", "kv_connector_extra_config": {"cpu_bytes_to_use": 214748364800}}]}}'
+    - --max-model-len 1048576
+    - --max-num-batched-tokens 16384
+    - --moe-backend aiter
+    - --port 6100
+    - --served-model-name deepseek-ai/DeepSeek-V4.1-Flash
+    - --speculative-config {"method":"dspark","num_speculative_tokens":5}
+    - --tensor-parallel-size 1
+    - --tokenizer-mode deepseek_v41
+    env:
+      DYN_VLLM_KV_EVENT_PORT: '3000'
+      HEAD_NODE_IP: <ip:node0>
+      PYTHONHASHSEED: '0'
+      VLLM_ENGINE_READY_TIMEOUT_S: '7260'
+      VLLM_MOONCAKE_BOOTSTRAP_PORT: '7200'
+      VLLM_MOONCAKE_CONNECTOR_TIMEOUT: '600'
+      VLLM_NIXL_SIDE_CHANNEL_HOST: <ip:node0>
+      VLLM_NIXL_SIDE_CHANNEL_PORT: '5400'
+      VLLM_PORT: '20000'
+      VLLM_ROCM_USE_AITER: '1'
+      VLLM_ROCM_USE_AITER_MOE: '1'
+      VLLM_USE_RUST_FRONTEND: '0'
+    gpus:
+    - 0
+    node: node0
+    paths:
+      container: null
+      image: vllm
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - dsv41flash:/model
+    ports:
+      env:DYN_VLLM_KV_EVENT_PORT: 3000 (serves, kv_events)
+      env:VLLM_MOONCAKE_BOOTSTRAP_PORT: 7200 (serves, bootstrap)
+      env:VLLM_NIXL_SIDE_CHANNEL_PORT: 5400 (serves, nixl)
+      env:VLLM_PORT: 20000 (serves, vllm_scan)
+      flag:--data-parallel-rpc-port: 8400 (serves, dp_rpc)
+      flag:--port: 6100 (serves, http)
+  prefill/0/0/dp1:
+    command:
+    - vllm serve /model
+    - --block-size 128
+    - --data-parallel-address <ip:node0>
+    - --data-parallel-external-lb
+    - --data-parallel-rank 1
+    - --data-parallel-rpc-port 8400
+    - --data-parallel-size 4
+    - --device-ids 1
+    - --enable-expert-parallel
+    - --enable-prefix-caching
+    - --host 0.0.0.0
+    - --kv-cache-dtype fp8_e4m3
+    - '--kv-transfer-config {"kv_connector": "MultiConnector", "kv_role": "kv_both", "kv_connector_extra_config": {"connectors": [{"kv_connector": "MooncakeConnector", "kv_role": "kv_producer", "kv_connector_extra_config": {"mooncake_protocol": "rdma"}}, {"kv_connector": "SimpleCPUOffloadConnector", "kv_role": "kv_both", "kv_connector_extra_config": {"cpu_bytes_to_use": 214748364800}}]}}'
+    - --max-model-len 1048576
+    - --max-num-batched-tokens 16384
+    - --moe-backend aiter
+    - --port 6132
+    - --served-model-name deepseek-ai/DeepSeek-V4.1-Flash
+    - --speculative-config {"method":"dspark","num_speculative_tokens":5}
+    - --tensor-parallel-size 1
+    - --tokenizer-mode deepseek_v41
+    env:
+      DYN_VLLM_KV_EVENT_PORT: '3001'
+      HEAD_NODE_IP: <ip:node0>
+      PYTHONHASHSEED: '0'
+      VLLM_ENGINE_READY_TIMEOUT_S: '7260'
+      VLLM_MOONCAKE_BOOTSTRAP_PORT: '7201'
+      VLLM_MOONCAKE_CONNECTOR_TIMEOUT: '600'
+      VLLM_NIXL_SIDE_CHANNEL_HOST: <ip:node0>
+      VLLM_NIXL_SIDE_CHANNEL_PORT: '5400'
+      VLLM_PORT: '20050'
+      VLLM_ROCM_USE_AITER: '1'
+      VLLM_ROCM_USE_AITER_MOE: '1'
+      VLLM_USE_RUST_FRONTEND: '0'
+    gpus:
+    - 1
+    node: node0
+    paths:
+      container: null
+      image: vllm
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - dsv41flash:/model
+    ports:
+      env:DYN_VLLM_KV_EVENT_PORT: 3001 (serves, kv_events)
+      env:VLLM_MOONCAKE_BOOTSTRAP_PORT: 7201 (serves, bootstrap)
+      env:VLLM_NIXL_SIDE_CHANNEL_PORT: 5400 (serves, nixl)
+      env:VLLM_PORT: 20050 (serves, vllm_scan)
+      flag:--data-parallel-rpc-port: 8400 (serves, dp_rpc)
+      flag:--port: 6132 (serves, http)
+  prefill/0/0/dp2:
+    command:
+    - vllm serve /model
+    - --block-size 128
+    - --data-parallel-address <ip:node0>
+    - --data-parallel-external-lb
+    - --data-parallel-rank 2
+    - --data-parallel-rpc-port 8400
+    - --data-parallel-size 4
+    - --device-ids 2
+    - --enable-expert-parallel
+    - --enable-prefix-caching
+    - --host 0.0.0.0
+    - --kv-cache-dtype fp8_e4m3
+    - '--kv-transfer-config {"kv_connector": "MultiConnector", "kv_role": "kv_both", "kv_connector_extra_config": {"connectors": [{"kv_connector": "MooncakeConnector", "kv_role": "kv_producer", "kv_connector_extra_config": {"mooncake_protocol": "rdma"}}, {"kv_connector": "SimpleCPUOffloadConnector", "kv_role": "kv_both", "kv_connector_extra_config": {"cpu_bytes_to_use": 214748364800}}]}}'
+    - --max-model-len 1048576
+    - --max-num-batched-tokens 16384
+    - --moe-backend aiter
+    - --port 6164
+    - --served-model-name deepseek-ai/DeepSeek-V4.1-Flash
+    - --speculative-config {"method":"dspark","num_speculative_tokens":5}
+    - --tensor-parallel-size 1
+    - --tokenizer-mode deepseek_v41
+    env:
+      DYN_VLLM_KV_EVENT_PORT: '3002'
+      HEAD_NODE_IP: <ip:node0>
+      PYTHONHASHSEED: '0'
+      VLLM_ENGINE_READY_TIMEOUT_S: '7260'
+      VLLM_MOONCAKE_BOOTSTRAP_PORT: '7202'
+      VLLM_MOONCAKE_CONNECTOR_TIMEOUT: '600'
+      VLLM_NIXL_SIDE_CHANNEL_HOST: <ip:node0>
+      VLLM_NIXL_SIDE_CHANNEL_PORT: '5400'
+      VLLM_PORT: '20100'
+      VLLM_ROCM_USE_AITER: '1'
+      VLLM_ROCM_USE_AITER_MOE: '1'
+      VLLM_USE_RUST_FRONTEND: '0'
+    gpus:
+    - 2
+    node: node0
+    paths:
+      container: null
+      image: vllm
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - dsv41flash:/model
+    ports:
+      env:DYN_VLLM_KV_EVENT_PORT: 3002 (serves, kv_events)
+      env:VLLM_MOONCAKE_BOOTSTRAP_PORT: 7202 (serves, bootstrap)
+      env:VLLM_NIXL_SIDE_CHANNEL_PORT: 5400 (serves, nixl)
+      env:VLLM_PORT: 20100 (serves, vllm_scan)
+      flag:--data-parallel-rpc-port: 8400 (serves, dp_rpc)
+      flag:--port: 6164 (serves, http)
+  prefill/0/0/dp3:
+    command:
+    - vllm serve /model
+    - --block-size 128
+    - --data-parallel-address <ip:node0>
+    - --data-parallel-external-lb
+    - --data-parallel-rank 3
+    - --data-parallel-rpc-port 8400
+    - --data-parallel-size 4
+    - --device-ids 3
+    - --enable-expert-parallel
+    - --enable-prefix-caching
+    - --host 0.0.0.0
+    - --kv-cache-dtype fp8_e4m3
+    - '--kv-transfer-config {"kv_connector": "MultiConnector", "kv_role": "kv_both", "kv_connector_extra_config": {"connectors": [{"kv_connector": "MooncakeConnector", "kv_role": "kv_producer", "kv_connector_extra_config": {"mooncake_protocol": "rdma"}}, {"kv_connector": "SimpleCPUOffloadConnector", "kv_role": "kv_both", "kv_connector_extra_config": {"cpu_bytes_to_use": 214748364800}}]}}'
+    - --max-model-len 1048576
+    - --max-num-batched-tokens 16384
+    - --moe-backend aiter
+    - --port 6196
+    - --served-model-name deepseek-ai/DeepSeek-V4.1-Flash
+    - --speculative-config {"method":"dspark","num_speculative_tokens":5}
+    - --tensor-parallel-size 1
+    - --tokenizer-mode deepseek_v41
+    env:
+      DYN_VLLM_KV_EVENT_PORT: '3003'
+      HEAD_NODE_IP: <ip:node0>
+      PYTHONHASHSEED: '0'
+      VLLM_ENGINE_READY_TIMEOUT_S: '7260'
+      VLLM_MOONCAKE_BOOTSTRAP_PORT: '7203'
+      VLLM_MOONCAKE_CONNECTOR_TIMEOUT: '600'
+      VLLM_NIXL_SIDE_CHANNEL_HOST: <ip:node0>
+      VLLM_NIXL_SIDE_CHANNEL_PORT: '5400'
+      VLLM_PORT: '20150'
+      VLLM_ROCM_USE_AITER: '1'
+      VLLM_ROCM_USE_AITER_MOE: '1'
+      VLLM_USE_RUST_FRONTEND: '0'
+    gpus:
+    - 3
+    node: node0
+    paths:
+      container: null
+      image: vllm
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - dsv41flash:/model
+    ports:
+      env:DYN_VLLM_KV_EVENT_PORT: 3003 (serves, kv_events)
+      env:VLLM_MOONCAKE_BOOTSTRAP_PORT: 7203 (serves, bootstrap)
+      env:VLLM_NIXL_SIDE_CHANNEL_PORT: 5400 (serves, nixl)
+      env:VLLM_PORT: 20150 (serves, vllm_scan)
+      flag:--data-parallel-rpc-port: 8400 (serves, dp_rpc)
+      flag:--port: 6196 (serves, http)
