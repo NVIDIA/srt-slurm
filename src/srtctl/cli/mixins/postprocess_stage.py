@@ -406,7 +406,7 @@ class PostProcessStageMixin:
         for role in self.config.roles:
             for report in sorted((profiles / role).rglob("*.nsys-rep")):
                 found = True
-                target = report.with_suffix(".kernels.sqlite")
+                target = report.with_suffix(".nsys-extract.sqlite")
                 container_dir = self.runtime.container_log_dir / report.parent.relative_to(self.runtime.log_dir)
                 try:
                     with TemporaryDirectory(dir=report.parent) as tmp:

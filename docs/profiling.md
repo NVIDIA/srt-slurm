@@ -321,7 +321,7 @@ do not warn, so existing all-worker recipes remain unchanged.
 ### nsys-specific behavior
 
 After explicit Nsight profiling, SRT exports kernel names and individual GPU executions
-from each completed worker report to a sibling `*.kernels.sqlite` before upload.
+from each completed worker report to a sibling `*.nsys-extract.sqlite` before upload.
 Summed kernel durations
 can exceed elapsed time when streams overlap.
 

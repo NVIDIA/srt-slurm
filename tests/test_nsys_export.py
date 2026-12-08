@@ -35,4 +35,4 @@ def test_partial_failure_preserves_other_reports(tmp_path):
     ):
         stage._export_nsys_kernels()
     assert srun.call_count == 2
-    assert sorted(p.name for p in directory.rglob("*.sqlite")) == ["good.kernels.sqlite"]
+    assert sorted(p.name for p in directory.rglob("*.sqlite")) == ["good.nsys-extract.sqlite"]
