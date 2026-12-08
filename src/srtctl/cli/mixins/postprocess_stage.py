@@ -402,11 +402,13 @@ class PostProcessStageMixin:
     def _export_nsys_kernels(self) -> None:
         node, het_group = self._postprocess_node()
         profiles = self.runtime.log_dir / "profiles"
-        settings = self.config.postprocess.nsys_extract
+        settings = self.config.profiling
         found = False
         for role in self.config.roles:
             reports = sorted((profiles / role).rglob("*.nsys-rep"))
-            targets = [report.with_name(settings.output_file.replace("{stem}", report.stem)) for report in reports]
+            targets = [
+                report.with_name(settings.nsys_extract_output_file.replace("{stem}", report.stem)) for report in reports
+            ]
             if len(set(targets)) != len(targets):
                 logger.warning("Conflicting Nsight output filenames for %s; include {stem} in output_file", role)
                 found = True
@@ -422,7 +424,11 @@ class PostProcessStageMixin:
                                 self.config.profiling.nsys_binary,
                                 "export",
                                 "--type=sqlite",
-                                *([f"--tables={settings.tables}"] if settings.tables is not None else []),
+                                *(
+                                    [f"--tables={settings.nsys_extract_tables}"]
+                                    if settings.nsys_extract_tables is not None
+                                    else []
+                                ),
                                 "-o",
                                 str(container_dir / output.relative_to(report.parent)),
                                 str(container_dir / report.name),

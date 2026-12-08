@@ -325,10 +325,10 @@ from each completed worker report to a sibling `*.nsys-extract.sqlite` before up
 Recipes can override the defaults:
 
 ```yaml
-postprocess:
-  nsys_extract:
-    tables: '^StringIds$,^CUPTI_ACTIVITY_KIND_KERNEL$'
-    output_file: '{stem}.nsys-extract.sqlite'
+profiling:
+  type: nsys
+  nsys_extract_tables: '^StringIds$,^CUPTI_ACTIVITY_KIND_KERNEL$'
+  nsys_extract_output_file: '{stem}.nsys-extract.sqlite'
 ```
 
 Use YAML `null` for a full SQLite export. Empty or whitespace-only filters are invalid.

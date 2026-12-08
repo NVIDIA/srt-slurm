@@ -1882,30 +1882,6 @@
         "precision"
       ]
     },
-    "NsysExtractConfig": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "tables": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Comma-separated Nsight table patterns. Null exports all available tables.",
-          "default": "^StringIds$,^CUPTI_ACTIVITY_KIND_KERNEL$"
-        },
-        "output_file": {
-          "type": "string",
-          "description": "Output filename beside the report. {stem} expands to its basename without .nsys-rep.",
-          "default": "{stem}.nsys-extract.sqlite"
-        }
-      },
-      "description": "SQLite export of completed Nsight worker reports."
-    },
     "NsysObservabilityConfig": {
       "type": "object",
       "additionalProperties": false,
@@ -2054,17 +2030,6 @@
       },
       "description": "How the post-benchmark (or eval-only) accuracy evaluation is dispatched."
     },
-    "PostprocessConfig": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "nsys_extract": {
-          "$ref": "#/$defs/NsysExtractConfig",
-          "description": "SQLite extraction settings for explicit Nsight profiling."
-        }
-      },
-      "description": "Artifact processing after the benchmark."
-    },
     "ProfilingConfig": {
       "type": "object",
       "additionalProperties": false,
@@ -2093,6 +2058,23 @@
           "type": "string",
           "description": "Non-TRT-LLM Nsight activity domains. ``cuda-sw`` can be selected explicitly where software tracing is preferred over hardware tracing.",
           "default": "cuda,nvtx"
+        },
+        "nsys_extract_tables": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Comma-separated Nsight table patterns. Null exports all available tables.",
+          "default": "^StringIds$,^CUPTI_ACTIVITY_KIND_KERNEL$"
+        },
+        "nsys_extract_output_file": {
+          "type": "string",
+          "description": "Output filename beside the report. {stem} expands to its basename without .nsys-rep.",
+          "default": "{stem}.nsys-extract.sqlite"
         },
         "trace_fork_before_exec": {
           "anyOf": [
@@ -2340,10 +2322,6 @@
           "$ref": "#/$defs/ProfilingConfig",
           "description": "Nsight Systems or PyTorch profiling of the workers."
         },
-        "postprocess": {
-          "$ref": "#/$defs/PostprocessConfig",
-          "description": "Processing of artifacts after worker shutdown."
-        },
         "output": {
           "$ref": "#/$defs/OutputConfig",
           "description": "Where the job writes logs and results."
@@ -2572,10 +2550,6 @@
         "profiling": {
           "$ref": "#/$defs/ProfilingConfig",
           "description": "Nsight Systems or PyTorch profiling of the workers."
-        },
-        "postprocess": {
-          "$ref": "#/$defs/PostprocessConfig",
-          "description": "Processing of artifacts after worker shutdown."
         },
         "output": {
           "$ref": "#/$defs/OutputConfig",

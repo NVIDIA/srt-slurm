@@ -798,9 +798,8 @@ def show_config_details(config: SrtConfig) -> None:
         if profiling.enabled:
             details.add_row("profiling", "type", profiling.type)
             if profiling.is_nsys:
-                extract = config.postprocess.nsys_extract
-                details.add_row("postprocess.nsys_extract", "tables", extract.tables or "all tables")
-                details.add_row("postprocess.nsys_extract", "output_file", extract.output_file)
+                details.add_row("profiling", "nsys_extract_tables", profiling.nsys_extract_tables or "all tables")
+                details.add_row("profiling", "nsys_extract_output_file", profiling.nsys_extract_output_file)
                 details.add_row("profiling", "nsys_trace", profiling.nsys_trace)
                 details.add_row("profiling", "capture_range_end", profiling.capture_range_end)
                 fork_setting = (

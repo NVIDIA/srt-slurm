@@ -5,15 +5,19 @@ import pytest
 from marshmallow import ValidationError
 
 from srtctl.cli.mixins.postprocess_stage import PostProcessStageMixin
-from srtctl.core.schema import NsysExtractConfig, PostprocessConfig
+from srtctl.core.schema import ProfilingConfig
 
 
 @pytest.mark.parametrize(
     "settings,flags,name",
     [
-        (NsysExtractConfig(), ["--tables=^StringIds$,^CUPTI_ACTIVITY_KIND_KERNEL$"], "good.nsys-extract.sqlite"),
-        (NsysExtractConfig(tables=None, output_file="{stem}.all.sqlite"), [], "good.all.sqlite"),
-        (NsysExtractConfig(tables="^NVTX_EVENTS$"), ["--tables=^NVTX_EVENTS$"], "good.nsys-extract.sqlite"),
+        (ProfilingConfig(), ["--tables=^StringIds$,^CUPTI_ACTIVITY_KIND_KERNEL$"], "good.nsys-extract.sqlite"),
+        (
+            ProfilingConfig(nsys_extract_tables=None, nsys_extract_output_file="{stem}.all.sqlite"),
+            [],
+            "good.all.sqlite",
+        ),
+        (ProfilingConfig(nsys_extract_tables="^NVTX_EVENTS$"), ["--tables=^NVTX_EVENTS$"], "good.nsys-extract.sqlite"),
     ],
 )
 def test_partial_failure_preserves_other_reports(tmp_path, settings, flags, name):
@@ -21,7 +25,8 @@ def test_partial_failure_preserves_other_reports(tmp_path, settings, flags, name
     stage.config = MagicMock(roles={"agg": object()}, role_containers={})
     stage.runtime = MagicMock(log_dir=tmp_path, container_log_dir=Path("/logs"))
     stage.config.profiling.nsys_binary = "/opt/nsys"
-    stage.config.postprocess = PostprocessConfig(nsys_extract=settings)
+    stage.config.profiling.nsys_extract_tables = settings.nsys_extract_tables
+    stage.config.profiling.nsys_extract_output_file = settings.nsys_extract_output_file
     directory = tmp_path / "profiles/agg"
     directory.mkdir(parents=True)
     for stem in ("bad", "good"):
@@ -53,5 +58,5 @@ def test_partial_failure_preserves_other_reports(tmp_path, settings, flags, name
 
 @pytest.mark.parametrize("tables", ["", "   "])
 def test_reject_empty_table_filter(tables):
-    with pytest.raises(ValidationError, match="nsys_extract.tables"):
-        PostprocessConfig.Schema().load({"nsys_extract": {"tables": tables}})
+    with pytest.raises(ValidationError, match="nsys_extract_tables"):
+        ProfilingConfig.Schema().load({"nsys_extract_tables": tables})

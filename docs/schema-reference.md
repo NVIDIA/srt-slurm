@@ -21,7 +21,6 @@ Top-level keys of a recipe YAML.
 | `dynamo` | [DynamoConfig](#dynamoconfig) | `DynamoConfig()` | Which Dynamo to install, its request/event planes, and native sidecar mode. |
 | `benchmark` | [BenchmarkConfig](#benchmarkconfig) | `BenchmarkConfig()` | The client run once the workers are ready; `type` selects the runner. |
 | `profiling` | [ProfilingConfig](#profilingconfig) | `ProfilingConfig()` | Nsight Systems or PyTorch profiling of the workers. |
-| `postprocess` | [PostprocessConfig](#postprocessconfig) | `PostprocessConfig()` | Processing of artifacts after worker shutdown. |
 | `output` | [OutputConfig](#outputconfig) | `OutputConfig()` | Where the job writes logs and results. |
 | `health_check` | [HealthCheckConfig](#healthcheckconfig) | `HealthCheckConfig()` | How long to poll the frontend for ready workers before failing the run. |
 | `observability` | [ObservabilityConfig](#observabilityconfig) | `ObservabilityConfig()` | Engine metrics and traces, Tachometer collection, and automatic Nsight tracing. |
@@ -248,6 +247,8 @@ Profiling configuration.
 | `type` | str | `'none'` | "none", "nsys", "nsys-time", or "torch" |
 | `extra_nsys_args` | list[str] \| None | `None` | Extra arguments passed to nsys profile (appended before `-o`; see get_nsys_prefix) |
 | `nsys_trace` | str | `'cuda,nvtx'` | Non-TRT-LLM Nsight activity domains. ``cuda-sw`` can be selected explicitly where software tracing is preferred over hardware tracing. |
+| `nsys_extract_tables` | str \| None | `'^StringIds$,^CUPTI_ACTIVITY_KIND_KERNEL$'` | Comma-separated Nsight table patterns. Null exports all available tables. |
+| `nsys_extract_output_file` | str | `'{stem}.nsys-extract.sqlite'` | Output filename beside the report. {stem} expands to its basename without .nsys-rep. |
 | `trace_fork_before_exec` | bool \| None | `None` | None preserves the existing Dynamo-specific default. Set explicitly for worker launchers that require or cannot tolerate child-process injection. |
 | `capture_range_end` | str | `'stop'` | Non-TRT-LLM behavior when cudaProfilerStop closes a capture range. |
 | `detailed_trace_annotation` | bool | `False` | Adds detailed nvtx marker flag for vLLM |
@@ -258,14 +259,6 @@ Profiling configuration.
 | `delay_secs` | int \| None | `None` | nsys-time fields: time-based capture window, same on all workers |
 | `duration_secs` | int \| None | `None` | nsys --duration: seconds to capture after delay |
 | `benchmark_duration_secs` | int | `300` | total traffic generation duration (must cover delay + duration) |
-
-### PostprocessConfig
-
-Artifact processing after the benchmark.
-
-| Key | Type | Default | Description |
-|---|---|---|---|
-| `nsys_extract` | [NsysExtractConfig](#nsysextractconfig) | `NsysExtractConfig()` | SQLite extraction settings for explicit Nsight profiling. |
 
 ### OutputConfig
 
@@ -465,15 +458,6 @@ Profiling config for a single phase (prefill/decode/aggregated).
 | `capture_scope` | one of `'selected'`, `'all'` | `'all'` | `all` profiles every process of the phase; `selected` only `worker_index` / `worker_rank`. |
 | `worker_index` | int | `0` | Logical worker within the phase |
 | `worker_rank` | int | `0` | Physical process rank within that worker |
-
-### NsysExtractConfig
-
-SQLite export of completed Nsight worker reports.
-
-| Key | Type | Default | Description |
-|---|---|---|---|
-| `tables` | str \| None | `'^StringIds$,^CUPTI_ACTIVITY_KIND_KERNEL$'` | Comma-separated Nsight table patterns. Null exports all available tables. |
-| `output_file` | str | `'{stem}.nsys-extract.sqlite'` | Output filename beside the report. {stem} expands to its basename without .nsys-rep. |
 
 ### TachometerConfig
 
