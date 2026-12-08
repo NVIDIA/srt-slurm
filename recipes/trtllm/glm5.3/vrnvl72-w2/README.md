@@ -43,7 +43,7 @@ workers launch. Prefill workers enable Mooncake early admission.
 ## Image
 
 The recipes run on
-`tensorrt-llm-arm64-rubin-glm5-4bad965-feat_rubin-glm5-mega-30454-mooncake-cuda13-0.3.14.dev20261021.sqsh`,
+`tensorrt-llm-arm64-rubin-glm5-4bad965-feat_rubin-glm5-mega-30454-mooncake-cuda13-0.3.14.dev20261021-glm53mk.sqsh`,
 built from the TensorRT-LLM commit the BTK points pin (`feat/rubin-glm5-mega` @
 `4bad9655`) with the CUDA 13 Mooncake wheel. Engine arguments and worker env are
 passed through unchanged, including pareto01's `TRTLLM_GLM5_MEGAKERNEL=1` and the
