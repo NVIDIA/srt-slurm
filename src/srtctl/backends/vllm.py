@@ -28,6 +28,7 @@ from marshmallow import Schema, ValidationError
 from marshmallow_dataclass import dataclass
 
 from srtctl.backends.base import (
+    MOONCAKE_STORE_CONFIG_FILENAME,
     Backend,
     BoundRolesField,
     ProcessGroup,
@@ -155,10 +156,7 @@ def find_vllm_orchestration_recipe_flags(backend: VLLMBackend) -> list[tuple[str
     return findings
 
 
-# Filename for the mooncake-store JSON config srtslurm writes to log_dir at job
-# start. log_dir is mounted into every worker at /logs, so workers read the JSON
-# from MOONCAKE_STORE_CONFIG_CONTAINER_PATH.
-MOONCAKE_STORE_CONFIG_FILENAME = "mooncake_store_config.json"
+# Workers read the shared store config from MOONCAKE_STORE_CONFIG_CONTAINER_PATH.
 MOONCAKE_STORE_CONFIG_CONTAINER_PATH = f"/logs/{MOONCAKE_STORE_CONFIG_FILENAME}"
 
 # vLLM's KV connector that reads the store config ``MOONCAKE_CONFIG_PATH`` names.

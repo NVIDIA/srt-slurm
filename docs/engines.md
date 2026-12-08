@@ -353,6 +353,19 @@ as in the [pipeline-parallel prefill recipe](https://github.com/NVIDIA/srt-slurm
 These semantics hold from ATOM v0.1.6, the first release with pipeline and
 prefill-context parallelism.
 
+Set `grpc-mode: true` under a role's args to serve ATOM's gRPC API instead of HTTP
+on the worker's routed port; AToMesh then registers that worker as `grpc://`.
+srtctl strips `grpc-mode` from the ATOM command line and manages `--grpc-port`
+(the routed worker port), so a recipe cannot set `grpc-port`. ATOM's HTTP server
+moves to the worker's `grpc_http_port`, which srtctl allocates; `/health`, the
+relaunch readiness probe, profiling and custom-benchmark endpoints
+(`PROFILE_*_ENDPOINTS`, `SRT_*_ENDPOINTS`) target it. ATOM serves gRPC from the
+engine process only, so a gRPC-mode role must keep `api-server-count` at 1.
+AToMesh switches its whole data plane to gRPC once any worker is `grpc://`, so
+prefill and decode must both set `grpc-mode` or both leave it out. `srtctl dry-run`
+rejects a prefill/decode mismatch and a gRPC-mode `api-server-count` above 1. See the
+[gRPC recipe](https://github.com/NVIDIA/srt-slurm/blob/main/examples/atom/atomesh-disagg-grpc.yaml).
+
 To run another KV connector next to the Mooncake one (for example ATOM's in-process
 LMCache CPU offload on prefill), list it under `extra-kv-connectors` in that role's
 args. srtctl keeps generating the Mooncake entry, with its handshake port, and wraps

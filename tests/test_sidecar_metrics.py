@@ -264,6 +264,24 @@ def test_trtllm_sidecar_engine_metrics_follow_the_perf_metrics_opt_in(args: dict
         assert engine[engine.index("--host") + 1] == "127.0.0.1"
 
 
+@pytest.mark.parametrize(
+    ("role_kwargs", "expected"),
+    [
+        ({"args": {"tensor_parallel_size": 1, "return_perf_metrics": True}}, True),
+        ({"args": {"tensor_parallel_size": 1, "return_perf_metrics": False}, "kv_events": True}, True),
+        ({"args": {"tensor_parallel_size": 1, "return_perf_metrics": False}}, False),
+    ],
+)
+def test_trtllm_sidecar_passes_openengine_load_metrics_with_perf_metrics_or_kv_events(
+    role_kwargs: dict, expected: bool
+) -> None:
+    backend = TRTLLMBackend(roles={"agg": RoleConfig(**role_kwargs)})
+    processes = backend.endpoints_to_processes([_endpoint("agg", 1, 1)], dynamo_sidecar=True)
+    command = backend.build_worker_command(processes[0], processes, _runtime())
+    engine = _engine_line(command, "tensorrt_llm.commands.serve")
+    assert ("--openengine-enable-load-metrics" in engine) is expected
+
+
 # --- Example recipes through the mock orchestrator ----------------------------------------------
 
 

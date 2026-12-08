@@ -1,0 +1,112 @@
+schema_version: 1
+srtctl: <version>
+job:
+  name: qwen3-4b-grpo
+  total_nodes: 2
+processes:
+  benchmark/0/0:
+    command:
+    - bash -lc /benchmarks/rl/miles/launch.sh
+    env:
+      GLOO_SOCKET_IFNAME: bond0
+      MILES_RECIPE: scripts/run_qwen3_dense.py
+      MILES_SCRIPT_DATA_DIR: /data/home/idhanani/datasets
+      MILES_SCRIPT_ENABLE_EVAL: 'true'
+      MILES_SCRIPT_EXTRA_ARGS: --num-rollout 20 --colocate --actor-num-nodes 2 --actor-num-gpus-per-node 8 --rollout-num-gpus-per-engine 2 --sglang-router-port 31000 --use-prometheus --prometheus-port 9090 --prometheus-run-name qwen3-4b-grpo
+      MILES_SCRIPT_EXTRA_ENV_VARS: '{"PYTHONNOUSERSITE": "1"}'
+      MILES_SCRIPT_MODEL_DIR: /data/home/idhanani/models
+      MILES_SCRIPT_MODEL_NAME: Qwen3-4B
+      MILES_SCRIPT_OUTPUT_DIR: /data/home/idhanani/miles-runs/qwen3-4b-grpo
+      NCCL_SOCKET_IFNAME: bond0
+      SRTCTL_FRONTEND_TYPE: none
+      SRT_GPUS_PER_NODE: '8'
+      SRT_SERVICE_DCGM_EXPORTER_IPS: <ip:node0>,<ip:node1>
+      SRT_SERVICE_DCGM_EXPORTER_NODES: node0,node1
+      SRT_SERVICE_DCGM_EXPORTER_NODE_COUNT: '2'
+      SRT_SERVICE_NODE_EXPORTER_IPS: <ip:node0>,<ip:node1>
+      SRT_SERVICE_NODE_EXPORTER_NODES: node0,node1
+      SRT_SERVICE_NODE_EXPORTER_NODE_COUNT: '2'
+      SRT_SERVICE_PROCESS_EXPORTER_IPS: <ip:node0>,<ip:node1>
+      SRT_SERVICE_PROCESS_EXPORTER_NODES: node0,node1
+      SRT_SERVICE_PROCESS_EXPORTER_NODE_COUNT: '2'
+      SRT_SERVICE_TRAIN_IPS: <ip:node0>,<ip:node1>
+      SRT_SERVICE_TRAIN_NODES: node0,node1
+      SRT_SERVICE_TRAIN_NODE_COUNT: '2'
+      SRT_WORKER_NODES: ''
+    gpus: null
+    node: node0
+    paths:
+      container: null
+      image: miles
+      mounts:
+      - /data/home/idhanani/datasets:/data/home/idhanani/datasets
+      - /data/home/idhanani/miles-runs:/data/home/idhanani/miles-runs
+      - /data/home/idhanani/models:/data/home/idhanani/models
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - qwen3-4b:/model
+    ports: {}
+  train/0/0:
+    command:
+    - ray start
+    - --block
+    - --dashboard-host 0.0.0.0
+    - --dashboard-port 8265
+    - --disable-usage-stats
+    - --head
+    - --node-ip-address <ip:node0>
+    - --num-gpus 8
+    - --port 6379
+    env:
+      CUDA_VISIBLE_DEVICES: 0,1,2,3,4,5,6,7
+      ETCD_ENDPOINTS: http://<ip:node0>:2379
+      RAY_memory_monitor_refresh_ms: '0'
+    gpus: null
+    node: node0
+    paths:
+      container: null
+      image: miles
+      mounts:
+      - /data/home/idhanani/datasets:/data/home/idhanani/datasets
+      - /data/home/idhanani/miles-runs:/data/home/idhanani/miles-runs
+      - /data/home/idhanani/models:/data/home/idhanani/models
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - qwen3-4b:/model
+    ports:
+      env:ETCD_ENDPOINTS: <ip:node0>:2379 (etcd_client)
+      flag:--dashboard-port: 8265 (serves, ray_dashboard)
+      flag:--port: 6379 (serves, ray_gcs)
+  train/0/1:
+    command:
+    - 'bash -c for i in $(seq 1 60); do (exec 3<>/dev/tcp/<ip:node0>/6379) 2>/dev/null && break; echo "ray worker: waiting for head <ip:node0>:6379 ($i/60)"; sleep 5; done; exec ray start --address=<ip:node0>:6379 --node-ip-address=<ip:node1> --num-gpus=8 --disable-usage-stats --block'
+    env:
+      CUDA_VISIBLE_DEVICES: 0,1,2,3,4,5,6,7
+      ETCD_ENDPOINTS: http://<ip:node0>:2379
+      RAY_memory_monitor_refresh_ms: '0'
+    gpus: null
+    node: node1
+    paths:
+      container: null
+      image: miles
+      mounts:
+      - /data/home/idhanani/datasets:/data/home/idhanani/datasets
+      - /data/home/idhanani/miles-runs:/data/home/idhanani/miles-runs
+      - /data/home/idhanani/models:/data/home/idhanani/models
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - qwen3-4b:/model
+    ports:
+      env:ETCD_ENDPOINTS: <ip:node0>:2379 (etcd_client)

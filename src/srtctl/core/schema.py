@@ -82,6 +82,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+FRONTEND_URL_ENV_REFERENCES = ("$SRT_FRONTEND_URLS", "${SRT_FRONTEND_URLS}")
+
 
 def _dataclass_default(item: dataclasses.Field) -> Any:
     """The default a dataclass field would take when unset (None when it has none)."""
@@ -148,6 +150,18 @@ class ReportingStatusConfig:
 
 
 @dataclass(frozen=True)
+class ReportingFailuresConfig:
+    """Where the coordinator writes structured failure records."""
+
+    # Append failure records to `<job output dir>/logs/failures.jsonl` (created on the first failure).
+    file: bool = True
+    # Also print each record to the sweep log as a line starting with `SRT_FAILURE `.
+    stdout: bool = False
+
+    Schema: ClassVar[type[Schema]] = Schema
+
+
+@dataclass(frozen=True)
 class ReportingConfig:
     """Reporting configuration for status updates, AI analysis, and log exports."""
 
@@ -157,6 +171,8 @@ class ReportingConfig:
     ai_analysis: "AIAnalysisConfig | None" = None
     # Upload of the log directory to S3-compatible storage after the run. Unset disables it.
     s3: "S3Config | None" = None
+    # Structured failure records written by the in-job coordinator. Unset uses the defaults.
+    failures: ReportingFailuresConfig | None = None
 
     Schema: ClassVar[type[Schema]] = Schema
 
@@ -1605,7 +1621,8 @@ class BenchmarkConfig:
     command: str | None = None
     # Image the benchmark client runs in (custom, agentperf); unset uses `model.container`.
     container_image: str | None = None
-    # Extra environment variables for the benchmark client (custom, agentperf).
+    # Extra environment variables for the benchmark client (custom, agentperf). A value of $SRT_FRONTEND_URLS
+    # or ${SRT_FRONTEND_URLS} resolves to the discovered endpoint list and requires frontend.load_balancer: client.
     env: dict[str, str] = field(default_factory=dict)
     # Name of a services[] entry the benchmark client sends requests to instead of the frontend (targets instance 0).
     target_service: str | None = None
@@ -3044,14 +3061,12 @@ class FrontendConfig:
             OpenAI endpoint, no worker-count health gate; requires no engine
             roles). Pre-2.0 recipes spelled the router "sglang"; ``srtctl migrate``
             rewrites that to "sglang-router".
-        enable_multiple_frontends: Scale with nginx + multiple routers.
-            When ``True`` (default), srtctl stands up nginx and fans out
-            to ``num_additional_frontends + 1`` router replicas. When
-            ``False``, there is NO nginx proxy — the benchmark must
-            target the single master router (or a worker) directly at
-            ``http://localhost:<port>``. ``benchmark.command`` has no
-            placeholder substitution, so write the URL out literally.
-        num_additional_frontends: Additional routers beyond master (default: 9)
+        enable_multiple_frontends: Launch router replicas across worker nodes when
+            the job has multiple worker nodes. Set to ``False`` for one router.
+        num_additional_frontends: Maximum number of router replicas beyond the first (default: 9).
+        load_balancer: ``nginx`` (default) proxies traffic to router replicas.
+            ``client`` exposes the routers directly and sets ``SRT_FRONTEND_URLS``
+            to comma-separated HTTP base URLs in the benchmark step.
         nginx_container: Custom nginx container image (default: nginx:1.27.4)
         nginx_raise_ulimit: Raise nofile before nginx and set ``worker_rlimit_nofile``
             in generated nginx.conf. Off by default; enable on clusters that allow it.
@@ -3115,6 +3130,11 @@ class FrontendConfig:
     # (the first decode/GEN worker-leader node), or "dedicated" (a node reserved for
     # the frontend: needs at least 2 nodes, not supported with resources.het_jobs: true).
     placement: PlacementConfig = field(default_factory=PlacementConfig)
+    load_balancer: Literal["nginx", "client"] = "nginx"
+
+    @property
+    def client_side_load_balancing(self) -> bool:
+        return self.load_balancer == "client"
 
     Schema: ClassVar[builtins.type[Schema]] = Schema
 
@@ -3320,6 +3340,7 @@ class SrtConfig:
         self._validate_vllm_router_connector()
         self._validate_frontend()
         self._validate_dynamo_sidecar()
+        self._validate_trtllm_kv_events()
         self._validate_vllm_failover()
         self._validate_host_setup()
         self._validate_chaos()
@@ -3430,7 +3451,7 @@ class SrtConfig:
             engine_type = engine.type if engine is not None else "sglang"
             if spec.extra_args and engine_type != "trtllm":
                 raise ValidationError(f"roles.{role}.extra_args is only supported by the trtllm engine")
-            if spec.kv_events is not None and engine_type not in ("sglang", "vllm"):
+            if spec.kv_events is not None and engine_type not in ("sglang", "vllm", "trtllm"):
                 raise ValidationError(f"roles.{role}.kv_events is not supported by the {engine_type} engine")
 
         for role, spec in self.roles.items():
@@ -3666,6 +3687,11 @@ class SrtConfig:
         ``manual`` type (no runner; the server just comes up ready). Import is
         lazy and guarded so a registry import hiccup never blocks a load.
         """
+        if not self.frontend.client_side_load_balancing:
+            for name, value in self.benchmark.env.items():
+                if value in FRONTEND_URL_ENV_REFERENCES:
+                    raise ValidationError(f"benchmark.env.{name}: {value} requires frontend.load_balancer: client")
+
         btype = self.benchmark.type
         try:
             import srtctl.benchmarks  # noqa: F401 - importing the package registers every runner
@@ -3852,6 +3878,49 @@ class SrtConfig:
         if isinstance(self.backend, VLLMBackend) and self.backend.dp_launch_mode != "per_node":
             raise ValidationError("vLLM sidecar mode requires engine.dp_launch_mode: per_node; per_gpu is unsupported")
 
+    def _validate_trtllm_kv_events(self) -> None:
+        """Validate ``roles.<role>.kv_events`` on TRT-LLM before submission."""
+        for role, spec in self.roles.items():
+            backend = self.backend_for_role(role)
+            if not isinstance(backend, TRTLLMBackend):
+                continue
+            if self.dynamo.sidecar:
+                effective_env = {**spec.env, **self.environment}
+                legacy_kv_events = str(effective_env.get("DYN_TRTLLM_PUBLISH_KV_EVENTS", "")).strip().lower()
+                if legacy_kv_events in ("true", "1", "yes"):
+                    raise ValidationError(
+                        f"roles.{role}: DYN_TRTLLM_PUBLISH_KV_EVENTS is only read by the Python dynamo.trtllm worker "
+                        f"and is ignored in sidecar mode; remove it and set roles.{role}.kv_events: true instead"
+                    )
+            mode = cast("WorkerMode", role)
+            if backend.get_kv_events_config_for_mode(mode) is None:
+                continue
+            if not self.dynamo.sidecar:
+                raise ValidationError(
+                    f"roles.{role}.kv_events for trtllm requires Dynamo sidecar mode (sidecar: true on every role)"
+                )
+            if isinstance(spec.kv_events, Mapping) and "endpoint" in spec.kv_events:
+                raise ValidationError(
+                    f"roles.{role}.kv_events sets endpoint, which srtctl allocates per worker from KV_EVENTS_PORTS"
+                )
+            args = backend.get_config_for_mode(mode)
+            kv_cache = args.get("kv_cache_config")
+            if isinstance(kv_cache, Mapping):
+                if kv_cache.get("kv_events_config") is not None:
+                    raise ValidationError(
+                        f"roles.{role}.kv_events cannot be combined with roles.{role}.args.kv_cache_config.kv_events_config"
+                    )
+                if kv_cache.get("use_kv_cache_manager_v2") is False:
+                    raise ValidationError(
+                        f"roles.{role}.kv_events for trtllm requires KV cache manager V2 "
+                        f"(remove or enable roles.{role}.args.kv_cache_config.use_kv_cache_manager_v2)"
+                    )
+                if kv_cache.get("enable_block_reuse") is False:
+                    raise ValidationError(
+                        f"roles.{role}.kv_events for trtllm requires block reuse "
+                        f"(remove or enable roles.{role}.args.kv_cache_config.enable_block_reuse)"
+                    )
+
     def _warn_python_worker(self) -> None:
         """Steer vLLM, TRT-LLM, and SGLang jobs behind the Dynamo frontend to native sidecars.
 
@@ -3939,6 +4008,8 @@ class SrtConfig:
         if self.frontend.epp_config is not None and (frontend is None or not frontend.accepts_epp_config):
             raise ValidationError(f"frontend.epp_config is not supported with frontend.type: {self.frontend.type}")
         if frontend is None:
+            if self.frontend.client_side_load_balancing:
+                raise ValidationError("frontend.load_balancer: client requires a serving frontend")
             return
         required = frontend.required_backend
         incompatible = [
@@ -3952,6 +4023,14 @@ class SrtConfig:
             frontend.validate(self)
         except ValueError as exc:
             raise ValidationError(str(exc)) from exc
+        if self.frontend.client_side_load_balancing:
+            ignored = [
+                f"frontend.{item.name}"
+                for item in dataclasses.fields(self.frontend)
+                if item.name.startswith("nginx_") and getattr(self.frontend, item.name) != _dataclass_default(item)
+            ]
+            if ignored:
+                logger.warning("frontend.load_balancer: client ignores %s", ", ".join(ignored))
 
     def _validate_het_jobs(self):
         """When ``resources.het_jobs`` is set to True, enforce supported shape.
@@ -4039,6 +4118,22 @@ class SrtConfig:
                 mooncake_cfg.validate_device_mapping(self.resources.gpus_per_node)
             except ValueError as exc:
                 raise ValidationError(str(exc)) from exc
+        if mooncake_cfg.store_config and not self.backend.mooncake_store_configs("<infra_ip>", "<model>"):
+            raise ValidationError(
+                f"the mooncake-master service sets options.store_config, but no {self.backend.type} worker reads "
+                "it: srtslurm renders it for SGLang roles with 'hicache-storage-backend: mooncake' and for vLLM "
+                "and TRT-LLM roles that run the Mooncake Store connector. Drop it, or set the role flag."
+            )
+        if (
+            isinstance(self.backend, SGLangBackend)
+            and self.backend.mooncake_store_configs("<infra_ip>", "<model>")
+            and any(s.enabled and s.type == "mooncake-master" and s.external for s in self.services)
+        ):
+            raise ValidationError(
+                "an external mooncake-master is not supported with options.store_config for SGLang: srtslurm renders "
+                "the HiCache client config's master_server_address from the job's infra node, where no master runs. "
+                "Omit store_config and point SGLANG_HICACHE_MOONCAKE_CONFIG_PATH in the role env at your own config."
+            )
         if not self.topology.is_disaggregated:
             return
 
@@ -4100,7 +4195,8 @@ class SrtConfig:
             if spec.mooncake_store_config and not isinstance(backend, TRTLLMBackend | VLLMBackend):
                 raise ValidationError(
                     f"roles.{role}.mooncake_store_config is read by TRT-LLM and vLLM only. For SGLang, set "
-                    "per-role Mooncake settings as MOONCAKE_* variables in roles.<role>.env."
+                    "per-role Mooncake settings as MOONCAKE_* variables in roles.<role>.env, or the HiCache "
+                    "client config in the mooncake-master service's options.store_config."
                 )
 
     def _validate_vllm_role_mooncake_store(self, backend: VLLMBackend) -> None:

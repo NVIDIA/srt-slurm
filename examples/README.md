@@ -39,6 +39,7 @@ Every example is written in the 2.0 layout: `engine:` names the engine (a string
 | `features/dynamo-source.yaml` | `dynamo.source:` building Dynamo from a git tag (or a PR head via `--set dynamo.source.rev=refs/pull/<n>/head`), pinned to a commit at submit |
 | `features/dynamo-router-plugin.yaml` | `dynamo.source.router_plugin_crate:` a custom routing strategy (a Rust worker-selection policy crate under `configs/router-plugins/`) built into the Dynamo frontend and selected with `frontend.router_policy_config`, against two mocker workers |
 | `features/node-hooks.yaml` | `host_setup:` pre-run and post-run commands on each node's bare host, driven by `configs/node-hooks.sh`: arbitrary shell commands, one per line, from `HOOK_PRE` / `HOOK_POST` block scalars in the recipe environment, with per-command logging and a state snapshot |
+| [`features/mooncake-egm-store.yaml`](features/mooncake-egm-store.yaml) | Decode nodes lend each NUMA socket's host DRAM as Mooncake EGM segments (`services[].type: mooncake-store` with `options.egm`), the prefill workers' SGLang HiCache L3 over NVLink through the client config srtctl renders from the master's `options.store_config`. Needs GB200/GB300-class nodes with EGM enabled. See [../docs/mooncake-kv-store.md](../docs/mooncake-kv-store.md#decode-dram-store-egm) |
 | `features/lmcache-server.yaml` | `services[].type: lmcache-server` plus `connector: lmcache-mp`: an LMCache DRAM tier, one server per worker node started before the workers and gated on its healthcheck; LMCache flags go under `args`. Needs a vLLM image that ships LMCache (the `vllm-lmcache` alias). See [../docs/services.md](../docs/services.md#service-types) |
 | `features/lmcache-server-disagg.yaml` | The same tier on the prefill side only: the server placed on prefill nodes and a hand-written `MultiConnector` (NIXL plus LMCache MP) in the prefill args, which srtctl passes through untouched |
 | `features/lmcache-server-sglang.yaml` | The same server next to aggregated SGLang workers: SGLang's `enable-lmcache` flag, with srtctl pointing each worker at the server on its node (`LMCACHE_MP_HOST`/`LMCACHE_MP_PORT`). Needs an SGLang image that ships LMCache (the `sglang-lmcache` alias) |
@@ -63,7 +64,7 @@ containers:
   sglang: /path/to/sglang.sqsh              # SGLang image; Dynamo examples pip-install ai-dynamo into it
   sglang-rocm: /path/to/sglang-rocm.sqsh    # SGLang ROCm image, for features/amd-power-telemetry.yaml
   vllm: /path/to/vllm.sqsh                  # vLLM image with the vllm-router executable
-  trtllm: /path/to/tensorrtllm-runtime.sqsh # Dynamo TRT-LLM runtime image (ships ai-dynamo and trtllm-serve); the trtllm/dynamo-* examples need TensorRT-LLM 1.4.0rc0 or later
+  trtllm: /path/to/tensorrtllm-runtime.sqsh # Dynamo TRT-LLM runtime image (ships ai-dynamo and trtllm-serve); the trtllm/dynamo-* examples need TensorRT-LLM 1.4.0rc3 or later
   tokenspeed: /path/to/dynamo-tokenspeed.sqsh # TokenSpeed image with ai-dynamo's dynamo.tokenspeed (see ../docs/tokenspeed.md)
   dynamo-vllm: /path/to/vllm-runtime.sqsh   # Dynamo vLLM runtime image (ships ai-dynamo and gpu_memory_service), for features/vllm-failover.yaml
   vllm-lmcache: /path/to/vllm-lmcache.sqsh  # vLLM image with LMCache installed, for features/lmcache-server.yaml and -disagg.yaml

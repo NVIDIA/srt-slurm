@@ -160,10 +160,9 @@ class Frontend(ABC):
         """Expected ``(prefill, decode)`` counts in the units this frontend's readiness reports, plus a description.
 
         Aggregate workers count as decode. Dynamo counts registered generate
-        instances (one per vLLM DP rank or node-local process), vLLM Router
-        counts the ranks it expands each advertised URL into, every other
-        frontend counts logical workers. ``processes`` is ``None`` before the
-        topology is known; implementations fall back to logical counts then.
+        instances (one per vLLM DP rank or node-local process). Rank-aware
+        routers count the registrations each logical worker produces.
+        ``processes`` is ``None`` before process allocation.
         """
         return logical_health_expectations(config)
 

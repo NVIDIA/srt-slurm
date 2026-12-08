@@ -351,8 +351,10 @@ def test_per_role_kv_events_and_sidecar() -> None:
                 frontend={"type": "dynamo"},
             )
         )
-    with pytest.raises(ValidationError, match="roles.agg.kv_events is not supported by the trtllm engine"):
-        SrtConfig.Schema().load(_minimal(engine="trtllm", roles={"agg": {"nodes": 1, "workers": 1, "kv_events": True}}))
+    with pytest.raises(ValidationError, match="roles.agg.kv_events is not supported by the tokenspeed engine"):
+        SrtConfig.Schema().load(
+            _minimal(engine="tokenspeed", roles={"agg": {"nodes": 1, "workers": 1, "kv_events": True}})
+        )
     # The engine's roles are bound from the recipe; an engine constructed with roles of its own is refused.
     with pytest.raises(ValidationError, match="engine.roles is bound from the recipe's roles block"):
         SrtConfig(

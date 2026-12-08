@@ -81,6 +81,54 @@ def test_cluster_gpu_visibility_is_visible(tmp_path, monkeypatch, capsys):
     assert "GPU subset visibility variable: ROCR_VISIBLE_DEVICES" in capsys.readouterr().out
 
 
+def test_client_frontend_load_balancing_is_visible(capsys):
+    config = _make_config(
+        {
+            "frontend": {"load_balancer": "client"},
+            "benchmark": {
+                "type": "custom",
+                "command": '/benchmarks/run-benchmark.sh "$AIPERF_SERVER_URL"',
+                "env": {"AIPERF_SERVER_URL": "$SRT_FRONTEND_URLS"},
+            },
+        }
+    )
+    show_config_details(config)
+    output = capsys.readouterr().out
+    assert "frontend.load_balancer: client" in output
+    assert "SRT_FRONTEND_URLS is resolved at job startup" in output
+    assert "AIPERF_SERVER_URL" in output
+
+
+@pytest.mark.parametrize("reference", ["$SRT_FRONTEND_URLS", "${SRT_FRONTEND_URLS}"])
+def test_frontend_url_alias_requires_client_load_balancing(reference):
+    from marshmallow import ValidationError
+
+    with pytest.raises(ValidationError, match=r"benchmark\.env\.AIPERF_SERVER_URL.*frontend\.load_balancer: client"):
+        _make_config(
+            {
+                "benchmark": {
+                    "type": "custom",
+                    "command": "echo benchmark",
+                    "env": {"AIPERF_SERVER_URL": reference},
+                }
+            }
+        )
+
+
+def test_client_frontend_load_balancing_warns_about_nginx_settings(caplog):
+    nginx_options = {
+        "nginx_session_affinity": True,
+        "nginx_session_affinity_header": "X-Correlation-ID",
+        "nginx_raise_ulimit": True,
+        "nginx_container": "custom-nginx:1.0",
+        "nginx_keepalive_timeout": "30s",
+    }
+    _make_config({"frontend": {"load_balancer": "client", **nginx_options}})
+
+    warning = next(message for message in caplog.messages if message.startswith("frontend.load_balancer: client"))
+    assert all(f"frontend.{option}" in warning for option in nginx_options)
+
+
 # "release ... post-process" on one logical line, or the srtslurm.yaml key itself.
 _NODE_RELEASE_LINE = re.compile(r"releas\w*[^\n]{0,160}post-?process|release_nodes_before_postprocess")
 
@@ -1207,6 +1255,45 @@ class TestDryRunServices:
         assert "start=before_workers" in output
         assert "critical=true" in output
         assert "100gb" in output
+
+    def test_decode_dram_egm_store_and_hicache_client_config(self, capsys, monkeypatch):
+        """An EGM store on the decode nodes, and the HiCache client config the prefill role reads."""
+        # Wide enough that rich keeps the service command and the env path on one line each.
+        monkeypatch.setenv("COLUMNS", "250")
+        mooncake = {"disaggregation-transfer-backend": "mooncake"}
+        config = _make_config(
+            {
+                "engine": "sglang",
+                "roles": {
+                    "prefill": {"args": {**mooncake, "hicache-storage-backend": "mooncake"}},
+                    "decode": {"args": mooncake},
+                },
+                "services": [
+                    {
+                        "name": "mooncake-master",
+                        "type": "mooncake-master",
+                        "args": ["--allocation_strategy=free_ratio_first"],
+                        "options": {"store_config": {"metadata_server": "P2PHANDSHAKE", "protocol": "nvlink"}},
+                    },
+                    {
+                        "name": "decode-dram",
+                        "type": "mooncake-store",
+                        "placement": {"node": "decode"},
+                        "options": {"egm": {"lend_gib_per_socket": 400}},
+                    },
+                ],
+            }
+        )
+        show_config_details(config)
+        output = capsys.readouterr().out
+        assert "--allocation_strategy=free_ratio_first" in output
+        assert "decode-dram type=mooncake-store placement=decode start=before_workers critical=true" in output
+        assert "python3 /srtctl-runtime/mooncake_egm_store.py supervise --lend-gib-per-socket=400" in output
+        assert "SGLANG_HICACHE_MOONCAKE_CONFIG_PATH (prefill)" in output
+        assert "/logs/mooncake_store_config.json (auto)" in output
+        assert '"protocol": "nvlink"' in output
+        assert '"master_server_address": "<infra_ip>:8700"' in output
+        assert "SGLANG_HICACHE_MOONCAKE_CONFIG_PATH (decode)" not in output
 
     def test_no_services_omits_the_panel(self, capsys):
         # No discovery plane (static frontend), no tachometer: nothing declared, nothing implied.

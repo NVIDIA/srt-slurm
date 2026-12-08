@@ -1,0 +1,744 @@
+schema_version: 1
+srtctl: <version>
+job:
+  name: qwen3-30b-a3b-vllm-llm-d-dp-ranks
+  total_nodes: 2
+processes:
+  agg/0/0/dp0:
+    command:
+    - vllm serve Qwen/Qwen3-30B-A3B
+    - --data-parallel-address <ip:node0>
+    - --data-parallel-external-lb
+    - --data-parallel-rank 0
+    - --data-parallel-rpc-port 8400
+    - --data-parallel-size 16
+    - --device-ids 0
+    - --enable-expert-parallel
+    - --host 0.0.0.0
+    - '--kv-events-config {"publisher": "zmq", "topic": "kv@<ip:node0>:6100@Qwen/Qwen3-30B-A3B", "enable_kv_cache_events": true, "endpoint": "tcp://<ip:node0>:5557"}'
+    - --max-model-len 4096
+    - --port 6100
+    - --served-model-name Qwen/Qwen3-30B-A3B
+    - --tensor-parallel-size 1
+    env:
+      DYN_VLLM_KV_EVENT_PORT: '3000'
+      HEAD_NODE_IP: <ip:node0>
+      PYTHONUNBUFFERED: '1'
+      VLLM_NIXL_SIDE_CHANNEL_HOST: <ip:node0>
+      VLLM_NIXL_SIDE_CHANNEL_PORT: '5400'
+    gpus:
+    - 0
+    node: node0
+    paths:
+      container: null
+      image: llm-d-vllm
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:DYN_VLLM_KV_EVENT_PORT: 3000 (serves, kv_events)
+      env:VLLM_NIXL_SIDE_CHANNEL_PORT: 5400 (serves, nixl)
+      flag:--data-parallel-rpc-port: 8400 (serves, dp_rpc)
+      flag:--kv-events-config.endpoint: <ip:node0>:5557 (llm_d_epp_kv_events)
+      flag:--kv-events-config.topic: <ip:node0>:6100 (http)
+      flag:--port: 6100 (serves, http)
+  agg/0/0/dp1:
+    command:
+    - vllm serve Qwen/Qwen3-30B-A3B
+    - --data-parallel-address <ip:node0>
+    - --data-parallel-external-lb
+    - --data-parallel-rank 1
+    - --data-parallel-rpc-port 8400
+    - --data-parallel-size 16
+    - --device-ids 1
+    - --enable-expert-parallel
+    - --host 0.0.0.0
+    - '--kv-events-config {"publisher": "zmq", "topic": "kv@<ip:node0>:6132@Qwen/Qwen3-30B-A3B", "enable_kv_cache_events": true, "endpoint": "tcp://<ip:node0>:5556"}'
+    - --max-model-len 4096
+    - --port 6132
+    - --served-model-name Qwen/Qwen3-30B-A3B
+    - --tensor-parallel-size 1
+    env:
+      DYN_VLLM_KV_EVENT_PORT: '3001'
+      HEAD_NODE_IP: <ip:node0>
+      PYTHONUNBUFFERED: '1'
+      VLLM_NIXL_SIDE_CHANNEL_HOST: <ip:node0>
+      VLLM_NIXL_SIDE_CHANNEL_PORT: '5400'
+    gpus:
+    - 1
+    node: node0
+    paths:
+      container: null
+      image: llm-d-vllm
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:DYN_VLLM_KV_EVENT_PORT: 3001 (serves, kv_events)
+      env:VLLM_NIXL_SIDE_CHANNEL_PORT: 5400 (serves, nixl)
+      flag:--data-parallel-rpc-port: 8400 (serves, dp_rpc)
+      flag:--kv-events-config.endpoint: <ip:node0>:5556
+      flag:--kv-events-config.topic: <ip:node0>:6132 (http)
+      flag:--port: 6132 (serves, http)
+  agg/0/0/dp2:
+    command:
+    - vllm serve Qwen/Qwen3-30B-A3B
+    - --data-parallel-address <ip:node0>
+    - --data-parallel-external-lb
+    - --data-parallel-rank 2
+    - --data-parallel-rpc-port 8400
+    - --data-parallel-size 16
+    - --device-ids 2
+    - --enable-expert-parallel
+    - --host 0.0.0.0
+    - '--kv-events-config {"publisher": "zmq", "topic": "kv@<ip:node0>:6164@Qwen/Qwen3-30B-A3B", "enable_kv_cache_events": true, "endpoint": "tcp://<ip:node0>:5555"}'
+    - --max-model-len 4096
+    - --port 6164
+    - --served-model-name Qwen/Qwen3-30B-A3B
+    - --tensor-parallel-size 1
+    env:
+      DYN_VLLM_KV_EVENT_PORT: '3002'
+      HEAD_NODE_IP: <ip:node0>
+      PYTHONUNBUFFERED: '1'
+      VLLM_NIXL_SIDE_CHANNEL_HOST: <ip:node0>
+      VLLM_NIXL_SIDE_CHANNEL_PORT: '5400'
+    gpus:
+    - 2
+    node: node0
+    paths:
+      container: null
+      image: llm-d-vllm
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:DYN_VLLM_KV_EVENT_PORT: 3002 (serves, kv_events)
+      env:VLLM_NIXL_SIDE_CHANNEL_PORT: 5400 (serves, nixl)
+      flag:--data-parallel-rpc-port: 8400 (serves, dp_rpc)
+      flag:--kv-events-config.endpoint: <ip:node0>:5555
+      flag:--kv-events-config.topic: <ip:node0>:6164 (http)
+      flag:--port: 6164 (serves, http)
+  agg/0/0/dp3:
+    command:
+    - vllm serve Qwen/Qwen3-30B-A3B
+    - --data-parallel-address <ip:node0>
+    - --data-parallel-external-lb
+    - --data-parallel-rank 3
+    - --data-parallel-rpc-port 8400
+    - --data-parallel-size 16
+    - --device-ids 3
+    - --enable-expert-parallel
+    - --host 0.0.0.0
+    - '--kv-events-config {"publisher": "zmq", "topic": "kv@<ip:node0>:6196@Qwen/Qwen3-30B-A3B", "enable_kv_cache_events": true, "endpoint": "tcp://<ip:node0>:5554"}'
+    - --max-model-len 4096
+    - --port 6196
+    - --served-model-name Qwen/Qwen3-30B-A3B
+    - --tensor-parallel-size 1
+    env:
+      DYN_VLLM_KV_EVENT_PORT: '3003'
+      HEAD_NODE_IP: <ip:node0>
+      PYTHONUNBUFFERED: '1'
+      VLLM_NIXL_SIDE_CHANNEL_HOST: <ip:node0>
+      VLLM_NIXL_SIDE_CHANNEL_PORT: '5400'
+    gpus:
+    - 3
+    node: node0
+    paths:
+      container: null
+      image: llm-d-vllm
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:DYN_VLLM_KV_EVENT_PORT: 3003 (serves, kv_events)
+      env:VLLM_NIXL_SIDE_CHANNEL_PORT: 5400 (serves, nixl)
+      flag:--data-parallel-rpc-port: 8400 (serves, dp_rpc)
+      flag:--kv-events-config.endpoint: <ip:node0>:5554
+      flag:--kv-events-config.topic: <ip:node0>:6196 (http)
+      flag:--port: 6196 (serves, http)
+  agg/0/0/dp4:
+    command:
+    - vllm serve Qwen/Qwen3-30B-A3B
+    - --data-parallel-address <ip:node0>
+    - --data-parallel-external-lb
+    - --data-parallel-rank 4
+    - --data-parallel-rpc-port 8400
+    - --data-parallel-size 16
+    - --device-ids 4
+    - --enable-expert-parallel
+    - --host 0.0.0.0
+    - '--kv-events-config {"publisher": "zmq", "topic": "kv@<ip:node0>:6228@Qwen/Qwen3-30B-A3B", "enable_kv_cache_events": true, "endpoint": "tcp://<ip:node0>:5553"}'
+    - --max-model-len 4096
+    - --port 6228
+    - --served-model-name Qwen/Qwen3-30B-A3B
+    - --tensor-parallel-size 1
+    env:
+      DYN_VLLM_KV_EVENT_PORT: '3004'
+      HEAD_NODE_IP: <ip:node0>
+      PYTHONUNBUFFERED: '1'
+      VLLM_NIXL_SIDE_CHANNEL_HOST: <ip:node0>
+      VLLM_NIXL_SIDE_CHANNEL_PORT: '5400'
+    gpus:
+    - 4
+    node: node0
+    paths:
+      container: null
+      image: llm-d-vllm
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:DYN_VLLM_KV_EVENT_PORT: 3004 (serves, kv_events)
+      env:VLLM_NIXL_SIDE_CHANNEL_PORT: 5400 (serves, nixl)
+      flag:--data-parallel-rpc-port: 8400 (serves, dp_rpc)
+      flag:--kv-events-config.endpoint: <ip:node0>:5553
+      flag:--kv-events-config.topic: <ip:node0>:6228 (http)
+      flag:--port: 6228 (serves, http)
+  agg/0/0/dp5:
+    command:
+    - vllm serve Qwen/Qwen3-30B-A3B
+    - --data-parallel-address <ip:node0>
+    - --data-parallel-external-lb
+    - --data-parallel-rank 5
+    - --data-parallel-rpc-port 8400
+    - --data-parallel-size 16
+    - --device-ids 5
+    - --enable-expert-parallel
+    - --host 0.0.0.0
+    - '--kv-events-config {"publisher": "zmq", "topic": "kv@<ip:node0>:6260@Qwen/Qwen3-30B-A3B", "enable_kv_cache_events": true, "endpoint": "tcp://<ip:node0>:5552"}'
+    - --max-model-len 4096
+    - --port 6260
+    - --served-model-name Qwen/Qwen3-30B-A3B
+    - --tensor-parallel-size 1
+    env:
+      DYN_VLLM_KV_EVENT_PORT: '3005'
+      HEAD_NODE_IP: <ip:node0>
+      PYTHONUNBUFFERED: '1'
+      VLLM_NIXL_SIDE_CHANNEL_HOST: <ip:node0>
+      VLLM_NIXL_SIDE_CHANNEL_PORT: '5400'
+    gpus:
+    - 5
+    node: node0
+    paths:
+      container: null
+      image: llm-d-vllm
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:DYN_VLLM_KV_EVENT_PORT: 3005 (serves, kv_events)
+      env:VLLM_NIXL_SIDE_CHANNEL_PORT: 5400 (serves, nixl)
+      flag:--data-parallel-rpc-port: 8400 (serves, dp_rpc)
+      flag:--kv-events-config.endpoint: <ip:node0>:5552
+      flag:--kv-events-config.topic: <ip:node0>:6260 (http)
+      flag:--port: 6260 (serves, http)
+  agg/0/0/dp6:
+    command:
+    - vllm serve Qwen/Qwen3-30B-A3B
+    - --data-parallel-address <ip:node0>
+    - --data-parallel-external-lb
+    - --data-parallel-rank 6
+    - --data-parallel-rpc-port 8400
+    - --data-parallel-size 16
+    - --device-ids 6
+    - --enable-expert-parallel
+    - --host 0.0.0.0
+    - '--kv-events-config {"publisher": "zmq", "topic": "kv@<ip:node0>:6292@Qwen/Qwen3-30B-A3B", "enable_kv_cache_events": true, "endpoint": "tcp://<ip:node0>:5551"}'
+    - --max-model-len 4096
+    - --port 6292
+    - --served-model-name Qwen/Qwen3-30B-A3B
+    - --tensor-parallel-size 1
+    env:
+      DYN_VLLM_KV_EVENT_PORT: '3006'
+      HEAD_NODE_IP: <ip:node0>
+      PYTHONUNBUFFERED: '1'
+      VLLM_NIXL_SIDE_CHANNEL_HOST: <ip:node0>
+      VLLM_NIXL_SIDE_CHANNEL_PORT: '5400'
+    gpus:
+    - 6
+    node: node0
+    paths:
+      container: null
+      image: llm-d-vllm
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:DYN_VLLM_KV_EVENT_PORT: 3006 (serves, kv_events)
+      env:VLLM_NIXL_SIDE_CHANNEL_PORT: 5400 (serves, nixl)
+      flag:--data-parallel-rpc-port: 8400 (serves, dp_rpc)
+      flag:--kv-events-config.endpoint: <ip:node0>:5551
+      flag:--kv-events-config.topic: <ip:node0>:6292 (http)
+      flag:--port: 6292 (serves, http)
+  agg/0/0/dp7:
+    command:
+    - vllm serve Qwen/Qwen3-30B-A3B
+    - --data-parallel-address <ip:node0>
+    - --data-parallel-external-lb
+    - --data-parallel-rank 7
+    - --data-parallel-rpc-port 8400
+    - --data-parallel-size 16
+    - --device-ids 7
+    - --enable-expert-parallel
+    - --host 0.0.0.0
+    - '--kv-events-config {"publisher": "zmq", "topic": "kv@<ip:node0>:6324@Qwen/Qwen3-30B-A3B", "enable_kv_cache_events": true, "endpoint": "tcp://<ip:node0>:5550"}'
+    - --max-model-len 4096
+    - --port 6324
+    - --served-model-name Qwen/Qwen3-30B-A3B
+    - --tensor-parallel-size 1
+    env:
+      DYN_VLLM_KV_EVENT_PORT: '3007'
+      HEAD_NODE_IP: <ip:node0>
+      PYTHONUNBUFFERED: '1'
+      VLLM_NIXL_SIDE_CHANNEL_HOST: <ip:node0>
+      VLLM_NIXL_SIDE_CHANNEL_PORT: '5400'
+    gpus:
+    - 7
+    node: node0
+    paths:
+      container: null
+      image: llm-d-vllm
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:DYN_VLLM_KV_EVENT_PORT: 3007 (serves, kv_events)
+      env:VLLM_NIXL_SIDE_CHANNEL_PORT: 5400 (serves, nixl)
+      flag:--data-parallel-rpc-port: 8400 (serves, dp_rpc)
+      flag:--kv-events-config.endpoint: <ip:node0>:5550
+      flag:--kv-events-config.topic: <ip:node0>:6324 (http)
+      flag:--port: 6324 (serves, http)
+  agg/0/1/dp8:
+    command:
+    - vllm serve Qwen/Qwen3-30B-A3B
+    - --data-parallel-address <ip:node0>
+    - --data-parallel-external-lb
+    - --data-parallel-rank 8
+    - --data-parallel-rpc-port 8400
+    - --data-parallel-size 16
+    - --device-ids 0
+    - --enable-expert-parallel
+    - --host 0.0.0.0
+    - '--kv-events-config {"publisher": "zmq", "topic": "kv@<ip:node1>:6100@Qwen/Qwen3-30B-A3B", "enable_kv_cache_events": true, "endpoint": "tcp://<ip:node0>:5549"}'
+    - --max-model-len 4096
+    - --port 6100
+    - --served-model-name Qwen/Qwen3-30B-A3B
+    - --tensor-parallel-size 1
+    env:
+      DYN_VLLM_KV_EVENT_PORT: '3008'
+      HEAD_NODE_IP: <ip:node0>
+      PYTHONUNBUFFERED: '1'
+      VLLM_NIXL_SIDE_CHANNEL_HOST: <ip:node1>
+      VLLM_NIXL_SIDE_CHANNEL_PORT: '5400'
+    gpus:
+    - 0
+    node: node1
+    paths:
+      container: null
+      image: llm-d-vllm
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:DYN_VLLM_KV_EVENT_PORT: 3008 (serves, kv_events)
+      env:VLLM_NIXL_SIDE_CHANNEL_PORT: 5400 (serves, nixl)
+      flag:--data-parallel-rpc-port: 8400 (serves, dp_rpc)
+      flag:--kv-events-config.endpoint: <ip:node0>:5549
+      flag:--kv-events-config.topic: <ip:node1>:6100 (http)
+      flag:--port: 6100 (serves, http)
+  agg/0/1/dp9:
+    command:
+    - vllm serve Qwen/Qwen3-30B-A3B
+    - --data-parallel-address <ip:node0>
+    - --data-parallel-external-lb
+    - --data-parallel-rank 9
+    - --data-parallel-rpc-port 8400
+    - --data-parallel-size 16
+    - --device-ids 1
+    - --enable-expert-parallel
+    - --host 0.0.0.0
+    - '--kv-events-config {"publisher": "zmq", "topic": "kv@<ip:node1>:6132@Qwen/Qwen3-30B-A3B", "enable_kv_cache_events": true, "endpoint": "tcp://<ip:node0>:5548"}'
+    - --max-model-len 4096
+    - --port 6132
+    - --served-model-name Qwen/Qwen3-30B-A3B
+    - --tensor-parallel-size 1
+    env:
+      DYN_VLLM_KV_EVENT_PORT: '3009'
+      HEAD_NODE_IP: <ip:node0>
+      PYTHONUNBUFFERED: '1'
+      VLLM_NIXL_SIDE_CHANNEL_HOST: <ip:node1>
+      VLLM_NIXL_SIDE_CHANNEL_PORT: '5400'
+    gpus:
+    - 1
+    node: node1
+    paths:
+      container: null
+      image: llm-d-vllm
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:DYN_VLLM_KV_EVENT_PORT: 3009 (serves, kv_events)
+      env:VLLM_NIXL_SIDE_CHANNEL_PORT: 5400 (serves, nixl)
+      flag:--data-parallel-rpc-port: 8400 (serves, dp_rpc)
+      flag:--kv-events-config.endpoint: <ip:node0>:5548
+      flag:--kv-events-config.topic: <ip:node1>:6132 (http)
+      flag:--port: 6132 (serves, http)
+  agg/0/1/dp10:
+    command:
+    - vllm serve Qwen/Qwen3-30B-A3B
+    - --data-parallel-address <ip:node0>
+    - --data-parallel-external-lb
+    - --data-parallel-rank 10
+    - --data-parallel-rpc-port 8400
+    - --data-parallel-size 16
+    - --device-ids 2
+    - --enable-expert-parallel
+    - --host 0.0.0.0
+    - '--kv-events-config {"publisher": "zmq", "topic": "kv@<ip:node1>:6164@Qwen/Qwen3-30B-A3B", "enable_kv_cache_events": true, "endpoint": "tcp://<ip:node0>:5547"}'
+    - --max-model-len 4096
+    - --port 6164
+    - --served-model-name Qwen/Qwen3-30B-A3B
+    - --tensor-parallel-size 1
+    env:
+      DYN_VLLM_KV_EVENT_PORT: '3010'
+      HEAD_NODE_IP: <ip:node0>
+      PYTHONUNBUFFERED: '1'
+      VLLM_NIXL_SIDE_CHANNEL_HOST: <ip:node1>
+      VLLM_NIXL_SIDE_CHANNEL_PORT: '5400'
+    gpus:
+    - 2
+    node: node1
+    paths:
+      container: null
+      image: llm-d-vllm
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:DYN_VLLM_KV_EVENT_PORT: 3010 (serves, kv_events)
+      env:VLLM_NIXL_SIDE_CHANNEL_PORT: 5400 (serves, nixl)
+      flag:--data-parallel-rpc-port: 8400 (serves, dp_rpc)
+      flag:--kv-events-config.endpoint: <ip:node0>:5547
+      flag:--kv-events-config.topic: <ip:node1>:6164 (http)
+      flag:--port: 6164 (serves, http)
+  agg/0/1/dp11:
+    command:
+    - vllm serve Qwen/Qwen3-30B-A3B
+    - --data-parallel-address <ip:node0>
+    - --data-parallel-external-lb
+    - --data-parallel-rank 11
+    - --data-parallel-rpc-port 8400
+    - --data-parallel-size 16
+    - --device-ids 3
+    - --enable-expert-parallel
+    - --host 0.0.0.0
+    - '--kv-events-config {"publisher": "zmq", "topic": "kv@<ip:node1>:6196@Qwen/Qwen3-30B-A3B", "enable_kv_cache_events": true, "endpoint": "tcp://<ip:node0>:5546"}'
+    - --max-model-len 4096
+    - --port 6196
+    - --served-model-name Qwen/Qwen3-30B-A3B
+    - --tensor-parallel-size 1
+    env:
+      DYN_VLLM_KV_EVENT_PORT: '3011'
+      HEAD_NODE_IP: <ip:node0>
+      PYTHONUNBUFFERED: '1'
+      VLLM_NIXL_SIDE_CHANNEL_HOST: <ip:node1>
+      VLLM_NIXL_SIDE_CHANNEL_PORT: '5400'
+    gpus:
+    - 3
+    node: node1
+    paths:
+      container: null
+      image: llm-d-vllm
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:DYN_VLLM_KV_EVENT_PORT: 3011 (serves, kv_events)
+      env:VLLM_NIXL_SIDE_CHANNEL_PORT: 5400 (serves, nixl)
+      flag:--data-parallel-rpc-port: 8400 (serves, dp_rpc)
+      flag:--kv-events-config.endpoint: <ip:node0>:5546
+      flag:--kv-events-config.topic: <ip:node1>:6196 (http)
+      flag:--port: 6196 (serves, http)
+  agg/0/1/dp12:
+    command:
+    - vllm serve Qwen/Qwen3-30B-A3B
+    - --data-parallel-address <ip:node0>
+    - --data-parallel-external-lb
+    - --data-parallel-rank 12
+    - --data-parallel-rpc-port 8400
+    - --data-parallel-size 16
+    - --device-ids 4
+    - --enable-expert-parallel
+    - --host 0.0.0.0
+    - '--kv-events-config {"publisher": "zmq", "topic": "kv@<ip:node1>:6228@Qwen/Qwen3-30B-A3B", "enable_kv_cache_events": true, "endpoint": "tcp://<ip:node0>:5545"}'
+    - --max-model-len 4096
+    - --port 6228
+    - --served-model-name Qwen/Qwen3-30B-A3B
+    - --tensor-parallel-size 1
+    env:
+      DYN_VLLM_KV_EVENT_PORT: '3012'
+      HEAD_NODE_IP: <ip:node0>
+      PYTHONUNBUFFERED: '1'
+      VLLM_NIXL_SIDE_CHANNEL_HOST: <ip:node1>
+      VLLM_NIXL_SIDE_CHANNEL_PORT: '5400'
+    gpus:
+    - 4
+    node: node1
+    paths:
+      container: null
+      image: llm-d-vllm
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:DYN_VLLM_KV_EVENT_PORT: 3012 (serves, kv_events)
+      env:VLLM_NIXL_SIDE_CHANNEL_PORT: 5400 (serves, nixl)
+      flag:--data-parallel-rpc-port: 8400 (serves, dp_rpc)
+      flag:--kv-events-config.endpoint: <ip:node0>:5545
+      flag:--kv-events-config.topic: <ip:node1>:6228 (http)
+      flag:--port: 6228 (serves, http)
+  agg/0/1/dp13:
+    command:
+    - vllm serve Qwen/Qwen3-30B-A3B
+    - --data-parallel-address <ip:node0>
+    - --data-parallel-external-lb
+    - --data-parallel-rank 13
+    - --data-parallel-rpc-port 8400
+    - --data-parallel-size 16
+    - --device-ids 5
+    - --enable-expert-parallel
+    - --host 0.0.0.0
+    - '--kv-events-config {"publisher": "zmq", "topic": "kv@<ip:node1>:6260@Qwen/Qwen3-30B-A3B", "enable_kv_cache_events": true, "endpoint": "tcp://<ip:node0>:5544"}'
+    - --max-model-len 4096
+    - --port 6260
+    - --served-model-name Qwen/Qwen3-30B-A3B
+    - --tensor-parallel-size 1
+    env:
+      DYN_VLLM_KV_EVENT_PORT: '3013'
+      HEAD_NODE_IP: <ip:node0>
+      PYTHONUNBUFFERED: '1'
+      VLLM_NIXL_SIDE_CHANNEL_HOST: <ip:node1>
+      VLLM_NIXL_SIDE_CHANNEL_PORT: '5400'
+    gpus:
+    - 5
+    node: node1
+    paths:
+      container: null
+      image: llm-d-vllm
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:DYN_VLLM_KV_EVENT_PORT: 3013 (serves, kv_events)
+      env:VLLM_NIXL_SIDE_CHANNEL_PORT: 5400 (serves, nixl)
+      flag:--data-parallel-rpc-port: 8400 (serves, dp_rpc)
+      flag:--kv-events-config.endpoint: <ip:node0>:5544
+      flag:--kv-events-config.topic: <ip:node1>:6260 (http)
+      flag:--port: 6260 (serves, http)
+  agg/0/1/dp14:
+    command:
+    - vllm serve Qwen/Qwen3-30B-A3B
+    - --data-parallel-address <ip:node0>
+    - --data-parallel-external-lb
+    - --data-parallel-rank 14
+    - --data-parallel-rpc-port 8400
+    - --data-parallel-size 16
+    - --device-ids 6
+    - --enable-expert-parallel
+    - --host 0.0.0.0
+    - '--kv-events-config {"publisher": "zmq", "topic": "kv@<ip:node1>:6292@Qwen/Qwen3-30B-A3B", "enable_kv_cache_events": true, "endpoint": "tcp://<ip:node0>:5543"}'
+    - --max-model-len 4096
+    - --port 6292
+    - --served-model-name Qwen/Qwen3-30B-A3B
+    - --tensor-parallel-size 1
+    env:
+      DYN_VLLM_KV_EVENT_PORT: '3014'
+      HEAD_NODE_IP: <ip:node0>
+      PYTHONUNBUFFERED: '1'
+      VLLM_NIXL_SIDE_CHANNEL_HOST: <ip:node1>
+      VLLM_NIXL_SIDE_CHANNEL_PORT: '5400'
+    gpus:
+    - 6
+    node: node1
+    paths:
+      container: null
+      image: llm-d-vllm
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:DYN_VLLM_KV_EVENT_PORT: 3014 (serves, kv_events)
+      env:VLLM_NIXL_SIDE_CHANNEL_PORT: 5400 (serves, nixl)
+      flag:--data-parallel-rpc-port: 8400 (serves, dp_rpc)
+      flag:--kv-events-config.endpoint: <ip:node0>:5543
+      flag:--kv-events-config.topic: <ip:node1>:6292 (http)
+      flag:--port: 6292 (serves, http)
+  agg/0/1/dp15:
+    command:
+    - vllm serve Qwen/Qwen3-30B-A3B
+    - --data-parallel-address <ip:node0>
+    - --data-parallel-external-lb
+    - --data-parallel-rank 15
+    - --data-parallel-rpc-port 8400
+    - --data-parallel-size 16
+    - --device-ids 7
+    - --enable-expert-parallel
+    - --host 0.0.0.0
+    - '--kv-events-config {"publisher": "zmq", "topic": "kv@<ip:node1>:6324@Qwen/Qwen3-30B-A3B", "enable_kv_cache_events": true, "endpoint": "tcp://<ip:node0>:5542"}'
+    - --max-model-len 4096
+    - --port 6324
+    - --served-model-name Qwen/Qwen3-30B-A3B
+    - --tensor-parallel-size 1
+    env:
+      DYN_VLLM_KV_EVENT_PORT: '3015'
+      HEAD_NODE_IP: <ip:node0>
+      PYTHONUNBUFFERED: '1'
+      VLLM_NIXL_SIDE_CHANNEL_HOST: <ip:node1>
+      VLLM_NIXL_SIDE_CHANNEL_PORT: '5400'
+    gpus:
+    - 7
+    node: node1
+    paths:
+      container: null
+      image: llm-d-vllm
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:DYN_VLLM_KV_EVENT_PORT: 3015 (serves, kv_events)
+      env:VLLM_NIXL_SIDE_CHANNEL_PORT: 5400 (serves, nixl)
+      flag:--data-parallel-rpc-port: 8400 (serves, dp_rpc)
+      flag:--kv-events-config.endpoint: <ip:node0>:5542
+      flag:--kv-events-config.topic: <ip:node1>:6324 (http)
+      flag:--port: 6324 (serves, http)
+  benchmark/0/0:
+    command:
+    - bash /srtctl-benchmarks/sa-bench/bench.sh http://localhost:8000 128 128 16x32 inf Qwen/Qwen3-30B-A3B Qwen/Qwen3-30B-A3B false 16 0 0 0.8 10 2  true random  false
+    env:
+      SRTCTL_FRONTEND_TYPE: llm-d
+      SRT_FRONTEND_HOST: <ip:node0>
+      SRT_FRONTEND_PORT: '8000'
+    gpus: null
+    node: node0
+    paths:
+      container: null
+      image: llm-d-vllm
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:SRT_FRONTEND_PORT: 8000 (frontend_public)
+  llm-d-envoy/0/0:
+    command:
+    - envoy -c /logs/llm-d-envoy.yaml
+    - --disable-hot-restart
+    env: {}
+    gpus: null
+    node: node0
+    paths:
+      container: null
+      image: llm-d-vllm
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports: {}
+  llm-d-epp/0/0:
+    command:
+    - epp
+    - --config-file /logs/llm-d-epp-config.yaml
+    - --grpc-health-port 9003
+    - --grpc-port 9002
+    - --metrics-port 9090
+    - --pool-name srtctl
+    - --pool-namespace srtctl
+    - --secure-serving false
+    env: {}
+    gpus: null
+    node: node0
+    paths:
+      container: null
+      image: llm-d-vllm
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      flag:--grpc-health-port: 9003 (serves, llm_d_epp_health)
+      flag:--grpc-port: 9002 (serves, llm_d_epp_grpc)
+      flag:--metrics-port: 9090 (serves, llm_d_epp_metrics)

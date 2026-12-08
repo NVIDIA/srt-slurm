@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 import yaml
 from marshmallow import ValidationError
 
+from srtctl.contract.failures import FailureCode, SrtFailure
 from srtctl.ports import OTEL_GRPC_PORT
 from srtctl.services.config import ServiceReadinessConfig, TcpProbe
 from srtctl.services.exporters import resolve_host_binary
@@ -49,6 +50,7 @@ class OtelCollectorService(ServiceKind):
     """Host-native collector, ready before Dynamo starts and stopped after it flushes."""
 
     builds_command = True
+    telemetry = True
     default_start = "before_workers"
     default_critical = True
     option_keys = ("binary", "port")
@@ -73,7 +75,8 @@ class OtelCollectorService(ServiceKind):
     def prepare(self, service: ServiceConfig, runtime: RuntimeContext, config: SrtConfig) -> None:
         binary = str(service.options.get("binary", DEFAULT_OTEL_BINARY))
         if resolve_host_binary(binary) is None:
-            raise RuntimeError(f"OTel collector binary {binary!r} not found; run make setup ARCH=<compute_arch>")
+            message = f"OTel collector binary {binary!r} not found; run make setup ARCH=<compute_arch>"
+            raise SrtFailure(FailureCode.INFRA_SERVICE_FAILED, message)
         output = runtime.log_dir / "otel"
         output.mkdir(parents=True, exist_ok=True)
         signals = ("traces", "logs")

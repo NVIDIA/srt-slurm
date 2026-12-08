@@ -58,6 +58,7 @@ class AtomeshFrontend(StaticRouterFrontend):
         if isinstance(backend, AtomBackend):
             if any(not isinstance(role_backend, AtomBackend) for _, role_backend in config.active_role_backends()):
                 raise ValueError("ATOMesh requires the same backend type on every worker role")
+            self._validate_atom_grpc_mode(config)
             return
         if not isinstance(backend, VLLMBackend):
             raise ValueError("frontend.type: atomesh requires backend.type: atom or vllm")  # noqa: TRY004 - recipe validation
@@ -93,6 +94,25 @@ class AtomeshFrontend(StaticRouterFrontend):
                 raise ValueError(
                     "ATOMesh reads KV-event sources from ATOM's /kv_event_sources, which native vLLM does not "
                     f"serve; drop roles.{mode}.kv_events"
+                )
+
+    def _validate_atom_grpc_mode(self, config: Any) -> None:
+        """Reject gRPC-mode layouts ATOM and AToMesh cannot serve.
+
+        AToMesh switches its whole data plane to gRPC once any worker URL is ``grpc://``, so
+        prefill and decode must agree on ``grpc-mode``. ATOM serves ``--grpc-port`` from the
+        engine process only, so a gRPC-mode role needs ``api-server-count`` 1.
+        """
+        modes = ("prefill", "decode") if config.topology.is_disaggregated else ("agg",)
+        for mode in modes:
+            config.backend_for_role(mode).validate_grpc_mode(mode)
+        if config.topology.is_disaggregated:
+            prefill = config.backend_for_role("prefill").is_grpc_mode("prefill")
+            decode = config.backend_for_role("decode").is_grpc_mode("decode")
+            if prefill != decode:
+                raise ValueError(
+                    "frontend.type: atomesh routes every worker over gRPC once one is grpc://; "
+                    "set grpc-mode in both roles.prefill.args and roles.decode.args, or in neither"
                 )
 
     def _validate_moriio_workers(self, config: Any) -> None:
@@ -145,6 +165,15 @@ class AtomeshFrontend(StaticRouterFrontend):
         if isinstance(backend, AtomBackend):
             return None
         return super().worker_metrics_path(backend, mode)
+
+    def worker_endpoint_port(self, process: Process, config: Any, runtime: RuntimeContext) -> int | None:
+        """A gRPC-mode ATOM worker serves gRPC on ``http_port`` and its HTTP API on ``grpc_http_port``.
+
+        Benchmarks, profilers and the relaunch readiness probe speak HTTP, so they get the HTTP server.
+        """
+        if process.grpc_http_port is not None:
+            return process.grpc_http_port
+        return super().worker_endpoint_port(process, config, runtime)
 
     def worker_bootstrap_port(self, backend: Any, process: Process) -> int | None:
         """The port ATOMesh is given beside a worker's URL (``--prefill <url> <port>``).

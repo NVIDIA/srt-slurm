@@ -4,7 +4,7 @@
 """Shared helpers for lifecycle-coupled native engine and Dynamo sidecars."""
 
 import shlex
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
     from srtctl.core.runtime import RuntimeContext
@@ -41,11 +41,14 @@ def build_sidecar_launch_command(
     grpc_port: int,
     engine_name: str,
     startup_timeout: int,
-    rank_zero_only: bool = False,
+    sidecar_ranks: Literal["all", "global_zero", "local_zero"] = "all",
 ) -> list[str]:
     """Supervise an engine and optional sidecar; spontaneous exits are failures.
 
     Headless followers pass sidecar=None and skip the local gRPC wait.
+    ``sidecar_ranks`` restricts which MPI ranks spawn the sidecar: ``global_zero``
+    runs one on ``SLURM_PROCID == 0`` (the leader node); ``local_zero`` runs one
+    per node on ``SLURM_LOCALID == 0`` (leader plus node-local follower relays).
 
     Readiness is a LISTEN socket on the port in ``/proc/net/tcp{,6}``, not a
     connect: a loopback connect can be handed the destination port as its
@@ -56,15 +59,16 @@ def build_sidecar_launch_command(
     if startup_timeout < 1:
         raise ValueError(f"sidecar_startup_timeout must be at least 1, got {startup_timeout}")
 
+    rank_env = {"global_zero": "SLURM_PROCID", "local_zero": "SLURM_LOCALID"}.get(sidecar_ranks)
     rank_guard = ""
-    if rank_zero_only:
-        rank_guard = """if [[ "${SLURM_PROCID:-0}" != "0" ]]; then
+    if rank_env is not None:
+        rank_guard = f"""if [[ "${{{rank_env}:-0}}" != "0" ]]; then
     set +e
-    wait "${ENGINE_PID}"
+    wait "${{ENGINE_PID}}"
     status=$?
     set -e
-    if [[ "${status}" == 0 ]]; then status=1; fi
-    exit "${status}"
+    if [[ "${{status}}" == 0 ]]; then status=1; fi
+    exit "${{status}}"
 fi
 """
 

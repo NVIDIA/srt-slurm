@@ -39,7 +39,7 @@ from rich.table import Table
 from rich.text import Text
 from ruamel.yaml.error import YAMLError as RuamelYAMLError
 
-from srtctl.backends import VLLMBackend, VLLMMooncakeKVStoreConfig
+from srtctl.backends import SGLangBackend, VLLMBackend, VLLMMooncakeKVStoreConfig
 from srtctl.backends.base import WorkerMode
 from srtctl.cli.apply_report import ApplyReport
 from srtctl.contract.failures import FailureCode, InvocationError, SrtFailure, reraise_as
@@ -84,6 +84,7 @@ from srtctl.core.schema import SrtConfig, installs_dynamo
 from srtctl.core.status import create_job_record
 from srtctl.core.validation import preflight_config_variants
 from srtctl.frontends.dynamo import router_policy_config_path
+from srtctl.launch_plan import LAUNCH_PLAN_FILENAME, write_launch_plan
 from srtctl.ports import FRONTEND_PUBLIC_PORT, MOONCAKE_MASTER_PORT
 from srtctl.runtime_scripts.dynamo_wheels import arch_from_binary, detect_target_arch
 from srtctl.status_server.server import add_arguments as add_status_server_arguments
@@ -281,6 +282,8 @@ def show_config_details(config: SrtConfig) -> None:
     config is correct before submitting.
     """
     console.print(f"Launcher: {get_launcher().name}")
+    if config.frontend.client_side_load_balancing:
+        console.print("frontend.load_balancer: client (SRT_FRONTEND_URLS is resolved at job startup)", crop=False)
     docker_args = get_srtslurm_setting("docker_args")
     if docker_args:
         console.print(f"Extra docker run args: {' '.join(docker_args)}", crop=False)
@@ -953,6 +956,18 @@ def show_config_details(config: SrtConfig) -> None:
                         f"store_config ({mode})",
                         json.dumps(backend.build_mooncake_store_config("<infra_ip>", mode), indent=2),
                     )
+            elif isinstance(backend, SGLangBackend) and backend.mooncake_store_configs("<infra_ip>", "<model>"):
+                # HiCache Mooncake roles read the client config rendered from options.store_config.
+                for mode in backend.hicache_mooncake_modes():
+                    path = backend.get_mooncake_worker_env("<infra_ip>", "<worker_ip>", mode)
+                    details.add_row(
+                        "mooncake",
+                        f"SGLANG_HICACHE_MOONCAKE_CONFIG_PATH ({mode})",
+                        f"{path['SGLANG_HICACHE_MOONCAKE_CONFIG_PATH']} (auto)",
+                    )
+                details.add_row(
+                    "mooncake", "store_config", json.dumps(backend.build_mooncake_store_config("<infra_ip>"), indent=2)
+                )
             elif isinstance(backend, TRTLLMBackend):
                 # One client config per role using the mooncake-store connector; the
                 # role's workers read it through MOONCAKE_CONFIG_PATH. model_key defaults
@@ -1275,6 +1290,30 @@ def render_placement(config: SrtConfig) -> dict[str, Any]:
     }
 
 
+def _write_launch_plan(
+    render_dir: Path, runtime_config_filename: str, *, heterogeneous: bool, serve_only: bool, srtctl_source: Path
+) -> None:
+    """Write ``launch_plan.yaml`` next to ``render.json``, or say why there is none.
+
+    The plan is a description for readers: the rest of the render stands without it,
+    so no failure while recording it (the mock orchestrator may even call sys.exit)
+    stops the render; it prints a warning instead.
+    """
+    plan_path = render_dir / LAUNCH_PLAN_FILENAME
+    # A plan left by an earlier render of this directory would describe another job.
+    plan_path.unlink(missing_ok=True)
+    if heterogeneous:
+        console.print(f"[dim]{LAUNCH_PLAN_FILENAME}: not written for a heterogeneous job[/]")
+        return
+    try:
+        write_launch_plan(
+            render_dir / runtime_config_filename, plan_path, srtctl_source=srtctl_source, serve_only=serve_only
+        )
+    except (Exception, SystemExit) as exc:
+        logger.debug("launch plan failed", exc_info=True)
+        console.print(f"[yellow]⚠ {LAUNCH_PLAN_FILENAME} not written:[/] {exc}")
+
+
 def _render_to_dir(
     render_dir: Path,
     script_content: str,
@@ -1283,8 +1322,10 @@ def _render_to_dir(
     source_config_path: Path,
     runtime_config_filename: str,
     runtime_config_text: str | None,
+    srtctl_source: Path,
+    serve_only: bool = False,
 ) -> str:
-    """Write the sbatch script and the recipe(s) it stages into render_dir.
+    """Write the sbatch script, the recipe(s) it stages, and its launch plan into render_dir.
 
     A rendered script is submitted by someone else, so it has to carry everything
     ``submit_with_orchestrator`` would otherwise arrange after sbatch returns: the
@@ -1306,6 +1347,13 @@ def _render_to_dir(
     script_path.chmod(0o755)
     placement = {**render_placement(config), "script": str(script_path.resolve())}
     (render_dir / "render.json").write_text(json.dumps(placement, indent=2) + "\n")
+    _write_launch_plan(
+        render_dir,
+        runtime_config_filename,
+        heterogeneous=bool(placement["heterogeneous"]),
+        serve_only=serve_only,
+        srtctl_source=srtctl_source,
+    )
     console.print(f"[bold cyan]📝 Rendered:[/] {config.name} -> {script_path}")
     _print_running_summary(config, console)
     print(str(script_path.resolve()), flush=True)
@@ -1427,6 +1475,8 @@ def submit_with_orchestrator(
             source_config_path=source_config_path or config_path,
             runtime_config_filename=runtime_config_filename,
             runtime_config_text=resolved_runtime_config_text,
+            srtctl_source=srtctl_source,
+            serve_only=serve_only,
         )
 
     # Write script to temp file

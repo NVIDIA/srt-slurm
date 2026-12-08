@@ -52,7 +52,7 @@ env_to_set:
     OTEL_SERVICE_NAME: dynamo-prefill
     PYTHONUNBUFFERED: 1
     TLLM_LOG_LEVEL: INFO
-    TRTLLM_EPLB_SHM_NAME: <random>
+    TRTLLM_EPLB_SHM_NAME: moe_shared_<random>
 srun_options:
     kill-on-bad-exit: 1
     ntasks-per-node: 8
@@ -98,7 +98,7 @@ command: |
         exit "${status}"
     }
     trap cleanup EXIT INT TERM
-    trtllm-llmapi-launch python3 -m tensorrt_llm.commands.serve /model --grpc --grpc-protocol openengine --host 127.0.0.1 --port 19000 --extra_llm_api_options /logs/trtllm_config_prefill.yaml --served_model_name Qwen/Qwen3-0.6B --tensor_parallel_size 8 &
+    trtllm-llmapi-launch python3 -m tensorrt_llm.commands.serve /model --grpc --grpc-protocol openengine --host 127.0.0.1 --port 19000 --extra_llm_api_options /logs/trtllm_config_prefill.yaml --served_model_name Qwen/Qwen3-0.6B --tensor_parallel_size 8 --openengine-enable-load-metrics --openengine-metrics-host 0.0.0.0 --openengine-metrics-port 6100 &
     ENGINE_PID=$!
     if [[ "${SLURM_PROCID:-0}" != "0" ]]; then
         set +e
@@ -161,7 +161,7 @@ env_to_set:
     OTEL_SERVICE_NAME: dynamo-decode
     PYTHONUNBUFFERED: 1
     TLLM_LOG_LEVEL: INFO
-    TRTLLM_EPLB_SHM_NAME: <random>
+    TRTLLM_EPLB_SHM_NAME: moe_shared_<random>
 srun_options:
     distribution: arbitrary
     kill-on-bad-exit: 1
@@ -208,7 +208,7 @@ command: |
         exit "${status}"
     }
     trap cleanup EXIT INT TERM
-    trtllm-llmapi-launch python3 -m tensorrt_llm.commands.serve /model --grpc --grpc-protocol openengine --host 127.0.0.1 --port 19001 --extra_llm_api_options /logs/trtllm_config_decode.yaml --served_model_name Qwen/Qwen3-0.6B --tensor_parallel_size 16 &
+    trtllm-llmapi-launch python3 -m tensorrt_llm.commands.serve /model --grpc --grpc-protocol openengine --host 127.0.0.1 --port 19001 --extra_llm_api_options /logs/trtllm_config_decode.yaml --served_model_name Qwen/Qwen3-0.6B --tensor_parallel_size 16 --openengine-enable-load-metrics --openengine-metrics-host 0.0.0.0 --openengine-metrics-port 6100 &
     ENGINE_PID=$!
     if [[ "${SLURM_PROCID:-0}" != "0" ]]; then
         set +e

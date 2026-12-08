@@ -96,6 +96,7 @@ nav:
           - Miles RL Post-Training: miles.md
   - Run and Operate:
       - Monitoring: monitoring.md
+      - Failure Records: failure-records.md
       - SLURM FAQ: slurm-faq.md
       - Status API: status-api-spec.md
   - Analyze:
@@ -114,6 +115,7 @@ nav:
   - Reference:
       - Schema Reference: schema-reference.md
       - CLI Reference: cli-reference.md
+      - Launch Plan: launch-plan.md
       - Legacy (v1) Recipe Layout: legacy-v1.md
   - Internals:
       - Architecture: architecture.md

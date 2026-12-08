@@ -3,8 +3,12 @@
 """`srtctl render`: the sbatch script `apply` would submit, written out for someone else to submit."""
 
 import logging
+import os
+import signal
 import stat
 import subprocess
+import sys
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -14,6 +18,7 @@ import yaml
 from srtctl.cli import submit
 from srtctl.core.runtime import Nodes, RuntimeContext
 from srtctl.core.schema import SrtConfig
+from srtctl.launch_plan import LaunchPlanError
 
 RECIPE = {
     "schema": 2,
@@ -88,6 +93,60 @@ def test_render_writes_the_placement_sidecar(recipe: Path, tmp_path: Path) -> No
     assert placement["served_model_name"] == "test-model"
     assert placement["benchmark_type"] == "manual"
     assert placement["script"] == str((render_dir / "sbatch_script.sh").resolve())
+
+
+def test_render_writes_the_launch_plan(recipe: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    render_dir = tmp_path / "rendered"
+    with patch.object(submit, "validate_setup"):
+        returned = submit.submit_single(config_path=recipe, render_dir=render_dir, enforce_preflight=False)
+
+    plan = yaml.safe_load((render_dir / "launch_plan.yaml").read_text())
+    assert plan["schema_version"] == 1
+    assert plan["job"] == {"name": "render-me", "total_nodes": 2}
+    assert {"prefill/0/0", "decode/0/0", "frontend/0/0"} <= set(plan["processes"])
+    assert plan["processes"]["decode/0/0"]["node"] == "node1"
+    # Recording the plan prints nothing: the last line of stdout is still the script path.
+    assert capsys.readouterr().out.rstrip().splitlines()[-1] == returned
+
+
+def test_render_writes_no_launch_plan_for_a_heterogeneous_job(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    recipe = tmp_path / "het.yaml"
+    recipe.write_text(yaml.safe_dump({**RECIPE, "resources": {**RECIPE["resources"], "het_jobs": True}}))
+    render_dir = tmp_path / "rendered"
+    render_dir.mkdir()
+    (render_dir / "launch_plan.yaml").write_text("schema_version: 1  # an earlier render's plan\n")
+    with patch.object(submit, "validate_setup"):
+        submit.submit_single(config_path=recipe, render_dir=render_dir, enforce_preflight=False)
+
+    assert not (render_dir / "launch_plan.yaml").exists()
+    assert "#SBATCH hetjob" in (render_dir / "sbatch_script.sh").read_text()
+    captured = capsys.readouterr()
+    assert "launch_plan.yaml: not written for a heterogeneous job" in captured.out + captured.err
+
+
+@pytest.mark.parametrize("failure", [LaunchPlanError("frontend never became healthy"), SystemExit(1)])
+def test_render_warns_and_continues_when_the_launch_plan_fails(
+    recipe: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], failure: BaseException
+) -> None:
+    render_dir = tmp_path / "rendered"
+    with patch.object(submit, "validate_setup"), patch.object(submit, "write_launch_plan", side_effect=failure):
+        returned = submit.submit_single(config_path=recipe, render_dir=render_dir, enforce_preflight=False)
+
+    assert returned == str((render_dir / "sbatch_script.sh").resolve())
+    assert (render_dir / "render.json").exists()
+    assert not (render_dir / "launch_plan.yaml").exists()
+    captured = capsys.readouterr()
+    assert "launch_plan.yaml not written" in captured.out + captured.err
+
+
+def test_render_passes_serve_only_to_the_launch_plan(recipe: Path, tmp_path: Path) -> None:
+    with patch.object(submit, "validate_setup"), patch.object(submit, "write_launch_plan") as write:
+        submit.submit_single(
+            config_path=recipe, render_dir=tmp_path / "rendered", enforce_preflight=False, serve_only=True
+        )
+    assert write.call_args.kwargs["serve_only"] is True
 
 
 @pytest.mark.parametrize("frontend", [False, True])
@@ -234,3 +293,50 @@ def test_job_script_picks_the_venv_for_the_launcher(recipe: Path, env: dict[str,
         check=True,
     )
     assert result.stdout.strip() == f"/src/{venv}"
+
+
+_STUB_COORDINATOR = """\
+import pathlib, signal, sys, time
+marker = pathlib.Path(sys.argv[1])
+signal.signal(signal.SIGTERM, lambda *_: (marker.write_text("SIGTERM"), sys.exit(7)))
+marker.write_text("started")
+time.sleep(30)
+"""
+
+
+def test_batch_script_forwards_sigterm_to_the_coordinator(recipe: Path, tmp_path: Path) -> None:
+    """scancel signals only the batch shell; the coordinator must still get SIGTERM to record it."""
+    marker = tmp_path / "marker"
+    (tmp_path / "coordinator.py").write_text(_STUB_COORDINATOR)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    stubs = {
+        "uv": f'[ "$1" = run ] && exec {sys.executable} {tmp_path}/coordinator.py {marker}\necho uv-stub',
+        "flock": "true",
+    }
+    for name, body in stubs.items():
+        (bin_dir / name).write_text(f"#!/bin/bash\n{body}\n")
+        (bin_dir / name).chmod(0o755)
+    with patch(
+        "srtctl.cli.submit.get_srtslurm_setting", lambda key, *_: str(tmp_path) if key == "srtctl_root" else None
+    ):
+        script = submit.generate_minimal_sbatch_script(
+            config=SrtConfig.from_yaml(recipe), config_path=recipe, output_dir=tmp_path / "out"
+        )
+    (tmp_path / "job.sh").write_text(script)
+
+    job = subprocess.Popen(
+        ["bash", str(tmp_path / "job.sh")],
+        env={**os.environ, "SLURM_JOB_ID": "1"},
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    deadline = time.monotonic() + 10
+    while not (marker.exists() and marker.read_text()) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    job.send_signal(signal.SIGTERM)
+    out, _ = job.communicate(timeout=10)
+
+    assert marker.read_text() == "SIGTERM"
+    assert job.returncode == 7
+    assert "Sweep failed (exit code: 7)" in out

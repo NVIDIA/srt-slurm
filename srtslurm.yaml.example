@@ -155,6 +155,13 @@ model_paths:
 #   #   You are analyzing benchmark failure logs for an LLM serving system.
 #   #   ...
 
+# Failure records each job writes when it fails (docs/failure-records.md).
+# Used only by recipes that set no `reporting` key of their own.
+# reporting:
+#   failures:
+#     file: true     # write <output_dir>/logs/failures.jsonl (default true)
+#     stdout: false  # also print each record as an SRT_FAILURE line in the sweep log (default false)
+
 # Usage:
 # In your job config, you can now use:
 #   model:
