@@ -31,7 +31,7 @@ from srtctl.benchmarks.base import SCRIPTS_DIR
 from srtctl.core.config import load_cluster_config
 from srtctl.core.git_state import GIT_STATE_FILENAME
 from srtctl.core.lockfile import collect_worker_fingerprints, generate_reproduction_report, write_lockfile
-from srtctl.core.schema import DEFAULT_S3_ARCHIVE, DEFAULT_S3_EXCLUDE, AIAnalysisConfig, S3Config
+from srtctl.core.schema import DEFAULT_S3_ARCHIVE, DEFAULT_S3_EXCLUDE, AIAnalysisConfig, S3Config, container_creation_env
 from srtctl.core.slurm import AllocationShrink, get_batch_host, shrink_job_allocation, start_srun_process
 
 if TYPE_CHECKING:
@@ -446,6 +446,8 @@ class PostProcessStageMixin:
                             else str(self.runtime.container_image)
                         ),
                         container_mounts=self.runtime.container_mounts,
+                        bash_preamble=self._build_worker_preamble(),
+                        srun_export_env=container_creation_env(self.config),
                         reuse_container=self.runtime.reuse_container,
                         container_prepare_timeout_seconds=self.runtime.container_prepare_timeout_seconds,
                     )
