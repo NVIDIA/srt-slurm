@@ -281,6 +281,8 @@ def show_config_details(config: SrtConfig) -> None:
     config is correct before submitting.
     """
     console.print(f"Launcher: {get_launcher().name}")
+    if config.frontend.client_side_load_balancing:
+        console.print("frontend.load_balancer: client (SRT_FRONTEND_URLS is resolved at job startup)", crop=False)
     docker_args = get_srtslurm_setting("docker_args")
     if docker_args:
         console.print(f"Extra docker run args: {' '.join(docker_args)}", crop=False)

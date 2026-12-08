@@ -1,0 +1,47 @@
+# Two Dynamo frontends on the non-head worker nodes. AIPerf distributes
+# requests directly across their URLs. Mocker workers require only a tokenizer.
+# Aliases resolve through srtslurm.yaml. See examples/README.md.
+
+schema: 2
+name: qwen3-0.6b-mocker-client-load-balancing
+
+slurm:
+  time_limit: "00:15:00"
+
+model:
+  path: qwen3-0.6b
+  container: sglang
+  precision: bf16
+
+resources:
+  gpu_type: h100
+  gpus_per_node: 8
+
+dynamo:
+  source:
+    pypi: "1.4.2"
+
+frontend:
+  type: dynamo
+  enable_multiple_frontends: true
+  num_additional_frontends: 1
+  load_balancer: client
+
+engine:
+  type: mocker
+  engine_type: vllm
+  speedup_ratio: 100
+
+roles:
+  agg:
+    nodes: 3
+    workers: 3
+
+benchmark:
+  type: custom
+  command: >-
+    python3 -m pip install 'aiperf==0.12.0' &&
+    aiperf profile --url "$AIPERF_SERVER_URL" --model Qwen3-0.6B --tokenizer /model
+    --streaming --concurrency 4 --request-count 50 --artifact-dir /logs/aiperf
+  env:
+    AIPERF_SERVER_URL: $SRT_FRONTEND_URLS

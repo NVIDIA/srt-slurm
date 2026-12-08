@@ -400,6 +400,7 @@ class TestCustomBenchmarkRunner:
 
         from srtctl.backends import TRTLLMBackend
         from srtctl.cli.mixins.benchmark_stage import BenchmarkStageMixin
+        from srtctl.core.schema import FrontendConfig
 
         class Stage(BenchmarkStageMixin):
             @property
@@ -459,7 +460,7 @@ class TestCustomBenchmarkRunner:
             backend=backend,
             backend_type=backend_type,
             dynamo=SimpleNamespace(sidecar=dynamo_sidecar),
-            frontend=SimpleNamespace(type=frontend_type, placement=PlacementConfig()),
+            frontend=FrontendConfig(type=frontend_type),
             profiling=SimpleNamespace(enabled=False),
             topology=SimpleNamespace(num_agg=sum(p.endpoint_mode == "agg" and p.is_leader for p in processes)),
             telemetry=SimpleNamespace(enabled=False),
