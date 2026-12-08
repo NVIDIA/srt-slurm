@@ -294,6 +294,17 @@ def check(src: dict, dst: dict, trtllm_src: Path | None, dynamo_src: Path | None
                 "routing",
                 f"session table holds {have} entries vs {want} in the source; trtllm-serve evicts the oldest session, Dynamo rejects new sessions when full; raise router-session-affinity-max-entries",
             )
+    sticky_ctx_only = (
+        not one_ctx
+        and str(get(src, "frontend.ctx_router.type") or "").lower() == "conversation"
+        and gen_type != "conversation"
+    )
+    if sticky_ctx_only and has_ttl and not get(dst, "frontend.router_policy_config.worker_selection.decode"):
+        rep.add(
+            "WARN",
+            "routing",
+            "source pins prefill by conversation but balances decode; Dynamo's hard session affinity pins decode too; set DYN_ROUTER_SESSION_AFFINITY_MODE=soft and a least-loaded decode policy in frontend.router_policy_config (mapping.md: Sticky prefill, least-loaded decode)",
+        )
     if single_prefill_rule and has_ttl:
         rep.add(
             "WARN",

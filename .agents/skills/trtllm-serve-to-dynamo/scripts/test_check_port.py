@@ -221,3 +221,15 @@ def test_python_worker_rejects_auth_key_arg():
     for r in ("prefill", "decode"):
         dst["roles"][r].pop("sidecar")
     assert ("ERROR", "engine-args") in findings(dst)
+
+
+def test_sticky_prefill_balanced_decode_needs_decode_policy():
+    src = copy.deepcopy(SOURCE)
+    src["roles"]["prefill"]["workers"] = 2
+    src["frontend"]["gen_router"] = {"type": "load_balancing"}
+    dst = copy.deepcopy(GOOD)
+    dst["roles"]["prefill"]["workers"] = 2
+    msg = "balances decode"
+    assert any(msg in m for m in messages(dst, src))
+    dst["frontend"]["router_policy_config"] = {"worker_selection": {"decode": "decode-least-loaded"}}
+    assert not any(msg in m for m in messages(dst, src))

@@ -84,6 +84,32 @@ sessions to decode workers, which unbalanced small-batch decode on DSv4.1
 (max/min requests per worker 1.2–1.4). Use `router-mode: least-loaded` with no
 session TTL there; it matched trtllm-serve.
 
+**Sticky prefill, least-loaded decode.** If the source pins context servers
+by conversation (`conversation`) but balances generation servers
+(`load_balancing`, `round_robin`), and has more than one context server, a
+session TTL alone does not reproduce it: the frontend's session affinity is hard
+by default and pins decode too. Keep prefill pinned and let decode pick the
+least-loaded worker:
+
+```yaml
+frontend:
+  env:
+    DYN_ROUTER_SESSION_AFFINITY_TTL_SECS: "14400"
+    DYN_ROUTER_SESSION_AFFINITY_MODE: soft
+  router_policy_config:
+    worker_selection:
+      decode: decode-least-loaded
+      instances:
+        - name: decode-least-loaded
+          type: dynamo-two-tier-cost-fn
+          parameters:
+            balance_abs_threshold: 1
+            balance_rel_threshold: 1.1
+```
+
+On one agentic sidecar port, worker-env affinity left decode pinned. With
+this frontend config, the sidecar port matched the Python-worker port.
+
 trtllm-serve can route context and generation with different router types.
 Dynamo's `router-mode` covers both phases. For a per-phase policy, use
 `frontend.router_policy_config.worker_selection.prefill` and `.decode` (see
