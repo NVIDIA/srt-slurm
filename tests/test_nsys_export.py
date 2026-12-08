@@ -51,7 +51,7 @@ def test_partial_failure_preserves_other_reports(tmp_path, settings, flags, name
         patch.object(stage, "_postprocess_node", return_value=("node", None)),
         patch("srtctl.cli.mixins.postprocess_stage.start_srun_process", side_effect=launch) as srun,
     ):
-        stage._export_nsys_kernels()
+        stage._dump_nsys_extract()
     assert srun.call_count == 2
     assert sorted(p.name for p in directory.rglob("*") if p.is_file() and p.suffix != ".nsys-rep") == [name]
 
@@ -60,3 +60,21 @@ def test_partial_failure_preserves_other_reports(tmp_path, settings, flags, name
 def test_reject_empty_table_filter(tables):
     with pytest.raises(ValidationError, match="nsys_extract_tables"):
         ProfilingConfig.Schema().load({"nsys_extract_tables": tables})
+
+
+@pytest.mark.parametrize("filename", ["../shared.sqlite", "{stem}.nsys-rep"])
+def test_extract_preserves_reports_on_destination_collision(tmp_path, filename):
+    stage = PostProcessStageMixin()
+    stage.config = MagicMock(roles={"prefill": object(), "decode": object()})
+    stage.config.profiling.nsys_extract_output_file = filename
+    stage.runtime = MagicMock(log_dir=tmp_path)
+    for role in stage.config.roles:
+        directory = tmp_path / "profiles" / role
+        directory.mkdir(parents=True)
+        (directory / "worker.nsys-rep").touch()
+    with (
+        patch.object(stage, "_postprocess_node", return_value=("node", None)),
+        patch("srtctl.cli.mixins.postprocess_stage.start_srun_process") as launch,
+    ):
+        stage._dump_nsys_extract()
+    launch.assert_not_called()

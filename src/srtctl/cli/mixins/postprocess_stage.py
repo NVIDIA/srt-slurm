@@ -21,6 +21,7 @@ import shlex
 import shutil
 import subprocess
 import time
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -378,7 +379,7 @@ class PostProcessStageMixin:
         self.release_idle_nodes(received_signal)
 
         if self.config.profiling.is_nsys:
-            self._export_nsys_kernels()
+            self._dump_nsys_extract()
 
         # Upload the log directory to S3 (if configured)
         s3_url = self._run_postprocess_container()
@@ -399,62 +400,64 @@ class PostProcessStageMixin:
                 logger.info("Running AI-powered failure analysis...")
                 self._run_ai_analysis(ai_config)
 
-    def _export_nsys_kernels(self) -> None:
+    def _dump_nsys_extract(self) -> None:
         node, het_group = self._postprocess_node()
         profiles = self.runtime.log_dir / "profiles"
         settings = self.config.profiling
-        found = False
-        for role in self.config.roles:
-            reports = sorted((profiles / role).rglob("*.nsys-rep"))
-            targets = [
-                report.parent / settings.nsys_extract_output_file.replace("{stem}", report.stem) for report in reports
-            ]
-            if len(set(targets)) != len(targets):
-                logger.warning("Conflicting Nsight output filenames for %s; include {stem} in output_file", role)
-                found = True
+        reports = sorted(report for role in self.config.roles for report in (profiles / role).rglob("*.nsys-rep"))
+        if not reports:
+            logger.warning("Nsight extract skipped: no native worker reports found in %s", profiles)
+            return
+
+        targets = [
+            report.parent / settings.nsys_extract_output_file.replace("{stem}", report.stem) for report in reports
+        ]
+        inputs = {report.resolve() for report in reports}
+        destinations = Counter(target.resolve() for target in targets)
+        command = [settings.nsys_binary, "export", "--type=sqlite"]
+        if settings.nsys_extract_tables is not None:
+            command.append(f"--tables={settings.nsys_extract_tables}")
+        for report, target in zip(reports, targets, strict=True):
+            destination = target.resolve()
+            if destination in inputs or destinations[destination] > 1:
+                logger.warning("Skipping conflicting Nsight extract destination %s for %s", target, report)
                 continue
-            for report, target in zip(reports, targets, strict=True):
-                found = True
-                container_dir = self.runtime.container_log_dir / report.parent.relative_to(self.runtime.log_dir)
-                try:
-                    with TemporaryDirectory(dir=report.parent) as tmp:
-                        output = Path(tmp) / "extract.sqlite"
-                        proc = start_srun_process(
-                            command=[
-                                self.config.profiling.nsys_binary,
-                                "export",
-                                "--type=sqlite",
-                                *(
-                                    [f"--tables={settings.nsys_extract_tables}"]
-                                    if settings.nsys_extract_tables is not None
-                                    else []
-                                ),
-                                "-o",
-                                str(container_dir / output.relative_to(report.parent)),
-                                str(container_dir / report.name),
-                            ],
-                            step_name=f"nsys-export-{role}",
-                            nodelist=[node],
-                            het_group=het_group,
-                            output=str(report.with_suffix(".export.log")),
-                            container_image=(
-                                self.config.worker_container_for_role(role)
-                                if role in self.config.role_containers
-                                else str(self.runtime.container_image)
-                            ),
-                            container_mounts=self.runtime.container_mounts,
-                            reuse_container=self.runtime.reuse_container,
-                            container_prepare_timeout_seconds=self.runtime.container_prepare_timeout_seconds,
-                        )
-                        if proc.wait():
-                            logger.warning("Kernel export failed for %s; see its .export.log", report)
-                            continue
-                        target.parent.mkdir(parents=True, exist_ok=True)
-                        output.replace(target)
-                except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
-                    logger.warning("Could not export kernels for %s: %s", report, exc)
-        if not found:
-            logger.warning("Nsight kernel export skipped: no native worker reports found in %s", profiles)
+            role = report.relative_to(profiles).parts[0]
+            container_dir = self.runtime.container_log_dir / report.parent.relative_to(self.runtime.log_dir)
+            try:
+                with TemporaryDirectory(dir=report.parent) as tmp:
+                    output = Path(tmp) / "extract.sqlite"
+                    proc = start_srun_process(
+                        command=[
+                            *command,
+                            "-o",
+                            str(container_dir / output.relative_to(report.parent)),
+                            str(container_dir / report.name),
+                        ],
+                        step_name=f"nsys-export-{role}",
+                        nodelist=[node],
+                        het_group=het_group,
+                        output=str(report.with_suffix(".export.log")),
+                        container_image=(
+                            self.config.worker_container_for_role(role)
+                            if role in self.config.role_containers
+                            else str(self.runtime.container_image)
+                        ),
+                        container_mounts=self.runtime.container_mounts,
+                        reuse_container=self.runtime.reuse_container,
+                        container_prepare_timeout_seconds=self.runtime.container_prepare_timeout_seconds,
+                    )
+                    if proc.wait():
+                        logger.warning("Nsight extract failed for %s; see its .export.log", report)
+                        continue
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    # The configured destination can be on a different filesystem from the report mount.
+                    with TemporaryDirectory(dir=target.parent) as staging:
+                        staged = Path(staging) / "extract.sqlite"
+                        shutil.move(output, staged)
+                        staged.replace(target)
+            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                logger.warning("Could not extract Nsight data for %s: %s", report, exc)
 
     def _build_power_energy_report(self) -> None:
         """Best-effort CPU/GPU trapezoidal energy report, written next to the samples.
