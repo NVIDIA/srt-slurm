@@ -568,7 +568,7 @@ stable worker lifetimes are required. The router supplies the selected peer iden
 vLLM owns block allocation, actual decode DP-rank notification, native writes,
 completion ACKs and deferred KV release. A READ result does not validate WRITE.
 
-See [`examples/vllm/atomesh-moriio-write.yaml`](../examples/vllm/atomesh-moriio-write.yaml)
+See [`examples/vllm/atomesh-moriio-write.yaml`](https://github.com/NVIDIA/srt-slurm/blob/main/examples/vllm/atomesh-moriio-write.yaml)
 for a launch example. Resolve its model and image aliases in `srtslurm.yaml`.
 Configure the worker's MoRI network settings for the cluster: `MORI_RDMA_TC`
 sets its traffic class; `NCCL_IB_TC` does not configure the MoRI transport.
