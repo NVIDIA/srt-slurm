@@ -1,0 +1,38 @@
+# Native ATOM prefill/decode served over gRPC behind AToMesh.
+# grpc-mode makes each worker serve ATOM's gRPC API on its routed port; ATOM's HTTP
+# server (/health, profiler routes, benchmarks) moves to an srtctl-allocated port.
+# Prefill and decode must agree on grpc-mode, and api-server-count must stay 1.
+# Configure visible_devices_env: ROCR_VISIBLE_DEVICES in the cluster srtslurm.yaml.
+schema: 2
+name: qwen3-0.6b-atomesh-disagg-grpc
+model:
+  path: hf:Qwen/Qwen3-0.6B
+  container: rocm/atom:latest
+  precision: bf16
+resources:
+  gpu_type: mi300x
+  gpus_per_node: 8
+engine:
+  type: atom
+  mooncake_protocol: tcp
+frontend:
+  type: atomesh
+  enable_multiple_frontends: false
+roles:
+  prefill:
+    nodes: 1
+    workers: 1
+    gpus: 1
+    args:
+      grpc-mode: true
+  decode:
+    nodes: 1
+    workers: 1
+    gpus: 1
+    args:
+      grpc-mode: true
+benchmark:
+  type: sa-bench
+  isl: 128
+  osl: 128
+  concurrencies: "4x8"

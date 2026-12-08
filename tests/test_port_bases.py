@@ -180,7 +180,7 @@ assert _next_base <= 65536
 _PORT = re.compile(r"(?<![0-9A-Za-z])(\d{4,5})(?![0-9A-Za-z])")
 
 # Listed kinds whose ports no example recipe puts into a launch plan; the list tests still cover them.
-UNSEEN_IN_EXAMPLES = {ports.KVBM_ZMQ_PORTS.name, ports.GRPC_HTTP_PORTS.name}
+UNSEEN_IN_EXAMPLES = {ports.KVBM_ZMQ_PORTS.name}
 
 
 def _kind_of(port: int) -> PortKind | None:
