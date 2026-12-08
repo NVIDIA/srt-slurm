@@ -2,9 +2,9 @@
 # Prefill DEP4 runs as four single-rank vLLM servers (data-parallel-external-lb) on node A;
 # each rank gets its own Mooncake bootstrap port and its own --prefill entry, so the router
 # needs no vLLM DP-rank support. Decode DEP8 is one internal-LB server on node B.
-# Resolve the model and image aliases in srtslurm.yaml. The router image must be built from
-# ROCm/ATOM zwan/e2e-v41-pd-test plus #3782 (vLLM prefill-error propagation); the worker image
-# needs a ROCm Mooncake transfer engine. Add your cluster's RDMA mounts and MC_*/NCCL fabric
+# Resolve the model and image aliases in srtslurm.yaml. The router needs ATOMesh from ROCm/ATOM
+# main at or after 3fb1f87 (atomesh wheel 0.2.0.dev202612080744; includes #3782, vLLM
+# prefill-error propagation); the worker image needs a ROCm Mooncake transfer engine. Add your cluster's RDMA mounts and MC_*/NCCL fabric
 # settings. Benchmark-specific settings (DSpark forced acceptance, AgentX workloads) belong
 # in the benchmark recipe, not here.
 schema: 2

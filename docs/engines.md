@@ -439,9 +439,18 @@ The v1 spelling of this layout (`backend:`, `resources.prefill_nodes` and friend
 Use `engine.type: vllm`, `engine.connector: mooncake`, and `frontend.type: atomesh`
 for HTTP P/D routing. See the [colocated example](https://github.com/NVIDIA/srt-slurm/blob/main/examples/vllm/atomesh-mooncake-disagg.yaml).
 The worker image must include vLLM's `MooncakeConnector` and the matching transfer
-engine package (`mooncake-transfer-engine-rocm` on ROCm). Set
-`frontend.container_image` to an ATOM image containing the `atomesh` executable;
-only the router runs there. Pin both images to tested digests for reproducible runs.
+engine package (`mooncake-transfer-engine-rocm` on ROCm). ATOMesh must come
+from ROCm/ATOM `main` at or after
+[3fb1f87](https://github.com/ROCm/ATOM/commit/3fb1f87b97c52baae03064b7097cd1321147a30d)
+(the `atomesh` wheel 0.2.0.dev202612080744 is built from it), which includes
+`--backend vllm` and vLLM prefill-error propagation
+([ROCm/ATOM#3782](https://github.com/ROCm/ATOM/pull/3782)). Set
+`frontend.container_image` to an ATOM image containing the `atomesh` executable,
+or install the wheel into the model image from the recipe's `setup_script`. Like
+the vLLM Router and SMG frontends, ATOMesh runs the recipe's `setup_script` in the
+router container before `atomesh launch`, for ATOM and vLLM workers alike, so a
+script written for the worker image must also work in the router image. Pin the
+images to tested digests for reproducible runs.
 
 srtctl runs `atomesh launch --backend vllm --pd-disaggregation`, advertises the
 allocated prefill bootstrap port, and sets the worker's
@@ -459,9 +468,11 @@ A prefill DP pool (for example DEP4) must set
 `roles.prefill.args.data-parallel-external-lb: true`. srtctl then launches one
 `vllm serve --data-parallel-rank <k>` per rank, each with its own HTTP port and
 `VLLM_MOONCAKE_BOOTSTRAP_PORT`, and passes one `--prefill <url> <port>` per rank.
-vLLM starts a bootstrap server per external-LB rank, so each rank's `/query`
-returns only its own engine and ATOMesh pairs decode with the rank that ran the
-prefill. Prefill DP behind a single internal-LB server is rejected: ATOMesh would
+vLLM starts a bootstrap server per external-LB rank, registering at `127.0.0.1`
+([vllm-project/vllm@647a76866](https://github.com/vllm-project/vllm/blob/647a76866b4559a74e27d1c6b55fbffe85c07ce4/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py#L3504-L3545),
+`should_launch_bootstrap_server` and `get_mooncake_bootstrap_addr`; the base of the
+DSv4.1 MI355X image's vLLM 0.34.0rc1.dev1133), so each rank's `/query` returns
+only its own engine and ATOMesh pairs decode with the rank that ran the prefill. Prefill DP behind a single internal-LB server is rejected: ATOMesh would
 have to pin the vLLM DP rank (`X-data-parallel-rank`) and discover the DP size,
 which it does not do for vLLM. See the
 [DeepSeek-V4.1-Flash example](https://github.com/NVIDIA/srt-slurm/blob/main/examples/vllm/atomesh-mooncake-dsv41flash-pdep4-ddep8.yaml).
@@ -497,7 +508,8 @@ header too. Sticky routing is a distinct policy from consistent hashing.
 
 Use `engine.connector: moriio` with `frontend.type: atomesh` and
 `frontend.enable_multiple_frontends: false`. The router image must contain
-ATOMesh's `--vllm-kv-connector moriio-read` option. This is a static HTTP P/D
+ATOMesh's `--vllm-kv-connector moriio-read` option, which comes with
+[ROCm/ATOM#3593](https://github.com/ROCm/ATOM/pull/3593) (not yet on `main`). This is a static HTTP P/D
 mode: all worker URLs are advertised without Mooncake bootstrap ports.
 Every worker must pass `/health` before the router starts.
 
@@ -528,8 +540,9 @@ and speculative-decoding support must be validated for the chosen worker image.
 
 Set `read_mode: false` in the MoRI child on both roles and choose
 `frontend.type: atomesh`. A `SimpleCPUOffloadConnector` sibling remains in the
-prefill MultiConnector unchanged. srtctl selects `moriio-write`, disables proxy
-discovery and supplies the router's `--vllm-moriio-peers` JSON from the same
+prefill MultiConnector unchanged. The router needs
+[ROCm/ATOM#3593](https://github.com/ROCm/ATOM/pull/3593) (not yet on `main`) for
+`moriio-write`. srtctl selects `moriio-write`, disables proxy discovery and supplies the router's `--vllm-moriio-peers` JSON from the same
 allocated handshake/notify ports and advertised host used in worker commands.
 These router arguments are managed; do not set them in `frontend.args`.
 

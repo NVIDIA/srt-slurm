@@ -30,7 +30,7 @@ def validate_mooncake_workers(config: Any, *, rank_server_prefill_dp: bool = Fal
         raise ValueError(
             "the Mooncake connector requires prefill restart: never; the Router caches engine IDs at startup"
         )
-    if (backend._get_dp_size("prefill") or 1) > 1:
+    if backend.parallel_size("prefill", "data-parallel-size") > 1:
         if not rank_server_prefill_dp:
             raise ValueError("the Mooncake connector currently requires prefill data-parallel-size: 1")
         if not backend.is_external_lb("prefill"):

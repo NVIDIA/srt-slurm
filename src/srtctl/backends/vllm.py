@@ -1141,7 +1141,10 @@ class VLLMBackend(Backend):
 
         With ``data-parallel-external-lb`` every DP rank is a server of its own and
         vLLM starts one bootstrap server per rank (``local_engines_only``), each
-        registering at ``127.0.0.1``, so every rank process gets its own port.
+        registering at ``127.0.0.1``, so every rank process gets its own port
+        (vllm-project/vllm@647a76866, the base of the DSv4.1 MI355X image's vLLM
+        0.34.0rc1.dev1133: ``should_launch_bootstrap_server`` and
+        ``get_mooncake_bootstrap_addr`` in ``mooncake_connector.py``).
         """
         if self.bootstrap_port_env("prefill") is None:
             return processes

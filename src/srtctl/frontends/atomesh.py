@@ -20,12 +20,14 @@ if TYPE_CHECKING:
     from srtctl.core.topology import Process
 
 
-#: Router arguments srtctl derives from the worker topology.
+#: Router arguments srtctl derives from the worker topology. ``--backend vllm`` is on ROCm/ATOM
+#: main (3fb1f87); ``--vllm-kv-connector moriio-read|moriio-write`` and ``--vllm-moriio-peers``
+#: come with ROCm/ATOM#3593, not yet merged.
 MANAGED_ARGS = frozenset({"backend", "vllm-kv-connector", "vllm-moriio-peers"})
 #: Router features that query ATOM-only worker endpoints and fail worker registration on vLLM:
 #: DP discovery reads ``/server_info`` (then ``/kv_transfer_info``) for ``dp_size``, and KV-event
-#: following reads ``/kv_event_sources`` (ROCm/ATOM zwan/e2e-v41-pd-test 6764acd55,
-#: ``discover_dp.rs`` and ``follow_kv_events.rs``).
+#: following reads ``/kv_event_sources`` (ROCm/ATOM main 3fb1f87,
+#: ``atom/mesh/src/core/steps/worker/local/discover_dp.rs`` and ``follow_kv_events.rs``).
 VLLM_UNSUPPORTED_ARGS = frozenset({"dp-aware", "dp-aware-prefill-only", "kv-events"})
 #: ``atomesh launch --prometheus-port`` default.
 ATOMESH_METRICS_PORT = 29000
@@ -145,7 +147,13 @@ class AtomeshFrontend(StaticRouterFrontend):
         return super().worker_metrics_path(backend, mode)
 
     def worker_bootstrap_port(self, backend: Any, process: Process) -> int | None:
-        """ATOM exposes transfer topology through ``/kv_transfer_info``."""
+        """The port ATOMesh is given beside a worker's URL (``--prefill <url> <port>``).
+
+        A vLLM Mooncake prefill rank gets its allocated Mooncake bootstrap port, whose
+        ``/query`` ATOMesh reads for engine IDs. vLLM decode and MoRI-IO workers get none.
+        ATOM workers get none either: ATOMesh reads their transfer topology from the
+        worker's own ``/kv_transfer_info``.
+        """
         if (
             isinstance(backend, VLLMBackend)
             and process.endpoint_mode == "prefill"
