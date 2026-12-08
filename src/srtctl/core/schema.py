@@ -3142,6 +3142,34 @@ class FrontendConfig:
 
 
 @dataclass(frozen=True)
+class NsysExtractConfig:
+    """SQLite export of completed Nsight worker reports."""
+
+    # Comma-separated Nsight table patterns. Null exports all available tables.
+    tables: str | None = "^StringIds$,^CUPTI_ACTIVITY_KIND_KERNEL$"
+    # Output filename beside the report. {stem} expands to its basename without .nsys-rep.
+    output_file: str = "{stem}.nsys-extract.sqlite"
+
+    def __post_init__(self):
+        if self.tables is not None and not self.tables.strip():
+            raise ValidationError("postprocess.nsys_extract.tables must be nonempty or null")
+        if Path(self.output_file).name != self.output_file or not self.output_file.endswith(".sqlite"):
+            raise ValidationError("postprocess.nsys_extract.output_file must be a .sqlite filename")
+
+    Schema: ClassVar[type[Schema]] = Schema
+
+
+@dataclass(frozen=True)
+class PostprocessConfig:
+    """Artifact processing after the benchmark."""
+
+    # SQLite extraction settings for explicit Nsight profiling.
+    nsys_extract: NsysExtractConfig = field(default_factory=NsysExtractConfig)
+
+    Schema: ClassVar[type[Schema]] = Schema
+
+
+@dataclass(frozen=True)
 class OutputConfig:
     """Output configuration with formattable paths."""
 
@@ -3250,6 +3278,8 @@ class SrtConfig:
     benchmark: BenchmarkConfig = field(default_factory=BenchmarkConfig)
     # Nsight Systems or PyTorch profiling of the workers.
     profiling: ProfilingConfig = field(default_factory=ProfilingConfig)
+    # Processing of artifacts after worker shutdown.
+    postprocess: PostprocessConfig = field(default_factory=PostprocessConfig)
     # Where the job writes logs and results.
     output: OutputConfig = field(default_factory=OutputConfig)
     # How long to poll the frontend for ready workers before failing the run.

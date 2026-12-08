@@ -322,6 +322,19 @@ do not warn, so existing all-worker recipes remain unchanged.
 
 After explicit Nsight profiling, SRT exports kernel names and individual GPU executions
 from each completed worker report to a sibling `*.nsys-extract.sqlite` before upload.
+Recipes can override the defaults:
+
+```yaml
+postprocess:
+  nsys_extract:
+    tables: '^StringIds$,^CUPTI_ACTIVITY_KIND_KERNEL$'
+    output_file: '{stem}.nsys-extract.sqlite'
+```
+
+Use YAML `null` for a full SQLite export. Empty or whitespace-only filters are invalid.
+A literal filename works for a single report per directory. Use `{stem}` when multiple
+reports share a directory so each extract has a unique filename.
+
 Summed kernel durations
 can exceed elapsed time when streams overlap.
 

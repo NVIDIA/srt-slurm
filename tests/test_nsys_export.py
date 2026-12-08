@@ -1,28 +1,41 @@
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
+from marshmallow import ValidationError
+
 from srtctl.cli.mixins.postprocess_stage import PostProcessStageMixin
+from srtctl.core.schema import NsysExtractConfig, PostprocessConfig
 
 
-def test_partial_failure_preserves_other_reports(tmp_path):
+@pytest.mark.parametrize(
+    "settings,flags,name",
+    [
+        (NsysExtractConfig(), ["--tables=^StringIds$,^CUPTI_ACTIVITY_KIND_KERNEL$"], "good.nsys-extract.sqlite"),
+        (NsysExtractConfig(tables=None, output_file="{stem}.all.sqlite"), [], "good.all.sqlite"),
+        (NsysExtractConfig(tables="^NVTX_EVENTS$"), ["--tables=^NVTX_EVENTS$"], "good.nsys-extract.sqlite"),
+    ],
+)
+def test_partial_failure_preserves_other_reports(tmp_path, settings, flags, name):
     stage = PostProcessStageMixin()
     stage.config = MagicMock(roles={"agg": object()}, role_containers={})
     stage.runtime = MagicMock(log_dir=tmp_path, container_log_dir=Path("/logs"))
     stage.config.profiling.nsys_binary = "/opt/nsys"
+    stage.config.postprocess = PostprocessConfig(nsys_extract=settings)
     directory = tmp_path / "profiles/agg"
     directory.mkdir(parents=True)
-    for name in ("bad", "good"):
-        (directory / f"{name}.nsys-rep").touch()
+    for stem in ("bad", "good"):
+        (directory / f"{stem}.nsys-rep").touch()
 
     def launch(command, **kwargs):
-        assert command[:5] == [
+        assert command[:-2] == [
             "/opt/nsys",
             "export",
             "--type=sqlite",
-            "--tables=^StringIds$,^CUPTI_ACTIVITY_KIND_KERNEL$",
+            *flags,
             "-o",
         ]
-        output, report = map(Path, command[5:])
+        output, report = map(Path, command[-2:])
         assert (tmp_path / report.relative_to("/logs")).is_file()
         (tmp_path / output.relative_to("/logs")).write_bytes(b"export")
         proc = MagicMock()
@@ -35,4 +48,10 @@ def test_partial_failure_preserves_other_reports(tmp_path):
     ):
         stage._export_nsys_kernels()
     assert srun.call_count == 2
-    assert sorted(p.name for p in directory.rglob("*.sqlite")) == ["good.nsys-extract.sqlite"]
+    assert sorted(p.name for p in directory.rglob("*.sqlite")) == [name]
+
+
+@pytest.mark.parametrize("tables", ["", "   "])
+def test_reject_empty_table_filter(tables):
+    with pytest.raises(ValidationError, match="nsys_extract.tables"):
+        PostprocessConfig.Schema().load({"nsys_extract": {"tables": tables}})

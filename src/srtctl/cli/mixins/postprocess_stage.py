@@ -402,11 +402,17 @@ class PostProcessStageMixin:
     def _export_nsys_kernels(self) -> None:
         node, het_group = self._postprocess_node()
         profiles = self.runtime.log_dir / "profiles"
+        settings = self.config.postprocess.nsys_extract
         found = False
         for role in self.config.roles:
-            for report in sorted((profiles / role).rglob("*.nsys-rep")):
+            reports = sorted((profiles / role).rglob("*.nsys-rep"))
+            targets = [report.with_name(settings.output_file.replace("{stem}", report.stem)) for report in reports]
+            if len(set(targets)) != len(targets):
+                logger.warning("Conflicting Nsight output filenames for %s; include {stem} in output_file", role)
                 found = True
-                target = report.with_suffix(".nsys-extract.sqlite")
+                continue
+            for report, target in zip(reports, targets, strict=True):
+                found = True
                 container_dir = self.runtime.container_log_dir / report.parent.relative_to(self.runtime.log_dir)
                 try:
                     with TemporaryDirectory(dir=report.parent) as tmp:
@@ -416,7 +422,7 @@ class PostProcessStageMixin:
                                 self.config.profiling.nsys_binary,
                                 "export",
                                 "--type=sqlite",
-                                "--tables=^StringIds$,^CUPTI_ACTIVITY_KIND_KERNEL$",
+                                *([f"--tables={settings.tables}"] if settings.tables is not None else []),
                                 "-o",
                                 str(container_dir / output.relative_to(report.parent)),
                                 str(container_dir / report.name),
