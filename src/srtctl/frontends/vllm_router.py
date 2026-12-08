@@ -8,8 +8,9 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from srtctl.core.health import WorkerHealthResult, probe_http_ok
+from srtctl.core.launcher import setup_script_preamble
 from srtctl.frontends.base import frontend_arg_names, logical_health_expectations, register_frontend
-from srtctl.frontends.static_router import RouterWorker, StaticRouterFrontend, setup_script_preamble
+from srtctl.frontends.static_router import RouterWorker, StaticRouterFrontend
 from srtctl.frontends.vllm_common import validate_mooncake_workers
 from srtctl.ports import VLLM_DISCOVERY_PORT
 

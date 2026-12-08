@@ -10,8 +10,9 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from srtctl.backends.atom import AtomBackend
 from srtctl.backends.vllm import VLLMBackend
+from srtctl.core.launcher import setup_script_preamble
 from srtctl.frontends.base import frontend_arg_names, register_frontend
-from srtctl.frontends.static_router import StaticRouterFrontend, setup_script_preamble
+from srtctl.frontends.static_router import StaticRouterFrontend
 from srtctl.frontends.vllm_common import validate_mooncake_workers
 
 if TYPE_CHECKING:

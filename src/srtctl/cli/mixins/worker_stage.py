@@ -19,6 +19,7 @@ from srtctl.backends.vllm import VLLMBackend, VLLMFailoverConfig
 from srtctl.contract.failures import Cause, FailureCode, SrtFailure
 from srtctl.core.fingerprint import generate_capture_script
 from srtctl.core.health import wait_for_health
+from srtctl.core.launcher import setup_script_preamble
 from srtctl.core.observability_nsys import wrap_observability_nsys
 from srtctl.core.processes import ManagedProcess, NamedProcesses, ProcessRegistry
 from srtctl.core.runtime import RuntimeContext
@@ -166,20 +167,8 @@ class WorkerStageMixin:
         2. Dynamo installation (if frontend type is dynamo)
         """
         parts = []
-
-        # 1. Custom setup script (runs first)
-        setup_script = getattr(self.config, "setup_script", None)
-        if isinstance(setup_script, str) and setup_script:
-            script_name = shlex.quote(setup_script)
-            parts.append(
-                f"setup_script={script_name} && "
-                'script_path="/configs/${setup_script}" && '
-                'patch_script_path="/configs/patches/${setup_script}" && '
-                'echo "Running setup script: ${script_path} (fallback ${patch_script_path})" && '
-                'if [ -f "${script_path}" ]; then bash "${script_path}"; '
-                'elif [ -f "${patch_script_path}" ]; then bash "${patch_script_path}"; '
-                'else echo "WARNING: ${script_path} or ${patch_script_path} not found"; fi'
-            )
+        if setup := setup_script_preamble(self.config):
+            parts.append(setup)
 
         # 2. Dynamo installation (required for dynamo.sglang when using dynamo frontend)
         # Skip if dynamo.install is False (container already has dynamo installed)

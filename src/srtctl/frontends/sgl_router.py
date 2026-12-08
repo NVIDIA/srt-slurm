@@ -19,8 +19,9 @@ from typing import TYPE_CHECKING, Any, ClassVar
 import requests
 
 from srtctl.core.health import WorkerHealthResult
+from srtctl.core.launcher import setup_script_preamble
 from srtctl.frontends.base import register_frontend
-from srtctl.frontends.static_router import RouterWorker, StaticRouterFrontend, setup_script_preamble
+from srtctl.frontends.static_router import RouterWorker, StaticRouterFrontend
 
 if TYPE_CHECKING:
     from srtctl.core.runtime import RuntimeContext

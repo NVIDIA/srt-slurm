@@ -4,7 +4,6 @@ from unittest.mock import MagicMock, patch
 import pytest
 from marshmallow import ValidationError
 
-from srtctl.cli.do_sweep import SweepOrchestrator
 from srtctl.cli.mixins.postprocess_stage import PostProcessStageMixin
 from srtctl.core.schema import ProfilingConfig
 
@@ -22,7 +21,7 @@ from srtctl.core.schema import ProfilingConfig
     ],
 )
 def test_partial_failure_preserves_other_reports(tmp_path, settings, flags, name):
-    stage = object.__new__(SweepOrchestrator)
+    stage = PostProcessStageMixin()
     stage.config = MagicMock(roles={"agg": object()}, role_containers={})
     stage.runtime = MagicMock(log_dir=tmp_path, container_log_dir=Path("/logs"))
     stage.config.setup_script = "install-nsys-cli.sh"

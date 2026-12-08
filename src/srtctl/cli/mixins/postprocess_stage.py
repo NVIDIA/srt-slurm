@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Any
 from srtctl.benchmarks.base import SCRIPTS_DIR
 from srtctl.core.config import load_cluster_config
 from srtctl.core.git_state import GIT_STATE_FILENAME
+from srtctl.core.launcher import setup_script_preamble
 from srtctl.core.lockfile import collect_worker_fingerprints, generate_reproduction_report, write_lockfile
 from srtctl.core.schema import (
     DEFAULT_S3_ARCHIVE,
@@ -126,10 +127,6 @@ class PostProcessStageMixin:
     # Type hints for mixin dependencies
     config: "SrtConfig"
     runtime: "RuntimeContext"
-
-    if TYPE_CHECKING:
-
-        def _build_worker_preamble(self) -> str | None: ...
 
     # Node the allocation was shrunk to by release_idle_nodes(); None while the job keeps every node.
     _retained_node: str | None = None
@@ -461,7 +458,7 @@ class PostProcessStageMixin:
                         else str(self.runtime.container_image)
                     ),
                     container_mounts=self.runtime.container_mounts,
-                    bash_preamble=self._build_worker_preamble(),
+                    bash_preamble=setup_script_preamble(self.config),
                     srun_export_env=container_creation_env(self.config),
                     reuse_container=self.runtime.reuse_container,
                     container_prepare_timeout_seconds=self.runtime.container_prepare_timeout_seconds,
