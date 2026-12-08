@@ -12,6 +12,8 @@
 
 `test_launch_snapshots.py` runs every single-job recipe under `examples/` through `run_mock_sweep` and compares each srun call (nodes, env, mounts, preamble, command) to `snapshots/launch/<dir>__<recipe>.txt`. `launch_snapshots.py` normalizes paths and random values so the files are stable. After an intended launch change, run `make snapshots` and commit the diff; reviewers read it as "what now runs on the cluster". A new example gets a snapshot the same way. A recipe that fails under the mock (`# exit_code:` other than 0) usually means a module imports a SLURM or network helper that `src/srtctl/mock.py` does not patch yet.
 
+`test_launch_plan.py` does the same for the launch plan that `srtctl render` writes (`src/srtctl/launch_plan.py`, `docs/launch-plan.md`): each example's plan is compared to `snapshots/launch_plan/<dir>__<recipe>.yaml`, recorded from an empty stand-in srtctl source directory so locally installed binaries do not change it, with the version line written as `<version>`. `make snapshots` regenerates both sets. A plan that fails to generate (a key two processes share, a worker step the plan cannot place) fails the test; the rule tests in the same file build plans from hand-made `Recording`s.
+
 ## Mocking SLURM
 
 Unit tests patch the SLURM environment and `scontrol` directly:

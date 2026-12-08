@@ -156,6 +156,7 @@ def resolve_host_binary(binary: str) -> Path | None:
 
 class _ExporterKind(ServiceKind):
     builds_command = True
+    telemetry = True
     default_start = "after_frontend"
     default_critical = False
     default_placement = "workers"

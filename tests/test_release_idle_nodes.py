@@ -15,7 +15,6 @@ sequence rather than from timestamps.
 from __future__ import annotations
 
 import contextlib
-import functools
 import json
 import logging
 import os
@@ -319,11 +318,6 @@ def _run_sweep(
         if signal_handlers is not None
         else contextlib.nullcontext()
     )
-    orchestrator_class = (
-        patch("srtctl.cli.do_sweep.SweepOrchestrator", functools.partial(SweepOrchestrator, serve_only=True))
-        if serve_only
-        else contextlib.nullcontext()
-    )
     system_exit = None
     with (
         patch.object(mock_module, "mock_infrastructure", infrastructure_with_seams),
@@ -340,7 +334,6 @@ def _run_sweep(
         patch.object(SweepOrchestrator, "run_postprocess", postprocess),
         patch("srtctl.cli.do_sweep.start_process_monitor"),
         handlers,
-        orchestrator_class,
     ):
         options = MockOptions(
             nodelist=nodelist,
@@ -348,6 +341,7 @@ def _run_sweep(
             phase_pause_s=0,
             on_srun=on_srun,
             end_manual_hold=end_manual_hold,
+            serve_only=serve_only,
         )
         try:
             exit_code = run_mock_sweep(config_path=recipe, output_dir=output_dir, job_id=JOB_ID, options=options)
