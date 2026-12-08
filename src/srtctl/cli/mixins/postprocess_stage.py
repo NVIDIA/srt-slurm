@@ -407,7 +407,7 @@ class PostProcessStageMixin:
         for role in self.config.roles:
             reports = sorted((profiles / role).rglob("*.nsys-rep"))
             targets = [
-                report.with_name(settings.nsys_extract_output_file.replace("{stem}", report.stem)) for report in reports
+                report.parent / settings.nsys_extract_output_file.replace("{stem}", report.stem) for report in reports
             ]
             if len(set(targets)) != len(targets):
                 logger.warning("Conflicting Nsight output filenames for %s; include {stem} in output_file", role)
@@ -418,7 +418,7 @@ class PostProcessStageMixin:
                 container_dir = self.runtime.container_log_dir / report.parent.relative_to(self.runtime.log_dir)
                 try:
                     with TemporaryDirectory(dir=report.parent) as tmp:
-                        output = Path(tmp) / target.name
+                        output = Path(tmp) / "extract.sqlite"
                         proc = start_srun_process(
                             command=[
                                 self.config.profiling.nsys_binary,
@@ -449,6 +449,7 @@ class PostProcessStageMixin:
                         if proc.wait():
                             logger.warning("Kernel export failed for %s; see its .export.log", report)
                             continue
+                        target.parent.mkdir(parents=True, exist_ok=True)
                         output.replace(target)
                 except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
                     logger.warning("Could not export kernels for %s: %s", report, exc)

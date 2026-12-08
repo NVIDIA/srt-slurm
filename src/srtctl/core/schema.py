@@ -1726,10 +1726,6 @@ class ProfilingConfig:
     def __post_init__(self) -> None:
         if self.nsys_extract_tables is not None and not self.nsys_extract_tables.strip():
             raise ValidationError("profiling.nsys_extract_tables must be nonempty or null")
-        if Path(
-            self.nsys_extract_output_file
-        ).name != self.nsys_extract_output_file or not self.nsys_extract_output_file.endswith(".sqlite"):
-            raise ValidationError("profiling.nsys_extract_output_file must be a .sqlite filename")
 
     @property
     def enabled(self) -> bool:

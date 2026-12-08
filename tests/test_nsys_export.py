@@ -13,9 +13,9 @@ from srtctl.core.schema import ProfilingConfig
     [
         (ProfilingConfig(), ["--tables=^StringIds$,^CUPTI_ACTIVITY_KIND_KERNEL$"], "good.nsys-extract.sqlite"),
         (
-            ProfilingConfig(nsys_extract_tables=None, nsys_extract_output_file="{stem}.all.sqlite"),
+            ProfilingConfig(nsys_extract_tables=None, nsys_extract_output_file="custom/{stem}.db"),
             [],
-            "good.all.sqlite",
+            "good.db",
         ),
         (ProfilingConfig(nsys_extract_tables="^NVTX_EVENTS$"), ["--tables=^NVTX_EVENTS$"], "good.nsys-extract.sqlite"),
     ],
@@ -53,7 +53,7 @@ def test_partial_failure_preserves_other_reports(tmp_path, settings, flags, name
     ):
         stage._export_nsys_kernels()
     assert srun.call_count == 2
-    assert sorted(p.name for p in directory.rglob("*.sqlite")) == [name]
+    assert sorted(p.name for p in directory.rglob("*") if p.is_file() and p.suffix != ".nsys-rep") == [name]
 
 
 @pytest.mark.parametrize("tables", ["", "   "])
