@@ -766,7 +766,6 @@ class TestDryRunExecutionExtensions:
         show_config_details(config)
         output = capsys.readouterr().out
         assert "cuda-sw,nvtx" in output
-        assert "nsys_export" in output and "sqlite" in output
         assert "repeat:1:async" in output
         assert "/host/lib64:/host/lib" in output
         assert "all physical processes" in output

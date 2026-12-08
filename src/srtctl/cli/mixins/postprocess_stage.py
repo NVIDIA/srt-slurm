@@ -376,7 +376,7 @@ class PostProcessStageMixin:
         # rewrites; the upload and AI analysis below run on the retained node.
         self.release_idle_nodes(received_signal)
 
-        if self.config.profiling.is_nsys and self.config.profiling.nsys_export == "sqlite":
+        if self.config.profiling.is_nsys:
             self._export_nsys_kernels()
 
         # Upload the log directory to S3 (if configured)

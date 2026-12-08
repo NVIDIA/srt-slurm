@@ -2059,14 +2059,6 @@
           "description": "Non-TRT-LLM Nsight activity domains. ``cuda-sw`` can be selected explicitly where software tracing is preferred over hardware tracing.",
           "default": "cuda,nvtx"
         },
-        "nsys_export": {
-          "enum": [
-            "sqlite",
-            "none"
-          ],
-          "description": "Export a compact SQLite kernel trace after explicit Nsight profiling.",
-          "default": "sqlite"
-        },
         "trace_fork_before_exec": {
           "anyOf": [
             {
