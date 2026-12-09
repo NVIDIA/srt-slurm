@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from srtctl.backends.atom import AtomBackend
 from srtctl.backends.vllm import VLLMBackend
-from srtctl.frontends.base import register_frontend
+from srtctl.frontends.base import frontend_arg_names, register_frontend
 from srtctl.frontends.static_router import StaticRouterFrontend, setup_script_preamble
 from srtctl.frontends.vllm_common import validate_mooncake_workers
 
@@ -210,7 +210,7 @@ class AtomeshFrontend(StaticRouterFrontend):
         backend_processes: list[Process],
         runtime: RuntimeContext | None = None,
     ) -> list[str]:
-        normalized = {str(key).replace("_", "-") for key in (config.frontend.args or {})}
+        normalized = frontend_arg_names(config.frontend.args)
         if MANAGED_ARGS & normalized:
             raise ValueError(
                 "frontend.args.backend, vllm-kv-connector and vllm-moriio-peers are managed by srtctl for atomesh"

@@ -61,6 +61,7 @@ processes:
       PROFILE_WORKER_PORT: '6100'
       SGLANG_TORCH_PROFILER_DIR: /logs/profiles
       SRTCTL_FRONTEND_TYPE: sglang-router
+      SRTCTL_PROFILE_CONTROL_PREFIX: ''
       SRT_FRONTEND_HOST: <ip:node0>
       SRT_FRONTEND_PORT: '8000'
     gpus: null
