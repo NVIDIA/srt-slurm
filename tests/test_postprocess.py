@@ -223,7 +223,7 @@ class TestPostProcessStageMixin:
     def test_upload_after_nsys_failure_or_shutdown(self, signal, caplog):
         mixin = self._create_mixin_with_mocks()
         mixin.config.profiling.is_nsys = True
-        mixin._dump_nsys_extract = MagicMock(side_effect=OSError("unreadable report"))
+        mixin._dump_nsys_extract = MagicMock(side_effect=KeyError("unreadable report"))
         mixin.run_postprocess(0, received_signal=signal)
         assert mixin._dump_nsys_extract.call_count == (0 if signal else 1)
         assert ("Skipping Nsight extraction" if signal else "unreadable report") in caplog.text

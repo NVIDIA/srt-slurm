@@ -391,8 +391,8 @@ class PostProcessStageMixin:
             else:
                 try:
                     self._dump_nsys_extract()
-                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-                    logger.warning("Nsight extraction failed: %s", exc)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Nsight extraction failed: %s", exc, exc_info=True)
 
         # Upload the log directory to S3 (if configured)
         s3_url = self._run_postprocess_container()
