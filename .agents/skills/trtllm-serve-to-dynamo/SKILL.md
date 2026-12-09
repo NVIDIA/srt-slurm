@@ -1,6 +1,6 @@
 ---
 name: trtllm-serve-to-dynamo
-description: Port a TensorRT-LLM disaggregated deployment served by trtllm-serve (context/generation engine YAMLs, the disaggregated-server YAML, worker env, node layout) to an srt-slurm recipe served by Dynamo, then prove the port matches trtllm-serve performance. Use when asked to convert, port or "Dynamo-ize" a trtllm-serve config, or to pick the Dynamo env vars and parameters for a TRT-LLM recipe.
+description: Port a TensorRT-LLM disaggregated deployment served by trtllm-serve (context/generation engine YAMLs, the disaggregated-server YAML, worker env, node layout) to an srt-slurm recipe served by Dynamo, then prove the port matches trtllm-serve performance. Use when asked to convert, port or "Dynamo-ize" a trtllm-serve config, to move a Python-worker Dynamo TRT-LLM recipe to sidecar mode, or to pick the Dynamo env vars and parameters for a TRT-LLM recipe.
 ---
 
 # Port a trtllm-serve deployment to Dynamo
@@ -84,6 +84,16 @@ In sidecar mode, Dynamo reads only parser, template, tokenizer, request-plane
 and `DYN_SIDECAR_*` variables on the workers. Worker `DYN_ROUTER_*` and the
 Python worker's `DYN_ENGINE_CONV_AFFINITY*` and `DYN_TRTLLM_*` variables do
 nothing there.
+
+**Moving a Python-worker Dynamo recipe to sidecar.** Treat the Python-worker
+recipe as the source and its last good run as the reference. The Python worker
+publishes each role's `DYN_ROUTER_*` to the frontend; a sidecar does not. Do
+not just move each role's variables to the frontend: when prefill and decode
+route differently (for example a session TTL on prefill and `least-loaded` on
+decode), use
+[mapping.md § Sticky prefill, least-loaded decode](references/mapping.md#routing).
+Run `check_port.py` with the Python-worker recipe as the target first to list
+what the sidecar will drop.
 
 Sidecar caution: on Dynamo 1.7.0.dev20261110 with TRT-LLM
 1.4.0rc5.dev202611240007, a DSv4.1-Flash AgentX c7000 port failed three times

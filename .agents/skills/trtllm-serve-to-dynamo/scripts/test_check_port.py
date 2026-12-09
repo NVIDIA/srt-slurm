@@ -229,7 +229,22 @@ def test_sticky_prefill_balanced_decode_needs_decode_policy():
     src["frontend"]["gen_router"] = {"type": "load_balancing"}
     dst = copy.deepcopy(GOOD)
     dst["roles"]["prefill"]["workers"] = 2
-    msg = "balances decode"
-    assert any(msg in m for m in messages(dst, src))
-    dst["frontend"]["router_policy_config"] = {"worker_selection": {"decode": "decode-least-loaded"}}
-    assert not any(msg in m for m in messages(dst, src))
+    assert any("pins decode too" in m for m in messages(dst, src))
+    dst["frontend"]["env"] = {"DYN_ROUTER_SESSION_AFFINITY_MODE": "soft"}
+    dst["frontend"]["router_policy_config"] = {"worker_selection": {"decode": "least-loaded"}}
+    msgs = messages(dst, src)
+    assert not any("pins decode too" in m for m in msgs)
+    assert any("no prefill policy" in m for m in msgs)
+    dst["frontend"]["router_policy_config"]["worker_selection"]["prefill"] = "default"
+    msgs = messages(dst, src)
+    assert not any("pins decode too" in m or "no prefill policy" in m for m in msgs)
+
+
+def test_python_worker_split_affinity_moved_to_sidecar():
+    dst = copy.deepcopy(GOOD)
+    dst["roles"]["prefill"]["env"]["DYN_ROUTER_SESSION_AFFINITY_TTL_SECS"] = "14400"
+    dst["roles"]["decode"]["env"]["DYN_ROUTER_MODE"] = "least-loaded"
+    assert any("decode role env does not" in m for m in messages(dst))
+    dst["frontend"]["env"] = {"DYN_ROUTER_SESSION_AFFINITY_MODE": "soft"}
+    dst["frontend"]["router_policy_config"] = {"worker_selection": {"prefill": "default", "decode": "least-loaded"}}
+    assert not any("decode role env does not" in m for m in messages(dst))

@@ -84,37 +84,63 @@ sessions to decode workers, which unbalanced small-batch decode on DSv4.1
 (max/min requests per worker 1.2–1.4). Use `router-mode: least-loaded` with no
 session TTL there; it matched trtllm-serve.
 
-**Sticky prefill, least-loaded decode.** If the source pins context servers
-by conversation (`conversation`) but balances generation servers
-(`load_balancing`, `round_robin`), and has more than one context server, a
-session TTL alone does not reproduce it: the frontend's session affinity is hard
-by default and pins decode too. Keep prefill pinned and let decode pick the
-least-loaded worker:
+**Sticky prefill, least-loaded decode.** Two sources ask for this split:
+a trtllm-serve source that pins context servers by conversation
+(`conversation`) but balances generation servers (`load_balancing`,
+`round_robin`) with more than one context server, and a Python-worker Dynamo
+recipe whose prefill role env sets `DYN_ROUTER_SESSION_AFFINITY_TTL_SECS` while
+the decode role env sets `DYN_ROUTER_MODE: least-loaded` and no TTL. The Python
+worker publishes each role's `DYN_ROUTER_*` on its model card, so the frontend
+routes the two roles differently. A sidecar publishes no router settings, so
+both roles share the frontend's one TTL and mode, and in the default `hard`
+mode a pinned session skips the selection policy: decode gets pinned too.
+
+On Dynamo 1.7, set:
 
 ```yaml
 frontend:
   env:
     DYN_ROUTER_SESSION_AFFINITY_TTL_SECS: "14400"
-    DYN_ROUTER_SESSION_AFFINITY_MODE: soft
+    DYN_ROUTER_SESSION_AFFINITY_MODE: soft   # hard would bypass the decode policy
   router_policy_config:
     worker_selection:
+      prefill: default                       # built-in selector: keeps a soft-bound session on its worker
       decode: decode-least-loaded
       instances:
         - name: decode-least-loaded
-          type: dynamo-two-tier-cost-fn
+          type: dynamo-two-tier-cost-fn      # ignores the soft binding: picks by load
           parameters:
             balance_abs_threshold: 1
             balance_rel_threshold: 1.1
 ```
 
-On one agentic sidecar port, worker-env affinity left decode pinned. With
-this frontend config, the sidecar port matched the Python-worker port.
+On one agentic sidecar port, a frontend TTL alone pinned decode and raised
+TTFT; this config matched the Python-worker port. GLM-5.3 GB300 sidecar
+recipes use the same decode policy.
+
+- **It is a workaround.** It works because the default selector keeps a soft
+  binding (exclusive affinity) and two-tier ignores it. Soft prefill sessions
+  move only when their worker is down, filtered or past busy thresholds.
+- **Name the prefill policy.** Dynamo 1.8 makes `router-mode: kv` default to
+  `dynamo-two-tier-cost-fn`, which would silently drop prefill stickiness.
+- **Recheck on upgrade.** ai-dynamo/dynamo#18871 (open) makes two-tier keep
+  soft bindings, which would pin decode again; an instance with `type: least-loaded` and no
+  `parameters` is a pure least-loaded pick to A/B instead. Once per-role
+  `session_affinity` in the policy file lands (ai-dynamo/dynamo#19271), use it
+  in place of soft mode. Dynamo `main` also deprecates the `instances:` list in
+  favor of inline `decode: {type: ..., parameters: ...}`; check `--help` in the
+  pinned image.
+- **Attention-DP decode is not identical.** The sidecar advertises its DP size,
+  so the frontend picks the decode DP rank. The Python worker's least-loaded
+  path picked only the worker and left the rank to TRT-LLM. Expect a small
+  difference even with one decode worker.
 
 trtllm-serve can route context and generation with different router types.
 Dynamo's `router-mode` covers both phases. For a per-phase policy, use
 `frontend.router_policy_config.worker_selection.prefill` and `.decode` (see
-docs/frontends.md); when one phase has a single worker, its router type does
-not matter.
+docs/frontends.md). When one phase has a single worker, its router type
+matters only if that worker runs attention DP behind a sidecar, where the
+frontend picks the DP rank.
 
 Frontend settings the agentic TRT-LLM recipes share:
 

@@ -294,17 +294,41 @@ def check(src: dict, dst: dict, trtllm_src: Path | None, dynamo_src: Path | None
                 "routing",
                 f"session table holds {have} entries vs {want} in the source; trtllm-serve evicts the oldest session, Dynamo rejects new sessions when full; raise router-session-affinity-max-entries",
             )
+    # Sticky prefill, least-loaded decode: either a trtllm-serve source with a conversation ctx router and a
+    # balancing gen router, or a Python-worker recipe whose prefill env sets a TTL and decode env does not.
     sticky_ctx_only = (
         not one_ctx
         and str(get(src, "frontend.ctx_router.type") or "").lower() == "conversation"
         and gen_type != "conversation"
     )
-    if sticky_ctx_only and has_ttl and not get(dst, "frontend.router_policy_config.worker_selection.decode"):
-        rep.add(
-            "WARN",
-            "routing",
-            "source pins prefill by conversation but balances decode; Dynamo's hard session affinity pins decode too; set DYN_ROUTER_SESSION_AFFINITY_MODE=soft and a least-loaded decode policy in frontend.router_policy_config (mapping.md: Sticky prefill, least-loaded decode)",
+    penv, denv = role_env(dst, "prefill"), role_env(dst, "decode")
+    py_split = (
+        sidecar
+        and "DYN_ROUTER_SESSION_AFFINITY_TTL_SECS" in penv
+        and "DYN_ROUTER_SESSION_AFFINITY_TTL_SECS" not in denv
+    )
+    if (sticky_ctx_only or py_split) and has_ttl:
+        ws = get(dst, "frontend.router_policy_config.worker_selection") or {}
+        mode = str(
+            fargs.get("router-session-affinity-mode") or fenv.get("DYN_ROUTER_SESSION_AFFINITY_MODE") or "hard"
+        ).lower()
+        why = (
+            "the source pins prefill by conversation but balances decode"
+            if sticky_ctx_only
+            else "the prefill role env sets a session TTL and the decode role env does not; the sidecar ignores both"
         )
+        if mode != "soft" or not ws.get("decode"):
+            rep.add(
+                "WARN",
+                "routing",
+                f"{why}; with one frontend TTL, Dynamo's hard session affinity pins decode too; set DYN_ROUTER_SESSION_AFFINITY_MODE=soft and a least-loaded decode policy in frontend.router_policy_config (mapping.md: Sticky prefill, least-loaded decode)",
+            )
+        if not ws.get("prefill"):
+            rep.add(
+                "WARN",
+                "routing",
+                "frontend.router_policy_config sets no prefill policy; soft affinity keeps prefill sticky only under the default selector, and Dynamo 1.8 makes kv default to dynamo-two-tier-cost-fn, which ignores it; set worker_selection.prefill: default",
+            )
     if single_prefill_rule and has_ttl:
         rep.add(
             "WARN",
