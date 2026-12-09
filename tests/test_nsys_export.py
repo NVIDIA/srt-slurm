@@ -13,7 +13,7 @@ from srtctl.core.schema import ProfilingConfig
     [
         (ProfilingConfig(), ["--tables=^StringIds$,^CUPTI_ACTIVITY_KIND_KERNEL$"], "good.nsys-extract.sqlite"),
         (
-            ProfilingConfig(nsys_extract_tables=None, nsys_extract_output_file="custom/{stem}.db"),
+            ProfilingConfig(nsys_extract_tables="", nsys_extract_output_file="custom/{stem}.db"),
             [],
             "good.db",
         ),
@@ -25,6 +25,7 @@ def test_partial_failure_preserves_other_reports(tmp_path, settings, flags, name
     stage.config = MagicMock(roles={"agg": object()}, role_containers={})
     stage.runtime = MagicMock(log_dir=tmp_path, container_log_dir=Path("/logs"))
     stage.config.setup_script = "install-nsys-cli.sh"
+    stage.config.frontend.type = "sglang"
     stage.config.profiling.nsys_binary = "/opt/nsys"
     stage.config.profiling.nsys_extract_tables = settings.nsys_extract_tables
     stage.config.profiling.nsys_extract_output_file = settings.nsys_extract_output_file
@@ -61,10 +62,17 @@ def test_partial_failure_preserves_other_reports(tmp_path, settings, flags, name
     assert sorted(p.name for p in directory.rglob("*") if p.is_file() and p.suffix != ".nsys-rep") == [name]
 
 
-@pytest.mark.parametrize("tables", ["", "   "])
-def test_reject_empty_table_filter(tables):
+def test_null_skips_export():
+    stage = PostProcessStageMixin()
+    stage.config = MagicMock(profiling=ProfilingConfig.Schema().load({"nsys_extract_tables": None}))
+    with patch.object(stage, "_postprocess_node") as node:
+        stage._dump_nsys_extract()
+    node.assert_not_called()
+
+
+def test_reject_whitespace_table_filter():
     with pytest.raises(ValidationError, match="nsys_extract_tables"):
-        ProfilingConfig.Schema().load({"nsys_extract_tables": tables})
+        ProfilingConfig.Schema().load({"nsys_extract_tables": "   "})
 
 
 @pytest.mark.parametrize(

@@ -2068,7 +2068,7 @@
               "type": "null"
             }
           ],
-          "description": "Comma-separated Nsight table patterns. Null exports all available tables.",
+          "description": "Comma-separated Nsight table patterns. Null disables extraction. An empty string exports all available tables.",
           "default": "^StringIds$,^CUPTI_ACTIVITY_KIND_KERNEL$"
         },
         "nsys_extract_output_file": {

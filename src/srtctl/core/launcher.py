@@ -43,7 +43,7 @@ DEFAULT_LAUNCHER = "slurm"
 
 def setup_script_preamble(config: SrtConfig) -> str | None:
     """Build the shell command that runs the recipe setup script inside a container."""
-    setup_script = getattr(config, "setup_script", None)
+    setup_script = config.setup_script
     if not isinstance(setup_script, str) or not setup_script:
         return None
     script_name = shlex.quote(setup_script)

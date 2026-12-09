@@ -1692,7 +1692,7 @@ class ProfilingConfig:
     # Non-TRT-LLM Nsight activity domains. ``cuda-sw`` can be selected
     # explicitly where software tracing is preferred over hardware tracing.
     nsys_trace: str = "cuda,nvtx"
-    # Comma-separated Nsight table patterns. Null exports all available tables.
+    # Comma-separated Nsight table patterns. Null disables extraction. An empty string exports all available tables.
     nsys_extract_tables: str | None = "^StringIds$,^CUPTI_ACTIVITY_KIND_KERNEL$"
     # Output filename beside the report. {stem} expands to its basename without .nsys-rep.
     nsys_extract_output_file: str = "{stem}.nsys-extract.sqlite"
@@ -1724,8 +1724,8 @@ class ProfilingConfig:
     benchmark_duration_secs: int = 300  # total traffic generation duration (must cover delay + duration)
 
     def __post_init__(self) -> None:
-        if self.nsys_extract_tables is not None and not self.nsys_extract_tables.strip():
-            raise ValidationError("profiling.nsys_extract_tables must be nonempty or null")
+        if self.nsys_extract_tables and not self.nsys_extract_tables.strip():
+            raise ValidationError("profiling.nsys_extract_tables cannot contain only whitespace")
 
     @property
     def enabled(self) -> bool:

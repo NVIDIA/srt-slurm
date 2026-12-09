@@ -748,6 +748,16 @@ class TestDryRunSrunOptions:
 class TestDryRunExecutionExtensions:
     """Test custom benchmark and telemetry details display."""
 
+    @pytest.mark.parametrize("tables,display", [(None, "disabled"), ("", "all tables"), ("^StringIds$", "^StringIds$")])
+    def test_nsys_extract_preview(self, capsys, tables, display):
+        config = _make_config(
+            {"profiling": {"type": "nsys-time", "delay_secs": 0, "duration_secs": 5, "nsys_extract_tables": tables}}
+        )
+        show_config_details(config)
+        output = capsys.readouterr().out
+        assert any("nsys_extract_tables" in line and display in line for line in output.splitlines())
+        assert ("nsys_extract_output_file" in output) == (tables is not None)
+
     def test_nsys_profiling_details_shown(self, capsys):
         config = _make_config(
             {

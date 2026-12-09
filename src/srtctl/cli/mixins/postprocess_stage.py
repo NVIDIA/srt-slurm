@@ -386,7 +386,13 @@ class PostProcessStageMixin:
         self.release_idle_nodes(received_signal)
 
         if self.config.profiling.is_nsys:
-            self._dump_nsys_extract()
+            if received_signal:
+                logger.warning("Skipping Nsight extraction during shutdown on %s", received_signal)
+            else:
+                try:
+                    self._dump_nsys_extract()
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                    logger.warning("Nsight extraction failed: %s", exc)
 
         # Upload the log directory to S3 (if configured)
         s3_url = self._run_postprocess_container()
@@ -408,9 +414,11 @@ class PostProcessStageMixin:
                 self._run_ai_analysis(ai_config)
 
     def _dump_nsys_extract(self) -> None:
+        settings = self.config.profiling
+        if settings.nsys_extract_tables is None:
+            return
         node, het_group = self._postprocess_node()
         profiles = self.runtime.log_dir / "profiles"
-        settings = self.config.profiling
         reports = sorted(report for role in self.config.roles for report in (profiles / role).rglob("*.nsys-rep"))
         if not reports:
             logger.warning("Nsight extract skipped: no native worker reports found in %s", profiles)
@@ -424,7 +432,7 @@ class PostProcessStageMixin:
         inputs = {report.resolve() for report in reports}
         destinations = Counter(target.resolve() for target in targets)
         command = [settings.nsys_binary, "export", "--type=sqlite"]
-        if settings.nsys_extract_tables is not None:
+        if settings.nsys_extract_tables:
             command.append(f"--tables={settings.nsys_extract_tables}")
         for report, target in zip(reports, targets, strict=True):
             destination = target.resolve()

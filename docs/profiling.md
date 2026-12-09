@@ -331,13 +331,15 @@ profiling:
   nsys_extract_output_file: '{stem}.nsys-extract.sqlite'
 ```
 
-Use YAML `null` for a full SQLite export. Empty or whitespace-only filters are invalid.
+Use YAML `null` to disable extraction or `""` to export all available tables.
+For a full export SRT omits `--tables`. Filtered export is documented in the
+[Nsight Systems 2025.3 CLI guide](https://docs.nvidia.com/nsight-systems/2025.3/UserGuide/index.html#cli-export-command-switch-options).
+Export errors produce a warning and SRT continues to the upload.
 Only the filename is used; the extract is written beside its native report.
 A literal filename works for a single report per directory. Use `{stem}` when multiple
 reports share a directory so each extract has a unique filename.
 
-Summed kernel durations
-can exceed elapsed time when streams overlap.
+Summed kernel durations can exceed elapsed time when streams overlap.
 
 When using `nsys`, workers are wrapped with:
 
