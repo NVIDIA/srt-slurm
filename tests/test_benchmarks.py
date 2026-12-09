@@ -2321,12 +2321,13 @@ class TestRunPostEval:
         from dataclasses import replace
 
         from srtctl.backends import VLLMBackend
-        from srtctl.core.schema import FrontendConfig, RoleConfig
+        from srtctl.core.schema import DynamoConfig, FrontendConfig, RoleConfig
 
         orch = self._make_orchestrator()
         orch.config = replace(
             orch.config,
             engine=VLLMBackend(),
+            dynamo=DynamoConfig(),
             roles={"agg": RoleConfig(nodes=1, workers=1, gpus=8)},
             frontend=FrontendConfig(type="vllm", enable_multiple_frontends=False),
         )

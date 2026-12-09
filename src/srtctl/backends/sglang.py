@@ -175,6 +175,7 @@ class SGLangBackend(Backend):
     # Scheduler-loop ranges, emitted from the spawned scheduler process; the
     # batch-overlap operation ranges (SGLANG_ENABLE_NVTX_OPERATIONS) stay opt-in.
     nvtx_environment: ClassVar[Mapping[str, str]] = {"SGLANG_ENABLE_NVTX_SCHEDULER": "1"}
+    dynamo_sidecar_default: ClassVar[bool] = True
 
     # =========================================================================
     # Backend Implementation

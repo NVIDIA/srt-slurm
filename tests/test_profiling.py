@@ -519,6 +519,7 @@ class TestProfilingValidation:
         from marshmallow import ValidationError
 
         from srtctl.core.schema import (
+            DynamoConfig,
             ModelConfig,
             ProfilingConfig,
             ProfilingPhaseConfig,
@@ -533,6 +534,7 @@ class TestProfilingValidation:
                 model=ModelConfig(path="/model", container="/container", precision="fp8"),
                 resources=ResourceConfig(gpu_type="h100", gpus_per_node=4),
                 roles={"agg": RoleConfig(nodes=2, workers=1)},
+                dynamo=DynamoConfig(sidecar=False),
                 profiling=ProfilingConfig(
                     type="nsys",
                     aggregated=ProfilingPhaseConfig(
