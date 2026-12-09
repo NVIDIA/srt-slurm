@@ -578,12 +578,12 @@ def test_sglang_pd_launches_sidecar_with_sglang_connector_and_bootstrap_port(tmp
     ("edit", "message"),
     [
         (
-            lambda r: r["roles"]["decode"]["args"].update({"disaggregation-transfer-backend": "mooncake"}),
-            "no protocol for the sglang decode KV connector 'mooncake'",
+            lambda r: r["roles"]["decode"]["args"].update({"disaggregation-transfer-backend": "fake"}),
+            "no protocol for the sglang decode KV connector 'fake'",
         ),
         (
             lambda r: r["roles"]["decode"]["args"].update({"disaggregation-transfer-backend": "NixlConnector"}),
-            r"no protocol for the sglang decode KV connector 'NixlConnector'; supported for sglang: nixl \(sglang\)",
+            r"no protocol for the sglang decode KV connector 'NixlConnector'; supported for sglang: nixl \(sglang\), mooncake \(sglang\)",
         ),
         (
             lambda r: r["roles"]["decode"]["args"].pop("disaggregation-transfer-backend"),
@@ -619,6 +619,14 @@ def test_sglang_pd_spread_prefill_workers_across_nodes_succeeds() -> None:
     recipe["resources"]["spread_workers"] = True
     recipe["roles"]["prefill"].update({"nodes": 2, "workers": 2, "gpus": 2})
     recipe["roles"]["decode"].update({"nodes": 1, "workers": 1, "gpus": 2})
+    config = _load(recipe)
+    assert sidecar_kv_connector(config.backend) == "sglang"
+
+
+def test_sglang_pd_mooncake_transfer_uses_sglang_sidecar_protocol() -> None:
+    recipe = _sglang_disagg_recipe()
+    recipe["roles"]["prefill"]["args"]["disaggregation-transfer-backend"] = "mooncake"
+    recipe["roles"]["decode"]["args"]["disaggregation-transfer-backend"] = "mooncake"
     config = _load(recipe)
     assert sidecar_kv_connector(config.backend) == "sglang"
 

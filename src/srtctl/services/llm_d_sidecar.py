@@ -36,7 +36,7 @@ LLM_D_SIDECAR_TYPE = "llm-d-sidecar"
 # Upstream's table of protocols: pkg/sidecar/proxy/options.go (supportedKVConnectors).
 SIDECAR_KV_CONNECTORS: dict[str, dict[str, str]] = {
     "vllm": {"NixlConnector": "nixlv2"},
-    "sglang": {"nixl": "sglang"},
+    "sglang": {"nixl": "sglang", "mooncake": "sglang"},
 }
 
 # Argv shown by dry-run, where there is no worker to read the ports from.
