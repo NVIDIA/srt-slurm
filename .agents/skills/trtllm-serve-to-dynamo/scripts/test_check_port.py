@@ -234,17 +234,71 @@ def test_sticky_prefill_balanced_decode_needs_decode_policy():
     dst["frontend"]["router_policy_config"] = {"worker_selection": {"decode": "least-loaded"}}
     msgs = messages(dst, src)
     assert not any("pins decode too" in m for m in msgs)
-    assert any("no prefill policy" in m for m in msgs)
+    assert any("prefill policy is" in m for m in msgs)
     dst["frontend"]["router_policy_config"]["worker_selection"]["prefill"] = "default"
     msgs = messages(dst, src)
-    assert not any("pins decode too" in m or "no prefill policy" in m for m in msgs)
+    assert not any("pins decode too" in m or "prefill policy is" in m for m in msgs)
 
 
 def test_python_worker_split_affinity_moved_to_sidecar():
     dst = copy.deepcopy(GOOD)
     dst["roles"]["prefill"]["env"]["DYN_ROUTER_SESSION_AFFINITY_TTL_SECS"] = "14400"
     dst["roles"]["decode"]["env"]["DYN_ROUTER_MODE"] = "least-loaded"
-    assert any("decode role env does not" in m for m in messages(dst))
+    assert any("route differently" in m for m in messages(dst))
     dst["frontend"]["env"] = {"DYN_ROUTER_SESSION_AFFINITY_MODE": "soft"}
     dst["frontend"]["router_policy_config"] = {"worker_selection": {"prefill": "default", "decode": "least-loaded"}}
-    assert not any("decode role env does not" in m for m in messages(dst))
+    assert not any("route differently" in m for m in messages(dst))
+
+
+def test_swapped_role_policies_are_flagged():
+    dst = copy.deepcopy(GOOD)
+    dst["roles"]["prefill"]["env"]["DYN_ROUTER_SESSION_AFFINITY_TTL_SECS"] = "14400"
+    dst["frontend"]["env"] = {"DYN_ROUTER_SESSION_AFFINITY_MODE": "soft"}
+    dst["frontend"]["router_policy_config"] = {
+        "worker_selection": {
+            "prefill": "two-tier",
+            "decode": "default",
+            "instances": [{"name": "two-tier", "type": "dynamo-two-tier-cost-fn"}],
+        }
+    }
+    msgs = messages(dst)
+    assert any("pins decode too" in m for m in msgs)
+    assert any("prefill policy is 'dynamo-two-tier-cost-fn'" in m for m in msgs)
+
+
+def test_split_detected_from_python_worker_source():
+    src = copy.deepcopy(GOOD)
+    for r in ("prefill", "decode"):
+        src["roles"][r].pop("sidecar")
+    src["roles"]["prefill"]["env"]["DYN_ROUTER_SESSION_AFFINITY_TTL_SECS"] = "14400"
+    src["roles"]["decode"]["env"]["DYN_ROUTER_MODE"] = "least-loaded"
+    msgs = messages(GOOD, src)
+    assert any("route differently" in m for m in msgs)
+    assert not any("expected 'trtllm_serve'" in m for m in msgs)
+
+
+def test_sensitive_values_are_redacted():
+    src = copy.deepcopy(SOURCE)
+    src["roles"]["prefill"]["args"]["internal_request_auth_key"] = "SRC-SECRET"
+    src["roles"]["prefill"]["env"]["TRTLLM_INTERNAL_REQUEST_AUTH_KEY"] = "SRC-SECRET"
+    src["frontend"]["server_config_extra"]["some_auth_key"] = "SRC-SECRET"
+    dst = copy.deepcopy(GOOD)
+    dst["roles"]["prefill"]["env"]["TRTLLM_INTERNAL_REQUEST_AUTH_KEY"] = "DST-SECRET"
+    msgs = messages(dst, src)
+    assert any("internal_request_auth_key" in m for m in msgs)
+    assert any("TRTLLM_INTERNAL_REQUEST_AUTH_KEY" in m for m in msgs)
+    assert not any("SECRET" in m for m in msgs)
+
+
+def test_agentperf_concurrency_is_compared():
+    src = copy.deepcopy(SOURCE)
+    src["benchmark"]["concurrency"] = 140
+    dst = copy.deepcopy(GOOD)
+    dst["benchmark"]["concurrency"] = 7000
+    assert any("concurrency differs" in m for m in messages(dst, src))
+
+
+def test_sidecar_on_one_role_makes_the_job_sidecar():
+    dst = copy.deepcopy(GOOD)
+    dst["roles"]["decode"].pop("sidecar")
+    assert any("target worker mode: sidecar" in m for m in messages(dst))

@@ -22,16 +22,17 @@ field-by-field mapping is in [references/mapping.md](references/mapping.md).
 
 ## 1. Inventory the source
 
-Collect, and record where each item came from:
+Collect, and record where each item came from. Names in *italics* are harness
+files or upstream TRT-LLM, Dynamo and AIPerf names, not files in this repository.
 
 | Source item | Where it usually lives |
 | --- | --- |
-| Context (prefill) engine args | `ctx_config.yaml` / `worker_config.ctx` / `--extra_llm_api_options` file |
-| Generation (decode) engine args | `gen_config.yaml` / `worker_config.gen` |
-| Orchestrator config | `server_config.yaml`, the `trtllm-serve disaggregated -c` YAML: `context_servers`, `generation_servers`, their `router` blocks, top-level server keys |
+| Context (prefill) engine args | *ctx_config.yaml* / `worker_config.ctx` / `--extra_llm_api_options` file |
+| Generation (decode) engine args | *gen_config.yaml* / `worker_config.gen` |
+| Orchestrator config | *server_config.yaml*, the `trtllm-serve disaggregated -c` YAML: `context_servers`, `generation_servers`, their `router` blocks, top-level server keys |
 | Orchestrator CLI flags | the `trtllm-serve disaggregated` command line in the launch script: `--request_timeout`, `--server_start_timeout` and others. If you cannot read the script, say so in the report |
 | Topology | number of ctx and gen instances, GPUs and nodes per instance, TP/EP/attention DP |
-| Environment | per-worker env and orchestrator env, split by process (`env_vars.json`, `worker_env_var` in a harness config, `start_server_cmds.sh`) |
+| Environment | per-worker env and orchestrator env, split by process (*env_vars.json*, *worker_env_var* in a harness config, *start_server_cmds.sh*) |
 | Image and versions | container image, TRT-LLM version (`pip show tensorrt_llm` in the image) |
 | Client | benchmark tool, concurrency, ISL/OSL or dataset, how sessions or conversation IDs are sent |
 | Reference result | the trtllm-serve numbers you must match, with their run dir |
@@ -46,11 +47,11 @@ Dynamo run can be converted with
 read trtllm-serve orchestrator configs.
 
 A standalone harness point (ctx/gen/server YAMLs plus launch scripts) has no
-srt-slurm source recipe. Write one as `source.yaml` with
-`frontend.type: trtllm_serve` so `check_port.py` and the parity A/B have a
+srt-slurm source recipe. Write one as *source.yaml* with
+`frontend.type: trtllm_serve` so [check_port.py](scripts/check_port.py) and the parity A/B have a
 baseline, and say in the report that it approximates the harness run.
 
-When writing `source.yaml`, put the orchestrator's CLI flags in
+When writing *source.yaml*, put the orchestrator's CLI flags in
 `frontend.args`. `--request_timeout` defaults to 180 s and cancels every
 long-context request in flight at once: an AgentX c7000 baseline without it
 failed in warmup. If the launch script is unreadable, set it to at least the
@@ -58,11 +59,11 @@ client's request timeout (for example `request_timeout: 7200`). Also set every
 engine key the harness relied on a default for. srtctl's defaults for `trtllm_serve` roles differ from the
 harness's: for example, set `return_perf_metrics: false` if the harness never
 set it, or srtctl turns it on. Variables only the harness itself reads (its own
-prefixes, client settings with no `agentx.sh` equivalent) go in the report, not
+prefixes, client settings with no *agentx.sh* equivalent) go in the report, not
 the recipe. If the harness client sent a filesystem path as the model name,
 set `engine.served_model_name` to that path or change the client in both runs.
 
-Auth keys (`internal_request_auth_key`, `TRTLLM_INTERNAL_REQUEST_AUTH_KEY` and
+Auth keys (*internal_request_auth_key*, *TRTLLM_INTERNAL_REQUEST_AUTH_KEY* and
 similar) are secrets. Never copy their values into a recipe or report; use a
 placeholder and note where the value must come from.
 
@@ -92,14 +93,15 @@ not just move each role's variables to the frontend: when prefill and decode
 route differently (for example a session TTL on prefill and `least-loaded` on
 decode), use
 [mapping.md § Sticky prefill, least-loaded decode](references/mapping.md#routing).
-Run `check_port.py` with the Python-worker recipe as the target first to list
-what the sidecar will drop.
+Run [check_port.py](scripts/check_port.py) with the Python-worker recipe as
+the source and the sidecar recipe as the target; it reports the per-role routing
+and Python-worker-only env the sidecar drops.
 
 Sidecar caution: on Dynamo 1.7.0.dev20261110 with TRT-LLM
 1.4.0rc5.dev202611240007, a DSv4.1-Flash AgentX c7000 port failed three times
 at the warmup cache-pressure burst (zero idle delay, `max_tokens=1`). The
 prefill sidecars returned `Generate: CANCELLED`, the frontend dropped every
-endpoint as `cannot_connect`, and the client saw thousands of HTTP 500s while
+endpoint as *cannot_connect*, and the client saw thousands of HTTP 500s while
 the engines stayed healthy. The Python-worker port of the same recipe passed
 and matched trtllm-serve within 1%. If a sidecar port fails this way, rerun
 in Python-worker mode before changing engine args.
@@ -153,7 +155,7 @@ sidecars; for a Python worker, remove `sidecar: true` from every role.
 7. **Client.** If the source routed by conversation ID, make the client send
    `X-Dynamo-Session-ID`. For AIPerf, set
    `AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID: "true"` and
-   `AIPERF_DYNAMO_SESSION_TIMEOUT_SECONDS` to match the frontend TTL. Without the
+   *AIPERF_DYNAMO_SESSION_TIMEOUT_SECONDS* to match the frontend TTL. Without the
    header, session affinity does nothing.
 
 Comment every non-obvious value in the recipe with the reason, as the existing
@@ -192,7 +194,7 @@ Return the recipe, then a port report that lists:
 
 - every source field and the recipe field it became;
 - source fields with no Dynamo equivalent, and what you did instead;
-- the `check_port.py` output, with a line on each WARN;
+- the [check_port.py](scripts/check_port.py) output, with a line on each WARN;
 - version gates checked (TRT-LLM, Dynamo, the PRs above), with how each was
   verified;
 - the parity table, or a statement that the A/B has not run.

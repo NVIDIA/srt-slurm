@@ -74,6 +74,11 @@ PARSER_FLAGS = {
 }
 
 SESSION_HEADER_ENV = "AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID"
+# Keys whose values are secrets: the report says only whether they changed.
+SENSITIVE = re.compile(r"auth_key|secret|password|passwd|api_key|access_key|(^|_)token$", re.IGNORECASE)
+# Policies that keep a soft session binding (exclusive affinity) and ones that pick by load and ignore it.
+STICKY_POLICIES = {"default", "dynamo-default-cost-fn", "kvcr"}
+LOAD_POLICIES = {"least-loaded", "dynamo-two-tier-cost-fn", "round-robin", "random"}
 
 
 class Report:
@@ -120,10 +125,46 @@ def role_env(recipe: dict, role: str) -> dict[str, Any]:
 
 
 def is_sidecar(recipe: dict) -> bool:
+    # srtctl makes sidecar mode job-wide: any role opting in (and none opting out) turns it on.
     if get(recipe, "dynamo.sidecar") is True:
         return True
-    rs = roles(recipe)
-    return bool(rs) and all(v.get("sidecar") is True for v in rs.values())
+    flags = {v.get("sidecar") for v in roles(recipe).values() if v.get("sidecar") is not None}
+    return flags == {True}
+
+
+def shown(key: str, value: Any) -> str:
+    return "<redacted>" if SENSITIVE.search(key.rsplit(".", 1)[-1]) else repr(value)
+
+
+def drift(key: str, a: Any, b: Any) -> str:
+    if SENSITIVE.search(key.rsplit(".", 1)[-1]):
+        return "changed (values redacted)"
+    return f"{a!r} -> {b!r}"
+
+
+def effective_concurrency(recipe: dict) -> Any:
+    # AgentPerf passes benchmark.concurrency when set, else benchmark.concurrencies.
+    c = get(recipe, "benchmark.concurrency")
+    return c if c is not None else get(recipe, "benchmark.concurrencies")
+
+
+def split_role_routing(recipe: dict) -> bool:
+    p, d = role_env(recipe, "prefill"), role_env(recipe, "decode")
+    ttl = "DYN_ROUTER_SESSION_AFFINITY_TTL_SECS"
+    load_decode = str(d.get("DYN_ROUTER_MODE", "")).lower() in LOAD_POLICIES
+    return ttl in p and (ttl not in d or load_decode)
+
+
+def policy_type(ws: dict, role: str) -> str | None:
+    sel = ws.get(role)
+    if sel is None:
+        return None
+    if isinstance(sel, dict):
+        return str(sel.get("type"))
+    for inst in ws.get("instances") or []:
+        if isinstance(inst, dict) and inst.get("name") == sel:
+            return str(inst.get("type"))
+    return str(sel)
 
 
 def truthy(v: Any) -> bool:
@@ -166,15 +207,23 @@ def check(src: dict, dst: dict, trtllm_src: Path | None, dynamo_src: Path | None
     mode = "sidecar" if sidecar else "python-worker"
     rep.add("INFO", "mode", f"target worker mode: {mode}")
 
-    if get(src, "frontend.type") != "trtllm_serve":
+    if get(src, "frontend.type") == "dynamo" and not is_sidecar(src):
+        rep.add("INFO", "input", "source is a Python-worker Dynamo recipe; checking a move to the target's worker mode")
+    elif get(src, "frontend.type") != "trtllm_serve":
         rep.add("WARN", "input", f"source frontend.type is {get(src, 'frontend.type')!r}, expected 'trtllm_serve'")
     if get(dst, "frontend.type", "dynamo") != "dynamo":
         rep.add("ERROR", "input", f"target frontend.type is {get(dst, 'frontend.type')!r}, expected 'dynamo'")
 
     # A/B confounds: the parity run must differ only in the serving stack.
-    for path in ("model.container", "model.path", "resources.gpu_type", "benchmark.type", "benchmark.concurrencies"):
+    for path in ("model.container", "model.path", "resources.gpu_type", "benchmark.type"):
         if get(src, path) != get(dst, path):
             rep.add("ERROR", "same-setup", f"{path} differs: {get(src, path)!r} -> {get(dst, path)!r}")
+    if effective_concurrency(src) != effective_concurrency(dst):
+        rep.add(
+            "ERROR",
+            "same-setup",
+            f"benchmark concurrency differs: {effective_concurrency(src)!r} -> {effective_concurrency(dst)!r}",
+        )
     for path in ("host_setup", "slurm.constraint"):
         if get(src, path) != get(dst, path):
             rep.add("WARN", "same-setup", f"{path} differs; it confounds a parity A/B")
@@ -203,16 +252,18 @@ def check(src: dict, dst: dict, trtllm_src: Path | None, dynamo_src: Path | None
         for k in sorted(set(a) | set(b)):
             if a.get(k, "<unset>") == b.get(k, "<unset>") or k.startswith(ALLOWED_ARG_CHANGES):
                 continue
-            rep.add("WARN", "engine-args", f"roles.{role}.args.{k}: {a.get(k, '<unset>')!r} -> {b.get(k, '<unset>')!r}")
+            rep.add(
+                "WARN", "engine-args", f"roles.{role}.args.{k}: {drift(k, a.get(k, '<unset>'), b.get(k, '<unset>'))}"
+            )
 
     # Worker env drift (engine variables must carry over).
     for role in roles(src):
         ea, eb = role_env(src, role), role_env(dst, role)
         for k in sorted(ea):
             if k not in eb:
-                rep.add("WARN", "env", f"roles.{role}: {k}={ea[k]!r} from the source is missing in the target")
+                rep.add("WARN", "env", f"roles.{role}: {k}={shown(k, ea[k])} from the source is missing in the target")
             elif str(ea[k]) != str(eb[k]):
-                rep.add("WARN", "env", f"roles.{role}: {k} {ea[k]!r} -> {eb[k]!r}")
+                rep.add("WARN", "env", f"roles.{role}: {k} {drift(k, ea[k], eb[k])}")
 
     # Orchestrator settings with no Dynamo equivalent.
     for block in ("ctx_router", "gen_router", "server_config_extra"):
@@ -223,7 +274,9 @@ def check(src: dict, dst: dict, trtllm_src: Path | None, dynamo_src: Path | None
                 rep.add("INFO", "orchestrator", f"frontend.{block}.{k}: {MAPPED_ORCH_NOTES[f'{block}.{k}']}")
                 continue
             rep.add(
-                "WARN", "orchestrator", f"frontend.{block}.{k}={v!r} has no Dynamo equivalent; state what replaces it"
+                "WARN",
+                "orchestrator",
+                f"frontend.{block}.{k}={shown(k, v)} has no Dynamo equivalent; state what replaces it",
             )
     if get(src, "frontend.type") == "trtllm_serve" and not (get(src, "frontend.args") or {}).get("request_timeout"):
         rep.add(
@@ -233,7 +286,7 @@ def check(src: dict, dst: dict, trtllm_src: Path | None, dynamo_src: Path | None
         )
     for k, v in (get(src, "frontend.args") or {}).items():
         if v is not None:
-            rep.add("INFO", "orchestrator", f"frontend.args.{k}={v!r} was a trtllm-serve orchestrator option")
+            rep.add("INFO", "orchestrator", f"frontend.args.{k}={shown(k, v)} was a trtllm-serve orchestrator option")
 
     # Routing translation.
     fargs = get(dst, "frontend.args") or {}
@@ -301,11 +354,10 @@ def check(src: dict, dst: dict, trtllm_src: Path | None, dynamo_src: Path | None
         and str(get(src, "frontend.ctx_router.type") or "").lower() == "conversation"
         and gen_type != "conversation"
     )
-    penv, denv = role_env(dst, "prefill"), role_env(dst, "decode")
-    py_split = (
-        sidecar
-        and "DYN_ROUTER_SESSION_AFFINITY_TTL_SECS" in penv
-        and "DYN_ROUTER_SESSION_AFFINITY_TTL_SECS" not in denv
+    # A Python-worker recipe (the source, or role env left in the target) that routes the roles differently.
+    py_split = sidecar and (
+        (get(src, "frontend.type") == "dynamo" and not is_sidecar(src) and split_role_routing(src))
+        or split_role_routing(dst)
     )
     if (sticky_ctx_only or py_split) and has_ttl:
         ws = get(dst, "frontend.router_policy_config.worker_selection") or {}
@@ -315,19 +367,20 @@ def check(src: dict, dst: dict, trtllm_src: Path | None, dynamo_src: Path | None
         why = (
             "the source pins prefill by conversation but balances decode"
             if sticky_ctx_only
-            else "the prefill role env sets a session TTL and the decode role env does not; the sidecar ignores both"
+            else "the Python-worker roles route differently (session TTL on prefill only); the sidecar publishes no per-role routing"
         )
-        if mode != "soft" or not ws.get("decode"):
+        ptype, dtype = policy_type(ws, "prefill"), policy_type(ws, "decode")
+        if mode != "soft" or dtype not in LOAD_POLICIES:
             rep.add(
                 "WARN",
                 "routing",
-                f"{why}; with one frontend TTL, Dynamo's hard session affinity pins decode too; set DYN_ROUTER_SESSION_AFFINITY_MODE=soft and a least-loaded decode policy in frontend.router_policy_config (mapping.md: Sticky prefill, least-loaded decode)",
+                f"{why}; with one frontend TTL, Dynamo's hard session affinity pins decode too; set DYN_ROUTER_SESSION_AFFINITY_MODE=soft and a decode policy that picks by load ({', '.join(sorted(LOAD_POLICIES))}; got {dtype!r}) in frontend.router_policy_config (mapping.md: Sticky prefill, least-loaded decode)",
             )
-        if not ws.get("prefill"):
+        if ptype not in STICKY_POLICIES:
             rep.add(
                 "WARN",
                 "routing",
-                "frontend.router_policy_config sets no prefill policy; soft affinity keeps prefill sticky only under the default selector, and Dynamo 1.8 makes kv default to dynamo-two-tier-cost-fn, which ignores it; set worker_selection.prefill: default",
+                f"frontend.router_policy_config prefill policy is {ptype!r}; soft affinity keeps prefill sticky only under a policy with exclusive affinity ({', '.join(sorted(STICKY_POLICIES))}), and Dynamo 1.8 makes kv default to dynamo-two-tier-cost-fn, which ignores it; set worker_selection.prefill: default",
             )
     if single_prefill_rule and has_ttl:
         rep.add(
