@@ -58,6 +58,12 @@ class Frontend(ABC):
     #: ``SrtConfig._validate_frontend`` enforces it at config load.
     required_backend: ClassVar[str | None] = None
 
+    #: How native vLLM MoRI-IO peers are routed; None means unsupported.
+    moriio_routing: ClassVar[Literal["discovery", "static"] | None] = None
+
+    #: Router supplies vLLM's Mooncake bootstrap metadata to decode requests.
+    supports_mooncake_bootstrap: ClassVar[bool] = False
+
     #: Whether ``frontend.epp_config`` configures this frontend; ``_validate_frontend`` rejects it otherwise.
     accepts_epp_config: ClassVar[bool] = False
 
@@ -75,6 +81,20 @@ class Frontend(ABC):
     #: ranks (vLLM Router). The vLLM backend launches one hybrid-LB API per node
     #: for such a frontend and refuses the deprecated per_gpu layout.
     expands_node_local_dp: ClassVar[bool] = False
+
+    #: The frontend process is ``dynamo.frontend``: the job installs Dynamo for it
+    #: (``dynamo.install``) and it accepts ``frontend.router_policy_config``.
+    runs_dynamo: ClassVar[bool] = False
+
+    #: The frontend dials each engine's native gRPC API itself (Dynamo ``--direct``).
+    #: A backend with such a server starts the engine exactly as it does beside a
+    #: Dynamo sidecar, without the sidecar, and advertises the gRPC listener.
+    dials_native_grpc: ClassVar[bool] = False
+
+    #: Path prefix of the profiler control routes on ``profiling_control_port``:
+    #: ``<prefix>/start_profile`` and ``<prefix>/stop_profile``. Empty for an
+    #: engine's own server; Dynamo workers serve them under ``/engine/control``.
+    profiling_control_prefix: ClassVar[str] = ""
 
     def worker_scheme(self, backend: Any, mode: "WorkerMode") -> str | None:
         """Static worker URL transport, or None when workers are not registered by URL."""
@@ -260,6 +280,11 @@ class Frontend(ABC):
             List of ManagedProcess instances for started frontends
         """
         raise NotImplementedError
+
+
+def frontend_arg_names(args: dict[str, Any] | None) -> set[str]:
+    """The flag names ``frontend.args`` sets, with ``_`` spelled as ``-``."""
+    return {str(key).replace("_", "-") for key in args or {}}
 
 
 def frontend_args_to_cli(args: dict[str, Any] | None) -> list[str]:

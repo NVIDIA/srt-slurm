@@ -29,12 +29,7 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class FrontendTopology:
-    """Describes where nginx and frontends should run.
-
-    Topology rules:
-    - Single node OR multiple_frontends disabled: 1 frontend on head, no nginx
-    - 2+ nodes AND multiple_frontends enabled: nginx on head, frontends on other nodes
-    """
+    """Describes where frontends and an optional nginx proxy run."""
 
     nginx_node: str | None  # Node running nginx, or None if no nginx
     frontend_nodes: list[str]  # Nodes running frontends
@@ -72,15 +67,7 @@ class FrontendStageMixin:
         raise NotImplementedError
 
     def _compute_frontend_topology(self) -> FrontendTopology:
-        """Determine where nginx and frontends should run.
-
-        Topology rules:
-        - Single node OR multiple_frontends disabled: 1 frontend on head, no nginx
-        - 2+ nodes AND multiple_frontends enabled: nginx on head, frontends on other nodes
-
-        Returns:
-            FrontendTopology describing where to run nginx and frontends.
-        """
+        """Place a single frontend or distribute replicas across non-head worker nodes."""
         nodes = self.runtime.nodes.worker
         head = self.runtime.nodes.head
         fe_config = self.config.frontend
@@ -103,8 +90,6 @@ class FrontendStageMixin:
                 public_port=FRONTEND_PUBLIC_PORT,
             )
 
-        # Multiple nodes with multiple frontends enabled:
-        # nginx on head, frontends on other nodes
         other_nodes = [n for n in nodes if n != head]
 
         # Limit number of frontends based on config (num_additional_frontends is extra beyond first)
@@ -113,18 +98,19 @@ class FrontendStageMixin:
             len(other_nodes),
         )
         frontend_nodes = other_nodes[:max_frontends]
+        use_nginx = not fe_config.client_side_load_balancing
 
         logger.info(
-            "Frontend topology: nginx on %s, %d frontends on %s",
-            head,
+            "Frontend topology: %s load balancing, %d frontends on %s",
+            fe_config.load_balancer,
             len(frontend_nodes),
             frontend_nodes,
         )
 
         return FrontendTopology(
-            nginx_node=head,
+            nginx_node=head if use_nginx else None,
             frontend_nodes=frontend_nodes,
-            frontend_port=FRONTEND_INTERNAL_PORT,
+            frontend_port=FRONTEND_INTERNAL_PORT if use_nginx else FRONTEND_PUBLIC_PORT,
             public_port=FRONTEND_PUBLIC_PORT,
         )
 

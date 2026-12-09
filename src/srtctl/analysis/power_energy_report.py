@@ -189,7 +189,56 @@ def _discover_aiperf_sources(log_dir: Path) -> list[tuple[int, Path]]:
         if match is None:
             continue
         sources.append((int(match.group(1)), jsonl_path))
-    return sources
+    if sources:
+        # The conc_<N>/aiperf_artifacts/ layout is authoritative whenever it is present.
+        return sources
+    return _discover_aiperf_sources_by_export(log_dir)
+
+
+def aiperf_export_concurrency(aggregate_path: Path) -> int:
+    """The concurrency aiperf itself recorded for this run, from ``input_config.phases``.
+
+    Exactly one profiling phase (``kind: profiling`` and not ``exclude_from_results``)
+    with a positive integer ``concurrency`` is required; anything else raises rather
+    than guessing which number the run was measured at.
+    """
+    try:
+        aggregate = json.loads(aggregate_path.read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        raise PowerReportError(f"{aggregate_path}: unreadable ({exc})") from exc
+    phases = (aggregate.get("input_config") or {}).get("phases")
+    if not isinstance(phases, list):
+        raise PowerReportError(f"{aggregate_path}: no input_config.phases, so the run's concurrency is unknown")
+    profiling = [
+        phase
+        for phase in phases
+        if isinstance(phase, dict) and phase.get("kind") == "profiling" and not phase.get("exclude_from_results")
+    ]
+    if len(profiling) != 1:
+        raise PowerReportError(
+            f"{aggregate_path}: expected exactly one profiling phase in input_config.phases, found {len(profiling)}"
+        )
+    concurrency = profiling[0].get("concurrency")
+    if isinstance(concurrency, bool) or not isinstance(concurrency, int) or concurrency <= 0:
+        raise PowerReportError(
+            f"{aggregate_path}: the profiling phase has no positive integer concurrency (got {concurrency!r})"
+        )
+    return concurrency
+
+
+def _discover_aiperf_sources_by_export(log_dir: Path) -> list[tuple[int, Path]]:
+    """Any ``profile_export.jsonl`` next to its aggregate export, keyed by the export's own concurrency."""
+    by_concurrency: dict[int, list[Path]] = {}
+    for jsonl_path in sorted(log_dir.rglob("profile_export.jsonl")):
+        aggregate_path = jsonl_path.with_name("profile_export_aiperf.json")
+        if not aggregate_path.is_file():
+            raise PowerReportError(f"{aggregate_path}: not found (expected alongside {jsonl_path})")
+        by_concurrency.setdefault(aiperf_export_concurrency(aggregate_path), []).append(jsonl_path)
+    for concurrency, paths in by_concurrency.items():
+        if len(paths) > 1:
+            listing = ", ".join(str(p) for p in paths)
+            raise PowerReportError(f"more than one aiperf export for concurrency {concurrency}: {listing}")
+    return [(concurrency, paths[0]) for concurrency, paths in by_concurrency.items()]
 
 
 def _discover_sa_bench_sources(log_dir: Path) -> list[tuple[int, Path]]:

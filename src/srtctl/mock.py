@@ -25,10 +25,13 @@ import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 from srtctl.core.slurm import AllocationShrink
+
+if TYPE_CHECKING:
+    from srtctl.cli.do_sweep import SweepOrchestrator
 
 __all__ = [
     "FakePopen",
@@ -147,10 +150,15 @@ class MockOptions:
     hostname_ip: str = "127.0.0.1"
     # Optional distinct addresses for tests of traffic between different nodes.
     hostname_ips: dict[str, str] = field(default_factory=dict)
-    # Called with the keyword arguments of every srun launch, before the fake child starts.
+    # Called with the keyword arguments of every srun launch, before the fake child starts,
+    # plus ``launched_from``: the module whose ``start_srun_process`` made the call.
     on_srun: Callable[[dict[str, Any]], None] | None = None
     # End a `benchmark.type: manual` hold at its first poll instead of serving until Ctrl+C.
     end_manual_hold: bool = False
+    # Run the job the way `--serve-only` does: hold the endpoint, launch no benchmark.
+    serve_only: bool = False
+    # Called with the orchestrator once it is built, before it runs.
+    on_orchestrator: Callable[[SweepOrchestrator], None] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -227,17 +235,22 @@ def mock_infrastructure(*, options: MockOptions, output_dir: Path):
         }
     )
 
-    def _fake_srun(*args, **kwargs) -> FakePopen:
-        cmd = kwargs.get("command") or (args[0] if args else [])
-        if not isinstance(cmd, list):
-            cmd = [str(cmd)]
-        if options.on_srun is not None:
-            options.on_srun({**kwargs, "command": cmd})
-        return FakePopen(
-            cmd=cmd,
-            output=kwargs.get("output"),
-            duration_s=options.child_duration_s,
-        )
+    def _srun_target(module: str) -> tuple[str, Callable[..., FakePopen]]:
+        """Patch ``module.start_srun_process`` with a fake that reports which module launched."""
+
+        def _fake_srun(*args, **kwargs) -> FakePopen:
+            cmd = kwargs.get("command") or (args[0] if args else [])
+            if not isinstance(cmd, list):
+                cmd = [str(cmd)]
+            if options.on_srun is not None:
+                options.on_srun({**kwargs, "command": cmd, "launched_from": module})
+            return FakePopen(
+                cmd=cmd,
+                output=kwargs.get("output"),
+                duration_s=options.child_duration_s,
+            )
+
+        return f"{module}.start_srun_process", _fake_srun
 
     def _fake_wait_for_port(*_args, **_kwargs) -> bool:
         return True
@@ -295,16 +308,16 @@ def mock_infrastructure(*, options: MockOptions, output_dir: Path):
     # Patches go onto every module that imported these symbols by name.
     patch_targets: list[tuple[str, Any]] = [
         # srun process starters.
-        ("srtctl.core.slurm.start_srun_process", _fake_srun),
-        ("srtctl.cli.do_sweep.start_srun_process", _fake_srun),
-        ("srtctl.cli.mixins.worker_stage.start_srun_process", _fake_srun),
-        ("srtctl.cli.mixins.frontend_stage.start_srun_process", _fake_srun),
-        ("srtctl.cli.mixins.telemetry_stage.start_srun_process", _fake_srun),
+        _srun_target("srtctl.core.slurm"),
+        _srun_target("srtctl.cli.do_sweep"),
+        _srun_target("srtctl.cli.mixins.worker_stage"),
+        _srun_target("srtctl.cli.mixins.frontend_stage"),
+        _srun_target("srtctl.cli.mixins.telemetry_stage"),
         ("srtctl.cli.mixins.telemetry_stage.list_step_ids", lambda *args, **kwargs: None),
-        ("srtctl.cli.mixins.benchmark_stage.start_srun_process", _fake_srun),
-        ("srtctl.cli.mixins.postprocess_stage.start_srun_process", _fake_srun),
-        ("srtctl.cli.mixins.service_stage.start_srun_process", _fake_srun),
-        ("srtctl.chaos.actions.start_srun_process", _fake_srun),
+        _srun_target("srtctl.cli.mixins.benchmark_stage"),
+        _srun_target("srtctl.cli.mixins.postprocess_stage"),
+        _srun_target("srtctl.cli.mixins.service_stage"),
+        _srun_target("srtctl.chaos.actions"),
         ("srtctl.chaos.actions.run_node_python", _fake_chaos_node_python),
         ("srtctl.chaos.actions.list_step_ids", lambda *args, **kwargs: None),
         ("srtctl.chaos.actions.signal_step", lambda *args, **kwargs: False),
@@ -312,11 +325,11 @@ def mock_infrastructure(*, options: MockOptions, output_dir: Path):
         # Node release before post-processing (srtslurm.yaml release_nodes_before_postprocess).
         ("srtctl.cli.mixins.postprocess_stage.get_batch_host", _fake_batch_host),
         ("srtctl.cli.mixins.postprocess_stage.shrink_job_allocation", _fake_shrink),
-        ("srtctl.frontends.dynamo.start_srun_process", _fake_srun),
-        ("srtctl.frontends.infera.start_srun_process", _fake_srun),
-        ("srtctl.frontends.sglang.start_srun_process", _fake_srun),
-        ("srtctl.frontends.static_router.start_srun_process", _fake_srun),
-        ("srtctl.frontends.trtllm_serve.start_srun_process", _fake_srun),
+        _srun_target("srtctl.frontends.dynamo"),
+        _srun_target("srtctl.frontends.infera"),
+        _srun_target("srtctl.frontends.sglang"),
+        _srun_target("srtctl.frontends.static_router"),
+        _srun_target("srtctl.frontends.trtllm_serve"),
         # Hostname / IP resolution.
         ("srtctl.core.slurm.get_hostname_ip", _fake_hostname_ip),
         ("srtctl.core.slurm.get_slurm_nodelist", _fake_nodelist),
@@ -326,6 +339,7 @@ def mock_infrastructure(*, options: MockOptions, output_dir: Path):
         ("srtctl.cli.mixins.frontend_stage.get_hostname_ip", _fake_hostname_ip),
         ("srtctl.cli.mixins.benchmark_stage.get_hostname_ip", _fake_hostname_ip),
         ("srtctl.cli.mixins.service_stage.get_hostname_ip", _fake_hostname_ip),
+        ("srtctl.frontends.dynamo_direct.get_hostname_ip", _fake_hostname_ip),
         ("srtctl.frontends.infera.get_hostname_ip", _fake_hostname_ip),
         ("srtctl.frontends.sglang.get_hostname_ip", _fake_hostname_ip),
         ("srtctl.frontends.static_router.get_hostname_ip", _fake_hostname_ip),
@@ -518,7 +532,11 @@ def run_mock_sweep(
             runtime = RuntimeContext.from_config(config, job_id=job_id)
             failures = FailureLog(log_dir, slurm_job_id=job_id, restart_count=0)
             failures.configure(config.reporting)
-            orchestrator = SweepOrchestrator(config=config, runtime=runtime, failures=failures)
+            orchestrator = SweepOrchestrator(
+                config=config, runtime=runtime, serve_only=opts.serve_only, failures=failures
+            )
+            if opts.on_orchestrator is not None:
+                opts.on_orchestrator(orchestrator)
 
             # Run the orchestrator in a thread so we can insert explicit phase
             # pauses from the outside (the orchestrator itself is synchronous

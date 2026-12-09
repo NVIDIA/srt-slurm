@@ -82,6 +82,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+FRONTEND_URL_ENV_REFERENCES = ("$SRT_FRONTEND_URLS", "${SRT_FRONTEND_URLS}")
+
 
 def _dataclass_default(item: dataclasses.Field) -> Any:
     """The default a dataclass field would take when unset (None when it has none)."""
@@ -1619,7 +1621,8 @@ class BenchmarkConfig:
     command: str | None = None
     # Image the benchmark client runs in (custom, agentperf); unset uses `model.container`.
     container_image: str | None = None
-    # Extra environment variables for the benchmark client (custom, agentperf).
+    # Extra environment variables for the benchmark client (custom, agentperf). A value of $SRT_FRONTEND_URLS
+    # or ${SRT_FRONTEND_URLS} resolves to the discovered endpoint list and requires frontend.load_balancer: client.
     env: dict[str, str] = field(default_factory=dict)
     # Name of a services[] entry the benchmark client sends requests to instead of the frontend (targets instance 0).
     target_service: str | None = None
@@ -2865,7 +2868,7 @@ class DynamoConfig:
     """
 
     # PyPI release installed when a recipe names no source and does not ask for top_of_tree.
-    DEFAULT_PYPI_VERSION: ClassVar[str] = "0.8.0"
+    DEFAULT_PYPI_VERSION: ClassVar[str] = "1.7.0"
     _VALID_REQUEST_PLANES: ClassVar[tuple[str, ...]] = get_args(RequestPlane)
     _VALID_EVENT_PLANES: ClassVar[tuple[str, ...]] = get_args(EventPlane)
 
@@ -3048,9 +3051,11 @@ class FrontendConfig:
     """Frontend/router configuration.
 
     Attributes:
-        type: Frontend type - "dynamo" (default) and "infera" (Infera router,
-            SGLang workers register in etcd); "sglang-router" (SGLang Model
-            Gateway), "vllm-router", "smg" (Shepherd Model Gateway, any backend), "llm-d"
+        type: Frontend type - "dynamo" (default), "dynamo-direct" (the Dynamo
+            frontend dialing native SGLang gRPC engines itself, no etcd) and
+            "infera" (Infera router, SGLang workers register in etcd);
+            "sglang-router" (SGLang Model Gateway), "sgl-router" (SGLang's Rust
+            router), "vllm-router", "smg" (Shepherd Model Gateway, any backend), "llm-d"
             (llm-d Endpoint Picker behind Envoy, vLLM), "atomesh", and
             "tilert-router" (static routers); "sglang", "vllm", and
             "trtllm_serve" (direct: the single aggregate worker binds the public
@@ -3058,14 +3063,12 @@ class FrontendConfig:
             OpenAI endpoint, no worker-count health gate; requires no engine
             roles). Pre-2.0 recipes spelled the router "sglang"; ``srtctl migrate``
             rewrites that to "sglang-router".
-        enable_multiple_frontends: Scale with nginx + multiple routers.
-            When ``True`` (default), srtctl stands up nginx and fans out
-            to ``num_additional_frontends + 1`` router replicas. When
-            ``False``, there is NO nginx proxy — the benchmark must
-            target the single master router (or a worker) directly at
-            ``http://localhost:<port>``. ``benchmark.command`` has no
-            placeholder substitution, so write the URL out literally.
-        num_additional_frontends: Additional routers beyond master (default: 9)
+        enable_multiple_frontends: Launch router replicas across worker nodes when
+            the job has multiple worker nodes. Set to ``False`` for one router.
+        num_additional_frontends: Maximum number of router replicas beyond the first (default: 9).
+        load_balancer: ``nginx`` (default) proxies traffic to router replicas.
+            ``client`` exposes the routers directly and sets ``SRT_FRONTEND_URLS``
+            to comma-separated HTTP base URLs in the benchmark step.
         nginx_container: Custom nginx container image (default: nginx:1.27.4)
         nginx_raise_ulimit: Raise nofile before nginx and set ``worker_rlimit_nofile``
             in generated nginx.conf. Off by default; enable on clusters that allow it.
@@ -3129,6 +3132,11 @@ class FrontendConfig:
     # (the first decode/GEN worker-leader node), or "dedicated" (a node reserved for
     # the frontend: needs at least 2 nodes, not supported with resources.het_jobs: true).
     placement: PlacementConfig = field(default_factory=PlacementConfig)
+    load_balancer: Literal["nginx", "client"] = "nginx"
+
+    @property
+    def client_side_load_balancing(self) -> bool:
+        return self.load_balancer == "client"
 
     Schema: ClassVar[builtins.type[Schema]] = Schema
 
@@ -3527,7 +3535,11 @@ class SrtConfig:
         """Reject job-wide orchestration that is not yet role-aware."""
         if not self.has_role_backends:
             return
-        if self.frontend.type == "dynamo" or self.dynamo.sidecar:
+        from srtctl.frontends import FRONTEND_NONE, get_frontend
+
+        if self.dynamo.sidecar or (
+            self.frontend.type != FRONTEND_NONE and get_frontend(self.frontend.type).runs_dynamo
+        ):
             raise ValidationError("role-specific engines do not yet support the Dynamo frontend or sidecars")
         if self.resources.het_jobs is True:
             raise ValidationError("role-specific engines do not yet support resources.het_jobs")
@@ -3681,6 +3693,11 @@ class SrtConfig:
         ``manual`` type (no runner; the server just comes up ready). Import is
         lazy and guarded so a registry import hiccup never blocks a load.
         """
+        if not self.frontend.client_side_load_balancing:
+            for name, value in self.benchmark.env.items():
+                if value in FRONTEND_URL_ENV_REFERENCES:
+                    raise ValidationError(f"benchmark.env.{name}: {value} requires frontend.load_balancer: client")
+
         btype = self.benchmark.type
         try:
             import srtctl.benchmarks  # noqa: F401 - importing the package registers every runner
@@ -3806,13 +3823,17 @@ class SrtConfig:
         )
         if not discovery and not bootstrap:
             return
-        if self.frontend.type != "vllm-router":
-            reason = (
-                "a discovery connector (engine.connector: moriio) registers workers with the vLLM Router"
-                if discovery
-                else "the Mooncake connector needs the vLLM Router's bootstrap transfer metadata"
+        from srtctl.frontends import get_frontend
+
+        if discovery and get_frontend(self.frontend.type).moriio_routing is None:
+            raise ValidationError(
+                f"MoRI-IO requires frontend.type: vllm-router or atomesh (got {self.frontend.type!r})"
             )
-            raise ValidationError(f"{reason}; it requires frontend.type: vllm-router (got {self.frontend.type!r})")
+        if bootstrap and not get_frontend(self.frontend.type).supports_mooncake_bootstrap:
+            raise ValidationError(
+                "the Mooncake connector requires frontend.type: vllm-router or atomesh "
+                f"for bootstrap transfer metadata (got {self.frontend.type!r})"
+            )
 
     def _validate_vllm_failover(self) -> None:
         """Rules for ``backend.failover`` (vLLM shadow engine recovery).
@@ -3957,8 +3978,6 @@ class SrtConfig:
         """A Dynamo router policy config targets Dynamo, names a file, and is the only policy file."""
         if self.frontend.router_policy_config is None:
             return
-        if self.frontend.type != "dynamo":
-            raise ValidationError("frontend.router_policy_config is only supported with frontend.type: dynamo")
         if isinstance(self.frontend.router_policy_config, str) and not self.frontend.router_policy_config.strip():
             raise ValidationError("frontend.router_policy_config must be a non-empty path or a mapping")
 
@@ -3992,7 +4011,13 @@ class SrtConfig:
             ) from None
         if self.frontend.epp_config is not None and (frontend is None or not frontend.accepts_epp_config):
             raise ValidationError(f"frontend.epp_config is not supported with frontend.type: {self.frontend.type}")
+        if self.frontend.router_policy_config is not None and (frontend is None or not frontend.runs_dynamo):
+            raise ValidationError(
+                "frontend.router_policy_config requires a Dynamo frontend (frontend.type: dynamo or dynamo-direct)"
+            )
         if frontend is None:
+            if self.frontend.client_side_load_balancing:
+                raise ValidationError("frontend.load_balancer: client requires a serving frontend")
             return
         required = frontend.required_backend
         incompatible = [
@@ -4006,6 +4031,14 @@ class SrtConfig:
             frontend.validate(self)
         except ValueError as exc:
             raise ValidationError(str(exc)) from exc
+        if self.frontend.client_side_load_balancing:
+            ignored = [
+                f"frontend.{item.name}"
+                for item in dataclasses.fields(self.frontend)
+                if item.name.startswith("nginx_") and getattr(self.frontend, item.name) != _dataclass_default(item)
+            ]
+            if ignored:
+                logger.warning("frontend.load_balancer: client ignores %s", ", ".join(ignored))
 
     def _validate_het_jobs(self):
         """When ``resources.het_jobs`` is set to True, enforce supported shape.
@@ -4338,7 +4371,7 @@ class SrtConfig:
         processes = self.backend.endpoints_to_processes(
             [endpoint],
             frontend_type=self.frontend.type,
-            dynamo_sidecar=self.dynamo.sidecar,
+            dynamo_sidecar=self.engines_serve_native_grpc,
         )
         return {process.node_rank for process in processes}
 
@@ -4542,6 +4575,19 @@ class SrtConfig:
                 f"telemetry requires a non-empty list of unique positive benchmark.concurrencies{cpu_only_fix}"
             )
 
+    @property
+    def engines_serve_native_grpc(self) -> bool:
+        """Whether engines expose their native gRPC API: beside a Dynamo sidecar, or to a frontend that dials them.
+
+        Decides the worker port layout. A services-only job and a type the registry does not know
+        have no frontend to ask.
+        """
+        if self.dynamo.sidecar:
+            return True
+        from srtctl.frontends import FRONTEND_NONE, get_frontend
+
+        return self.frontend.type != FRONTEND_NONE and get_frontend(self.frontend.type).dials_native_grpc
+
     def _frontend_profiling_control_is_leader_only(self) -> bool:
         """Whether the frontend's workers expose one profiler control server per logical endpoint."""
         if self.frontend.type == "none":
@@ -4574,7 +4620,7 @@ class SrtConfig:
         processes = self.backend.endpoints_to_processes(
             endpoints,
             frontend_type=self.frontend.type,
-            dynamo_sidecar=self.dynamo.sidecar,
+            dynamo_sidecar=self.engines_serve_native_grpc,
         )
         if self.backend.get_srun_config().launch_per_endpoint:
             processes = [process for process in processes if process.node_rank == 0]
@@ -4884,7 +4930,11 @@ def installs_dynamo(config: SrtConfig) -> bool:
     dynamo frontend) and its dry-run display: dynamo is only installed when the
     dynamo frontend is selected and install isn't disabled.
     """
-    return config.frontend.type == "dynamo" and config.dynamo.install
+    from srtctl.frontends import FRONTEND_NONE, get_frontend
+
+    if config.frontend.type == FRONTEND_NONE:
+        return False
+    return get_frontend(config.frontend.type).runs_dynamo and config.dynamo.install
 
 
 def container_creation_env(config: SrtConfig) -> dict[str, str] | None:

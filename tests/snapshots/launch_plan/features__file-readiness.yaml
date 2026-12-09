@@ -1,0 +1,63 @@
+schema_version: 1
+srtctl: <version>
+job:
+  name: file-readiness
+  total_nodes: 2
+processes:
+  benchmark/0/0:
+    command:
+    - bash -lc test -f /logs/service_0.ready && test -f /logs/service_1.ready
+    env:
+      SRTCTL_FRONTEND_TYPE: none
+      SRT_GPUS_PER_NODE: '8'
+      SRT_SERVICE_INITIALIZED_IPS: <ip:node0>,<ip:node1>
+      SRT_SERVICE_INITIALIZED_NODES: node0,node1
+      SRT_SERVICE_INITIALIZED_NODE_COUNT: '2'
+      SRT_WORKER_NODES: ''
+    gpus: null
+    node: node0
+    paths:
+      container: null
+      image: python:3.12-slim
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports: {}
+  initialized/0/0:
+    command:
+    - python3 -c from pathlib import Path; import time; Path('/logs/service_0.ready').write_text('ready\n'); time.sleep(3600)
+    env: {}
+    gpus: null
+    node: node0
+    paths:
+      container: null
+      image: python:3.12-slim
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports: {}
+  initialized/0/1:
+    command:
+    - python3 -c from pathlib import Path; import time; Path('/logs/service_1.ready').write_text('ready\n'); time.sleep(3600)
+    env: {}
+    gpus: null
+    node: node1
+    paths:
+      container: null
+      image: python:3.12-slim
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports: {}

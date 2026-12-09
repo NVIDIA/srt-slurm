@@ -595,7 +595,7 @@
           "additionalProperties": {
             "type": "string"
           },
-          "description": "Extra environment variables for the benchmark client (custom, agentperf).",
+          "description": "Extra environment variables for the benchmark client (custom, agentperf). A value of $SRT_FRONTEND_URLS or ${SRT_FRONTEND_URLS} resolves to the discovered endpoint list and requires frontend.load_balancer: client.",
           "default": {}
         },
         "target_service": {
@@ -1258,17 +1258,17 @@
       "properties": {
         "type": {
           "type": "string",
-          "description": "Frontend type - \"dynamo\" (default) and \"infera\" (Infera router, SGLang workers register in etcd); \"sglang-router\" (SGLang Model Gateway), \"vllm-router\", \"smg\" (Shepherd Model Gateway, any backend), \"llm-d\" (llm-d Endpoint Picker behind Envoy, vLLM), \"atomesh\", and \"tilert-router\" (static routers); \"sglang\", \"vllm\", and \"trtllm_serve\" (direct: the single aggregate worker binds the public port, no router process); \"none\" (services-only job: no router, no OpenAI endpoint, no worker-count health gate; requires no engine roles). Pre-2.0 recipes spelled the router \"sglang\"; ``srtctl migrate`` rewrites that to \"sglang-router\".",
+          "description": "Frontend type - \"dynamo\" (default), \"dynamo-direct\" (the Dynamo frontend dialing native SGLang gRPC engines itself, no etcd) and \"infera\" (Infera router, SGLang workers register in etcd); \"sglang-router\" (SGLang Model Gateway), \"sgl-router\" (SGLang's Rust router), \"vllm-router\", \"smg\" (Shepherd Model Gateway, any backend), \"llm-d\" (llm-d Endpoint Picker behind Envoy, vLLM), \"atomesh\", and \"tilert-router\" (static routers); \"sglang\", \"vllm\", and \"trtllm_serve\" (direct: the single aggregate worker binds the public port, no router process); \"none\" (services-only job: no router, no OpenAI endpoint, no worker-count health gate; requires no engine roles). Pre-2.0 recipes spelled the router \"sglang\"; ``srtctl migrate`` rewrites that to \"sglang-router\".",
           "default": "dynamo"
         },
         "enable_multiple_frontends": {
           "type": "boolean",
-          "description": "Scale with nginx + multiple routers. When ``True`` (default), srtctl stands up nginx and fans out to ``num_additional_frontends + 1`` router replicas. When ``False``, there is NO nginx proxy \u2014 the benchmark must target the single master router (or a worker) directly at ``http://localhost:<port>``. ``benchmark.command`` has no placeholder substitution, so write the URL out literally.",
+          "description": "Launch router replicas across worker nodes when the job has multiple worker nodes. Set to ``False`` for one router.",
           "default": true
         },
         "num_additional_frontends": {
           "type": "integer",
-          "description": "Additional routers beyond master (default: 9)",
+          "description": "Maximum number of router replicas beyond the first (default: 9).",
           "default": 9
         },
         "nginx_container": {
@@ -1406,6 +1406,14 @@
         "placement": {
           "$ref": "#/$defs/PlacementConfig",
           "description": "Where the frontend (trtllm_serve: the disaggregated orchestrator) runs. placement.node is \"head\" (default: the first prefill/CTX node), \"first_decode\" (the first decode/GEN worker-leader node), or \"dedicated\" (a node reserved for the frontend: needs at least 2 nodes, not supported with resources.het_jobs: true)."
+        },
+        "load_balancer": {
+          "enum": [
+            "nginx",
+            "client"
+          ],
+          "description": "``nginx`` (default) proxies traffic to router replicas. ``client`` exposes the routers directly and sets ``SRT_FRONTEND_URLS`` to comma-separated HTTP base URLs in the benchmark step.",
+          "default": "nginx"
         }
       },
       "description": "Frontend/router configuration."
@@ -4128,7 +4136,7 @@
               "type": "null"
             }
           ],
-          "description": "Default KV connector: \"nixl\", \"lmcache\", \"lmcache-mp\", \"kvbm\", \"moriio\", \"mooncake\", or a raw JSON string for --kv-transfer-config. Can be overridden per role by setting \"connector\" in roles.<role>.args; connector_for_mode resolves it. \"moriio\" (ROCm MoRI-IO) registers workers with the vLLM Router and needs frontend.type: vllm-router. \"mooncake\" (vLLM MooncakeConnector) runs the vLLM Router in --kv-connector mooncake mode. dynamo 1.0.0+: translated to --kv-transfer-config (--connector was removed).",
+          "description": "Default KV connector: \"nixl\", \"lmcache\", \"lmcache-mp\", \"kvbm\", \"moriio\", \"mooncake\", or a raw JSON string for --kv-transfer-config. Can be overridden per role by setting \"connector\" in roles.<role>.args; connector_for_mode resolves it. \"moriio\" (ROCm MoRI-IO) uses vLLM Router discovery or ATOMesh static MoRI routing. \"mooncake\" (vLLM MooncakeConnector) runs the vLLM Router in --kv-connector mooncake mode. dynamo 1.0.0+: translated to --kv-transfer-config (--connector was removed).",
           "default": "nixl"
         },
         "failover": {

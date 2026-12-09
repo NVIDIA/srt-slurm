@@ -1,0 +1,206 @@
+schema_version: 1
+srtctl: <version>
+job:
+  name: qwen3-0.6b-sglang-mooncake-egm-store
+  total_nodes: 2
+processes:
+  benchmark/0/0:
+    command:
+    - bash /srtctl-benchmarks/sa-bench/bench.sh http://localhost:8000 1024 128 8 inf /model Qwen/Qwen3-0.6B true 2 1 1 0.8 10 2  true random  false
+    env:
+      SRTCTL_FRONTEND_TYPE: sglang-router
+      SRT_FRONTEND_HOST: <ip:node0>
+      SRT_FRONTEND_PORT: '8000'
+    gpus: null
+    node: node0
+    paths:
+      container: null
+      image: sglang
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - qwen3-0.6b:/model
+    ports:
+      env:SRT_FRONTEND_PORT: 8000 (frontend_public)
+  decode-dram/0/0:
+    command:
+    - python3 /srtctl-runtime/mooncake_egm_store.py supervise
+    - --lend-gib-per-socket 400
+    - --local-buffer-size 16777216
+    - --min-lend-gib 32
+    - --reserve-gib-per-socket 64
+    - --sockets auto
+    - --startup-timeout 600
+    env:
+      ETCD_ENDPOINTS: http://<ip:node0>:2379
+      MOONCAKE_LOCAL_HOSTNAME: <ip:node1>
+      MOONCAKE_MASTER: <ip:node0>:8700
+      MOONCAKE_TE_META_DATA_SERVER: P2PHANDSHAKE
+    gpus: null
+    node: node1
+    paths:
+      container: null
+      image: sglang
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - qwen3-0.6b:/model
+    ports:
+      env:ETCD_ENDPOINTS: <ip:node0>:2379 (etcd_client)
+      env:MOONCAKE_MASTER: <ip:node0>:8700 -> mooncake-master/0/0 flag:--port (mooncake_master)
+  decode/0/0:
+    command:
+    - python3 -m sglang.launch_server
+    - --context-length 4096
+    - --disaggregation-mode decode
+    - --disaggregation-transfer-backend mooncake
+    - --enable-metrics
+    - --host 0.0.0.0
+    - --model-path /model
+    - --nccl-port 17501
+    - --port 6100
+    - --served-model-name Qwen/Qwen3-0.6B
+    - --skip-server-warmup
+    - --tensor-parallel-size 1
+    env:
+      CUDA_VISIBLE_DEVICES: '0'
+      HEAD_NODE_IP: <ip:node0>
+      MOONCAKE_LOCAL_HOSTNAME: <ip:node1>
+      MOONCAKE_MASTER: <ip:node0>:8700
+      MOONCAKE_TE_META_DATA_SERVER: http://<ip:node0>:8701/metadata
+      SGLANG_CUDA_COREDUMP_BEFORE_CRASH: '0'
+      SGLANG_PYSPY_DUMP_BEFORE_CRASH: '0'
+    gpus:
+    - 0
+    node: node1
+    paths:
+      container: null
+      image: sglang
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - qwen3-0.6b:/model
+    ports:
+      env:MOONCAKE_MASTER: <ip:node0>:8700 -> mooncake-master/0/0 flag:--port (mooncake_master)
+      env:MOONCAKE_TE_META_DATA_SERVER: <ip:node0>:8701 -> mooncake-master/0/0 flag:--http_metadata_server_port (mooncake_http_metadata)
+      flag:--nccl-port: 17501 (serves, nccl)
+      flag:--port: 6100 (serves, http)
+  mooncake-master/0/0:
+    command:
+    - mooncake_master
+    - --allocation_strategy free_ratio_first
+    - --default_kv_lease_ttl 10000
+    - --enable_http_metadata_server true
+    - --enable_metric_reporting true
+    - --eviction_high_watermark_ratio 0.9
+    - --http_metadata_server_port 8701
+    - --metrics_port 8702
+    - --port 8700
+    - --rpc_thread_num 16
+    env:
+      ETCD_ENDPOINTS: http://<ip:node0>:2379
+    gpus: null
+    node: node0
+    paths:
+      container: null
+      image: sglang
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - qwen3-0.6b:/model
+    ports:
+      env:ETCD_ENDPOINTS: <ip:node0>:2379 (etcd_client)
+      flag:--http_metadata_server_port: 8701 (serves, mooncake_http_metadata)
+      flag:--metrics_port: 8702 (serves, mooncake_metrics)
+      flag:--port: 8700 (serves, mooncake_master)
+  prefill/0/0:
+    command:
+    - python3 -m sglang.launch_server
+    - --context-length 4096
+    - --disaggregation-bootstrap-port 7200
+    - --disaggregation-mode prefill
+    - --disaggregation-transfer-backend mooncake
+    - --enable-hierarchical-cache
+    - --enable-metrics
+    - --hicache-storage-backend mooncake
+    - --host 0.0.0.0
+    - --model-path /model
+    - --nccl-port 17500
+    - --port 6100
+    - --served-model-name Qwen/Qwen3-0.6B
+    - --skip-server-warmup
+    - --tensor-parallel-size 1
+    env:
+      CUDA_VISIBLE_DEVICES: '0'
+      HEAD_NODE_IP: <ip:node0>
+      MOONCAKE_LOCAL_HOSTNAME: <ip:node0>
+      MOONCAKE_MASTER: <ip:node0>:8700
+      MOONCAKE_TE_META_DATA_SERVER: http://<ip:node0>:8701/metadata
+      SGLANG_CUDA_COREDUMP_BEFORE_CRASH: '0'
+      SGLANG_HICACHE_MOONCAKE_CONFIG_PATH: /logs/mooncake_store_config.json
+      SGLANG_PYSPY_DUMP_BEFORE_CRASH: '0'
+    gpus:
+    - 0
+    node: node0
+    paths:
+      container: null
+      image: sglang
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - qwen3-0.6b:/model
+    ports:
+      env:MOONCAKE_MASTER: <ip:node0>:8700 -> mooncake-master/0/0 flag:--port (mooncake_master)
+      env:MOONCAKE_TE_META_DATA_SERVER: <ip:node0>:8701 -> mooncake-master/0/0 flag:--http_metadata_server_port (mooncake_http_metadata)
+      flag:--disaggregation-bootstrap-port: 7200 (serves, bootstrap)
+      flag:--nccl-port: 17500 (serves, nccl)
+      flag:--port: 6100 (serves, http)
+  sglang_router/0/0:
+    command:
+    - python -m sglang_router.launch_router
+    - --decode http://<ip:node1>:6100
+    - --host 0.0.0.0
+    - --pd-disaggregation
+    - --port 8000
+    - --prefill http://<ip:node0>:6100 7200
+    - --prometheus-host 0.0.0.0
+    - --prometheus-port 29000
+    env: {}
+    gpus: null
+    node: node0
+    paths:
+      container: null
+      image: sglang
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - qwen3-0.6b:/model
+    ports:
+      flag:--decode: <ip:node1>:6100 -> decode/0/0 flag:--port (http)
+      flag:--port: 8000 (serves, frontend_public)
+      flag:--prefill: <ip:node0>:6100 -> prefill/0/0 flag:--port (http)
+      flag:--prometheus-port: 29000 (serves)

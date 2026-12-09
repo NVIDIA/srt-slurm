@@ -1,0 +1,121 @@
+schema_version: 1
+srtctl: <version>
+job:
+  name: qwen3-0.6b-trtllm-smg-agg
+  total_nodes: 1
+processes:
+  agg/0/0:
+    command:
+    - trtllm-llmapi-launch trtllm-serve /model
+    - --config /logs/trtllm_config_agg.yaml
+    - --host 0.0.0.0
+    - --port 6100
+    - --served_model_name Qwen/Qwen3-0.6B
+    - --tensor_parallel_size 1
+    env:
+      CUDA_VISIBLE_DEVICES: '0'
+      HEAD_NODE_IP: <ip:node0>
+      MASTER_ADDR: <ip:node0>
+      MASTER_PORT: '29500'
+      PYTHONUNBUFFERED: '1'
+      TLLM_LOG_LEVEL: INFO
+      TRTLLM_EPLB_SHM_NAME: moe_shared_<random>
+    gpus:
+    - 0
+    node: node0
+    paths:
+      container: null
+      image: trtllm
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - qwen3-0.6b:/model
+    ports:
+      env:MASTER_PORT: 29500 (serves, trtllm_dist_init)
+      flag:--port: 6100 (serves, http)
+  agg/1/0:
+    command:
+    - trtllm-llmapi-launch trtllm-serve /model
+    - --config /logs/trtllm_config_agg.yaml
+    - --host 0.0.0.0
+    - --port 6132
+    - --served_model_name Qwen/Qwen3-0.6B
+    - --tensor_parallel_size 1
+    env:
+      CUDA_VISIBLE_DEVICES: '1'
+      HEAD_NODE_IP: <ip:node0>
+      MASTER_ADDR: <ip:node0>
+      MASTER_PORT: '29501'
+      PYTHONUNBUFFERED: '1'
+      TLLM_LOG_LEVEL: INFO
+      TRTLLM_EPLB_SHM_NAME: moe_shared_<random>
+    gpus:
+    - 1
+    node: node0
+    paths:
+      container: null
+      image: trtllm
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - qwen3-0.6b:/model
+    ports:
+      env:MASTER_PORT: 29501 (serves, trtllm_dist_init)
+      flag:--port: 6132 (serves, http)
+  benchmark/0/0:
+    command:
+    - bash /srtctl-benchmarks/sa-bench/bench.sh http://localhost:8000 128 128 4x8 inf /model Qwen/Qwen3-0.6B false 8 0 0 0.8 10 2  true random  false
+    env:
+      SRTCTL_FRONTEND_TYPE: smg
+      SRT_FRONTEND_HOST: <ip:node0>
+      SRT_FRONTEND_PORT: '8000'
+    gpus: null
+    node: node0
+    paths:
+      container: null
+      image: trtllm
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - qwen3-0.6b:/model
+    ports:
+      env:SRT_FRONTEND_PORT: 8000 (frontend_public)
+  smg/0/0:
+    command:
+    - smg launch
+    - --host 0.0.0.0
+    - --policy cache_aware
+    - --port 8000
+    - --prometheus-port 29000
+    - --worker-urls http://<ip:node0>:6100 http://<ip:node0>:6132
+    env: {}
+    gpus: null
+    node: node0
+    paths:
+      container: null
+      image: smg
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - qwen3-0.6b:/model
+    ports:
+      flag:--port: 8000 (serves, frontend_public)
+      flag:--prometheus-port: 29000 (serves)
+      flag:--worker-urls[0]: <ip:node0>:6100 -> agg/0/0 flag:--port (http)
+      flag:--worker-urls[1]: <ip:node0>:6132 -> agg/1/0 flag:--port (http)

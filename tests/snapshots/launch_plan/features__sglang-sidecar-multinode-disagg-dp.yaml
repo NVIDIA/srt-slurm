@@ -1,0 +1,528 @@
+schema_version: 1
+srtctl: <version>
+job:
+  name: qwen3-0.6b-sglang-sidecar-multinode-disagg-dp
+  total_nodes: 4
+processes:
+  benchmark/0/0:
+    command:
+    - bash /srtctl-benchmarks/sa-bench/bench.sh http://localhost:8000 128 64 4 inf Qwen/Qwen3-0.6B Qwen/Qwen3-0.6B true 4 2 2 0.8 10 2  true random  false
+    env:
+      SRTCTL_FRONTEND_TYPE: dynamo
+      SRT_FRONTEND_HOST: <ip:node0>
+      SRT_FRONTEND_PORT: '8000'
+    gpus: null
+    node: node0
+    paths:
+      container: null
+      image: /path/to/sglang-dynamo-multinode-sidecar.sqsh
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:SRT_FRONTEND_PORT: 8000 (frontend_public)
+  decode-sidecar/0/0:
+    command:
+    - python3 -m dynamo.sglang.sidecar
+    - --grpc-endpoint 127.0.0.1:19002
+    env:
+      DYN_EVENT_PLANE: nats
+      DYN_LIFECYCLE_TRACE_ENABLED: '1'
+      DYN_LOG: info,dynamo_runtime::pipeline::network::ingress::push_handler=warn
+      DYN_REQUEST_PLANE: nats
+      DYN_SKIP_SGLANG_LOG_FORMATTING: '1'
+      DYN_SYSTEM_PORT: '7502'
+      ETCD_ENDPOINTS: http://<ip:node0>:2379
+      HEAD_NODE_IP: <ip:node0>
+      NATS_SERVER: nats://<ip:node0>:4222
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://<ip:node0>:4317
+      OTEL_EXPORT_ENABLED: '1'
+      OTEL_SERVICE_NAME: dynamo-decode
+      PYTHONUNBUFFERED: '1'
+      SGLANG_CUDA_COREDUMP_BEFORE_CRASH: '0'
+      SGLANG_PYSPY_DUMP_BEFORE_CRASH: '0'
+      SGLANG_RUST_BUILD_MODE: never
+      SGLANG_RUST_SERVER: '1'
+    gpus:
+    - 0
+    node: node2
+    paths:
+      container: null
+      image: /path/to/sglang-dynamo-multinode-sidecar.sqsh
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:DYN_SYSTEM_PORT: 7502 (serves, sys)
+      env:ETCD_ENDPOINTS: <ip:node0>:2379 -> etcd/0/0 flag:--listen-client-urls (etcd_client)
+      env:NATS_SERVER: <ip:node0>:4222 (nats)
+      env:OTEL_EXPORTER_OTLP_ENDPOINT: <ip:node0>:4317 (otel_grpc)
+      flag:--grpc-endpoint: 127.0.0.1:19002 -> decode/0/0 flag:--grpc-port (sidecar_grpc)
+  decode-sidecar/0/1:
+    command:
+    - python3 -m dynamo.sglang.sidecar
+    - --grpc-endpoint 127.0.0.1:19003
+    env:
+      DYN_EVENT_PLANE: nats
+      DYN_LIFECYCLE_TRACE_ENABLED: '1'
+      DYN_LOG: info,dynamo_runtime::pipeline::network::ingress::push_handler=warn
+      DYN_REQUEST_PLANE: nats
+      DYN_SKIP_SGLANG_LOG_FORMATTING: '1'
+      DYN_SYSTEM_PORT: '7503'
+      ETCD_ENDPOINTS: http://<ip:node0>:2379
+      HEAD_NODE_IP: <ip:node0>
+      NATS_SERVER: nats://<ip:node0>:4222
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://<ip:node0>:4317
+      OTEL_EXPORT_ENABLED: '1'
+      OTEL_SERVICE_NAME: dynamo-decode
+      PYTHONUNBUFFERED: '1'
+      SGLANG_CUDA_COREDUMP_BEFORE_CRASH: '0'
+      SGLANG_PYSPY_DUMP_BEFORE_CRASH: '0'
+      SGLANG_RUST_BUILD_MODE: never
+      SGLANG_RUST_SERVER: '1'
+    gpus:
+    - 0
+    node: node3
+    paths:
+      container: null
+      image: /path/to/sglang-dynamo-multinode-sidecar.sqsh
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:DYN_SYSTEM_PORT: 7503 (serves, sys)
+      env:ETCD_ENDPOINTS: <ip:node0>:2379 -> etcd/0/0 flag:--listen-client-urls (etcd_client)
+      env:NATS_SERVER: <ip:node0>:4222 (nats)
+      env:OTEL_EXPORTER_OTLP_ENDPOINT: <ip:node0>:4317 (otel_grpc)
+      flag:--grpc-endpoint: 127.0.0.1:19003 -> decode/0/1 flag:--grpc-port (sidecar_grpc)
+  decode/0/0:
+    command:
+    - python3 -m sglang.launch_server
+    - --context-length 2048
+    - --data-parallel-size 2
+    - --disable-cuda-graph
+    - --disaggregation-mode decode
+    - --disaggregation-transfer-backend nixl
+    - --dist-init-addr <ip:node2>:8300
+    - --enable-dp-attention
+    - --enable-metrics
+    - --grpc-port 19002
+    - --host 0.0.0.0
+    - --incremental-streaming-output
+    - --max-running-requests 8
+    - --mem-fraction-static 0.3
+    - --model-path Qwen/Qwen3-0.6B
+    - --nccl-port 17502
+    - --nnodes 2
+    - --node-rank 0
+    - --page-size 64
+    - --port 6100
+    - --served-model-name Qwen/Qwen3-0.6B
+    - --skip-server-warmup
+    - --tensor-parallel-size 2
+    env:
+      DYN_EVENT_PLANE: nats
+      DYN_LIFECYCLE_TRACE_ENABLED: '1'
+      DYN_LOG: info,dynamo_runtime::pipeline::network::ingress::push_handler=warn
+      DYN_REQUEST_PLANE: nats
+      DYN_SKIP_SGLANG_LOG_FORMATTING: '1'
+      DYN_SYSTEM_PORT: '7502'
+      ETCD_ENDPOINTS: http://<ip:node0>:2379
+      HEAD_NODE_IP: <ip:node0>
+      NATS_SERVER: nats://<ip:node0>:4222
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://<ip:node0>:4317
+      OTEL_EXPORT_ENABLED: '1'
+      OTEL_SERVICE_NAME: dynamo-decode
+      PYTHONUNBUFFERED: '1'
+      SGLANG_CUDA_COREDUMP_BEFORE_CRASH: '0'
+      SGLANG_PYSPY_DUMP_BEFORE_CRASH: '0'
+      SGLANG_RUST_BUILD_MODE: never
+      SGLANG_RUST_SERVER: '1'
+    gpus:
+    - 0
+    node: node2
+    paths:
+      container: null
+      image: /path/to/sglang-dynamo-multinode-sidecar.sqsh
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:DYN_SYSTEM_PORT: 7502 (serves, sys)
+      env:ETCD_ENDPOINTS: <ip:node0>:2379 -> etcd/0/0 flag:--listen-client-urls (etcd_client)
+      env:NATS_SERVER: <ip:node0>:4222 (nats)
+      env:OTEL_EXPORTER_OTLP_ENDPOINT: <ip:node0>:4317 (otel_grpc)
+      flag:--dist-init-addr: <ip:node2>:8300 (dist_init)
+      flag:--grpc-port: 19002 (serves, sidecar_grpc)
+      flag:--nccl-port: 17502 (serves, nccl)
+      flag:--port: 6100 (serves, http)
+  decode/0/1:
+    command:
+    - python3 -m sglang.launch_server
+    - --context-length 2048
+    - --data-parallel-size 2
+    - --disable-cuda-graph
+    - --disaggregation-mode decode
+    - --disaggregation-transfer-backend nixl
+    - --dist-init-addr <ip:node2>:8300
+    - --enable-dp-attention
+    - --enable-metrics
+    - --grpc-port 19003
+    - --host 0.0.0.0
+    - --incremental-streaming-output
+    - --max-running-requests 8
+    - --mem-fraction-static 0.3
+    - --model-path Qwen/Qwen3-0.6B
+    - --nccl-port 17503
+    - --nnodes 2
+    - --node-rank 1
+    - --page-size 64
+    - --port 6100
+    - --served-model-name Qwen/Qwen3-0.6B
+    - --skip-server-warmup
+    - --tensor-parallel-size 2
+    env:
+      DYN_EVENT_PLANE: nats
+      DYN_LIFECYCLE_TRACE_ENABLED: '1'
+      DYN_LOG: info,dynamo_runtime::pipeline::network::ingress::push_handler=warn
+      DYN_REQUEST_PLANE: nats
+      DYN_SKIP_SGLANG_LOG_FORMATTING: '1'
+      DYN_SYSTEM_PORT: '7503'
+      ETCD_ENDPOINTS: http://<ip:node0>:2379
+      HEAD_NODE_IP: <ip:node0>
+      NATS_SERVER: nats://<ip:node0>:4222
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://<ip:node0>:4317
+      OTEL_EXPORT_ENABLED: '1'
+      OTEL_SERVICE_NAME: dynamo-decode
+      PYTHONUNBUFFERED: '1'
+      SGLANG_CUDA_COREDUMP_BEFORE_CRASH: '0'
+      SGLANG_PYSPY_DUMP_BEFORE_CRASH: '0'
+      SGLANG_RUST_BUILD_MODE: never
+      SGLANG_RUST_SERVER: '1'
+    gpus:
+    - 0
+    node: node3
+    paths:
+      container: null
+      image: /path/to/sglang-dynamo-multinode-sidecar.sqsh
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:DYN_SYSTEM_PORT: 7503 (serves, sys)
+      env:ETCD_ENDPOINTS: <ip:node0>:2379 -> etcd/0/0 flag:--listen-client-urls (etcd_client)
+      env:NATS_SERVER: <ip:node0>:4222 (nats)
+      env:OTEL_EXPORTER_OTLP_ENDPOINT: <ip:node0>:4317 (otel_grpc)
+      flag:--dist-init-addr: <ip:node2>:8300 (dist_init)
+      flag:--grpc-port: 19003 (serves, sidecar_grpc)
+      flag:--nccl-port: 17503 (serves, nccl)
+      flag:--port: 6100 (serves, http)
+  etcd/0/0:
+    command:
+    - /configs/etcd
+    - --advertise-client-urls http://<ip:node0>:2379
+    - --data-dir /tmp/etcd
+    - --listen-client-urls http://0.0.0.0:2379
+    env: {}
+    gpus: null
+    node: node0
+    paths:
+      container: null
+      image: /path/to/sglang-dynamo-multinode-sidecar.sqsh
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      flag:--advertise-client-urls: <ip:node0>:2379 (etcd_client)
+      flag:--listen-client-urls: 2379 (serves, etcd_client)
+  frontend/0/0:
+    command:
+    - python3 -m dynamo.frontend
+    - --http-port 8000
+    - --router-mode kv
+    env:
+      DYN_EVENT_PLANE: nats
+      DYN_LIFECYCLE_TRACE_ENABLED: '1'
+      DYN_REQUEST_PLANE: nats
+      DYN_SKIP_SGLANG_LOG_FORMATTING: '1'
+      ETCD_ENDPOINTS: http://<ip:node0>:2379
+      NATS_SERVER: nats://<ip:node0>:4222
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://<ip:node0>:4317
+      OTEL_EXPORT_ENABLED: '1'
+      OTEL_SERVICE_NAME: dynamo-frontend
+    gpus: null
+    node: node0
+    paths:
+      container: null
+      image: /path/to/sglang-dynamo-multinode-sidecar.sqsh
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:ETCD_ENDPOINTS: <ip:node0>:2379 -> etcd/0/0 flag:--listen-client-urls (etcd_client)
+      env:NATS_SERVER: <ip:node0>:4222 (nats)
+      env:OTEL_EXPORTER_OTLP_ENDPOINT: <ip:node0>:4317 (otel_grpc)
+      flag:--http-port: 8000 (serves, frontend_public)
+  nats/0/0:
+    command:
+    - /configs/nats-server -js -sd /tmp/nats
+    env: {}
+    gpus: null
+    node: node0
+    paths:
+      container: null
+      image: /path/to/sglang-dynamo-multinode-sidecar.sqsh
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports: {}
+  prefill-sidecar/0/0:
+    command:
+    - python3 -m dynamo.sglang.sidecar
+    - --bootstrap-host <ip:node0>
+    - --grpc-endpoint 127.0.0.1:19000
+    env:
+      DYN_EVENT_PLANE: nats
+      DYN_LIFECYCLE_TRACE_ENABLED: '1'
+      DYN_LOG: info,dynamo_runtime::pipeline::network::ingress::push_handler=warn
+      DYN_REQUEST_PLANE: nats
+      DYN_SKIP_SGLANG_LOG_FORMATTING: '1'
+      DYN_SYSTEM_PORT: '7500'
+      ETCD_ENDPOINTS: http://<ip:node0>:2379
+      HEAD_NODE_IP: <ip:node0>
+      NATS_SERVER: nats://<ip:node0>:4222
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://<ip:node0>:4317
+      OTEL_EXPORT_ENABLED: '1'
+      OTEL_SERVICE_NAME: dynamo-prefill
+      PYTHONUNBUFFERED: '1'
+      SGLANG_CUDA_COREDUMP_BEFORE_CRASH: '0'
+      SGLANG_PYSPY_DUMP_BEFORE_CRASH: '0'
+      SGLANG_RUST_BUILD_MODE: never
+      SGLANG_RUST_SERVER: '1'
+    gpus:
+    - 0
+    node: node0
+    paths:
+      container: null
+      image: /path/to/sglang-dynamo-multinode-sidecar.sqsh
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:DYN_SYSTEM_PORT: 7500 (serves, sys)
+      env:ETCD_ENDPOINTS: <ip:node0>:2379 -> etcd/0/0 flag:--listen-client-urls (etcd_client)
+      env:NATS_SERVER: <ip:node0>:4222 (nats)
+      env:OTEL_EXPORTER_OTLP_ENDPOINT: <ip:node0>:4317 (otel_grpc)
+      flag:--grpc-endpoint: 127.0.0.1:19000 -> prefill/0/0 flag:--grpc-port (sidecar_grpc)
+  prefill-sidecar/0/1:
+    command:
+    - python3 -m dynamo.sglang.sidecar
+    - --bootstrap-host <ip:node1>
+    - --grpc-endpoint 127.0.0.1:19001
+    env:
+      DYN_EVENT_PLANE: nats
+      DYN_LIFECYCLE_TRACE_ENABLED: '1'
+      DYN_LOG: info,dynamo_runtime::pipeline::network::ingress::push_handler=warn
+      DYN_REQUEST_PLANE: nats
+      DYN_SKIP_SGLANG_LOG_FORMATTING: '1'
+      DYN_SYSTEM_PORT: '7501'
+      ETCD_ENDPOINTS: http://<ip:node0>:2379
+      HEAD_NODE_IP: <ip:node0>
+      NATS_SERVER: nats://<ip:node0>:4222
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://<ip:node0>:4317
+      OTEL_EXPORT_ENABLED: '1'
+      OTEL_SERVICE_NAME: dynamo-prefill
+      PYTHONUNBUFFERED: '1'
+      SGLANG_CUDA_COREDUMP_BEFORE_CRASH: '0'
+      SGLANG_PYSPY_DUMP_BEFORE_CRASH: '0'
+      SGLANG_RUST_BUILD_MODE: never
+      SGLANG_RUST_SERVER: '1'
+    gpus:
+    - 0
+    node: node1
+    paths:
+      container: null
+      image: /path/to/sglang-dynamo-multinode-sidecar.sqsh
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:DYN_SYSTEM_PORT: 7501 (serves, sys)
+      env:ETCD_ENDPOINTS: <ip:node0>:2379 -> etcd/0/0 flag:--listen-client-urls (etcd_client)
+      env:NATS_SERVER: <ip:node0>:4222 (nats)
+      env:OTEL_EXPORTER_OTLP_ENDPOINT: <ip:node0>:4317 (otel_grpc)
+      flag:--grpc-endpoint: 127.0.0.1:19001 -> prefill/0/1 flag:--grpc-port (sidecar_grpc)
+  prefill/0/0:
+    command:
+    - python3 -m sglang.launch_server
+    - --context-length 2048
+    - --data-parallel-size 2
+    - --disable-cuda-graph
+    - --disaggregation-mode prefill
+    - --disaggregation-transfer-backend nixl
+    - --dist-init-addr <ip:node0>:8300
+    - --enable-dp-attention
+    - --enable-metrics
+    - --grpc-port 19000
+    - --host 0.0.0.0
+    - --incremental-streaming-output
+    - '--kv-events-config {"publisher": "zmq", "topic": "kv-events", "endpoint": "tcp://*:3000"}'
+    - --max-running-requests 8
+    - --mem-fraction-static 0.3
+    - --model-path Qwen/Qwen3-0.6B
+    - --nccl-port 17500
+    - --nnodes 2
+    - --node-rank 0
+    - --page-size 64
+    - --port 6100
+    - --served-model-name Qwen/Qwen3-0.6B
+    - --skip-server-warmup
+    - --tensor-parallel-size 2
+    env:
+      DYN_EVENT_PLANE: nats
+      DYN_LIFECYCLE_TRACE_ENABLED: '1'
+      DYN_LOG: info,dynamo_runtime::pipeline::network::ingress::push_handler=warn
+      DYN_REQUEST_PLANE: nats
+      DYN_SKIP_SGLANG_LOG_FORMATTING: '1'
+      DYN_SYSTEM_PORT: '7500'
+      ETCD_ENDPOINTS: http://<ip:node0>:2379
+      HEAD_NODE_IP: <ip:node0>
+      NATS_SERVER: nats://<ip:node0>:4222
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://<ip:node0>:4317
+      OTEL_EXPORT_ENABLED: '1'
+      OTEL_SERVICE_NAME: dynamo-prefill
+      PYTHONUNBUFFERED: '1'
+      SGLANG_CUDA_COREDUMP_BEFORE_CRASH: '0'
+      SGLANG_PYSPY_DUMP_BEFORE_CRASH: '0'
+      SGLANG_RUST_BUILD_MODE: never
+      SGLANG_RUST_SERVER: '1'
+    gpus:
+    - 0
+    node: node0
+    paths:
+      container: null
+      image: /path/to/sglang-dynamo-multinode-sidecar.sqsh
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:DYN_SYSTEM_PORT: 7500 (serves, sys)
+      env:ETCD_ENDPOINTS: <ip:node0>:2379 -> etcd/0/0 flag:--listen-client-urls (etcd_client)
+      env:NATS_SERVER: <ip:node0>:4222 (nats)
+      env:OTEL_EXPORTER_OTLP_ENDPOINT: <ip:node0>:4317 (otel_grpc)
+      flag:--dist-init-addr: <ip:node0>:8300 (dist_init)
+      flag:--grpc-port: 19000 (serves, sidecar_grpc)
+      flag:--kv-events-config.endpoint: 3000 (serves, kv_events)
+      flag:--nccl-port: 17500 (serves, nccl)
+      flag:--port: 6100 (serves, http)
+  prefill/0/1:
+    command:
+    - python3 -m sglang.launch_server
+    - --context-length 2048
+    - --data-parallel-size 2
+    - --disable-cuda-graph
+    - --disaggregation-mode prefill
+    - --disaggregation-transfer-backend nixl
+    - --dist-init-addr <ip:node0>:8300
+    - --enable-dp-attention
+    - --enable-metrics
+    - --grpc-port 19001
+    - --host 0.0.0.0
+    - --incremental-streaming-output
+    - '--kv-events-config {"publisher": "zmq", "topic": "kv-events", "endpoint": "tcp://*:3002"}'
+    - --max-running-requests 8
+    - --mem-fraction-static 0.3
+    - --model-path Qwen/Qwen3-0.6B
+    - --nccl-port 17501
+    - --nnodes 2
+    - --node-rank 1
+    - --page-size 64
+    - --port 6100
+    - --served-model-name Qwen/Qwen3-0.6B
+    - --skip-server-warmup
+    - --tensor-parallel-size 2
+    env:
+      DYN_EVENT_PLANE: nats
+      DYN_LIFECYCLE_TRACE_ENABLED: '1'
+      DYN_LOG: info,dynamo_runtime::pipeline::network::ingress::push_handler=warn
+      DYN_REQUEST_PLANE: nats
+      DYN_SKIP_SGLANG_LOG_FORMATTING: '1'
+      DYN_SYSTEM_PORT: '7501'
+      ETCD_ENDPOINTS: http://<ip:node0>:2379
+      HEAD_NODE_IP: <ip:node0>
+      NATS_SERVER: nats://<ip:node0>:4222
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://<ip:node0>:4317
+      OTEL_EXPORT_ENABLED: '1'
+      OTEL_SERVICE_NAME: dynamo-prefill
+      PYTHONUNBUFFERED: '1'
+      SGLANG_CUDA_COREDUMP_BEFORE_CRASH: '0'
+      SGLANG_PYSPY_DUMP_BEFORE_CRASH: '0'
+      SGLANG_RUST_BUILD_MODE: never
+      SGLANG_RUST_SERVER: '1'
+    gpus:
+    - 0
+    node: node1
+    paths:
+      container: null
+      image: /path/to/sglang-dynamo-multinode-sidecar.sqsh
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:DYN_SYSTEM_PORT: 7501 (serves, sys)
+      env:ETCD_ENDPOINTS: <ip:node0>:2379 -> etcd/0/0 flag:--listen-client-urls (etcd_client)
+      env:NATS_SERVER: <ip:node0>:4222 (nats)
+      env:OTEL_EXPORTER_OTLP_ENDPOINT: <ip:node0>:4317 (otel_grpc)
+      flag:--dist-init-addr: <ip:node0>:8300 (dist_init)
+      flag:--grpc-port: 19001 (serves, sidecar_grpc)
+      flag:--kv-events-config.endpoint: 3002 (serves, kv_events)
+      flag:--nccl-port: 17501 (serves, nccl)
+      flag:--port: 6100 (serves, http)

@@ -7,7 +7,11 @@ Each example runs through the real ``SweepOrchestrator`` under
 ``srtctl.mock.run_mock_sweep``; every ``start_srun_process`` call is recorded and
 rendered with run-specific paths replaced by placeholders. The rendered plans
 live in ``tests/snapshots/launch/`` and ``tests/test_launch_snapshots.py``
-fails when one drifts. Regenerate after an intended change with::
+fails when one drifts.
+
+The ``launch_plan.yaml`` that ``srtctl render`` writes for each example lives in
+``tests/snapshots/launch_plan/``, checked by ``tests/test_launch_plan.py``.
+Regenerate both after an intended change with::
 
     make snapshots
 """
@@ -30,6 +34,7 @@ from unittest.mock import patch
 REPO_ROOT = Path(__file__).resolve().parent.parent
 EXAMPLES_DIR = REPO_ROOT / "examples"
 SNAPSHOT_DIR = Path(__file__).resolve().parent / "snapshots" / "launch"
+PLAN_SNAPSHOT_DIR = Path(__file__).resolve().parent / "snapshots" / "launch_plan"
 JOB_ID = "4242"
 
 # Recipes that are not a single runnable job: overrides and sweeps expand into several.
@@ -38,13 +43,6 @@ NOT_A_JOB = {"examples/features/override.yaml", "examples/features/sweep.yaml"}
 # Environment required to exercise an example's documented launch mode.
 EXAMPLE_ENV = {"examples/trtllm/trtllm-serve-disagg-eval-only.yaml": {"EVAL_ONLY": "true"}}
 
-# Values generated fresh on every run, replaced by a stable placeholder.
-_RANDOM_VALUES = (
-    re.compile(r"moe_shared_[0-9a-f]{32}"),
-    # Observability nsys: a fresh control-step id and report barrier per wrapped launch.
-    re.compile(r'(?<="step": ")[0-9a-f]{32}'),
-    re.compile(r"(?<=/profiles/\.stopped/)[0-9a-f]{32}"),
-)
 # The worker fingerprint script (core/fingerprint.py) is inlined into every worker preamble; keep one line.
 _FINGERPRINT_SCRIPT = re.compile(r"(<<'__FINGERPRINT_EOF__'\n).*?(__FINGERPRINT_EOF__\n)", re.DOTALL)
 
@@ -78,9 +76,16 @@ def example_recipes() -> list[Path]:
     return sorted(p for p in EXAMPLES_DIR.rglob("*.yaml") if p.relative_to(REPO_ROOT).as_posix() not in NOT_A_JOB)
 
 
+def _snapshot_name(recipe: Path) -> str:
+    return recipe.relative_to(EXAMPLES_DIR).with_suffix("").as_posix().replace("/", "__")
+
+
 def snapshot_path(recipe: Path) -> Path:
-    rel = recipe.relative_to(EXAMPLES_DIR).with_suffix("")
-    return SNAPSHOT_DIR / (rel.as_posix().replace("/", "__") + ".txt")
+    return SNAPSHOT_DIR / f"{_snapshot_name(recipe)}.txt"
+
+
+def plan_snapshot_path(recipe: Path) -> Path:
+    return PLAN_SNAPSHOT_DIR / f"{_snapshot_name(recipe)}.yaml"
 
 
 @contextmanager
@@ -96,16 +101,30 @@ def _example_environment(recipe: Path, passthrough_env: list[str]) -> Iterator[N
 
 
 @contextmanager
-def _isolated_cluster(
-    model_dir: Path, container_file: Path, cluster_config: dict[str, Any] | None = None
-) -> Iterator[None]:
-    """No srtslurm.yaml (or only ``cluster_config``) and no `make setup` binaries; the recipe's model and
-    container-file paths resolve to existing placeholders.
+def clean_checkout(cluster_config: dict[str, Any] | None = None) -> Iterator[None]:
+    """No srtslurm.yaml (or only ``cluster_config``) and no `make setup` binaries.
 
     Snapshots describe a clean checkout, so a locally installed ``configs/process-exporter`` or
     ``bin/tachometer-scraper`` must not add or rewrite srun calls.
     """
     from srtctl.cli.mixins.telemetry_stage import TelemetryStageMixin
+    from srtctl.core import config as config_module
+
+    with (
+        patch.object(config_module, "load_cluster_config", lambda: cluster_config),
+        patch("srtctl.services.exporters.resolve_host_binary", lambda binary: None),
+        patch.object(TelemetryStageMixin, "_resolve_bundled_binary", lambda self, name: name),
+    ):
+        yield
+
+
+@contextmanager
+def _isolated_cluster(
+    model_dir: Path, container_file: Path, cluster_config: dict[str, Any] | None = None
+) -> Iterator[None]:
+    """A clean checkout (see ``clean_checkout``) where the recipe's model and container-file paths
+    resolve to existing placeholders.
+    """
     from srtctl.core import config as config_module
 
     original_load = config_module.load_config
@@ -120,12 +139,7 @@ def _isolated_cluster(
         model_path = cfg.model.path if cfg.model.hf_snapshot_path else str(model_dir)
         return dataclasses.replace(cfg, model=dataclasses.replace(cfg.model, path=model_path, container=container))
 
-    with (
-        patch.object(config_module, "load_cluster_config", lambda: cluster_config),
-        patch.object(config_module, "load_config", _load_with_fake_model),
-        patch("srtctl.services.exporters.resolve_host_binary", lambda binary: None),
-        patch.object(TelemetryStageMixin, "_resolve_bundled_binary", lambda self, name: name),
-    ):
+    with clean_checkout(cluster_config), patch.object(config_module, "load_config", _load_with_fake_model):
         yield
 
 
@@ -163,7 +177,9 @@ def _render_call(call: dict[str, Any]) -> str:
 def _normalize(text: str, replacements: dict[str, str]) -> str:
     for needle, placeholder in sorted(replacements.items(), key=lambda kv: -len(kv[0])):
         text = text.replace(needle, placeholder)
-    for pattern in _RANDOM_VALUES:
+    from srtctl.launch_plan import RANDOM_VALUES
+
+    for pattern in RANDOM_VALUES:
         text = pattern.sub("<random>", text)
     return text
 
@@ -227,19 +243,59 @@ def render_launch_plan(recipe: Path, cluster_config: dict[str, Any] | None = Non
     return header + "\n" + body + "\n"
 
 
+# The directories of a clean checkout that the job mounts when they exist (configs/, the
+# benchmark scripts, the Dynamo wheelhouse).
+_CHECKOUT_DIRS = ("configs", "benchmarks", "wheelhouse/dynamo")
+
+
+def render_launch_plan_yaml(recipe: Path) -> str | None:
+    """The ``launch_plan.yaml`` ``srtctl render`` writes for ``recipe``; None for a heterogeneous job.
+
+    The srtctl source directory is an empty stand-in with a clean checkout's directories,
+    so files installed in this checkout (``make setup``) do not change the plan, and the
+    ``srtctl:`` line reads ``<version>`` so a new commit does not either.
+    """
+    from srtctl.cli.submit import render_placement
+    from srtctl.core.config import load_config
+    from srtctl.launch_plan import dump_launch_plan, generate_launch_plan
+
+    with tempfile.TemporaryDirectory(prefix="srt-plan-") as tmp, clean_checkout():
+        source = Path(tmp).resolve() / "srt-slurm"
+        for name in _CHECKOUT_DIRS:
+            (source / name).mkdir(parents=True)
+        config = load_config(recipe)
+        if render_placement(config)["heterogeneous"]:
+            return None
+        with _example_environment(recipe, config.post_eval.passthrough_env):
+            plan = generate_launch_plan(recipe, srtctl_source=source)
+    return dump_launch_plan({**plan, "srtctl": "<version>"})
+
+
+def expected_snapshots() -> dict[Path, str]:
+    """Every snapshot file (srun calls and launch plans) and the text it holds."""
+    expected: dict[Path, str] = {}
+    for recipe in example_recipes():
+        expected[snapshot_path(recipe)] = render_launch_plan(recipe)
+        plan = render_launch_plan_yaml(recipe)
+        if plan is not None:
+            expected[plan_snapshot_path(recipe)] = plan
+    return expected
+
+
 def main(argv: list[str]) -> int:
     """Write (default) or ``--check`` every snapshot."""
     logging.disable(logging.CRITICAL)
     check = "--check" in argv
-    SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
-    expected = {snapshot_path(r): render_launch_plan(r) for r in example_recipes()}
+    expected = expected_snapshots()
     stale = [p for p, text in expected.items() if not p.exists() or p.read_text() != text]
-    orphans = sorted(set(SNAPSHOT_DIR.glob("*.txt")) - set(expected))
+    existing = {*SNAPSHOT_DIR.glob("*.txt"), *PLAN_SNAPSHOT_DIR.glob("*.yaml")}
+    orphans = sorted(existing - set(expected))
     if check:
         for p in [*stale, *orphans]:
-            print(f"stale launch snapshot: {p.relative_to(REPO_ROOT)}")
+            print(f"stale snapshot: {p.relative_to(REPO_ROOT)}")
         return 1 if stale or orphans else 0
     for p in stale:
+        p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(expected[p])
     for p in orphans:
         p.unlink()

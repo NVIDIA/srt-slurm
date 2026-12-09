@@ -1,0 +1,111 @@
+schema_version: 1
+srtctl: <version>
+job:
+  name: qwen3-0.6b-atomesh-disagg-grpc
+  total_nodes: 2
+processes:
+  atomesh/0/0:
+    command:
+    - atomesh launch
+    - --backend atom
+    - --decode grpc://<ip:node1>:6100
+    - --host 0.0.0.0
+    - --pd-disaggregation
+    - --port 8000
+    - --prefill grpc://<ip:node0>:6100
+    env: {}
+    gpus: null
+    node: node0
+    paths:
+      container: null
+      image: rocm/atom:latest
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      flag:--decode: <ip:node1>:6100 -> decode/0/0 flag:--grpc-port (http)
+      flag:--port: 8000 (serves, frontend_public)
+      flag:--prefill: <ip:node0>:6100 -> prefill/0/0 flag:--grpc-port (http)
+  benchmark/0/0:
+    command:
+    - bash /srtctl-benchmarks/sa-bench/bench.sh http://localhost:8000 128 128 4x8 inf Qwen/Qwen3-0.6B Qwen/Qwen3-0.6B true 2 1 1 0.8 10 2  true random  false
+    env:
+      SRTCTL_FRONTEND_TYPE: atomesh
+      SRT_FRONTEND_HOST: <ip:node0>
+      SRT_FRONTEND_PORT: '8000'
+    gpus: null
+    node: node0
+    paths:
+      container: null
+      image: rocm/atom:latest
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:SRT_FRONTEND_PORT: 8000 (frontend_public)
+  decode/0/0:
+    command:
+    - env ATOM_HOST_IP=<ip:node1> python3 -m atom.entrypoints.openai_server
+    - --grpc-port 6100
+    - --host 0.0.0.0
+    - --kv-transfer-config {"kv_role":"kv_consumer","kv_connector":"mooncake","proxy_ip":"<ip:node1>","handshake_port":5401,"protocol":"tcp"}
+    - --model Qwen/Qwen3-0.6B
+    - --server-port 6700 -tp 1
+    env:
+      CUDA_VISIBLE_DEVICES: '0'
+      HEAD_NODE_IP: <ip:node0>
+    gpus:
+    - 0
+    node: node1
+    paths:
+      container: null
+      image: rocm/atom:latest
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      flag:--grpc-port: 6100 (serves, http)
+      flag:--kv-transfer-config.handshake_port: 5401 (serves, nixl)
+      flag:--server-port[0]: 6700 (serves, grpc_http)
+      flag:--server-port[1]: 1 (serves)
+  prefill/0/0:
+    command:
+    - env ATOM_HOST_IP=<ip:node0> python3 -m atom.entrypoints.openai_server
+    - --grpc-port 6100
+    - --host 0.0.0.0
+    - --kv-transfer-config {"kv_role":"kv_producer","kv_connector":"mooncake","proxy_ip":"<ip:node0>","handshake_port":5400,"protocol":"tcp"}
+    - --model Qwen/Qwen3-0.6B
+    - --server-port 6700 -tp 1
+    env:
+      CUDA_VISIBLE_DEVICES: '0'
+      HEAD_NODE_IP: <ip:node0>
+    gpus:
+    - 0
+    node: node0
+    paths:
+      container: null
+      image: rocm/atom:latest
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      flag:--grpc-port: 6100 (serves, http)
+      flag:--kv-transfer-config.handshake_port: 5400 (serves, nixl)
+      flag:--server-port[0]: 6700 (serves, grpc_http)
+      flag:--server-port[1]: 1 (serves)
