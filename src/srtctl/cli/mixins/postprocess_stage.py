@@ -393,7 +393,7 @@ class PostProcessStageMixin:
             else:
                 try:
                     self._dump_nsys_extract()
-                except Exception as exc:  # noqa: BLE001
+                except Exception as exc:
                     logger.warning("Nsight extraction failed: %s", exc, exc_info=True)
 
         # Upload the log directory to S3 (if configured)
