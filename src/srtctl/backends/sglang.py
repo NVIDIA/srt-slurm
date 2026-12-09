@@ -196,9 +196,16 @@ class SGLangBackend(Backend):
         return {"LMCACHE_MP_HOST": "127.0.0.1", "LMCACHE_MP_PORT": str(LMCACHE_SERVER_PORT)}
 
     def is_grpc_mode(self, mode: WorkerMode) -> bool:
-        """Check if gRPC mode is enabled for a worker mode."""
-        config = {key.replace("_", "-"): value for key, value in self.get_config_for_mode(mode).items()}
-        return bool(config.get("grpc-mode") or config.get("smg-grpc-mode"))
+        """Whether any spelling of ``grpc-mode``/``smg-grpc-mode`` is set.
+
+        ``_config_to_cli_args`` emits a flag for every truthy key independently, so a
+        ``grpc_mode: false`` overlay does not cancel a ``grpc-mode: true`` base.
+        """
+        return any(
+            value
+            for key, value in self.get_config_for_mode(mode).items()
+            if key.replace("_", "-") in ("grpc-mode", "smg-grpc-mode")
+        )
 
     def num_dp_ranks(self, mode: WorkerMode) -> int:
         """DP ranks (one scheduler and KV cache each) a worker of ``mode`` runs: replicas x attention-DP width.

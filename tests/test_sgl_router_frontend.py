@@ -156,6 +156,78 @@ def test_metrics_fallback_parses_worker_counts_and_health() -> None:
     assert not frontend.parse_metrics_health(unhealthy, 2, 1).ready
 
 
+class _Resp:
+    def __init__(self, status: int, body: object = None) -> None:
+        self.status_code = status
+        self._body = body
+
+    def json(self) -> object:
+        return self._body
+
+    @property
+    def text(self) -> str:
+        return str(self._body)
+
+
+@pytest.mark.parametrize(
+    ("readyz", "metrics", "ready", "message"),
+    [
+        (503, None, False, "/readyz returned HTTP 503"),
+        (200, (500, ""), False, "/metrics returned HTTP 500"),
+        (
+            200,
+            (200, 'sgl_router_workers{mode="plain"} 1\nsgl_router_worker_health{worker_url="http://a"} 1\n'),
+            True,
+            "",
+        ),
+        (
+            200,
+            (200, 'sgl_router_workers{mode="plain"} 1\nsgl_router_worker_health{worker_url="http://a"} 0\n'),
+            False,
+            "0/1",
+        ),
+    ],
+)
+def test_probe_falls_back_to_readyz_and_metrics_without_workers_route(
+    monkeypatch: pytest.MonkeyPatch, readyz: int, metrics: tuple[int, str] | None, ready: bool, message: str
+) -> None:
+    """Builds without ``GET /workers``: ``/readyz`` gates on the model pool, ``/metrics`` on counts and health."""
+    from srtctl.frontends import sgl_router
+
+    calls: list[str] = []
+
+    def fake_get(url: str, timeout: float) -> _Resp:
+        path = url.split(":9000", 1)[1]
+        calls.append(path)
+        if path == "/workers":
+            return _Resp(404)
+        if path == "/readyz":
+            return _Resp(readyz)
+        if path == "/metrics" and metrics is not None:
+            return _Resp(*metrics)
+        raise AssertionError(f"unexpected probe {path}")
+
+    monkeypatch.setattr(sgl_router.requests, "get", fake_get)
+    result = SGLRouterFrontend().probe_ready("router", 9000, 0, 1, None)
+    assert result.ready is ready
+    assert message in (result.message or "")
+    assert "/v1/models" not in calls  # it echoes the configured --model-id, not worker state
+    assert calls[:2] == ["/workers", "/readyz"]
+
+
+def test_grpc_mode_counts_any_enabled_spelling() -> None:
+    """A ``grpc_mode: false`` overlay does not cancel ``grpc-mode: true``: the command still gets ``--grpc-mode``."""
+    with pytest.raises(ValidationError, match="needs HTTP workers"):
+        _srt_config(
+            SGLangBackend(),
+            {"agg": RoleConfig(nodes=1, workers=1, gpus=1, args={"grpc-mode": True, "grpc_mode": False})},
+        )
+    config = _srt_config(
+        SGLangBackend(), {"agg": RoleConfig(nodes=1, workers=1, gpus=1, args={"grpc-mode": False, "grpc_mode": False})}
+    )
+    assert not config.backend.is_grpc_mode("agg")
+
+
 def test_only_sglang_http_workers_are_accepted() -> None:
     with pytest.raises(ValidationError, match="sgl-router"):
         _srt_config(VLLMBackend(), {"agg": RoleConfig(nodes=1, workers=1, gpus=1)})

@@ -130,7 +130,12 @@ class SGLRouterFrontend(StaticRouterFrontend):
     def probe_ready(
         self, host: str, port: int, expected_prefill: int, expected_decode: int, config: Any
     ) -> WorkerHealthResult:
-        """Probe ``GET /workers`` and fall back to ``/readyz``, ``/v1/models``, and ``/metrics`` on 404."""
+        """Probe ``GET /workers``; on 404 fall back to ``/readyz`` and ``/metrics``.
+
+        ``/readyz`` answers 200 only once the configured model has a usable worker pool;
+        ``/metrics`` then supplies the per-role counts and every worker's health gauge.
+        ``/v1/models`` is not consulted: it echoes the configured ``--model-id``.
+        """
         base = f"http://{host}:{port}"
         resp = requests.get(f"{base}{self.health_endpoint}", timeout=5)
         if resp.status_code == 200:
@@ -141,15 +146,6 @@ class SGLRouterFrontend(StaticRouterFrontend):
                 return WorkerHealthResult(
                     ready=False,
                     message=f"/workers returned HTTP 404 and /readyz returned HTTP {readyz.status_code}",
-                    prefill_expected=expected_prefill,
-                    decode_expected=expected_decode,
-                )
-            models = requests.get(f"{base}/v1/models", timeout=5)
-            model_data = models.json().get("data") if models.status_code == 200 else None
-            if not model_data:
-                return WorkerHealthResult(
-                    ready=False,
-                    message="/v1/models reports no routable models yet",
                     prefill_expected=expected_prefill,
                     decode_expected=expected_decode,
                 )

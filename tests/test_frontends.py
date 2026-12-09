@@ -231,7 +231,8 @@ class TestFrontendRegistry:
         from srtctl.core.schema import FrontendConfig, ResourceConfig, RoleConfig, SrtConfig
 
         with pytest.raises(
-            ValidationError, match="Unknown frontend.type 'toy-router'.*Available: atomesh, dynamo, dynamo-direct, infera, llm-d, none"
+            ValidationError,
+            match="Unknown frontend.type 'toy-router'.*Available: atomesh, dynamo, dynamo-direct, infera, llm-d, none",
         ):
             SrtConfig(
                 name="toy",

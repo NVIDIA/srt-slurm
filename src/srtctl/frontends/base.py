@@ -91,6 +91,11 @@ class Frontend(ABC):
     #: Dynamo sidecar, without the sidecar, and advertises the gRPC listener.
     dials_native_grpc: ClassVar[bool] = False
 
+    #: Path prefix of the profiler control routes on ``profiling_control_port``:
+    #: ``<prefix>/start_profile`` and ``<prefix>/stop_profile``. Empty for an
+    #: engine's own server; Dynamo workers serve them under ``/engine/control``.
+    profiling_control_prefix: ClassVar[str] = ""
+
     def worker_scheme(self, backend: Any, mode: "WorkerMode") -> str | None:
         """Static worker URL transport, or None when workers are not registered by URL."""
         return None

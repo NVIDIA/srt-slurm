@@ -189,7 +189,12 @@ def test_sglang_leader_and_follower_engine_endpoints_scope_dp_ranks_to_their_hos
                     ("sglang:num_prefill_bootstrap_queue_reqs", 1),
                 )
             ),
-            (f"{leader}_engine", 'sglang:time_to_first_token_seconds{is_streaming="true",model_name="m",le="1"}', 4, 1.0),
+            (
+                f"{leader}_engine",
+                'sglang:time_to_first_token_seconds{is_streaming="true",model_name="m",le="1"}',
+                4,
+                1.0,
+            ),
             (f"{leader}_engine", 'sglang:prompt_tokens_total{is_streaming="true",model_name="m"}', 50),
         ],
     )

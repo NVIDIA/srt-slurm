@@ -5,8 +5,8 @@
 # `sglang.launch_server` engines with a native gRPC listener: no `dynamo.sglang`
 # worker, no sidecar, no etcd. The frontend runs `dynamo.frontend --direct` with
 # one `--engine-url` per engine and routes with `--router-mode kv`.
-# `dynamo.source` pins the commit of ai-dynamo/dynamo#19568, which adds `--direct`;
-# no Dynamo release has the flag yet. See docs/dynamo-direct.md.
+# `dynamo.source` pins the main-branch merge of ai-dynamo/dynamo#19568, which adds
+# `--direct`; no Dynamo release has the flag yet (1.7.1 does not). See docs/dynamo-direct.md.
 #
 # Aliases (`qwen3-0.6b`, `sglang`) resolve through srtslurm.yaml; see examples/README.md.
 
@@ -27,7 +27,7 @@ resources:
 dynamo:
   source:
     git: https://github.com/ai-dynamo/dynamo
-    rev: 3e2af8eefe56b15baa985384590e0d723112058c   # ai-dynamo/dynamo#19568, which adds --direct
+    rev: 6d95730b06aa7ef22b5c3934dee381872274e9e2   # merge of ai-dynamo/dynamo#19568, which adds --direct
 
 frontend:
   type: dynamo-direct

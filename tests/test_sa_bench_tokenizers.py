@@ -11,14 +11,7 @@ import sys
 import types
 from pathlib import Path
 
-SA_BENCH_DIR = (
-    Path(__file__).resolve().parents[1]
-    / "src"
-    / "srtctl"
-    / "benchmarks"
-    / "scripts"
-    / "sa-bench"
-)
+SA_BENCH_DIR = Path(__file__).resolve().parents[1] / "src" / "srtctl" / "benchmarks" / "scripts" / "sa-bench"
 
 
 def _import_sa_bench_tokenizer(module_name: str):

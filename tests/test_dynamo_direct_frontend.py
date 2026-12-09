@@ -25,9 +25,12 @@ def _srt_config(engine=None, **overrides) -> SrtConfig:
         name="direct",
         model={"path": "model", "container": "image", "precision": "bf16"},
         resources=ResourceConfig(gpu_type="h100", gpus_per_node=8),
-        roles={"agg": RoleConfig(nodes=1, workers=2, gpus=1)},
         engine=engine or SGLangBackend(),
-        **{"frontend": FrontendConfig(type="dynamo-direct", enable_multiple_frontends=False), **overrides},
+        **{
+            "roles": {"agg": RoleConfig(nodes=1, workers=2, gpus=1)},
+            "frontend": FrontendConfig(type="dynamo-direct", enable_multiple_frontends=False),
+            **overrides,
+        },
     )
 
 
@@ -71,6 +74,26 @@ def test_launch_plan_runs_bare_engines_and_a_direct_frontend() -> None:
         "python3 -m dynamo.frontend --http-port=8000 --direct --direct-backend sglang "
         f"--engine-url grpc://127.0.0.1:{grpc_ports[0]} --engine-url grpc://127.0.0.1:{grpc_ports[1]} --router-mode kv"
     )
+
+
+def test_each_engine_url_dials_its_own_node(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The mock resolves every node to one address; distinct addresses prove each URL uses its engine's node."""
+    from types import SimpleNamespace
+
+    from srtctl.frontends import dynamo_direct
+
+    monkeypatch.setattr(dynamo_direct, "get_hostname_ip", lambda node, _iface: f"ip-{node}")
+    config = _srt_config(
+        roles={"prefill": RoleConfig(nodes=1, workers=1, gpus=8), "decode": RoleConfig(nodes=1, workers=1, gpus=8)}
+    )
+    processes = worker_processes(config, allocate_worker_endpoints(config, ["node-a", "node-b"]))
+    args = DynamoDirectFrontend().get_managed_frontend_args(
+        config, config.backend, processes, SimpleNamespace(network_interface="eth0")
+    )
+    urls = [args[i + 1] for i, arg in enumerate(args) if arg == "--engine-url"]
+    expected = [f"grpc://ip-{p.node}:{p.sidecar_grpc_port}" for p in processes if p.sidecar_grpc_port is not None]
+    assert urls == expected
+    assert {url.split("//")[1].split(":")[0] for url in urls} == {"ip-node-a", "ip-node-b"}
 
 
 def test_nats_is_implied_when_plane_uses_nats() -> None:

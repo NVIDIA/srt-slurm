@@ -15,16 +15,20 @@ from srtctl.benchmarks.base import SCRIPTS_DIR
     ("frontend_type", "start_path", "stop_path"),
     [
         ("dynamo", "/engine/control/start_profile", "/engine/control/stop_profile"),
+        ("dynamo-direct", "/start_profile", "/stop_profile"),
         ("sglang", "/start_profile", "/stop_profile"),
+        ("sgl-router", "/start_profile", "/stop_profile"),
         ("vllm", "/start_profile", "/stop_profile"),
     ],
 )
 def test_profiling_shell_uses_frontend_control_routes(frontend_type, start_path, stop_path):
-    """The shared shell helper must use each frontend's actual control API."""
+    """The shared shell helper uses the route prefix each frontend owns."""
+    from srtctl.frontends import get_frontend
+
     helper = SCRIPTS_DIR / "lib" / "profiling.sh"
     shell = r"""
 source "$1"
-SRTCTL_FRONTEND_TYPE="$2"
+SRTCTL_PROFILE_CONTROL_PREFIX="$2"
 curl() {
     printf 'CURL %s\n' "$*" >&2
 }
@@ -32,7 +36,7 @@ profiling__start_profile_on_worker "worker.example:7500" 1 3 "/profiles" "nsys" 
 profiling__stop_profile_on_worker "worker.example:7500" 9090
 """
     result = subprocess.run(
-        ["bash", "-c", shell, "bash", str(helper), frontend_type],
+        ["bash", "-c", shell, "bash", str(helper), get_frontend(frontend_type).profiling_control_prefix],
         check=True,
         capture_output=True,
         text=True,
@@ -40,6 +44,20 @@ profiling__stop_profile_on_worker "worker.example:7500" 9090
 
     assert f"http://worker.example:7500{start_path}" in result.stderr
     assert f"http://worker.example:7500{stop_path}" in result.stderr
+
+
+def test_profiling_shell_refuses_an_unset_control_prefix():
+    helper = SCRIPTS_DIR / "lib" / "profiling.sh"
+    shell = r"""
+source "$1"
+unset SRTCTL_PROFILE_CONTROL_PREFIX
+curl() { printf 'CURL %s\n' "$*" >&2; }
+profiling__start_profile_on_worker "worker.example:7500" 1 3 "/profiles" "nsys" 9090
+"""
+    result = subprocess.run(["bash", "-c", shell, "bash", str(helper)], capture_output=True, text=True)
+    assert result.returncode != 0
+    assert "SRTCTL_PROFILE_CONTROL_PREFIX is not set" in result.stderr
+    assert "CURL" not in result.stderr
 
 
 class TestProfilingConfig:
@@ -840,6 +858,7 @@ class TestProfilingTargetSelection:
         assert [port for _, _, port in controls] == list(range(7500, 7500 + 2 * len(expected_ranks)))
         env = stage._get_benchmark_profiling_env(get_runner("sa-bench"), controls)
         assert env["PROFILE_AGG_ENDPOINTS"] == ",".join(f"{host}:{port}" for _, host, port in controls)
+        assert env["SRTCTL_PROFILE_CONTROL_PREFIX"] == "/engine/control"  # dynamo.vllm workers
 
     def test_worker_wrapper_targets_only_selected_process(self):
         from types import SimpleNamespace

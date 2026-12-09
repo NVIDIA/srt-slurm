@@ -720,6 +720,9 @@ class BenchmarkStageMixin:
 
         # Profiling type (nsys, torch)
         env["PROFILE_TYPE"] = p.type
+        # Route prefix of the workers' profiler control API (profiling.sh appends /start_profile, /stop_profile).
+        if (frontend := self.frontend) is not None:
+            env["SRTCTL_PROFILE_CONTROL_PREFIX"] = frontend.profiling_control_prefix
 
         # Phase-specific step configs
         if p.prefill:

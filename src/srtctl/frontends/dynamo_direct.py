@@ -37,6 +37,8 @@ class DynamoDirectFrontend(DynamoFrontend):
     required_backend: ClassVar[str | None] = "sglang"
     # The engine's own server, with no dynamo.<engine> worker and no sidecar.
     worker_launch: ClassVar[Literal["dynamo", "direct"]] = "direct"
+    # The engine's own server carries /start_profile and /stop_profile.
+    profiling_control_prefix: ClassVar[str] = ""
     dials_native_grpc: ClassVar[bool] = True
     # Engines are listed, not discovered: no etcd or NATS, only the lifecycle collector.
     uses_discovery_plane: ClassVar[bool] = False

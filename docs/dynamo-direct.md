@@ -63,7 +63,7 @@ port and the frontend's on the public port.
 dynamo:
   source:
     git: https://github.com/ai-dynamo/dynamo
-    rev: 3e2af8eefe56b15baa985384590e0d723112058c   # ai-dynamo/dynamo#19568, which adds --direct
+    rev: 6d95730b06aa7ef22b5c3934dee381872274e9e2   # merge of ai-dynamo/dynamo#19568, which adds --direct
 
 frontend:
   type: dynamo-direct

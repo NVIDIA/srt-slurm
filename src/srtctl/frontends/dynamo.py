@@ -146,6 +146,7 @@ class DynamoFrontend(DynamicFrontend):
     # dynamo.<engine> workers register over the request plane; they bind no OpenAI port.
     worker_launch: ClassVar[Literal["dynamo", "direct"]] = "dynamo"
     runs_dynamo: ClassVar[bool] = True
+    profiling_control_prefix: ClassVar[str] = "/engine/control"
     # Workers register over etcd (and NATS when a plane rides on it). ``--direct`` keeps discovery in-process.
     uses_discovery_plane: ClassVar[bool] = True
 
