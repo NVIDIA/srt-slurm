@@ -15,7 +15,6 @@ sequence rather than from timestamps.
 from __future__ import annotations
 
 import contextlib
-import functools
 import json
 import logging
 import os
@@ -319,11 +318,6 @@ def _run_sweep(
         if signal_handlers is not None
         else contextlib.nullcontext()
     )
-    orchestrator_class = (
-        patch("srtctl.cli.do_sweep.SweepOrchestrator", functools.partial(SweepOrchestrator, serve_only=True))
-        if serve_only
-        else contextlib.nullcontext()
-    )
     system_exit = None
     with (
         patch.object(mock_module, "mock_infrastructure", infrastructure_with_seams),
@@ -340,7 +334,6 @@ def _run_sweep(
         patch.object(SweepOrchestrator, "run_postprocess", postprocess),
         patch("srtctl.cli.do_sweep.start_process_monitor"),
         handlers,
-        orchestrator_class,
     ):
         options = MockOptions(
             nodelist=nodelist,
@@ -348,6 +341,7 @@ def _run_sweep(
             phase_pause_s=0,
             on_srun=on_srun,
             end_manual_hold=end_manual_hold,
+            serve_only=serve_only,
         )
         try:
             exit_code = run_mock_sweep(config_path=recipe, output_dir=output_dir, job_id=JOB_ID, options=options)
@@ -587,7 +581,7 @@ def test_mock_sweep_fakes_the_release_without_running_scontrol(tmp_path: Path, m
     slurm_calls: list[list[str]] = []
 
     def guarded_run(cmd, *args, **kwargs):
-        argv = [str(part) for part in (cmd if isinstance(cmd, (list, tuple)) else [cmd])]
+        argv = [str(part) for part in (cmd if isinstance(cmd, list | tuple) else [cmd])]
         if argv and Path(argv[0]).name == "scontrol" and "update" in argv:
             slurm_calls.append(argv)
             raise AssertionError(f"mock sweep ran a real scontrol update: {argv}")
@@ -976,7 +970,7 @@ def test_job_stopped_by_process_monitor_still_releases(tmp_path: Path, monkeypat
 
     seen: dict[str, Any] = {}
 
-    def critical_worker_dies(self, registry, stop_event, reporter=None) -> int:
+    def critical_worker_dies(self, registry, stop_event, reporter=None, supervisor=None) -> int:
         workers = [proc for name, proc in registry.get_all_processes().items() if name.startswith("agg_")]
         assert workers and all(proc.critical for proc in workers)
         workers[0].popen.kill()
@@ -1011,7 +1005,7 @@ def test_job_stopped_by_process_monitor_still_releases(tmp_path: Path, monkeypat
 def test_job_stopped_by_signal_skips_release(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sig) -> None:
     shrink = MagicMock(name="shrink_job_allocation")
 
-    def signalled(self, registry, stop_event, reporter=None) -> int:
+    def signalled(self, registry, stop_event, reporter=None, supervisor=None) -> int:
         # Delivered to this process, so the handler setup_signal_handlers installed is the one that runs.
         signal.raise_signal(sig)
         pytest.fail("the installed signal handler did not end the run")

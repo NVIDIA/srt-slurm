@@ -106,7 +106,9 @@ flowchart LR
 
 ### Multiple Routers (`enable_multiple_frontends: true`, default)
 
-Nginx load balances across multiple router instances:
+The default `load_balancer: nginx` proxies traffic to the router replicas. Set
+`load_balancer: client` to expose the replicas directly to the benchmark.
+[Client-side load balancing](frontends.md#client-side-load-balancing)
 
 ```yaml
 frontend:
@@ -264,11 +266,8 @@ Check that:
 
 ### Benchmark Can't Reach Endpoint
 
-The benchmark connects to `http://<node0>:8000`. Ensure:
-
-- nginx is running (if `enable_multiple_frontends: true`)
-- Router is running (if `enable_multiple_frontends: false`)
-- Port 8000 is accessible
+Check that the target listens on port 8000 and is reachable from the client
+node. In client load balancing mode, check each URL in `SRT_FRONTEND_URLS`.
 
 ## Comparison with Dynamo
 

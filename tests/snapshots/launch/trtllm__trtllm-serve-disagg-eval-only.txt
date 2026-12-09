@@ -20,7 +20,7 @@ env_to_set:
     MASTER_PORT: 29500
     PYTHONUNBUFFERED: 1
     TLLM_LOG_LEVEL: INFO
-    TRTLLM_EPLB_SHM_NAME: <random>
+    TRTLLM_EPLB_SHM_NAME: moe_shared_<random>
 srun_options:
     kill-on-bad-exit: 1
     ntasks-per-node: 1
@@ -53,7 +53,7 @@ env_to_set:
     MASTER_PORT: 29501
     PYTHONUNBUFFERED: 1
     TLLM_LOG_LEVEL: INFO
-    TRTLLM_EPLB_SHM_NAME: <random>
+    TRTLLM_EPLB_SHM_NAME: moe_shared_<random>
 srun_options:
     kill-on-bad-exit: 1
     ntasks-per-node: 1

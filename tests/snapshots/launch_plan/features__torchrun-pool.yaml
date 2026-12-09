@@ -1,0 +1,62 @@
+schema_version: 1
+srtctl: <version>
+job:
+  name: torchrun-pool
+  total_nodes: 2
+processes:
+  train/0/0:
+    command:
+    - torchrun
+    - --master-addr <ip:node0>
+    - --master-port 29500 /demo/train.py
+    - --nnodes 2
+    - --node-rank 0
+    - --nproc-per-node 8
+    env:
+      ETCD_ENDPOINTS: http://<ip:node0>:2379
+      GLOO_SOCKET_IFNAME: bond0
+      NCCL_SOCKET_IFNAME: bond0
+    gpus: null
+    node: node0
+    paths:
+      container: null
+      image: nvcr.io/nvidia/pytorch:25.06-py3
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/examples/features/torchrun-pool:/demo
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:ETCD_ENDPOINTS: <ip:node0>:2379 (etcd_client)
+      flag:--master-port: 29500 (serves)
+  train/0/1:
+    command:
+    - torchrun
+    - --master-addr <ip:node0>
+    - --master-port 29500 /demo/train.py
+    - --nnodes 2
+    - --node-rank 1
+    - --nproc-per-node 8
+    env:
+      ETCD_ENDPOINTS: http://<ip:node0>:2379
+      GLOO_SOCKET_IFNAME: bond0
+      NCCL_SOCKET_IFNAME: bond0
+    gpus: null
+    node: node1
+    paths:
+      container: null
+      image: nvcr.io/nvidia/pytorch:25.06-py3
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/examples/features/torchrun-pool:/demo
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:ETCD_ENDPOINTS: <ip:node0>:2379 (etcd_client)
+      flag:--master-port: 29500 (serves)

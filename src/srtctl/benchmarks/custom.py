@@ -28,12 +28,9 @@ class CustomBenchmarkRunner(BenchmarkRunner):
 
     Practical consequences:
 
-    * The benchmark runs inside the job's container with pyxis/enroot's
-      default networking, so services on the head node are reachable at
-      ``localhost``. Hit ``http://localhost:<port>`` directly.
-    * If ``frontend.enable_multiple_frontends`` is ``False`` there is no
-      nginx proxy; point the benchmark at the master router port (or a
-      worker) directly — again via ``localhost``.
+    * Use ``SRT_FRONTEND_HOST`` and ``SRT_FRONTEND_PORT`` for one reachable
+      endpoint or ``SRT_FRONTEND_URLS`` for the URL list in client load
+      balancing mode.
     * If you need to parameterize the command, render it yourself when
       you generate the recipe and paste the final string into
       ``benchmark.command``.

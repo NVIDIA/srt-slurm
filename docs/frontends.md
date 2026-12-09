@@ -18,8 +18,9 @@ frontend:
     node: head
 
   # Scaling
-  enable_multiple_frontends: true     # Enable nginx + multiple routers
+  enable_multiple_frontends: true     # Enable router replicas on multi-node jobs
   num_additional_frontends: 9         # Additional routers (total = 1 + this)
+  load_balancer: nginx               # nginx | client
 
   # Optional: raise nofile for nginx (shell ulimit + worker_rlimit_nofile in nginx.conf).
   # Default false. Set true on clusters that allow it; can also set nginx_raise_ulimit in srtslurm.yaml.
@@ -52,6 +53,21 @@ frontend:
 ```
 
 Fields: [FrontendConfig](schema-reference.md#frontendconfig), [PlacementConfig](schema-reference.md#placementconfig).
+
+#### Client-side load balancing
+
+Set `frontend.load_balancer: client` to send requests directly to the frontends. With
+`enable_multiple_frontends: true` on a multi-node job, srtctl selects up to
+`num_additional_frontends + 1` replicas from worker nodes other than the head. The
+replicas listen on port 8000, and each passes its readiness check before the
+benchmark starts. For example, two replicas require two eligible worker nodes.
+srtctl warns when the recipe sets non-default nginx options, such as session
+affinity, in client mode.
+
+The benchmark receives `SRT_FRONTEND_URLS` as comma-separated HTTP base URLs in
+replica order. A single-frontend allocation produces one URL. Clients that use a
+single endpoint can use `SRT_FRONTEND_HOST` and `SRT_FRONTEND_PORT` for the first
+frontend. See [Using multiple frontend URLs](benchmarks.md#using-multiple-frontend-urls).
 
 #### Dynamo router policy
 
@@ -97,7 +113,7 @@ See [SGLang Router](sglang-router.md) for detailed architecture.
 
 `type: trtllm_serve` runs the `trtllm-serve disaggregated` orchestrator as the router (for `engine: trtllm`). Instead of the dynamo request plane, srtctl collects the prefill/decode worker addresses and writes a static `ser.yaml` (`context_servers` = prefill, `generation_servers` = decode), then launches the orchestrator on the head node. The trtllm workers are started as `trtllm-serve` OpenAI servers rather than `dynamo.trtllm`.
 
-Because the orchestrator is a single process, set `enable_multiple_frontends: false` (the nginx + multi-router path is not supported). A configuration can be switched between the two TRT-LLM serving stacks by changing only `frontend.type` between `dynamo` and `trtllm_serve`; start from the `examples/trtllm/dynamo-disagg.yaml` and `examples/trtllm/trtllm-serve-disagg.yaml` examples.
+Because the orchestrator is a single process, set `enable_multiple_frontends: false` (the nginx + multi-router path is not supported). A configuration can be switched between the two TRT-LLM serving stacks by changing `frontend.type` between `dynamo` and `trtllm_serve` and, for `trtllm_serve`, removing the roles' `sidecar: true` (sidecar mode requires the Dynamo frontend); start from the `examples/trtllm/dynamo-disagg.yaml` and `examples/trtllm/trtllm-serve-disagg.yaml` examples.
 
 **Worker metrics default.** srtctl sets `return_perf_metrics: true` in the `args` of every role a `trtllm_serve` recipe uses (prefill and decode, or agg), creating the mapping when the recipe has none. This is a setdefault: an explicit `return_perf_metrics: false` in the recipe wins and is warned about. trtllm-serve mounts a worker's `/prometheus/metrics` route only when the engine runs with that flag, and TensorRT-LLM's own default is `false`, so without it Tachometer's `backend_*` endpoints answer HTTP 404 and the capture has no worker-level data. The route carries the per-request series (request latency, TTFT, TPOT, queue/prefill/decode time, token counters); it applies independently of `observability.enabled`, which keeps its own expansion. The same load step also sets `enable_iter_perf_stats: false` unless the recipe or observability says otherwise (see [Iteration statistics default](engines.md#trt-llm-metrics-publication)), so the route carries the per-request series only and the workers skip TensorRT-LLM's per-iteration statistics.
 

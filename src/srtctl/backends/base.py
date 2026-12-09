@@ -28,6 +28,10 @@ if TYPE_CHECKING:
 
 WorkerMode: TypeAlias = Literal["prefill", "decode", "agg"]
 
+# The Mooncake client config srtslurm renders from the mooncake-master service's
+# options.store_config into log_dir at job start; log_dir is /logs in every worker.
+MOONCAKE_STORE_CONFIG_FILENAME = "mooncake_store_config.json"
+
 
 class BackendType(str, Enum):
     """Supported backend types."""
@@ -168,6 +172,14 @@ class Backend(ABC):
     #: Environment that turns on the engine's own NVTX ranges; the automatic nsys
     #: preset (``observability.nsys``) sets it on every worker it wraps.
     nvtx_environment: ClassVar[Mapping[str, str]] = {}
+    #: Semantic process target name (``main``, ``engine``, ``rank``) -> cmdline
+    #: substring matched on the worker node by ``kill`` (with ``process:``) and
+    #: ``freeze`` chaos events.
+    fault_process_targets: ClassVar[Mapping[str, str]] = {}
+
+    def fault_process_target(self, target: str) -> str | None:
+        """Resolve a semantic process target (``main``, ``engine``, or ``rank``) to a cmdline substring."""
+        return self.fault_process_targets.get(target)
 
     @property
     @abstractmethod
@@ -334,8 +346,9 @@ class Backend(ABC):
         """Mooncake client configs to write into log_dir before workers start, by file name.
 
         log_dir is mounted at /logs in every worker, where get_mooncake_worker_env
-        points MOONCAKE_CONFIG_PATH. Empty for an engine that reads its Mooncake
-        settings from the MOONCAKE_* environment instead (SGLang).
+        points the engine's config path variable (MOONCAKE_CONFIG_PATH; SGLang's
+        HiCache client: SGLANG_HICACHE_MOONCAKE_CONFIG_PATH). Empty for an engine
+        that reads its Mooncake settings from the MOONCAKE_* environment instead.
         ``served_model_name`` is the name the workers serve, for engines that key the
         pool by the model.
         """

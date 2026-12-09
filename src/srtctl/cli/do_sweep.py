@@ -22,7 +22,7 @@ import sys
 import textwrap
 import threading
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from srtctl.backends.base import WorkerMode
@@ -35,7 +35,9 @@ from srtctl.cli.mixins import (
     TelemetryStageMixin,
     WorkerStageMixin,
 )
+from srtctl.contract.failures import Cause, FailureCode, SrtFailure, as_failure, reraise_as
 from srtctl.core.config import load_config
+from srtctl.core.failure_log import FailureLog
 from srtctl.core.health import wait_for_port
 from srtctl.core.launcher import get_launcher
 from srtctl.core.lockfile import write_lockfile
@@ -109,6 +111,7 @@ class SweepOrchestrator(
     config: SrtConfig
     runtime: RuntimeContext
     serve_only: bool = False
+    failures: FailureLog = field(default_factory=FailureLog.disabled)
 
     @property
     def backend(self):
@@ -146,9 +149,14 @@ class SweepOrchestrator(
         """Compute physical process topology from endpoints (cached).
 
         Port defaults come from ``srtctl.ports`` and are allocated
-        deterministically within a job.
+        deterministically within a job; srtslurm.yaml ``port_bases`` moves a
+        kind's first port.
         """
-        allocator = NodePortAllocator(bases={SIDECAR_GRPC_PORTS.name: self.config.dynamo.sidecar_port})
+        if self.runtime.port_bases:
+            logger.info("Port bases from srtslurm.yaml port_bases: %s", self.runtime.port_bases)
+        allocator = NodePortAllocator(
+            bases={**self.runtime.port_bases, SIDECAR_GRPC_PORTS.name: self.config.dynamo.sidecar_port}
+        )
         return self.config.worker_processes(self.endpoints, port_allocator=allocator)
 
     @functools.cached_property
@@ -167,7 +175,10 @@ class SweepOrchestrator(
         self.start_services("infra", registry)
 
     def _write_mooncake_store_config(self) -> None:
-        """vLLM's and TRT-LLM's Mooncake connectors read their config from a JSON file, not env.
+        """Write the Mooncake client configs the engines read from a JSON file, not env.
+
+        vLLM's and TRT-LLM's store connectors read ``MOONCAKE_CONFIG_PATH``; SGLang's
+        HiCache Mooncake client reads ``SGLANG_HICACHE_MOONCAKE_CONFIG_PATH``.
 
         Written into log_dir (mounted at /logs in every worker) before workers
         start, pointing at the Mooncake master on the infra node.
@@ -356,7 +367,8 @@ class SweepOrchestrator(
         if setup.ignore_failure:
             logger.warning("host_setup failed on %s (ignore_failure: true, continuing)", ", ".join(failures))
             return
-        raise RuntimeError(f"host_setup failed on: {', '.join(failures)}")
+        message = f"host_setup failed on: {', '.join(failures)}"
+        raise SrtFailure(FailureCode.INFRA_SERVICE_FAILED, message, cause=Cause(producer="host_setup"))
 
     # One probe per branch; the first that proves synchronisation prints its
     # evidence and wins, so clock_sync_<node>.out records *which* source
@@ -512,7 +524,7 @@ class SweepOrchestrator(
             "power sample and measurement-window timestamps would not be comparable"
         )
         if telemetry.required:
-            raise RuntimeError(message)
+            raise SrtFailure(FailureCode.TELEMETRY_REQUIRED_FAILED, message, cause=Cause(producer="clock_sync_check"))
         self._clock_sync_failures = failures
         logger.warning("%s (telemetry.required is false; continuing, artifacts will be marked unpublishable)", message)
 
@@ -568,7 +580,8 @@ class SweepOrchestrator(
             if proc.wait() != 0:
                 failures.append((node, log))
         if failures:
-            raise RuntimeError("Model staging failed on: " + ", ".join(f"{n} (see {log})" for n, log in failures))
+            message = "Model staging failed on: " + ", ".join(f"{n} (see {log})" for n, log in failures)
+            raise SrtFailure(FailureCode.INFRA_SERVICE_FAILED, message, cause=Cause(producer="stage_model"))
         logger.info("Model staging complete on %d node(s)", len(worker_nodes))
 
     def _ensure_model_cached(self) -> None:
@@ -703,6 +716,7 @@ class SweepOrchestrator(
         # The eval harness uses a local HTTP endpoint, so run it beside the
         # resolved public endpoint (router, nginx or direct worker).
         eval_node = self._public_api_node()
+        bench_runtime = self.benchmark_runtime
 
         # In eval-only mode the benchmark health check was skipped, so do the
         # full model-ready wait here.  In post-benchmark mode a quick port
@@ -710,10 +724,14 @@ class SweepOrchestrator(
         if os.environ.get("EVAL_ONLY", "false").lower() == "true":
             logger.info("EVAL_ONLY: Waiting for server health before eval...")
             if not self._wait_for_service_ready(stop_event):
-                logger.error("Server did not become healthy for eval")
+                message = "Server did not become healthy for eval"
+                logger.error(message)
+                self.failures.write_unless_process_failed(SrtFailure(FailureCode.HEALTH_CHECK_TIMEOUT, message))
                 return 1
         else:
-            if not wait_for_port(eval_node, FRONTEND_PUBLIC_PORT, timeout=30):
+            probe_host = bench_runtime.benchmark_target_host or eval_node
+            probe_port = bench_runtime.benchmark_port
+            if not wait_for_port(probe_host, probe_port, timeout=30):
                 logger.error("Server health check failed before eval - skipping")
                 return 1
 
@@ -722,7 +740,7 @@ class SweepOrchestrator(
             # Recipe-provided dispatch (post_eval.command), with the same placeholders
             # the lm-eval runner fills in itself.
             placeholders = {
-                "{endpoint}": f"http://localhost:{self.runtime.frontend_port}",
+                "{endpoint}": bench_runtime.benchmark_endpoint,
                 "{infmax_workspace}": "/infmax-workspace",
             }
             cmd = list(self.config.post_eval.command)
@@ -734,7 +752,7 @@ class SweepOrchestrator(
             except ValueError as e:
                 logger.error("lm-eval runner not available: %s", e)
                 return 1
-            cmd = runner.build_command(self.config, self.runtime)
+            cmd = runner.build_command(self.config, bench_runtime)
 
         logger.info("Eval node: %s", eval_node)
         logger.info("Eval command: %s", " ".join(cmd))
@@ -793,6 +811,11 @@ class SweepOrchestrator(
 
         return proc.returncode or 0
 
+    def _record_signal(self, sig: str) -> None:
+        """Record the shutdown signal after any process failure that preceded it."""
+        self.failures.flush_process_failures()
+        self.failures.write(SrtFailure(FailureCode.TERMINATED, f"Received {sig}", subcode=sig))
+
     def run(self) -> int:
         """Run the complete sweep."""
         logger.info("Sweep Orchestrator")
@@ -818,7 +841,9 @@ class SweepOrchestrator(
 
         registry = ProcessRegistry(job_id=self.runtime.job_id)
         stop_event = threading.Event()
-        setup_signal_handlers(stop_event, registry)
+        self.failures.registry = registry
+        self.failures.stop_event = stop_event
+        setup_signal_handlers(stop_event, registry, on_signal=self._record_signal)
         # The supervisor relaunches workers whose role has a restart policy; it
         # runs inside the monitor tick, ahead of the critical-failure check.
         supervisor = self.build_worker_supervisor(registry, stop_event)
@@ -881,7 +906,8 @@ class SweepOrchestrator(
                 registry.add_process(proc)
 
             # Stage 3b: sidecar services (start: after_frontend, the default),
-            # once workers and the frontend are healthy and before telemetry.
+            # launched right after the frontend process starts (overlapping model
+            # load before the worker-count health gate and telemetry).
             self.start_services("after_frontend", registry)
 
             if self.config.telemetry.enabled:
@@ -911,22 +937,30 @@ class SweepOrchestrator(
             self._print_connection_info()
 
             if self.serve_only:
-                exit_code = self.run_benchmark(registry, stop_event, reporter)
+                exit_code = self.run_benchmark(registry, stop_event, reporter, supervisor=supervisor)
             elif os.environ.get("EVAL_ONLY", "false").lower() == "true":
                 reporter.report(JobStatus.BENCHMARK, JobStage.BENCHMARK, "Running eval-only evaluation")
                 logger.info("EVAL_ONLY=true: Skipping benchmark stage and running lm-eval evaluation...")
                 exit_code = self._run_post_eval(stop_event)
                 if exit_code != 0:
-                    logger.error("Eval-only evaluation failed with exit code %d", exit_code)
+                    message = f"Eval-only evaluation failed with exit code {exit_code}"
+                    logger.error(message)
+                    if not self.failures.written:
+                        cause = Cause(producer="eval", return_code=exit_code)
+                        self.failures.write_unless_process_failed(
+                            SrtFailure(FailureCode.BENCHMARK_FAILED, message, cause=cause)
+                        )
                 else:
                     logger.info("Eval-only evaluation completed successfully")
             elif self.power_telemetry_blocks_benchmark():
-                logger.error("Required power telemetry failed startup - skipping the formal benchmark")
-                reporter.report(JobStatus.FAILED, JobStage.BENCHMARK, "Required power telemetry failed startup")
+                message = "Required power telemetry failed startup"
+                logger.error("%s - skipping the formal benchmark", message)
+                reporter.report(JobStatus.FAILED, JobStage.BENCHMARK, message)
+                self.failures.write(SrtFailure(FailureCode.TELEMETRY_REQUIRED_FAILED, message))
                 exit_code = 1
             else:
                 # Stage 4: Benchmark (status reported AFTER health check passes)
-                exit_code = self.run_benchmark(registry, stop_event, reporter)
+                exit_code = self.run_benchmark(registry, stop_event, reporter, supervisor=supervisor)
 
                 # Stage 5: Post-benchmark eval (optional, non-fatal)
                 if os.environ.get("RUN_EVAL", "false").lower() == "true" and exit_code == 0:
@@ -941,14 +975,24 @@ class SweepOrchestrator(
         except Exception as e:
             logger.exception("Error during sweep")
             reporter.report(JobStatus.FAILED, JobStage.CLEANUP, str(e))
+            self.failures.write_unless_process_failed(as_failure(e))
             exit_code = 1
 
         finally:
             logger.info("Cleanup")
             # NOTE: finalize before registry.cleanup() so samples and manifest are durable.
+            run_exit_code = exit_code
             exit_code = self.finalize_power_telemetry(exit_code, interrupted=stop_event.is_set())
             exit_code = self.finalize_cpu_power_telemetry(exit_code, interrupted=stop_event.is_set())
             exit_code = self.finalize_cpu_power_host_telemetry(exit_code, interrupted=stop_event.is_set())
+            if run_exit_code == 0 and exit_code != 0 and not self.failures.written:
+                self.failures.write(
+                    SrtFailure(FailureCode.TELEMETRY_REQUIRED_FAILED, "Required telemetry failed after the run")
+                )
+            if exit_code != 0 and not self.failures.written:
+                self.failures.write_unless_process_failed(
+                    SrtFailure(FailureCode.UNKNOWN, f"Sweep failed with exit code {exit_code}")
+                )
             stop_event.set()
             registry.cleanup()
             # After cleanup so the GPUs are idle before node state is reverted.
@@ -996,13 +1040,20 @@ def main():
 
     setup_logging()
 
+    failures = FailureLog.disabled()
     try:
         config_path = Path(args.config)
+        failures = FailureLog.from_env(config_path) or failures
+        failures.rotate()
         if not config_path.exists():
-            logger.error("Config file not found: %s", config_path)
+            message = f"Config file not found: {config_path}"
+            logger.error(message)
+            failures.write(SrtFailure(FailureCode.JOB_PREPARATION_FAILED, message))
             sys.exit(1)
 
-        config = load_config(config_path)
+        with reraise_as(FailureCode.RECIPE_INVALID, Exception):
+            config = load_config(config_path)
+        failures.configure(config.reporting)
 
         # Check for setup_script override from CLI (passed via env var)
         setup_script_override = os.environ.get("SRTCTL_SETUP_SCRIPT")
@@ -1018,13 +1069,15 @@ def main():
         # Type narrowing: job_id is str after the check above
         assert job_id is not None
         runtime = RuntimeContext.from_config(config, job_id)
-        orchestrator = SweepOrchestrator(config=config, runtime=runtime, serve_only=args.serve_only)
+        orchestrator = SweepOrchestrator(config=config, runtime=runtime, serve_only=args.serve_only, failures=failures)
         exit_code = orchestrator.run()
 
         sys.exit(exit_code)
 
-    except Exception:
+    except Exception as e:
         logger.exception("Fatal error")
+        if not failures.written:
+            failures.write(as_failure(e))
         sys.exit(1)
 
 

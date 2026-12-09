@@ -1350,6 +1350,8 @@ class TestBenchmarkChildReaping:
 
     @staticmethod
     def _benchmark_harness(tmp_path):
+        from srtctl.core.schema import FrontendConfig
+
         class Harness(BenchmarkStageMixin):
             config = MagicMock()
             runtime = MagicMock()
@@ -1361,6 +1363,8 @@ class TestBenchmarkChildReaping:
                 return {}
 
         harness = Harness()
+        harness.config.benchmark.target_service = None
+        harness.config.frontend = FrontendConfig()
         harness.runtime.log_dir = tmp_path
         harness.runtime.srun_options = {}
         harness.runtime.nodes.het_group_for.return_value = None
