@@ -15,7 +15,6 @@ from srtctl.benchmarks.base import SCRIPTS_DIR
     ("frontend_type", "start_path", "stop_path"),
     [
         ("dynamo", "/engine/control/start_profile", "/engine/control/stop_profile"),
-        ("dynamo-direct", "/start_profile", "/stop_profile"),
         ("sglang", "/start_profile", "/stop_profile"),
         ("sgl-router", "/start_profile", "/stop_profile"),
         ("vllm", "/start_profile", "/stop_profile"),

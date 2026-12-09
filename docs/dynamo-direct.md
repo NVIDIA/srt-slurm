@@ -80,3 +80,6 @@ engine: sglang
   frontend (`enable_multiple_frontends: false`) when routing depends on shared
   state.
 - `dynamo.sidecar: true` and `engine.failover` require `frontend.type: dynamo`.
+- Profiling supports `profiling.type: nsys-time` only. The engines run SGLang's
+  Rust HTTP server, which has no `/start_profile` route, so step-triggered
+  `torch` and `nsys` captures are rejected at load.

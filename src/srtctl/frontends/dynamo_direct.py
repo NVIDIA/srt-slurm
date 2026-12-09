@@ -37,8 +37,6 @@ class DynamoDirectFrontend(DynamoFrontend):
     required_backend: ClassVar[str | None] = "sglang"
     # The engine's own server, with no dynamo.<engine> worker and no sidecar.
     worker_launch: ClassVar[Literal["dynamo", "direct"]] = "direct"
-    # The engine's own server carries /start_profile and /stop_profile.
-    profiling_control_prefix: ClassVar[str] = ""
     dials_native_grpc: ClassVar[bool] = True
     # Engines are listed, not discovered: no etcd or NATS, only the lifecycle collector.
     uses_discovery_plane: ClassVar[bool] = False
@@ -47,6 +45,11 @@ class DynamoDirectFrontend(DynamoFrontend):
         conflicts = sorted(frontend_arg_names(config.frontend.args).intersection(_MANAGED_ARGS))
         if conflicts:
             raise ValueError(f"frontend.type: dynamo-direct manages frontend.args: {', '.join(conflicts)}")
+        if config.profiling.enabled and not config.profiling.is_nsys_time:
+            raise ValueError(
+                "frontend.type: dynamo-direct supports only profiling.type: nsys-time; the engines' Rust HTTP "
+                "server (SGLANG_RUST_SERVER=1) has no /start_profile route for step-triggered captures"
+            )
 
     def get_managed_frontend_args(
         self, config: Any, backend: Any, backend_processes: list["Process"], runtime: "RuntimeContext"
@@ -70,5 +73,5 @@ class DynamoDirectFrontend(DynamoFrontend):
         return process.http_port if process.http_port > 0 else None
 
     def profiling_control_port(self, process: "Process", config: Any, runtime: "RuntimeContext") -> int | None:
-        """The engine's own HTTP server controls its profiler on every node."""
-        return process.http_port if process.http_port > 0 else None
+        """None: the engines' Rust HTTP server has no profiler control routes (see ``validate``)."""
+        return None

@@ -8,7 +8,15 @@ from marshmallow import ValidationError
 
 from srtctl.backends import SGLangBackend, VLLMBackend
 from srtctl.core.config import load_config
-from srtctl.core.schema import DynamoConfig, FrontendConfig, ResourceConfig, RoleConfig, SrtConfig
+from srtctl.core.schema import (
+    DynamoConfig,
+    FrontendConfig,
+    ProfilingConfig,
+    ProfilingPhaseConfig,
+    ResourceConfig,
+    RoleConfig,
+    SrtConfig,
+)
 from srtctl.core.worker_backends import allocate_worker_endpoints, worker_processes
 from srtctl.frontends import DynamoDirectFrontend, DynamoFrontend, get_frontend
 from tests.launch_snapshots import EXAMPLES_DIR, render_launch_plan
@@ -125,6 +133,15 @@ def test_worker_ports_are_the_engines_own_http_ports() -> None:
 def test_managed_flags_cannot_be_set_in_frontend_args(key: str) -> None:
     with pytest.raises(ValidationError, match="manages frontend.args"):
         _srt_config(frontend=FrontendConfig(type="dynamo-direct", args={key: "x"}))
+
+
+@pytest.mark.parametrize("profile_type", ["torch", "nsys"])
+def test_step_triggered_profiling_is_rejected(profile_type: str) -> None:
+    """The Rust HTTP server the engines run has no /start_profile, so a step window would capture nothing."""
+    profiling = ProfilingConfig(type=profile_type, aggregated=ProfilingPhaseConfig(start_step=0, stop_step=10))
+    with pytest.raises(ValidationError, match="supports only profiling.type: nsys-time"):
+        _srt_config(profiling=profiling)
+    assert DynamoDirectFrontend().profiling_control_port(None, None, None) is None
 
 
 def test_only_sglang_engines_are_accepted() -> None:
