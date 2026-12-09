@@ -334,7 +334,8 @@ profiling:
 Use YAML `null` to disable extraction or `""` to export all available tables.
 For a full export SRT omits `--tables`. Filtered export is documented in the
 [Nsight Systems 2025.3 CLI guide](https://docs.nvidia.com/nsight-systems/2025.3/UserGuide/index.html#cli-export-command-switch-options).
-Export errors produce a warning and SRT continues to the upload.
+All reports share a 900-second extraction budget. On expiry SRT stops the active export,
+skips the remaining reports, and proceeds to upload. Export errors produce a warning.
 Only the filename is used; the extract is written beside its native report.
 A literal filename works for a single report per directory. Use `{stem}` when multiple
 reports share a directory so each extract has a unique filename.
