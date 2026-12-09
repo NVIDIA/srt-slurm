@@ -700,6 +700,45 @@ def test_multinode_hybrid_pool_schema_matches_router_expansion(expansion: int) -
             SrtConfig.Schema().load(data)
 
 
+def _mixed_dp_pd_config(connector: str, frontend_args: dict | None = None) -> SrtConfig:
+    """InferenceX #5272: a TP1 DP2 prefill pool and a TP4 DP1 decode beside it."""
+    return SrtConfig(
+        name="mixed-dp",
+        model={"path": "model", "container": "image", "precision": "fp8"},
+        resources=ResourceConfig(gpu_type="mi325x", gpus_per_node=8),
+        roles={
+            "prefill": RoleConfig(nodes=1, workers=1, gpus=2, args={"data-parallel-size": 2}),
+            "decode": RoleConfig(nodes=1, workers=1, gpus=4, args={"tensor-parallel-size": 4}),
+        },
+        frontend=FrontendConfig(type="vllm-router", enable_multiple_frontends=False, args=frontend_args),
+        engine=VLLMBackend(connector=connector),
+    )
+
+
+@pytest.mark.parametrize("connector", ["nixl", json.dumps({"kv_connector": "NixlConnector", "kv_role": "kv_both"})])
+def test_nixl_routes_mixed_dp_pools_without_router_expansion(connector: str) -> None:
+    """NIXL prefill returns its own rank's engine and side-channel port, so each URL is one Router worker."""
+    config = _mixed_dp_pd_config(connector)
+    processes = config.worker_processes(config.allocate_worker_endpoints(["node0", "node1"]))
+    frontend = VLLMRouterFrontend()
+
+    assert node_local_data_parallel_size(config, processes) == 1
+    assert "--intra-node-data-parallel-size" not in frontend.get_managed_frontend_args(
+        config, config.backend, processes
+    )
+    assert frontend.health_expectations(config, processes)[:2] == (1, 1)
+
+
+def test_nixl_mixed_dp_pools_reject_a_configured_router_expansion() -> None:
+    with pytest.raises(ValidationError, match="configured 2, derived 1"):
+        _mixed_dp_pd_config("nixl", {"intra-node-data-parallel-size": 2})
+
+
+def test_non_nixl_mixed_dp_pools_keep_the_uniform_expansion_rule() -> None:
+    with pytest.raises(ValidationError, match="different expansion factors: prefill=2, decode=1"):
+        _mixed_dp_pd_config("lmcache")
+
+
 def test_cross_node_model_parallel_base_is_not_dp_expanded() -> None:
     backend = VLLMBackend(roles={"agg": RoleConfig(args={"data-parallel-size": 2, "tensor-parallel-size": 8})})
     process = Process("n0", frozenset(range(4)), 7500, 6100, "agg", 0)
