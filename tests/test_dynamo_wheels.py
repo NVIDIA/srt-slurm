@@ -143,6 +143,22 @@ def test_install_resolves_dependencies_with_exact_staged_files(
     assert imports == ["dynamo.llm"]
 
 
+VERSION = "1.2.0.dev20260426"
+
+# `pip config list` output, as pip 24.0 and 25.3 print it, for PIP_RETRIES=1 PIP_DEFAULT_TIMEOUT=2
+# and for a config file with `[global] timeout = 7` and `[install] retries = 3`.
+PIP_CONFIG_FROM_ENV = [":env:.default-timeout='2'", ":env:.retries='1'"]
+PIP_CONFIG_FROM_FILE = ["global.timeout='7'", "install.retries='3'", ":env:.config-file='/etc/pip.conf'"]
+
+
+@pytest.fixture(autouse=True)
+def pip_config(monkeypatch) -> list[str]:
+    """`pip config list` output seen by the script; empty unless a test adds settings."""
+    items: list[str] = []
+    monkeypatch.setattr(dynamo_wheels, "_pip_config_items", lambda: items)
+    return items
+
+
 @pytest.fixture
 def no_sleep(monkeypatch) -> list[float]:
     """Record retry delays instead of sleeping."""
@@ -162,17 +178,44 @@ def _flaky_run(calls: list[list[str]], exit_codes: list[int]):
     return fake_run
 
 
-def test_run_with_retries_retries_until_success(monkeypatch, no_sleep: list[float]):
-    """A failed download or install is rerun with jittered, capped backoff."""
+def _stage_wheels(wheel_dir: Path) -> None:
+    wheel_dir.mkdir(parents=True, exist_ok=True)
+    (wheel_dir / f"ai_dynamo-{VERSION}-py3-none-any.whl").touch()
+    (wheel_dir / f"ai_dynamo_runtime-{VERSION}-cp312-abi3-manylinux_2_28_aarch64.whl").touch()
+
+
+def _option(command: list[str], name: str) -> str | None:
+    return command[command.index(name) + 1] if name in command else None
+
+
+def test_backoff_doubles_from_base_up_to_cap(monkeypatch, no_sleep: list[float]):
+    """Without jitter, delays are base, 2x base, ... and stop growing at the cap."""
     calls: list[list[str]] = []
-    monkeypatch.setattr(dynamo_wheels.subprocess, "run", _flaky_run(calls, [1, 1, 0]))
+    monkeypatch.setattr(dynamo_wheels.subprocess, "run", _flaky_run(calls, [1, 1, 1, 1, 0]))
+    monkeypatch.setattr(dynamo_wheels.random, "uniform", lambda low, high: high)
+    monkeypatch.setattr(dynamo_wheels, "RETRY_MAX_DELAY_SECONDS", 40.0)
+
+    dynamo_wheels.run_with_retries(["pip", "install", "x"], what="test install", attempts=5)
+
+    assert len(calls) == 5
+    assert no_sleep == [15.0, 30.0, 40.0, 40.0]
+
+
+def test_backoff_jitter_scales_each_delay(monkeypatch, no_sleep: list[float]):
+    """Each delay is multiplied by a factor drawn from [0.5, 1.0]."""
+    bounds = []
+
+    def low_factor(low: float, high: float) -> float:
+        bounds.append((low, high))
+        return low
+
+    monkeypatch.setattr(dynamo_wheels.subprocess, "run", _flaky_run([], [1, 1, 0]))
+    monkeypatch.setattr(dynamo_wheels.random, "uniform", low_factor)
 
     dynamo_wheels.run_with_retries(["pip", "install", "x"], what="test install")
 
-    assert len(calls) == 3
-    assert len(no_sleep) == 2
-    assert 0 < no_sleep[0] <= dynamo_wheels.RETRY_BASE_DELAY_SECONDS
-    assert no_sleep[1] <= dynamo_wheels.RETRY_MAX_DELAY_SECONDS
+    assert bounds == [(0.5, 1.0), (0.5, 1.0)]
+    assert no_sleep == [7.5, 15.0]
 
 
 def test_run_with_retries_raises_after_last_attempt(monkeypatch, no_sleep: list[float]):
@@ -187,61 +230,112 @@ def test_run_with_retries_raises_after_last_attempt(monkeypatch, no_sleep: list[
     assert len(no_sleep) == 2
 
 
-def test_download_command_raises_pip_network_tolerance(tmp_path: Path):
-    """pip download retries more and waits longer than pip's defaults (5 retries, 15 s)."""
-    command = dynamo_wheels.build_download_command(
-        version="1.2.0.dev20260426",
-        wheel_dir=tmp_path,
-        arch="aarch64",
-        python_version="3.12",
-        index_url="https://pypi.org/simple",
-        extra_index_url="https://pypi.nvidia.com",
-    )
+def test_run_with_retries_stops_when_retry_is_unsafe(monkeypatch, no_sleep: list[float]):
+    """A failure the caller reports as unsafe to retry is raised at once."""
+    calls: list[list[str]] = []
+    monkeypatch.setattr(dynamo_wheels.subprocess, "run", _flaky_run(calls, [1, 0]))
 
-    assert command[command.index("--retries") + 1] == "10"
-    assert command[command.index("--timeout") + 1] == "60"
+    with pytest.raises(dynamo_wheels.subprocess.CalledProcessError):
+        dynamo_wheels.run_with_retries(["pip", "install", "x"], what="test install", can_retry=lambda: False)
+
+    assert len(calls) == 1
+    assert no_sleep == []
 
 
-def test_prefetch_retries_wheel_download(monkeypatch, tmp_path: Path, no_sleep: list[float]):
-    """A transient index failure during prefetch is retried instead of failing the job."""
+@pytest.mark.parametrize(
+    ("config", "pip_command", "expected"),
+    [
+        ([], "install", ["--retries", "10", "--timeout", "60"]),
+        (PIP_CONFIG_FROM_ENV, "install", []),
+        (PIP_CONFIG_FROM_ENV, "download", []),
+        (PIP_CONFIG_FROM_FILE, "install", []),
+        # [install] retries does not apply to `pip download`; [global] timeout does.
+        (PIP_CONFIG_FROM_FILE, "download", ["--retries", "10"]),
+        ([":env:.timeout='5'"], "download", ["--retries", "10"]),
+    ],
+)
+def test_pip_network_args_only_fill_unset_options(pip_config, config, pip_command, expected):
+    """The fallbacks never override retries or a timeout pip already takes from its env or config."""
+    pip_config.extend(config)
+
+    assert dynamo_wheels.pip_network_args(pip_command) == expected
+
+
+def test_pip_network_args_honor_env_when_pip_cannot_list_config(monkeypatch):
+    """When `pip config list` is unavailable, PIP_* variables still win over the fallbacks."""
+    monkeypatch.setattr(dynamo_wheels, "_pip_config_items", lambda: None)
+    monkeypatch.setenv("PIP_DEFAULT_TIMEOUT", "2")
+    monkeypatch.delenv("PIP_RETRIES", raising=False)
+
+    assert dynamo_wheels.pip_network_args("install") == ["--retries", "10"]
+
+
+def test_prefetch_retries_wheel_download_with_fallbacks(monkeypatch, tmp_path: Path, no_sleep: list[float]):
+    """A transient index failure during prefetch is retried, with the fallbacks on every attempt."""
     wheel_dir = tmp_path / "wheels"
-    version = "1.2.0.dev20260426"
     calls: list[list[str]] = []
     flaky = _flaky_run(calls, [1, 0])
 
     def fake_run(command, check):
         flaky(command, check)
-        wheel_dir.joinpath(f"ai_dynamo-{version}-py3-none-any.whl").touch()
-        wheel_dir.joinpath(f"ai_dynamo_runtime-{version}-cp312-abi3-manylinux_2_28_aarch64.whl").touch()
+        _stage_wheels(wheel_dir)
 
     monkeypatch.setattr(dynamo_wheels.subprocess, "run", fake_run)
 
     dynamo_wheels.prefetch(
-        env={"DYNAMO_VERSION": version, "DYNAMO_WHEEL_ARCH": "aarch64", "DYNAMO_WHEEL_HOST_DIR": str(wheel_dir)}
+        env={"DYNAMO_VERSION": VERSION, "DYNAMO_WHEEL_ARCH": "aarch64", "DYNAMO_WHEEL_HOST_DIR": str(wheel_dir)}
     )
 
     assert len(calls) == 2
     assert len(no_sleep) == 1
+    for command in calls:
+        assert _option(command, "--retries") == "10"
+        assert _option(command, "--timeout") == "60"
 
 
-def test_install_retries_with_pip_network_tolerance(monkeypatch, tmp_path: Path, no_sleep: list[float]):
-    """A pip install that fails mid-download is rerun, with longer pip timeouts on every attempt."""
-    version = "1.2.0.dev20260426"
-    (tmp_path / f"ai_dynamo-{version}-py3-none-any.whl").touch()
-    (tmp_path / f"ai_dynamo_runtime-{version}-cp312-abi3-manylinux_2_28_aarch64.whl").touch()
+def _install(monkeypatch, tmp_path: Path, exit_codes: list[int], snapshots: list[frozenset]) -> list[list[str]]:
+    """Run install() with staged wheels, scripted pip exits and installed-package snapshots."""
+    _stage_wheels(tmp_path)
     calls: list[list[str]] = []
-    imports: list[str] = []
     monkeypatch.setattr(dynamo_wheels, "_already_installed", lambda _version: False)
-    monkeypatch.setattr(dynamo_wheels.subprocess, "run", _flaky_run(calls, [1, 1, 0]))
-    monkeypatch.setattr(dynamo_wheels.importlib, "import_module", imports.append)
-
+    monkeypatch.setattr(dynamo_wheels.subprocess, "run", _flaky_run(calls, exit_codes))
+    monkeypatch.setattr(dynamo_wheels.importlib, "import_module", lambda _name: None)
+    monkeypatch.setattr(dynamo_wheels, "_installed_distributions", lambda: snapshots.pop(0))
     dynamo_wheels.install(
-        env={"DYNAMO_VERSION": version, "DYNAMO_WHEEL_ARCH": "aarch64", "DYNAMO_WHEEL_DIRS": str(tmp_path)}
+        env={"DYNAMO_VERSION": VERSION, "DYNAMO_WHEEL_ARCH": "aarch64", "DYNAMO_WHEEL_DIRS": str(tmp_path)}
     )
+    return calls
+
+
+BEFORE = frozenset({("numpy", "1.26.4")})
+
+
+def test_install_retries_failure_that_left_packages_unchanged(monkeypatch, tmp_path: Path, no_sleep: list[float]):
+    """A pip install that fails before installing anything (a download error) is rerun."""
+    calls = _install(monkeypatch, tmp_path, [1, 1, 0], [BEFORE, BEFORE, BEFORE])
 
     assert len(calls) == 3
-    for command in calls:
-        assert command[command.index("--retries") + 1] == "10"
-        assert command[command.index("--timeout") + 1] == "60"
     assert len(no_sleep) == 2
-    assert imports == ["dynamo.llm"]
+    for command in calls:
+        assert _option(command, "--retries") == "10"
+        assert _option(command, "--timeout") == "60"
+
+
+def test_install_does_not_retry_after_packages_changed(monkeypatch, tmp_path: Path, no_sleep: list[float]):
+    """A failure after pip changed installed packages (an error while installing) is not retried."""
+    changed = BEFORE | {("jax", "0.4.38")}
+
+    with pytest.raises(dynamo_wheels.subprocess.CalledProcessError):
+        _install(monkeypatch, tmp_path, [1, 0], [BEFORE, changed])
+
+    assert no_sleep == []
+
+
+def test_install_keeps_pip_network_settings_from_env(monkeypatch, pip_config, tmp_path: Path):
+    """Regression: PIP_RETRIES / PIP_DEFAULT_TIMEOUT are not overridden by the fallbacks."""
+    pip_config.extend(PIP_CONFIG_FROM_ENV)
+
+    calls = _install(monkeypatch, tmp_path, [0], [BEFORE])
+
+    assert "--retries" not in calls[0]
+    assert "--timeout" not in calls[0]

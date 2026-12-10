@@ -15,7 +15,7 @@ import random
 import subprocess
 import sys
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 DEFAULT_INDEX_URL = "https://pypi.org/simple"
@@ -23,10 +23,12 @@ DEFAULT_EXTRA_INDEX_URL = "https://pypi.nvidia.com"
 DEFAULT_PYTHON_VERSION = "3.12"
 Env = Mapping[str, str]
 
-# pip's own defaults are 5 retries and a 15 s socket timeout. pip retries only failed requests,
-# so NETWORK_ATTEMPTS reruns the whole command for failures it does not retry, such as a
-# connection reset while a wheel body is downloading.
-PIP_NETWORK_ARGS = ("--retries", "10", "--timeout", "60")
+# pip's own defaults are 5 retries and a 15 s socket timeout. These apply only where neither a
+# PIP_* environment variable nor a pip config file sets the option (see pip_network_args).
+PIP_RETRIES_FALLBACK = "10"
+PIP_TIMEOUT_FALLBACK = "60"
+# pip's --retries covers getting a response. A connection reset while a wheel body streams fails
+# the command (pip 24.0 and 25.3 alike), so the whole command is rerun.
 NETWORK_ATTEMPTS = 4
 RETRY_BASE_DELAY_SECONDS = 15.0
 RETRY_MAX_DELAY_SECONDS = 120.0
@@ -119,13 +121,14 @@ def build_download_command(
     python_version: str,
     index_url: str,
     extra_index_url: str,
+    network_args: Sequence[str] = (),
 ) -> list[str]:
     return [
         sys.executable,
         "-m",
         "pip",
         "download",
-        *PIP_NETWORK_ARGS,
+        *network_args,
         "--no-deps",
         "--pre",
         "--only-binary=:all:",
@@ -145,8 +148,58 @@ def build_download_command(
     ]
 
 
-def run_with_retries(command: Sequence[str], *, what: str, attempts: int = NETWORK_ATTEMPTS) -> None:
-    """Run a network-bound command, retrying a non-zero exit with jittered exponential backoff."""
+def _pip_config_items() -> list[str] | None:
+    """``pip config list`` lines, ``<section>.<key>='<value>'``, or None when pip cannot list them.
+
+    The listing covers config files and PIP_* environment variables (section ``:env:``).
+    """
+    try:
+        result = subprocess.run(
+            [sys.executable, "-m", "pip", "config", "list"], capture_output=True, text=True, check=False
+        )
+    except OSError:
+        return None
+    return result.stdout.splitlines() if result.returncode == 0 else None
+
+
+def configured_pip_options(pip_command: str) -> set[str]:
+    """Option names pip already takes from the environment or a config file for ``pip <pip_command>``."""
+    items = _pip_config_items()
+    if items is None:
+        # Without a listing, at least honor PIP_* variables (PIP_DEFAULT_TIMEOUT -> default-timeout).
+        return {name[4:].lower().replace("_", "-") for name in os.environ if name.startswith("PIP_")}
+    sections = {"global", pip_command, ":env:"}
+    configured: set[str] = set()
+    for item in items:
+        name, has_value, _ = item.partition("=")
+        section, has_key, key = name.rpartition(".")
+        if has_value and has_key and section in sections:
+            configured.add(key)
+    return configured
+
+
+def pip_network_args(pip_command: str) -> list[str]:
+    """``--retries``/``--timeout`` fallbacks for the network options pip has no setting for."""
+    configured = configured_pip_options(pip_command)
+    args: list[str] = []
+    if "retries" not in configured:
+        args += ["--retries", PIP_RETRIES_FALLBACK]
+    if not configured & {"timeout", "default-timeout"}:
+        args += ["--timeout", PIP_TIMEOUT_FALLBACK]
+    return args
+
+
+def run_with_retries(
+    command: Sequence[str],
+    *,
+    what: str,
+    attempts: int = NETWORK_ATTEMPTS,
+    can_retry: Callable[[], bool] | None = None,
+) -> None:
+    """Run a network-bound command, retrying a non-zero exit with jittered exponential backoff.
+
+    ``can_retry`` is asked after each failure; returning False ends the retries and re-raises.
+    """
     for attempt in range(1, attempts + 1):
         try:
             subprocess.run(list(command), check=True)
@@ -154,6 +207,9 @@ def run_with_retries(command: Sequence[str], *, what: str, attempts: int = NETWO
         except subprocess.CalledProcessError as exc:
             if attempt == attempts:
                 print(f"ERROR: {what} failed after {attempts} attempts (exit {exc.returncode})", flush=True)
+                raise
+            if can_retry is not None and not can_retry():
+                print(f"ERROR: {what} failed (exit {exc.returncode}) and is not safe to retry", flush=True)
                 raise
             delay = min(RETRY_BASE_DELAY_SECONDS * 2 ** (attempt - 1), RETRY_MAX_DELAY_SECONDS)
             # Jitter keeps the nodes of one job from retrying against the index in lockstep.
@@ -217,7 +273,10 @@ def prefetch(env: Env | None = None) -> None:
                     python_version=python_version,
                     index_url=runtime_env.get("DYNAMO_INDEX_URL", DEFAULT_INDEX_URL),
                     extra_index_url=runtime_env.get("DYNAMO_EXTRA_INDEX_URL", DEFAULT_EXTRA_INDEX_URL),
+                    network_args=pip_network_args("download"),
                 ),
+                # Any failure may be retried: pip download writes a file to --dest only by copying
+                # it there after a complete download into a temporary directory.
                 what="ai-dynamo wheel download",
             )
 
@@ -276,13 +335,17 @@ def install(env: Env | None = None) -> None:
 
     # Install the exact staged artifacts and resolve their dependencies from the package indexes.
     print(f"Installing ai-dynamo-runtime and ai-dynamo {version} from local wheels with dependencies")
+    # pip downloads every distribution before it installs any, so a network failure leaves the
+    # installed set as it was and a rerun repeats the same operation. A failure that changed it
+    # (an error while installing) is not retried.
+    installed_before = _installed_distributions()
     run_with_retries(
         [
             sys.executable,
             "-m",
             "pip",
             "install",
-            *PIP_NETWORK_ARGS,
+            *pip_network_args("install"),
             "--pre",
             "--index-url",
             runtime_env.get("DYNAMO_INDEX_URL", DEFAULT_INDEX_URL),
@@ -293,9 +356,26 @@ def install(env: Env | None = None) -> None:
             str(dynamo_wheel),
         ],
         what="ai-dynamo install",
+        can_retry=lambda: _installed_distributions() == installed_before,
     )
 
     importlib.import_module("dynamo.llm")
+
+
+def _installed_distributions() -> frozenset[tuple[str, str]]:
+    """Name and version of every distribution this interpreter (the one pip installs into) sees.
+
+    A ``.dist-info`` directory without metadata is skipped: pip does not treat it as installed
+    either, so a rerun installs that distribution again.
+    """
+    importlib.invalidate_caches()
+    found: set[tuple[str, str]] = set()
+    for dist in importlib.metadata.distributions():
+        metadata = dist.metadata
+        if metadata is None:
+            continue
+        found.add((metadata["Name"] or "", metadata["Version"] or ""))
+    return frozenset(found)
 
 
 def main() -> None:
