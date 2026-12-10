@@ -75,6 +75,9 @@ dev = [
     "transformers>=4.40",
     "tqdm>=4.66",
     "datasets>=2.19",
+    # Copied into the throwaway virtualenvs tests/test_dynamo_wheels.py runs real pip in; the
+    # install report (`pip install --dry-run --report`) needs 22.2.
+    "pip>=22.2",
     "pillow>=10.0",
     "pandas>=2.0",
 ]

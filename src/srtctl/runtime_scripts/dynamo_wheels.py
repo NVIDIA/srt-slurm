@@ -54,6 +54,22 @@ class DownloadInfo(TypedDict, total=False):
     archive_info: ArchiveInfo
 
 
+class ReportMetadata(TypedDict):
+    """The core metadata fields of a report entry that the install uses."""
+
+    name: str
+    version: str
+
+
+class ReportItem(TypedDict, total=False):
+    """One ``install`` entry in a pip installation report."""
+
+    download_info: DownloadInfo
+    metadata: ReportMetadata
+    is_direct: bool  # given as a URL or path rather than found by name
+    requested: bool  # named on the command line, here the staged ai-dynamo wheels
+
+
 def normalize_arch(arch: str) -> str:
     match arch:
         case "aarch64" | "arm64":
@@ -379,24 +395,42 @@ def _pip_version() -> tuple[int, ...]:
     return tuple(int(part) for part in re.findall(r"\d+", version)[:2])
 
 
-def pinned_url(download_info: DownloadInfo) -> str:
-    """The URL pip resolved, with the sha256 it recorded as a fragment so pip checks the download."""
-    url = download_info["url"]
+def _sha256(download_info: DownloadInfo) -> str | None:
     archive = download_info.get("archive_info", {})
     sha256 = archive.get("hashes", {}).get("sha256")
     if sha256 is None and archive.get("hash", "").startswith("sha256="):
         sha256 = archive["hash"].removeprefix("sha256=")
-    return f"{url}#sha256={sha256}" if sha256 else url
+    return sha256
+
+
+def dependency_requirements(dependencies: Sequence[ReportItem]) -> list[str]:
+    """Requirement-file lines that download exactly the dependencies a dry run resolved.
+
+    A dependency found by name is requested again as ``name==version``, so pip reads the same
+    indexes and uses the same credentials as the dry run; the report's URLs have credentials
+    stripped. Each line carries the sha256 pip resolved, so pip picks and checks that file. pip
+    needs a hash on every line once one has one, so hashes are left out when any is unknown.
+    """
+    hashes = [_sha256(item["download_info"]) for item in dependencies]
+    lines: list[str] = []
+    for item, sha256 in zip(dependencies, hashes, strict=True):
+        if item.get("is_direct"):
+            line = item["download_info"]["url"]
+        else:
+            line = f"{item['metadata']['name']}=={item['metadata']['version']}"
+        lines.append(f"{line} --hash=sha256:{sha256}" if all(hashes) else line)
+    return lines
 
 
 def install_via_wheelhouse(pip: Sequence[str], source_args: Sequence[str], requirements: Sequence[str]) -> None:
-    """Resolve and download with retries, then install the downloaded wheels offline in one attempt.
+    """Resolve and download with retries, then install offline in one attempt.
 
     Only the last step writes to site-packages. A failure there can leave files of a package
     behind before its metadata is written, so that step is never retried.
     """
     with tempfile.TemporaryDirectory(prefix="srtctl-dynamo-") as tmp:
         report_path = Path(tmp) / "report.json"
+        requirements_path = Path(tmp) / "dependencies.txt"
         wheelhouse = Path(tmp) / "wheels"
         # A dry run installs nothing, so any failure may be retried.
         run_with_retries(
@@ -412,34 +446,41 @@ def install_via_wheelhouse(pip: Sequence[str], source_args: Sequence[str], requi
             ],
             what="ai-dynamo dependency resolution",
         )
-        download_infos: list[DownloadInfo] = [
-            item["download_info"] for item in json.loads(report_path.read_text())["install"]
-        ]
-        if not download_infos:
+        items: list[ReportItem] = json.loads(report_path.read_text())["install"]
+        if not items:
             print("pip reports nothing to install")
             return
 
-        # Exactly the distributions the dry run would install, not every dependency. pip wheel
-        # downloads into a temporary directory and copies a file to --wheel-dir once it is complete,
-        # so any failure may be retried.
-        print(f"Downloading {len(download_infos)} distributions to {wheelhouse}")
-        run_with_retries(
-            [
-                *pip,
-                "wheel",
-                *pip_network_args("wheel"),
-                "--no-deps",
-                "--wheel-dir",
-                str(wheelhouse),
-                *source_args,
-                *map(pinned_url, download_infos),
-            ],
-            what="ai-dynamo dependency download",
-        )
+        # The staged wheels are installed from their own paths, which stay the same across jobs.
+        dependencies = [item for item in items if not item.get("requested")]
+        wheelhouse_args: list[str] = []
+        if dependencies:
+            # Exactly the distributions the dry run would install, not every dependency. pip wheel
+            # downloads into a temporary directory and copies a file to --wheel-dir once it is
+            # complete, so any failure may be retried.
+            print(f"Downloading {len(dependencies)} dependencies to {wheelhouse}")
+            requirements_path.write_text("".join(f"{line}\n" for line in dependency_requirements(dependencies)))
+            run_with_retries(
+                [
+                    *pip,
+                    "wheel",
+                    *pip_network_args("wheel"),
+                    "--no-deps",
+                    "--wheel-dir",
+                    str(wheelhouse),
+                    *source_args,
+                    "--requirement",
+                    str(requirements_path),
+                ],
+                what="ai-dynamo dependency download",
+            )
+            wheelhouse_args = ["--find-links", str(wheelhouse)]
 
-        wheels = sorted(str(path) for path in wheelhouse.glob("*.whl"))
-        print(f"Installing {len(wheels)} downloaded wheels offline")
-        subprocess.run([*pip, "install", "--no-index", "--no-deps", *wheels], check=True)
+        # Dependencies are installed by name and version, so pip records them as `name==version`
+        # rather than by the temporary wheelhouse path.
+        pins = [f"{item['metadata']['name']}=={item['metadata']['version']}" for item in dependencies]
+        print(f"Installing {len(requirements)} staged wheels and {len(pins)} dependencies offline")
+        subprocess.run([*pip, "install", "--no-index", "--no-deps", *wheelhouse_args, *requirements, *pins], check=True)
 
 
 def main() -> None:

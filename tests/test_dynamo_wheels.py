@@ -1,15 +1,23 @@
 """Tests for staged ai-dynamo wheel helpers."""
 
+import base64
+import contextlib
+import hashlib
+import http.server
+import importlib.metadata
 import json
 import os
+import shutil
 import subprocess
+import threading
 import venv
 import zipfile
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 
 import pytest
 
+from srtctl.core.fingerprint import diff_fingerprints
 from srtctl.runtime_scripts import dynamo_wheels
 
 
@@ -98,32 +106,35 @@ def test_install_requires_runtime_wheel_for_compute_arch(monkeypatch, tmp_path: 
 
 
 VERSION = "1.2.0.dev20260426"
+RUNTIME_WHEEL = f"ai_dynamo_runtime-{VERSION}-cp312-abi3-manylinux_2_28_aarch64.whl"
+DYNAMO_WHEEL = f"ai_dynamo-{VERSION}-py3-none-any.whl"
 
 # `pip config list` output, as pip 24.0 and 25.3 print it, for PIP_RETRIES=1 PIP_DEFAULT_TIMEOUT=2
 # and for a config file with `[global] timeout = 7` and `[install] retries = 3`.
 PIP_CONFIG_FROM_ENV = [":env:.default-timeout='2'", ":env:.retries='1'"]
 PIP_CONFIG_FROM_FILE = ["global.timeout='7'", "install.retries='3'", ":env:.config-file='/etc/pip.conf'"]
 
-# `install` entries of a pip installation report: a sha256 in each form pip writes, and none.
-REPORT_ITEMS = [
-    {
-        "download_info": {
-            "url": "https://files.example/jax-0.4.38-py3-none-any.whl",
-            "archive_info": {"hashes": {"sha256": "aa11"}},
-        }
-    },
-    {
-        "download_info": {
-            "url": f"file:///srtctl-wheels/ai_dynamo-{VERSION}-py3-none-any.whl",
-            "archive_info": {"hash": "sha256=bb22"},
-        }
-    },
-    {"download_info": {"url": "https://files.example/six-1.16.0-py2.py3-none-any.whl", "archive_info": {}}},
+
+def _report_item(name: str, version: str, url: str, archive_info: dict, *, requested=False, direct=False) -> dict:
+    """One `install` entry of a pip installation report."""
+    return {
+        "metadata": {"name": name, "version": version},
+        "requested": requested,
+        "is_direct": requested or direct,
+        "download_info": {"url": url, "archive_info": archive_info},
+    }
+
+
+STAGED_ITEMS = [
+    _report_item(
+        "ai-dynamo-runtime", VERSION, f"file:///w/{RUNTIME_WHEEL}", {"hashes": {"sha256": "cc"}}, requested=True
+    ),
+    _report_item("ai-dynamo", VERSION, f"file:///w/{DYNAMO_WHEEL}", {"hashes": {"sha256": "dd"}}, requested=True),
 ]
-PINNED_URLS = [
-    "https://files.example/jax-0.4.38-py3-none-any.whl#sha256=aa11",
-    f"file:///srtctl-wheels/ai_dynamo-{VERSION}-py3-none-any.whl#sha256=bb22",
-    "https://files.example/six-1.16.0-py2.py3-none-any.whl",
+# Dependencies, with a sha256 in each form pip writes.
+DEPENDENCY_ITEMS = [
+    _report_item("jax", "0.4.38", "https://files.example/jax-0.4.38-py3-none-any.whl", {"hashes": {"sha256": "aa"}}),
+    _report_item("PyYAML", "6.0.2", "https://files.example/PyYAML-6.0.2-cp312-none-any.whl", {"hash": "sha256=bb"}),
 ]
 
 
@@ -156,29 +167,12 @@ def _flaky_run(calls: list[list[str]], exit_codes: list[int]):
 
 def _stage_wheels(wheel_dir: Path) -> None:
     wheel_dir.mkdir(parents=True, exist_ok=True)
-    (wheel_dir / f"ai_dynamo-{VERSION}-py3-none-any.whl").touch()
-    (wheel_dir / f"ai_dynamo_runtime-{VERSION}-cp312-abi3-manylinux_2_28_aarch64.whl").touch()
+    (wheel_dir / DYNAMO_WHEEL).touch()
+    (wheel_dir / RUNTIME_WHEEL).touch()
 
 
 def _option(command: list[str], name: str) -> str | None:
     return command[command.index(name) + 1] if name in command else None
-
-
-def _fake_pip(calls: list[list[str]], exit_codes: list[int], items: list):
-    """subprocess.run stand-in: a successful dry run writes the report, a successful pip wheel the wheels."""
-    flaky = _flaky_run(calls, exit_codes)
-
-    def fake_run(command, check):
-        flaky(command, check)
-        if "--report" in command:
-            Path(command[command.index("--report") + 1]).write_text(json.dumps({"install": items}))
-        if command[3] == "wheel":
-            wheel_dir = Path(command[command.index("--wheel-dir") + 1])
-            wheel_dir.mkdir(exist_ok=True)
-            for url in command[len(command) - len(items) :]:
-                (wheel_dir / url.split("#")[0].rsplit("/", 1)[1]).touch()
-
-    return fake_run
 
 
 def _step(command: list[str]) -> str:
@@ -191,16 +185,30 @@ def _install(
     calls: list[list[str]],
     exit_codes: list[int],
     *,
-    items: list = REPORT_ITEMS,
+    items: list = STAGED_ITEMS + DEPENDENCY_ITEMS,
     pip_version: tuple[int, ...] = (25, 3),
     env: dict[str, str] | None = None,
-) -> list[str]:
-    """Run install() with staged wheels and scripted pip exits; returns the modules it imported."""
+) -> tuple[list[str], list[str]]:
+    """Run install() with staged wheels and scripted pip exits.
+
+    A successful dry run writes ``items`` as the report. Returns the modules imported and the
+    requirement files pip wheel was given.
+    """
     _stage_wheels(tmp_path / "wheels")
     imports: list[str] = []
+    requirement_files: list[str] = []
+    flaky = _flaky_run(calls, exit_codes)
+
+    def fake_run(command, check):
+        flaky(command, check)
+        if "--report" in command:
+            Path(command[command.index("--report") + 1]).write_text(json.dumps({"install": items}))
+        if "--requirement" in command:
+            requirement_files.append(Path(command[command.index("--requirement") + 1]).read_text())
+
     monkeypatch.setattr(dynamo_wheels, "_already_installed", lambda _version: False)
     monkeypatch.setattr(dynamo_wheels, "_pip_version", lambda: pip_version)
-    monkeypatch.setattr(dynamo_wheels.subprocess, "run", _fake_pip(calls, exit_codes, items))
+    monkeypatch.setattr(dynamo_wheels.subprocess, "run", fake_run)
     monkeypatch.setattr(dynamo_wheels.importlib, "import_module", imports.append)
     dynamo_wheels.install(
         env={
@@ -210,7 +218,7 @@ def _install(
             **(env or {}),
         }
     )
-    return imports
+    return imports, requirement_files
 
 
 @pytest.mark.parametrize(
@@ -227,30 +235,29 @@ def _install(
 def test_install_resolves_downloads_and_installs_offline(
     monkeypatch, tmp_path: Path, index_env: dict[str, str], index_url: str, extra_index_url: str
 ):
-    """The dry run and the download use the indexes; the install uses only the downloaded wheels."""
+    """The dry run and the download use the indexes; the install uses only local files."""
     calls: list[list[str]] = []
-    imports = _install(monkeypatch, tmp_path, calls, [0, 0, 0], env=index_env)
+    imports, requirement_files = _install(monkeypatch, tmp_path, calls, [0, 0, 0], env=index_env)
 
     resolve, download, offline = calls
-    wheel_dir = tmp_path / "wheels"
+    staged = [str(tmp_path / "wheels" / RUNTIME_WHEEL), str(tmp_path / "wheels" / DYNAMO_WHEEL)]
     for command in (resolve, download):
         assert _option(command, "--index-url") == index_url
         assert _option(command, "--extra-index-url") == extra_index_url
-        assert _option(command, "--find-links") == str(wheel_dir)
+        assert _option(command, "--find-links") == str(tmp_path / "wheels")
         assert "--pre" in command
     assert resolve[3] == "install"
     assert "--dry-run" in resolve
-    assert resolve[-2:] == [
-        str(wheel_dir / f"ai_dynamo_runtime-{VERSION}-cp312-abi3-manylinux_2_28_aarch64.whl"),
-        str(wheel_dir / f"ai_dynamo-{VERSION}-py3-none-any.whl"),
-    ]
+    assert resolve[-2:] == staged
+    # Dependencies only, by name and version, each pinned to the sha256 the dry run resolved.
     assert download[3] == "wheel"
     assert "--no-deps" in download
-    assert download[-3:] == PINNED_URLS
+    assert requirement_files == ["jax==0.4.38 --hash=sha256:aa\nPyYAML==6.0.2 --hash=sha256:bb\n"]
+    # Staged wheels by their stable paths, dependencies by name from the downloaded wheels.
     assert offline[3:6] == ["install", "--no-index", "--no-deps"]
-    assert [Path(path).name for path in offline[6:]] == sorted(
-        url.split("#")[0].rsplit("/", 1)[1] for url in PINNED_URLS
-    )
+    assert _option(offline, "--find-links") == _option(download, "--wheel-dir")
+    assert "--index-url" not in offline
+    assert offline[-4:] == [*staged, "jax==0.4.38", "PyYAML==6.0.2"]
     assert imports == ["dynamo.llm"]
 
 
@@ -272,10 +279,27 @@ def test_install_skips_download_when_nothing_is_missing(monkeypatch, tmp_path: P
     """An empty report means the exact wheels are already installed: nothing is downloaded or installed."""
     calls: list[list[str]] = []
 
-    imports = _install(monkeypatch, tmp_path, calls, [0], items=[])
+    imports, _ = _install(monkeypatch, tmp_path, calls, [0], items=[])
 
     assert [_step(command) for command in calls] == ["resolve"]
     assert imports == ["dynamo.llm"]
+
+
+def test_install_without_missing_dependencies_installs_only_staged_wheels(monkeypatch, tmp_path: Path):
+    """With every dependency already present, nothing is downloaded and only the staged wheels install."""
+    calls: list[list[str]] = []
+
+    _install(monkeypatch, tmp_path, calls, [0, 0], items=STAGED_ITEMS)
+
+    resolve, offline = calls
+    assert _step(resolve) == "resolve"
+    assert offline[3:] == [
+        "install",
+        "--no-index",
+        "--no-deps",
+        str(tmp_path / "wheels" / RUNTIME_WHEEL),
+        str(tmp_path / "wheels" / DYNAMO_WHEEL),
+    ]
 
 
 def test_install_with_pip_before_22_2_runs_one_online_attempt(monkeypatch, tmp_path: Path, no_sleep):
@@ -303,6 +327,26 @@ def test_install_keeps_pip_network_settings_from_env(monkeypatch, pip_config, tm
     for command in calls:
         assert "--retries" not in command
         assert "--timeout" not in command
+
+
+@pytest.mark.parametrize(
+    ("items", "expected"),
+    [
+        (DEPENDENCY_ITEMS, ["jax==0.4.38 --hash=sha256:aa", "PyYAML==6.0.2 --hash=sha256:bb"]),
+        # pip requires a hash on every line once one line has one.
+        (
+            [*DEPENDENCY_ITEMS, _report_item("six", "1.16.0", "https://files.example/six.whl", {})],
+            ["jax==0.4.38", "PyYAML==6.0.2", "six==1.16.0"],
+        ),
+        # A dependency declared as a URL cannot be found by name.
+        (
+            [_report_item("tool", "1.0", "https://files.example/tool.whl", {"hashes": {"sha256": "ee"}}, direct=True)],
+            ["https://files.example/tool.whl --hash=sha256:ee"],
+        ),
+    ],
+)
+def test_dependency_requirements_pin_version_and_hash(items, expected):
+    assert dynamo_wheels.dependency_requirements(items) == expected
 
 
 def test_backoff_doubles_from_base_up_to_cap(monkeypatch, no_sleep: list[float]):
@@ -398,8 +442,9 @@ def test_prefetch_retries_wheel_download_with_fallbacks(monkeypatch, tmp_path: P
         assert _option(command, "--timeout") == "60"
 
 
-# The tests below run the script with real pip, in a virtualenv whose pip comes from ensurepip, and
-# local wheels and a file:// index, so they need no network.
+# The tests below run the script with real pip: this test environment's pip (a dev dependency,
+# >= 22.2), copied into a fresh virtualenv, against local wheels, a file:// index or local HTTP
+# servers, so they need no network.
 
 SCRIPT = Path(dynamo_wheels.__file__)
 NETWORK_ARGS_PROBE = (
@@ -411,46 +456,71 @@ NETWORK_ARGS_PROBE = (
 )
 
 
-@pytest.fixture(scope="module")
-def venv_python(tmp_path_factory) -> str:
-    pytest.importorskip("ensurepip")
-    root = tmp_path_factory.mktemp("venv")
-    venv.create(root, with_pip=True)
-    return str(root / "bin" / "python")
+def _site_packages(python: str) -> Path:
+    command = [python, "-c", "import sysconfig; print(sysconfig.get_paths()['purelib'])"]
+    return Path(subprocess.run(command, capture_output=True, text=True, check=True).stdout.strip())
+
+
+def _make_venv(root: Path) -> str:
+    """A virtualenv with a copy of this environment's pip; ensurepip may bundle an older pip, or fail."""
+    # Symlink the interpreter as `python -m venv` does on POSIX: a copied standalone Python, such as
+    # the one uv installs, cannot find its standard library.
+    venv.create(root, with_pip=False, symlinks=os.name != "nt")
+    python = str(root / "bin" / "python")
+    site_packages = _site_packages(python)
+    pip = importlib.metadata.distribution("pip")
+    assert pip.files, "pip has no RECORD to copy from"
+    for file in pip.files:
+        if ".." in file.parts:  # console scripts live outside site-packages
+            continue
+        target = site_packages / file
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(Path(str(pip.locate_file(file))), target)
+    return python
+
+
+@pytest.fixture
+def venv_python(tmp_path: Path) -> str:
+    return _make_venv(tmp_path / "venv")
 
 
 def _pip_env(tmp_path: Path, **overrides: str) -> dict[str, str]:
-    """An environment without the caller's pip settings or config files."""
+    """An environment without the caller's pip settings, pip config files or proxies for local hosts."""
     env = {key: value for key, value in os.environ.items() if not key.startswith(("PIP_", "DYNAMO_", "SRTCTL_"))}
-    env.update(PIP_CONFIG_FILE=os.devnull, PIP_DISABLE_PIP_VERSION_CHECK="1", PIP_CACHE_DIR=str(tmp_path / "cache"))
+    env.update(
+        PIP_CONFIG_FILE=os.devnull,
+        PIP_DISABLE_PIP_VERSION_CHECK="1",
+        PIP_NO_INPUT="1",
+        PIP_CACHE_DIR=str(tmp_path / "cache"),
+        NO_PROXY="127.0.0.1,localhost",
+        no_proxy="127.0.0.1,localhost",
+    )
     env.update(overrides)
     return env
 
 
-def _write_wheel(directory: Path, name: str, version: str, files: Sequence[str], requires: Sequence[str] = ()) -> None:
+def _write_wheel(directory: Path, name: str, version: str, files: Sequence[str], requires: Sequence[str] = ()) -> Path:
     """A minimal pure-Python wheel. pip writes files in archive order, so .dist-info comes last."""
     dist_info = f"{name}-{version}.dist-info"
-    metadata = "".join(
-        f"{line}\n" for line in ["Metadata-Version: 2.1", f"Name: {name}", f"Version: {version}"]
-    ) + "".join(f"Requires-Dist: {requirement}\n" for requirement in requires)
+    metadata = "".join(f"{line}\n" for line in ["Metadata-Version: 2.1", f"Name: {name}", f"Version: {version}"])
+    metadata += "".join(f"Requires-Dist: {requirement}\n" for requirement in requires)
     contents = {path: "" for path in files}
     contents[f"{dist_info}/METADATA"] = metadata
     contents[f"{dist_info}/WHEEL"] = "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
     contents[f"{dist_info}/RECORD"] = "".join(f"{path},,\n" for path in [*contents, f"{dist_info}/RECORD"])
-    directory.mkdir(exist_ok=True)
-    with zipfile.ZipFile(directory / f"{name}-{version}-py3-none-any.whl", "w") as wheel:
-        for path, text in contents.items():
-            wheel.writestr(path, text)
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{name}-{version}-py3-none-any.whl"
+    with zipfile.ZipFile(path, "w") as wheel:
+        for name_in_wheel, text in contents.items():
+            wheel.writestr(name_in_wheel, text)
+    return path
 
 
-def _stage_fake_dynamo(
-    tmp_path: Path, version: str, dependency: str, dependency_files: Sequence[str]
-) -> dict[str, str]:
-    """Fake ai-dynamo wheels and one dependency in a wheel dir, and the environment install() reads."""
+def _stage_fake_dynamo(tmp_path: Path, version: str, dependency: str) -> dict[str, str]:
+    """Fake ai-dynamo wheels that need one dependency, and the environment install() reads."""
     wheels = tmp_path / "wheels"
     _write_wheel(wheels, "ai_dynamo_runtime", version, ["dynamo/__init__.py", "dynamo/llm.py"])
     _write_wheel(wheels, "ai_dynamo", version, ["dynamo_frontend.py"], requires=[dependency])
-    _write_wheel(wheels, dependency, "1.0", dependency_files)
     index = tmp_path / "index"
     index.mkdir()
     return {
@@ -465,9 +535,10 @@ def _stage_fake_dynamo(
     }
 
 
-def _site_packages(venv_python: str) -> Path:
-    command = [venv_python, "-c", "import sysconfig; print(sysconfig.get_paths()['purelib'])"]
-    return Path(subprocess.run(command, capture_output=True, text=True, check=True).stdout.strip())
+def _run_install(python: str, tmp_path: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [python, str(SCRIPT), "install"], env=_pip_env(tmp_path, **env), capture_output=True, text=True, timeout=300
+    )
 
 
 @pytest.mark.parametrize(
@@ -486,31 +557,115 @@ def test_real_pip_quiet_mode_keeps_network_settings(venv_python: str, tmp_path: 
 
 
 def test_real_pip_installs_from_local_wheelhouse(venv_python: str, tmp_path: Path):
-    """End to end: resolve the dependency, download it to the wheelhouse, install all three offline."""
-    env = _stage_fake_dynamo(tmp_path, "1.0.1", "gooddep", ["gooddep/__init__.py"])
+    """End to end: resolve the dependency, download it, install it and the staged wheels offline."""
+    env = _stage_fake_dynamo(tmp_path, "1.0.1", "gooddep")
+    _write_wheel(tmp_path / "wheels", "gooddep", "1.0", ["gooddep/__init__.py"])
 
-    result = subprocess.run(
-        [venv_python, str(SCRIPT), "install"], env=_pip_env(tmp_path, **env), capture_output=True, text=True
-    )
+    result = _run_install(venv_python, tmp_path, env)
 
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "Installing 3 downloaded wheels offline" in result.stdout
+    assert "Installing 2 staged wheels and 1 dependencies offline" in result.stdout
     assert (_site_packages(venv_python) / "gooddep-1.0.dist-info").is_dir()
 
 
 def test_real_pip_write_failure_before_metadata_is_not_retried(venv_python: str, tmp_path: Path):
     """pip writes the dependency's first file, fails on the second (its destination is a directory)
     before any of its metadata exists, and the install is not run again."""
-    env = _stage_fake_dynamo(tmp_path, "1.0.0", "brokendep", ["brokendep/__init__.py", "brokendep/data.py"])
+    env = _stage_fake_dynamo(tmp_path, "1.0.0", "brokendep")
+    _write_wheel(tmp_path / "wheels", "brokendep", "1.0", ["brokendep/__init__.py", "brokendep/data.py"])
     site_packages = _site_packages(venv_python)
     (site_packages / "brokendep" / "data.py").mkdir(parents=True)
 
-    result = subprocess.run(
-        [venv_python, str(SCRIPT), "install"], env=_pip_env(tmp_path, **env), capture_output=True, text=True
-    )
+    result = _run_install(venv_python, tmp_path, env)
 
     assert result.returncode != 0
     assert (site_packages / "brokendep" / "__init__.py").is_file()
     assert not list(site_packages.glob("brokendep-*.dist-info"))
-    assert result.stdout.count("Installing 3 downloaded wheels offline") == 1
+    assert result.stdout.count("Installing 2 staged wheels and 1 dependencies offline") == 1
     assert "retrying" not in result.stdout
+
+
+def test_real_pip_identical_installs_have_identical_package_fingerprints(tmp_path: Path):
+    """Regression: no package is recorded by its temporary wheelhouse path, so two identical
+    installs fingerprint the same."""
+    env = _stage_fake_dynamo(tmp_path, "1.0.3", "gooddep")
+    _write_wheel(tmp_path / "wheels", "gooddep", "1.0", ["gooddep/__init__.py"])
+    fingerprints = []
+    for name in ("node-a", "node-b"):
+        python = _make_venv(tmp_path / name)
+        result = _run_install(python, tmp_path, env)
+        assert result.returncode == 0, result.stdout + result.stderr
+        freeze = subprocess.run([python, "-m", "pip", "freeze"], capture_output=True, text=True, check=True)
+        fingerprints.append({"pip_packages": {"python3": freeze.stdout.splitlines()}})
+
+    packages = fingerprints[0]["pip_packages"]["python3"]
+    assert "gooddep==1.0" in packages
+    # The fake wheel's metadata spells the name ai_dynamo; the staged path is the stable one.
+    staged = f"ai_dynamo @ {(tmp_path / 'wheels' / 'ai_dynamo-1.0.3-py3-none-any.whl').as_uri()}#sha256="
+    assert any(line.startswith(staged) for line in packages)
+    assert diff_fingerprints(fingerprints[0], fingerprints[1]).package_diffs == []
+
+
+@contextlib.contextmanager
+def _serve(handler: type[http.server.BaseHTTPRequestHandler]) -> Iterator[int]:
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server.server_address[1]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+class _QuietHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
+    def reply(self, status: int, body: bytes = b"", headers: dict[str, str] | None = None) -> None:
+        self.send_response(status)
+        for name, value in {"Content-Length": str(len(body)), "Cache-Control": "no-store", **(headers or {})}.items():
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def test_real_pip_downloads_dependency_from_authenticated_second_host(venv_python: str, tmp_path: Path):
+    """Regression: the index links a dependency on a second host with credentials in the link. pip
+    strips them from the report's URLs, so the download finds the dependency by name again."""
+    env = _stage_fake_dynamo(tmp_path, "1.0.2", "authdep")
+    wheel = _write_wheel(tmp_path / "files", "authdep", "1.0", ["authdep/__init__.py"])
+    authorization = "Basic " + base64.b64encode(b"user:secret").decode()
+    unauthorized: list[str] = []
+
+    class FileHost(_QuietHandler):
+        def do_GET(self):
+            if self.headers.get("Authorization") != authorization:
+                unauthorized.append(self.path)
+                self.reply(401, headers={"WWW-Authenticate": 'Basic realm="files"'})
+            elif self.path == f"/files/{wheel.name}":
+                self.reply(200, wheel.read_bytes(), {"Content-Type": "application/octet-stream"})
+            else:
+                self.reply(404)
+
+    with _serve(FileHost) as file_port:
+        sha256 = hashlib.sha256(wheel.read_bytes()).hexdigest()
+        link = f"http://user:secret@127.0.0.1:{file_port}/files/{wheel.name}#sha256={sha256}"
+
+        class Index(_QuietHandler):
+            def do_GET(self):
+                if self.path.rstrip("/") == "/simple/authdep":
+                    page = f'<html><body><a href="{link}">{wheel.name}</a></body></html>'
+                    self.reply(200, page.encode(), {"Content-Type": "text/html"})
+                else:
+                    self.reply(404)
+
+        with _serve(Index) as index_port:
+            index_url = f"http://127.0.0.1:{index_port}/simple"
+            result = _run_install(
+                venv_python, tmp_path, {**env, "DYNAMO_INDEX_URL": index_url, "DYNAMO_EXTRA_INDEX_URL": index_url}
+            )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert unauthorized == []
+    assert (_site_packages(venv_python) / "authdep-1.0.dist-info").is_dir()
