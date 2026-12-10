@@ -11,15 +11,25 @@ import fcntl
 import importlib.metadata
 import os
 import platform
+import random
 import subprocess
 import sys
-from collections.abc import Mapping
+import time
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 DEFAULT_INDEX_URL = "https://pypi.org/simple"
 DEFAULT_EXTRA_INDEX_URL = "https://pypi.nvidia.com"
 DEFAULT_PYTHON_VERSION = "3.12"
 Env = Mapping[str, str]
+
+# pip's own defaults are 5 retries and a 15 s socket timeout. pip retries only failed requests,
+# so NETWORK_ATTEMPTS reruns the whole command for failures it does not retry, such as a
+# connection reset while a wheel body is downloading.
+PIP_NETWORK_ARGS = ("--retries", "10", "--timeout", "60")
+NETWORK_ATTEMPTS = 4
+RETRY_BASE_DELAY_SECONDS = 15.0
+RETRY_MAX_DELAY_SECONDS = 120.0
 
 
 def normalize_arch(arch: str) -> str:
@@ -115,6 +125,7 @@ def build_download_command(
         "-m",
         "pip",
         "download",
+        *PIP_NETWORK_ARGS,
         "--no-deps",
         "--pre",
         "--only-binary=:all:",
@@ -132,6 +143,27 @@ def build_download_command(
         f"ai-dynamo-runtime=={version}",
         f"ai-dynamo=={version}",
     ]
+
+
+def run_with_retries(command: Sequence[str], *, what: str, attempts: int = NETWORK_ATTEMPTS) -> None:
+    """Run a network-bound command, retrying a non-zero exit with jittered exponential backoff."""
+    for attempt in range(1, attempts + 1):
+        try:
+            subprocess.run(list(command), check=True)
+            return
+        except subprocess.CalledProcessError as exc:
+            if attempt == attempts:
+                print(f"ERROR: {what} failed after {attempts} attempts (exit {exc.returncode})", flush=True)
+                raise
+            delay = min(RETRY_BASE_DELAY_SECONDS * 2 ** (attempt - 1), RETRY_MAX_DELAY_SECONDS)
+            # Jitter keeps the nodes of one job from retrying against the index in lockstep.
+            delay *= random.uniform(0.5, 1.0)
+            print(
+                f"WARNING: {what} failed (exit {exc.returncode}) on attempt {attempt}/{attempts}; "
+                f"retrying in {delay:.0f}s",
+                flush=True,
+            )
+            time.sleep(delay)
 
 
 def _find_one(wheel_dirs: list[Path], pattern: str) -> Path | None:
@@ -177,7 +209,7 @@ def prefetch(env: Env | None = None) -> None:
         fcntl.flock(lock_file, fcntl.LOCK_EX)
         if not wheels_are_ready():
             print(f"Staging ai-dynamo wheels for {arch} / CPython {python_version}: {wheel_dir}")
-            subprocess.run(
+            run_with_retries(
                 build_download_command(
                     version=version,
                     wheel_dir=wheel_dir,
@@ -186,7 +218,7 @@ def prefetch(env: Env | None = None) -> None:
                     index_url=runtime_env.get("DYNAMO_INDEX_URL", DEFAULT_INDEX_URL),
                     extra_index_url=runtime_env.get("DYNAMO_EXTRA_INDEX_URL", DEFAULT_EXTRA_INDEX_URL),
                 ),
-                check=True,
+                what="ai-dynamo wheel download",
             )
 
     if not wheel_path.exists():
@@ -244,12 +276,13 @@ def install(env: Env | None = None) -> None:
 
     # Install the exact staged artifacts and resolve their dependencies from the package indexes.
     print(f"Installing ai-dynamo-runtime and ai-dynamo {version} from local wheels with dependencies")
-    subprocess.run(
+    run_with_retries(
         [
             sys.executable,
             "-m",
             "pip",
             "install",
+            *PIP_NETWORK_ARGS,
             "--pre",
             "--index-url",
             runtime_env.get("DYNAMO_INDEX_URL", DEFAULT_INDEX_URL),
@@ -259,7 +292,7 @@ def install(env: Env | None = None) -> None:
             str(runtime_wheel),
             str(dynamo_wheel),
         ],
-        check=True,
+        what="ai-dynamo install",
     )
 
     importlib.import_module("dynamo.llm")
