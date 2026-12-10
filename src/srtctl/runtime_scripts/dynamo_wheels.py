@@ -9,14 +9,18 @@ from __future__ import annotations
 import argparse
 import fcntl
 import importlib.metadata
+import json
 import os
 import platform
 import random
+import re
 import subprocess
 import sys
+import tempfile
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import TypedDict
 
 DEFAULT_INDEX_URL = "https://pypi.org/simple"
 DEFAULT_EXTRA_INDEX_URL = "https://pypi.nvidia.com"
@@ -28,10 +32,26 @@ Env = Mapping[str, str]
 PIP_RETRIES_FALLBACK = "10"
 PIP_TIMEOUT_FALLBACK = "60"
 # pip's --retries covers getting a response. A connection reset while a wheel body streams fails
-# the command (pip 24.0 and 25.3 alike), so the whole command is rerun.
+# the command (pip 24.0 and 25.3 alike), so each network step is rerun as a whole.
 NETWORK_ATTEMPTS = 4
 RETRY_BASE_DELAY_SECONDS = 15.0
 RETRY_MAX_DELAY_SECONDS = 120.0
+# `pip install --dry-run --report`, which lists what an install would add, needs pip 22.2.
+MIN_PIP_FOR_DRY_RUN_REPORT = (22, 2)
+
+
+class ArchiveInfo(TypedDict, total=False):
+    """``download_info.archive_info`` in a pip installation report."""
+
+    hash: str  # "sha256=<hex>", the older single-hash form
+    hashes: dict[str, str]
+
+
+class DownloadInfo(TypedDict, total=False):
+    """``download_info`` of one ``install`` entry in a pip installation report."""
+
+    url: str
+    archive_info: ArchiveInfo
 
 
 def normalize_arch(arch: str) -> str:
@@ -151,11 +171,16 @@ def build_download_command(
 def _pip_config_items() -> list[str] | None:
     """``pip config list`` lines, ``<section>.<key>='<value>'``, or None when pip cannot list them.
 
-    The listing covers config files and PIP_* environment variables (section ``:env:``).
+    The listing covers config files and PIP_* environment variables (section ``:env:``). PIP_QUIET=0
+    is set for this probe only: in quiet mode pip prints nothing and still exits 0.
     """
     try:
         result = subprocess.run(
-            [sys.executable, "-m", "pip", "config", "list"], capture_output=True, text=True, check=False
+            [sys.executable, "-m", "pip", "config", "list"],
+            capture_output=True,
+            text=True,
+            check=False,
+            env={**os.environ, "PIP_QUIET": "0"},
         )
     except OSError:
         return None
@@ -189,17 +214,9 @@ def pip_network_args(pip_command: str) -> list[str]:
     return args
 
 
-def run_with_retries(
-    command: Sequence[str],
-    *,
-    what: str,
-    attempts: int = NETWORK_ATTEMPTS,
-    can_retry: Callable[[], bool] | None = None,
-) -> None:
-    """Run a network-bound command, retrying a non-zero exit with jittered exponential backoff.
-
-    ``can_retry`` is asked after each failure; returning False ends the retries and re-raises.
-    """
+def run_with_retries(command: Sequence[str], *, what: str, attempts: int = NETWORK_ATTEMPTS) -> None:
+    """Run a network-bound command that changes nothing installed, retrying a non-zero exit with
+    jittered exponential backoff."""
     for attempt in range(1, attempts + 1):
         try:
             subprocess.run(list(command), check=True)
@@ -207,9 +224,6 @@ def run_with_retries(
         except subprocess.CalledProcessError as exc:
             if attempt == attempts:
                 print(f"ERROR: {what} failed after {attempts} attempts (exit {exc.returncode})", flush=True)
-                raise
-            if can_retry is not None and not can_retry():
-                print(f"ERROR: {what} failed (exit {exc.returncode}) and is not safe to retry", flush=True)
                 raise
             delay = min(RETRY_BASE_DELAY_SECONDS * 2 ** (attempt - 1), RETRY_MAX_DELAY_SECONDS)
             # Jitter keeps the nodes of one job from retrying against the index in lockstep.
@@ -333,49 +347,99 @@ def install(env: Env | None = None) -> None:
         if wheel_dir.is_dir():
             find_links_args.extend(["--find-links", str(wheel_dir)])
 
+    pip = [sys.executable, "-m", "pip"]
+    source_args = [
+        "--pre",
+        "--index-url",
+        runtime_env.get("DYNAMO_INDEX_URL", DEFAULT_INDEX_URL),
+        "--extra-index-url",
+        runtime_env.get("DYNAMO_EXTRA_INDEX_URL", DEFAULT_EXTRA_INDEX_URL),
+        *find_links_args,
+    ]
     # Install the exact staged artifacts and resolve their dependencies from the package indexes.
+    requirements = [str(runtime_wheel), str(dynamo_wheel)]
     print(f"Installing ai-dynamo-runtime and ai-dynamo {version} from local wheels with dependencies")
-    # pip downloads every distribution before it installs any, so a network failure leaves the
-    # installed set as it was and a rerun repeats the same operation. A failure that changed it
-    # (an error while installing) is not retried.
-    installed_before = _installed_distributions()
-    run_with_retries(
-        [
-            sys.executable,
-            "-m",
-            "pip",
-            "install",
-            *pip_network_args("install"),
-            "--pre",
-            "--index-url",
-            runtime_env.get("DYNAMO_INDEX_URL", DEFAULT_INDEX_URL),
-            "--extra-index-url",
-            runtime_env.get("DYNAMO_EXTRA_INDEX_URL", DEFAULT_EXTRA_INDEX_URL),
-            *find_links_args,
-            str(runtime_wheel),
-            str(dynamo_wheel),
-        ],
-        what="ai-dynamo install",
-        can_retry=lambda: _installed_distributions() == installed_before,
-    )
+    pip_version = _pip_version()
+    if pip_version < MIN_PIP_FOR_DRY_RUN_REPORT:
+        found = ".".join(map(str, pip_version)) or "missing"
+        print(f"WARNING: pip {found} has no install report (needs 22.2); installing in one attempt without retries")
+        subprocess.run([*pip, "install", *pip_network_args("install"), *source_args, *requirements], check=True)
+    else:
+        install_via_wheelhouse(pip, source_args, requirements)
 
     importlib.import_module("dynamo.llm")
 
 
-def _installed_distributions() -> frozenset[tuple[str, str]]:
-    """Name and version of every distribution this interpreter (the one pip installs into) sees.
+def _pip_version() -> tuple[int, ...]:
+    """Major and minor version of the pip this interpreter runs, or () when it has none."""
+    try:
+        version = importlib.metadata.version("pip")
+    except importlib.metadata.PackageNotFoundError:
+        return ()
+    return tuple(int(part) for part in re.findall(r"\d+", version)[:2])
 
-    A ``.dist-info`` directory without metadata is skipped: pip does not treat it as installed
-    either, so a rerun installs that distribution again.
+
+def pinned_url(download_info: DownloadInfo) -> str:
+    """The URL pip resolved, with the sha256 it recorded as a fragment so pip checks the download."""
+    url = download_info["url"]
+    archive = download_info.get("archive_info", {})
+    sha256 = archive.get("hashes", {}).get("sha256")
+    if sha256 is None and archive.get("hash", "").startswith("sha256="):
+        sha256 = archive["hash"].removeprefix("sha256=")
+    return f"{url}#sha256={sha256}" if sha256 else url
+
+
+def install_via_wheelhouse(pip: Sequence[str], source_args: Sequence[str], requirements: Sequence[str]) -> None:
+    """Resolve and download with retries, then install the downloaded wheels offline in one attempt.
+
+    Only the last step writes to site-packages. A failure there can leave files of a package
+    behind before its metadata is written, so that step is never retried.
     """
-    importlib.invalidate_caches()
-    found: set[tuple[str, str]] = set()
-    for dist in importlib.metadata.distributions():
-        metadata = dist.metadata
-        if metadata is None:
-            continue
-        found.add((metadata["Name"] or "", metadata["Version"] or ""))
-    return frozenset(found)
+    with tempfile.TemporaryDirectory(prefix="srtctl-dynamo-") as tmp:
+        report_path = Path(tmp) / "report.json"
+        wheelhouse = Path(tmp) / "wheels"
+        # A dry run installs nothing, so any failure may be retried.
+        run_with_retries(
+            [
+                *pip,
+                "install",
+                *pip_network_args("install"),
+                "--dry-run",
+                "--report",
+                str(report_path),
+                *source_args,
+                *requirements,
+            ],
+            what="ai-dynamo dependency resolution",
+        )
+        download_infos: list[DownloadInfo] = [
+            item["download_info"] for item in json.loads(report_path.read_text())["install"]
+        ]
+        if not download_infos:
+            print("pip reports nothing to install")
+            return
+
+        # Exactly the distributions the dry run would install, not every dependency. pip wheel
+        # downloads into a temporary directory and copies a file to --wheel-dir once it is complete,
+        # so any failure may be retried.
+        print(f"Downloading {len(download_infos)} distributions to {wheelhouse}")
+        run_with_retries(
+            [
+                *pip,
+                "wheel",
+                *pip_network_args("wheel"),
+                "--no-deps",
+                "--wheel-dir",
+                str(wheelhouse),
+                *source_args,
+                *map(pinned_url, download_infos),
+            ],
+            what="ai-dynamo dependency download",
+        )
+
+        wheels = sorted(str(path) for path in wheelhouse.glob("*.whl"))
+        print(f"Installing {len(wheels)} downloaded wheels offline")
+        subprocess.run([*pip, "install", "--no-index", "--no-deps", *wheels], check=True)
 
 
 def main() -> None:
