@@ -26,17 +26,29 @@ from srtctl.services.config import HttpProbe, ServiceReadinessConfig
 from srtctl.services.registry import ServiceKind, ServiceLaunchContext, register_service
 
 if TYPE_CHECKING:
+    from srtctl.backends.base import WorkerMode
+    from srtctl.backends.sglang import SGLangBackend
     from srtctl.core.schema import SrtConfig
     from srtctl.core.topology import Process
     from srtctl.services.config import ServiceConfig
 
 LLM_D_SIDECAR_TYPE = "llm-d-sidecar"
 
+# SGLang's default --disaggregation-transfer-backend (python/sglang/srt/arg_groups/fields/disagg.py).
+SGLANG_DEFAULT_TRANSFER_BACKEND = "mooncake"
+
+
+def sglang_transfer_backend(backend: SGLangBackend, mode: WorkerMode) -> str:
+    """The transfer backend a role's SGLang workers run, SGLang's default when the arg is unset."""
+    config = {key.replace("_", "-"): value for key, value in backend.get_config_for_mode(mode).items()}
+    return str(config.get("disaggregation-transfer-backend") or SGLANG_DEFAULT_TRANSFER_BACKEND)
+
+
 # The sidecar's --kv-connector protocol per engine type and decode connector / transfer backend.
 # Upstream's table of protocols: pkg/sidecar/proxy/options.go (supportedKVConnectors).
 SIDECAR_KV_CONNECTORS: dict[str, dict[str, str]] = {
     "vllm": {"NixlConnector": "nixlv2"},
-    "sglang": {"nixl": "sglang"},
+    "sglang": {"nixl": "sglang", "mooncake": "sglang"},
 }
 
 # Argv shown by dry-run, where there is no worker to read the ports from.
@@ -55,9 +67,7 @@ def sidecar_kv_connector(backend: Any) -> str:
     if isinstance(backend, VLLMBackend):
         connectors = backend.kv_connector_classes("decode")
     elif isinstance(backend, SGLangBackend):
-        config = {key.replace("_", "-"): value for key, value in backend.get_config_for_mode("decode").items()}
-        transfer = config.get("disaggregation-transfer-backend")
-        connectors = (str(transfer),) if transfer else ()
+        connectors = (sglang_transfer_backend(backend, "decode"),)
     else:
         connectors = ()
     backend_connectors = SIDECAR_KV_CONNECTORS.get(backend.type, {})

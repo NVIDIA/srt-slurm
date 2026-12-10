@@ -47,7 +47,7 @@ from srtctl.ports import (
 )
 from srtctl.services.config import ServiceConfig, ServicePlacementConfig
 from srtctl.services.implicit import EffectiveService, effective_services
-from srtctl.services.llm_d_sidecar import LLM_D_SIDECAR_TYPE, sidecar_kv_connector
+from srtctl.services.llm_d_sidecar import LLM_D_SIDECAR_TYPE, sglang_transfer_backend, sidecar_kv_connector
 
 if TYPE_CHECKING:
     from srtctl.core.processes import ManagedProcess
@@ -291,6 +291,16 @@ class LLMDFrontend(StaticRouterFrontend):
             if prefill_backend.type != decode_backend.type:
                 raise ValueError(f"frontend.type: {self.type} prefill/decode needs the same engine in both roles")
             if isinstance(prefill_backend, SGLangBackend):
+                if isinstance(decode_backend, SGLangBackend):
+                    prefill_transfer = sglang_transfer_backend(prefill_backend, "prefill")
+                    decode_transfer = sglang_transfer_backend(decode_backend, "decode")
+                    if prefill_transfer != decode_transfer:
+                        raise ValueError(
+                            f"frontend.type: llm-d with SGLang prefill/decode needs the same "
+                            f"disaggregation-transfer-backend in both roles "
+                            f"(prefill: {prefill_transfer}, decode: {decode_transfer}); "
+                            "SGLang uses mooncake when unset"
+                        )
                 endpoints = config.allocate_worker_endpoints([f"node{i}" for i in range(config.engine_node_count)])
                 prefill_endpoints = [ep for ep in endpoints if ep.mode == "prefill"]
                 if len({ep.leader_node for ep in prefill_endpoints}) != len(prefill_endpoints):
