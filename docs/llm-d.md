@@ -75,7 +75,9 @@ SGLang, `roles.decode.args.disaggregation-transfer-backend` or `engine.args`):
 | Engine setting (decode) | Sidecar protocol |
 | --- | --- |
 | vLLM `NixlConnector` | `nixlv2` |
-| SGLang `disaggregation-transfer-backend: nixl` or `mooncake` | `sglang` |
+| SGLang `disaggregation-transfer-backend: nixl` or `mooncake` (SGLang's default when unset) | `sglang` |
+
+SGLang prefill and decode must use the same transfer backend; a mismatch is rejected at load time.
 
 A vLLM `MultiConnector` maps through the first connector it wraps that has a protocol, so
 NIXL next to vLLM's `OffloadingConnector` (CPU KV offloading, as in llm-d's tiered
