@@ -176,6 +176,9 @@ class Backend(ABC):
     #: substring matched on the worker node by ``kill`` (with ``process:``) and
     #: ``freeze`` chaos events.
     fault_process_targets: ClassVar[Mapping[str, str]] = {}
+    #: Whether a job behind the Dynamo frontend that leaves ``dynamo.sidecar`` unset
+    #: runs this engine natively beside a Dynamo sidecar instead of the Python worker.
+    dynamo_sidecar_default: ClassVar[bool] = False
 
     def fault_process_target(self, target: str) -> str | None:
         """Resolve a semantic process target (``main``, ``engine``, or ``rank``) to a cmdline substring."""

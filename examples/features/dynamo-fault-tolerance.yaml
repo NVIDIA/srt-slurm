@@ -30,7 +30,7 @@ resources:
 
 dynamo:
   source:
-    pypi: "1.7.0"
+    pypi: "1.8.0"
 
 frontend:
   type: dynamo

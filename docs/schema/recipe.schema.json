@@ -1095,9 +1095,16 @@
           "default": null
         },
         "sidecar": {
-          "type": "boolean",
-          "description": "Job-wide native sidecar mode; prefer `roles.<role>.sidecar: true`.",
-          "default": false
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Job-wide native sidecar mode; prefer `roles.<role>.sidecar`. Unset follows the engine's default: on for SGLang behind the Dynamo frontend (`false` runs the Python `dynamo.sglang` worker), off otherwise.",
+          "default": null
         },
         "sidecar_port": {
           "type": "integer",
@@ -3048,7 +3055,7 @@
               "type": "null"
             }
           ],
-          "description": "Run the native engine with a Dynamo sidecar (turns on `dynamo.sidecar`); every role must agree.",
+          "description": "Run the native engine with a Dynamo sidecar (sets `dynamo.sidecar`); every role must agree.",
           "default": null
         },
         "critical": {

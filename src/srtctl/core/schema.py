@@ -1217,7 +1217,7 @@ class RoleConfig(RoleSettings):
     # `local_buffer_size`, TRT-LLM's `role`, ...), layered over the `mooncake-master` service's
     # `options.store_config`, so prefill and decode can differ. Pool-wide keys stay there.
     mooncake_store_config: dict[str, Any] = field(default_factory=dict)
-    # Run the native engine with a Dynamo sidecar (turns on `dynamo.sidecar`); every role must agree.
+    # Run the native engine with a Dynamo sidecar (sets `dynamo.sidecar`); every role must agree.
     sidecar: bool | None = field(
         default=None,
         metadata={"marshmallow_field": fields.Boolean(truthy={True}, falsy={False}, allow_none=True)},
@@ -2866,10 +2866,11 @@ class DynamoConfig:
         event_plane: Event plane override, sets DYN_EVENT_PLANE (default: None — follow
                      the Dynamo image's own default). Valid values: "nats", "zmq"
         sidecar: Replace the Python workers with native engines and Dynamo sidecars.
+                 Unset follows the engine's default: on for SGLang behind the Dynamo frontend.
     """
 
     # PyPI release installed when a recipe names no source and does not ask for top_of_tree.
-    DEFAULT_PYPI_VERSION: ClassVar[str] = "1.7.0"
+    DEFAULT_PYPI_VERSION: ClassVar[str] = "1.8.0"
     _VALID_REQUEST_PLANES: ClassVar[tuple[str, ...]] = get_args(RequestPlane)
     _VALID_EVENT_PLANES: ClassVar[tuple[str, ...]] = get_args(EventPlane)
 
@@ -2884,8 +2885,12 @@ class DynamoConfig:
     request_plane: RequestPlane = "tcp"
     # Sets DYN_EVENT_PLANE for KV and worker events; unset follows the Dynamo image's default.
     event_plane: EventPlane | None = None
-    # Job-wide native sidecar mode; prefer `roles.<role>.sidecar: true`.
-    sidecar: bool = False
+    # Job-wide native sidecar mode; prefer `roles.<role>.sidecar`. Unset follows the engine's default:
+    # on for SGLang behind the Dynamo frontend (`false` runs the Python `dynamo.sglang` worker), off otherwise.
+    sidecar: bool | None = field(
+        default=None,
+        metadata={"marshmallow_field": fields.Boolean(truthy={True}, falsy={False}, allow_none=True)},
+    )
     # Base gRPC port between engine and sidecar; co-located workers get deterministic offsets. The sidecar dials it on loopback; vLLM and SGLang bind it on the engine's host (0.0.0.0).
     sidecar_port: int = DYNAMO_SIDECAR_GRPC_PORT
     # Standalone sidecar executable; unset runs `python3 -m dynamo.<framework>.sidecar`.
@@ -3332,6 +3337,7 @@ class SrtConfig:
                 raise ValueError("identity.model.repo must match model.path when model.hf_snapshot_path is set")
         self._validate_roles()
         _ = self.backend  # bind the roles onto the engine now, so a bad role setting fails at load
+        self._resolve_dynamo_sidecar()
         self._validate_role_backends()
         self._validate_tilert_dynamo_registration()
         self._validate_frontend_router_policy()
@@ -3527,11 +3533,20 @@ class SrtConfig:
             raise ValidationError("roles.*.sidecar must agree across roles (the Dynamo sidecar mode is job-wide)")
         if sidecars:
             wanted = sidecars.pop()
-            if self.dynamo.sidecar and not wanted:
-                raise ValidationError("roles.*.sidecar: false disagrees with dynamo.sidecar: true")
-            if wanted and not self.dynamo.sidecar:
-                # The sidecar mode is job-wide: a role asking for it turns it on for the job.
-                object.__setattr__(self, "dynamo", dataclasses.replace(self.dynamo, sidecar=True))
+            if self.dynamo.sidecar is not None and self.dynamo.sidecar != wanted:
+                raise ValidationError(
+                    f"roles.*.sidecar: {str(wanted).lower()} disagrees with "
+                    f"dynamo.sidecar: {str(self.dynamo.sidecar).lower()}"
+                )
+            # The sidecar mode is job-wide: a role setting it sets it for the job.
+            object.__setattr__(self, "dynamo", dataclasses.replace(self.dynamo, sidecar=wanted))
+
+    def _resolve_dynamo_sidecar(self) -> None:
+        """Resolve an unset sidecar mode to the engine's default behind the Dynamo frontend."""
+        if self.dynamo.sidecar is not None:
+            return
+        default = self.frontend.type == "dynamo" and not self.has_role_backends and self.backend.dynamo_sidecar_default
+        object.__setattr__(self, "dynamo", dataclasses.replace(self.dynamo, sidecar=default))
 
     def _validate_role_backends(self) -> None:
         """Reject job-wide orchestration that is not yet role-aware."""
@@ -3988,7 +4003,7 @@ class SrtConfig:
                     )
 
     def _warn_python_worker(self) -> None:
-        """Steer vLLM, TRT-LLM, and SGLang jobs behind the Dynamo frontend to native sidecars.
+        """Steer vLLM and TRT-LLM jobs behind the Dynamo frontend to native sidecars (SGLang defaults to them).
 
         Skipped for engine.failover, which needs the Python worker (see _validate_vllm_failover).
         """
@@ -3997,7 +4012,6 @@ class SrtConfig:
         warning_targets = {
             VLLMBackend: ("vLLM", "Julien Darve"),
             TRTLLMBackend: ("TRT-LLM", "Tanmay Verma"),
-            SGLangBackend: ("SGLang", "Ria Jain"),
         }
         target = warning_targets.get(type(self.backend))
         if target is None:
