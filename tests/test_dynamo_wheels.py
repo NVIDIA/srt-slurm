@@ -302,12 +302,25 @@ def test_install_without_missing_dependencies_installs_only_staged_wheels(monkey
     ]
 
 
-def test_install_with_pip_before_22_2_runs_one_online_attempt(monkeypatch, tmp_path: Path, no_sleep):
-    """pip without --report falls back to one online install, which is not retried."""
+@pytest.mark.parametrize(
+    ("pip_version", "config"),
+    [
+        pytest.param((22, 0), [], id="pip-without-install-report"),
+        pytest.param((25, 3), ["install.find-links='/links'"], id="install-section"),
+        pytest.param((25, 3), ["wheel.no-binary=':all:'"], id="wheel-section"),
+        pytest.param((25, 3), None, id="no-config-listing"),
+    ],
+)
+def test_install_runs_one_online_attempt_when_it_cannot_split(
+    monkeypatch, tmp_path: Path, no_sleep, pip_version: tuple[int, ...], config: list[str] | None
+):
+    """Without an install report, with pip config settings that only pip install or only pip wheel
+    reads, or without a config listing to check for them, the install runs online once, not retried."""
+    monkeypatch.setattr(dynamo_wheels, "_pip_config_items", lambda: config)
     calls: list[list[str]] = []
 
     with pytest.raises(dynamo_wheels.subprocess.CalledProcessError):
-        _install(monkeypatch, tmp_path, calls, [1], pip_version=(22, 0))
+        _install(monkeypatch, tmp_path, calls, [1], pip_version=pip_version)
 
     (command,) = calls
     assert command[3] == "install"
@@ -710,3 +723,22 @@ def test_real_pip_installs_dependency_declared_by_authenticated_url(venv_python:
     assert "retrying" not in result.stdout
     freeze = subprocess.run([venv_python, "-m", "pip", "freeze"], capture_output=True, text=True, check=True)
     assert any(line.startswith(f"directdep @ {url}") for line in freeze.stdout.splitlines()), freeze.stdout
+
+
+def test_real_pip_installs_online_with_find_links_from_install_section(venv_python: str, tmp_path: Path):
+    """Regression: a dependency is only in a directory that a pip config file sets as `find-links`
+    under `[install]`. The download step, pip wheel, does not read that section, so the install runs
+    online in one attempt, as before the resolve, download and offline steps."""
+    env = _stage_fake_dynamo(tmp_path, "1.0.5", "configdep")
+    links = tmp_path / "config-links"
+    _write_wheel(links, "configdep", "1.0", ["configdep/__init__.py"])
+    config = tmp_path / "pip.conf"
+    config.write_text(f"[install]\nfind-links = {links}\n")
+
+    result = _run_install(venv_python, tmp_path, {**env, "PIP_CONFIG_FILE": str(config)})
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "pip config has settings under [install]" in result.stdout
+    assert "offline" not in result.stdout
+    assert "retrying" not in result.stdout
+    assert (_site_packages(venv_python) / "configdep-1.0.dist-info").is_dir()

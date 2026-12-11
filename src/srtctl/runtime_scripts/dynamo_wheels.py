@@ -203,20 +203,30 @@ def _pip_config_items() -> list[str] | None:
     return result.stdout.splitlines() if result.returncode == 0 else None
 
 
-def configured_pip_options(pip_command: str) -> set[str]:
-    """Option names pip already takes from the environment or a config file for ``pip <pip_command>``."""
+def _pip_config_keys() -> set[tuple[str, str]] | None:
+    """``(section, option)`` for each setting in pip's config files and PIP_* variables (section
+    ``:env:``), or None when pip cannot list them."""
     items = _pip_config_items()
     if items is None:
-        # Without a listing, at least honor PIP_* variables (PIP_DEFAULT_TIMEOUT -> default-timeout).
-        return {name[4:].lower().replace("_", "-") for name in os.environ if name.startswith("PIP_")}
-    sections = {"global", pip_command, ":env:"}
-    configured: set[str] = set()
+        return None
+    keys: set[tuple[str, str]] = set()
     for item in items:
         name, has_value, _ = item.partition("=")
         section, has_key, key = name.rpartition(".")
-        if has_value and has_key and section in sections:
-            configured.add(key)
-    return configured
+        if has_value and has_key:
+            keys.add((section, key))
+    return keys
+
+
+def configured_pip_options(pip_command: str) -> set[str]:
+    """Option names pip already takes from the environment or a config file for ``pip <pip_command>``."""
+    keys = _pip_config_keys()
+    if keys is None:
+        # Without a listing, at least honor PIP_* variables (PIP_DEFAULT_TIMEOUT -> default-timeout).
+        return {name[4:].lower().replace("_", "-") for name in os.environ if name.startswith("PIP_")}
+    # pip reads [global], then the section named after the command, then PIP_* variables.
+    sections = {"global", pip_command, ":env:"}
+    return {key for section, key in keys if section in sections}
 
 
 def pip_network_args(pip_command: str) -> list[str]:
@@ -375,15 +385,32 @@ def install(env: Env | None = None) -> None:
     # Install the exact staged artifacts and resolve their dependencies from the package indexes.
     requirements = [str(runtime_wheel), str(dynamo_wheel)]
     print(f"Installing ai-dynamo-runtime and ai-dynamo {version} from local wheels with dependencies")
-    pip_version = _pip_version()
-    if pip_version < MIN_PIP_FOR_DRY_RUN_REPORT:
-        found = ".".join(map(str, pip_version)) or "missing"
-        print(f"WARNING: pip {found} has no install report (needs 22.2); installing in one attempt without retries")
+    if reason := _online_install_reason():
+        print(f"WARNING: {reason}; installing in one attempt without retries")
         install_online(pip, source_args, requirements)
     else:
         install_via_wheelhouse(pip, source_args, requirements)
 
     importlib.import_module("dynamo.llm")
+
+
+def _online_install_reason() -> str | None:
+    """Why the install cannot be split into resolve, download and offline install, or None."""
+    pip_version = _pip_version()
+    if pip_version < MIN_PIP_FOR_DRY_RUN_REPORT:
+        found = ".".join(map(str, pip_version)) or "missing"
+        return f"pip {found} has no install report (needs 22.2)"
+    keys = _pip_config_keys()
+    if keys is None:
+        return "pip cannot list its config"
+    # The dry run and the offline install are `pip install`, which reads the [install] section of
+    # pip's config files; the download is `pip wheel`, which reads [wheel] instead. Settings there
+    # cannot be carried across reliably: pip 25 lists a key once per file that sets it, without
+    # saying which value pip uses.
+    if sections := sorted({section for section, _ in keys} & {"install", "wheel"}):
+        named = " and ".join(f"[{section}]" for section in sections)
+        return f"pip config has settings under {named}, read by only one of pip install and pip wheel"
+    return None
 
 
 def install_online(pip: Sequence[str], source_args: Sequence[str], requirements: Sequence[str]) -> None:
