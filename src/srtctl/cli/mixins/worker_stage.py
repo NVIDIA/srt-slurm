@@ -15,7 +15,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import TYPE_CHECKING, Any
 
 from srtctl.backends.base import WorkerMode
-from srtctl.backends.tilert import TileRTBackend, bind_prefill_handoff
+from srtctl.backends.tilert import DYNAMO_PREFILL_MODULE, bind_prefill_handoff, is_dynamo_tilert_pairing
 from srtctl.backends.vllm import VLLMBackend, VLLMFailoverConfig
 from srtctl.contract.failures import Cause, FailureCode, SrtFailure
 from srtctl.core.fingerprint import generate_capture_script
@@ -286,18 +286,21 @@ class WorkerStageMixin:
         env_to_set[DWDP_MASTER_ADDR_ENV] = get_hostname_ip(master.node, self.runtime.network_interface)
 
     def _bind_tilert_prefill_handoff(self, process: "Process", cmd: list[str]) -> list[str]:
-        """Point a prefill worker's TileRT connector at the TileRT decode worker under the Dynamo frontend.
+        """Start a prefill worker of the TileRT Dynamo pairing through the release's Dynamo entry.
 
         Only the vLLM prefill of the vLLM-prefill / TileRT-decode pairing with
-        ``roles.decode.engine.dynamo`` is bound (see ``bind_prefill_handoff``): the IP of the
-        decode worker's first node, resolved now, and the ``--ctrl-port`` allocated for it.
-        Behind the TileRT router the router passes that target with each request instead.
+        ``roles.decode.engine.dynamo`` is touched (see ``bind_prefill_handoff``): it runs
+        ``python3 -m tilert.pd_vllm.dynamo_prefill`` — the release's entry, which registers the
+        TileRT connector names in Dynamo's KV-connector protocol registry and then runs
+        ``dynamo.vllm``'s worker with every CLI argument unchanged — and its TileRT connector is
+        pointed at the decode worker: the IP of its first node, resolved now, and the
+        ``--ctrl-port`` allocated for it, with the Dynamo handoff switched on. Behind the TileRT
+        router the prefill keeps ``python3 -m dynamo.vllm`` and the router passes that target with
+        each request instead.
         """
-        # (getattr: tests drive this stage with plain namespaces standing in for the config.)
-        if process.endpoint_mode != "prefill" or not getattr(self.config, "has_role_backends", False):
-            return cmd
-        decode = self.config.backend_for_role("decode")
-        if not isinstance(decode, TileRTBackend) or decode.dynamo is None:
+        # (is_dynamo_tilert_pairing getattr's has_role_backends: tests drive this stage with plain
+        # namespaces standing in for the config.)
+        if process.endpoint_mode != "prefill" or not is_dynamo_tilert_pairing(self.config):
             return cmd
         leader = next(
             (
@@ -312,6 +315,9 @@ class WorkerStageMixin:
                 FailureCode.WORKER_FAILED,
                 "the TileRT prefill connector found no decode worker leader with a control port to hand KV to",
             )
+        if "dynamo.vllm" in cmd:  # ``python3 -m dynamo.vllm`` -> the release's Dynamo prefill entry
+            entry = cmd.index("dynamo.vllm")
+            cmd = [*cmd[:entry], DYNAMO_PREFILL_MODULE, *cmd[entry + 1 :]]
         host = get_hostname_ip(leader.node, self.runtime.network_interface)
         flag = cmd.index("--kv-transfer-config")
         return [*cmd[: flag + 1], bind_prefill_handoff(cmd[flag + 1], host, leader.nixl_port), *cmd[flag + 2 :]]

@@ -85,10 +85,32 @@ def _node_env_launcher(rdzv: DecodeRendezvous) -> list[str]:
 
 
 # The vLLM prefill connectors of a TileRT release (`kv_connector` of `--kv-transfer-config`, alone or
-# under a MultiConnector) and the keys of their `kv_connector_extra_config` that name the decode
-# worker's control listener the prefill hands each prompt's KV to.
+# under a MultiConnector) and the keys of their `kv_connector_extra_config` that point the prefill
+# at the decode worker and switch its Dynamo handoff on; srtctl sets all three
+# (bind_prefill_handoff), so a recipe sets none.
 PREFILL_CONNECTORS = frozenset({"TileRTConnector", "TileRTOfficialConnector"})
-PREFILL_HANDOFF_KEYS = ("tilert_host", "tilert_ctrl_port")
+PREFILL_HANDOFF_KEYS = ("tilert_host", "tilert_ctrl_port", "tilert_dynamo")
+
+# The release's Dynamo vLLM prefill entry: it registers the TileRT connector names in Dynamo's
+# KV-connector protocol registry (Dynamo 1.7 refuses a `kv_connector` name it does not know) and
+# then runs `dynamo.vllm`'s main() with every CLI argument unchanged. The Dynamo pairing's
+# prefill starts through it instead of `python3 -m dynamo.vllm`.
+DYNAMO_PREFILL_MODULE = "tilert.pd_vllm.dynamo_prefill"
+
+
+def is_dynamo_tilert_pairing(config: Any) -> bool:
+    """Whether the recipe is the vLLM-prefill / TileRT-decode pairing under the Dynamo frontend.
+
+    The one role-engine shape the Dynamo frontend accepts (``SrtConfig._validate_role_engines_dynamo``):
+    a TileRT decode worker with ``engine.dynamo`` registration. Its vLLM prefill starts through the
+    release's Dynamo entry (``DYNAMO_PREFILL_MODULE``) and srtctl binds its TileRT connector
+    (``bind_prefill_handoff``); every other recipe runs ``python3 -m dynamo.vllm`` untouched.
+    """
+    # (getattr: tests drive the launch stage with plain namespaces standing in for the config.)
+    if not getattr(config, "has_role_backends", False):
+        return False
+    decode = config.backend_for_role("decode")
+    return isinstance(decode, TileRTBackend) and decode.dynamo is not None
 
 
 def _prefill_connector(payload: Any) -> dict[str, Any]:
@@ -121,17 +143,20 @@ def prefill_handoff_keys(kv_transfer_config: str) -> list[str]:
 
 
 def bind_prefill_handoff(kv_transfer_config: str, host: str, ctrl_port: int) -> str:
-    """Point a prefill's TileRT connector at the decode worker's control listener.
+    """Point a prefill's TileRT connector at the decode worker and switch its Dynamo handoff on.
 
     Behind the TileRT router each request carries its decode target. Under the Dynamo frontend
-    srtctl binds the connector's `tilert_host` / `tilert_ctrl_port` once, when the job starts: the
-    IP of the decode worker's first node and the control port srtctl allocated for it
-    (`--ctrl-port`). The recipe sets neither (see `SrtConfig._validate_role_engines_dynamo`).
+    srtctl binds the connector once, when the job starts: `tilert_host` is the IP of the decode
+    worker's first node, `tilert_ctrl_port` the control port srtctl allocated for it
+    (`--ctrl-port`), and `tilert_dynamo` turns the connector's Dynamo handoff on (it claims the
+    requests Dynamo's prefill worker hands it and returns the decode's address for the decode
+    leg). The recipe sets none of the three (see `SrtConfig._validate_role_engines_dynamo`).
     """
     payload = json.loads(kv_transfer_config)
     extra = _prefill_connector(payload).setdefault("kv_connector_extra_config", {})
     extra["tilert_host"] = host
     extra["tilert_ctrl_port"] = int(ctrl_port)
+    extra["tilert_dynamo"] = True
     return json.dumps(payload)
 
 
@@ -193,7 +218,11 @@ class TileRTBackend(Backend):
     # Dynamo frontend registration (`frontend.type: dynamo`): the decode worker's front
     # processes register with the frontend's discovery plane. None keeps the worker
     # unregistered (the static TileRT router topology); the schema rejects this block
-    # under any other frontend.
+    # under any other frontend. With it, srtctl starts the recipe's vLLM prefill through
+    # the release's Dynamo prefill entry (`python3 -m tilert.pd_vllm.dynamo_prefill`,
+    # which registers the TileRT connector names with Dynamo and runs Dynamo's vLLM
+    # worker unchanged) and binds the prefill connector's `tilert_host`, `tilert_ctrl_port`
+    # and `tilert_dynamo` itself; a recipe that sets any of the three is rejected.
     dynamo: TileRTDynamoConfig | None = None
     # The roles this engine runs (`roles.<role>` of the recipe), bound by SrtConfig and
     # never written on `engine:`. The decode role's env and args are read from here.

@@ -3574,9 +3574,11 @@ class SrtConfig:
     def _validate_role_engines_dynamo(self) -> None:
         """The one role-engine shape the Dynamo frontend supports.
 
-        vLLM prefill workers register in-process (``python3 -m dynamo.vllm``), and a TileRT
-        decode worker registers its own front processes (``engine.dynamo``); any other
-        pairing, and the job-wide sidecar mode, still fail here.
+        vLLM prefill workers register in-process through the release's Dynamo prefill entry
+        (``python3 -m tilert.pd_vllm.dynamo_prefill``, which registers the TileRT connector names
+        with Dynamo and runs ``dynamo.vllm``'s worker unchanged), and a TileRT decode worker
+        registers its own front processes (``engine.dynamo``); any other pairing, and the
+        job-wide sidecar mode, still fail here.
         """
         if self.dynamo.sidecar:
             raise ValidationError("role-specific engines do not yet support Dynamo sidecars (TileRT rejects them)")
@@ -3608,7 +3610,8 @@ class SrtConfig:
         if preset:
             raise ValidationError(
                 f"roles.prefill kv-transfer-config sets {', '.join(preset)}: srtctl binds the TileRT "
-                "connector to the decode worker's first node and its allocated control port at job start"
+                "connector to the decode worker's first node, its allocated control port and the "
+                "Dynamo handoff switch at job start"
             )
 
     def _validate_tilert_dynamo_registration(self) -> None:

@@ -403,8 +403,14 @@ class VLLMBackend(Backend):
                 ),
             ),
         ),
-        ProcessGroup("dynamo_vllm", cmdline=(r"dynamo\.vllm",)),
+        # The TileRT Dynamo pairing starts its prefill through the release's entry
+        # (tilert.pd_vllm.dynamo_prefill), which runs dynamo.vllm's worker in-process, so the
+        # group matches both module names.
+        ProcessGroup("dynamo_vllm", cmdline=(r"dynamo\.vllm|tilert\.pd_vllm\.dynamo_prefill",)),
     )
+    # "main" targets `python3 -m dynamo.vllm`; under the TileRT Dynamo pairing the prefill runs
+    # the release's Dynamo entry instead, and chaos follows it (see
+    # srtctl.chaos.actions._resolve_process_pattern).
     fault_process_targets: ClassVar[Mapping[str, str]] = {
         "main": "dynamo.vllm",
         "engine": "VLLM::EngineCore",
