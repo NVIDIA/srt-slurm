@@ -308,7 +308,13 @@ def test_power_telemetry_plans_every_pool_gpu_of_a_services_only_job(tmp_path: P
     for ordinal, node in enumerate(("node1", "node2")):
         for gpu in range(8):
             assert planned[(node, gpu)] == [
-                {"worker_role": "files", "worker_index": ordinal, "worker_process": 0, "het_group": None}
+                {
+                    "worker_role": "files",
+                    "worker_index": ordinal,
+                    "worker_process": 0,
+                    "het_group": None,
+                    "kind": "pool",
+                }
             ]
     assert manifest["worker_identity_proof"]["error"] == "no engine workers to probe"
 

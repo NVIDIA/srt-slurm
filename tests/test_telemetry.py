@@ -1876,7 +1876,13 @@ class TestPoolExpectedDevices:
                 "hostname": node,
                 "gpu_index": gpu,
                 "assignments": [
-                    {"worker_role": "sim", "worker_index": ordinal, "worker_process": 0, "het_group": None}
+                    {
+                        "worker_role": "sim",
+                        "worker_index": ordinal,
+                        "worker_process": 0,
+                        "het_group": None,
+                        "kind": "pool",
+                    }
                 ],
             }
             for ordinal, node in enumerate(("node-a", "node-b"))
@@ -1909,6 +1915,47 @@ class TestPoolExpectedDevices:
         proof = json.loads((tmp_path / "power" / "manifest.json").read_text())["worker_identity_proof"]
         assert proof["error"] == "no engine workers to probe"
         assert proof["workers"] == []
+
+    @patch("srtctl.cli.mixins.telemetry_stage.start_srun_process")
+    def test_a_mixed_engine_and_pool_job_plans_and_samples_both(self, mock_srun, tmp_path):
+        mock_srun.return_value = _running_exporter()
+        processes = [_worker("node-a", range(2))]
+        harness = _power_harness(tmp_path, processes, pools={"trainer": ("node-b",)}, gpus_per_node=2)
+
+        session = harness.start_power_telemetry(ProcessRegistry(job_id="12345"))
+        session.stop_and_finalize()
+
+        assert mock_srun.call_args.kwargs["nodelist"] == ["node-a", "node-b"]
+        manifest = json.loads((tmp_path / "power" / "manifest.json").read_text())
+        assert manifest["expected_devices"] == [
+            *(device.to_dict() for device in build_expected_devices(processes)),
+            {
+                "hostname": "node-b",
+                "gpu_index": 0,
+                "assignments": [
+                    {
+                        "worker_role": "trainer",
+                        "worker_index": 0,
+                        "worker_process": 0,
+                        "het_group": None,
+                        "kind": "pool",
+                    }
+                ],
+            },
+            {
+                "hostname": "node-b",
+                "gpu_index": 1,
+                "assignments": [
+                    {
+                        "worker_role": "trainer",
+                        "worker_index": 0,
+                        "worker_process": 0,
+                        "het_group": None,
+                        "kind": "pool",
+                    }
+                ],
+            },
+        ]
 
 
 class TestCpuPowerExporterLaunch:

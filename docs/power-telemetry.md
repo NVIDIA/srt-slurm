@@ -218,14 +218,18 @@ For any `kind: custom` exporter:
 one row per observation, `(scrape_seq, hostname, gpu_index)` unique. Rows are
 never interpolated, averaged, or role-attributed — role and heterogeneous
 group live once in the manifest topology. The collector retains all GPU samples,
-including idle GPUs on an exclusive worker node. GPU energy totals include only
-worker GPUs; CPU energy remains whole socket. A service pool node
-(`services[].nodes`) is planned whole: each of the job's `gpus_per_node` GPUs on
-it is expected under the service's name (`worker_role`), with the node's ordinal
-in its pool as `worker_index`. A pool node that reports more GPUs than planned
-is `unexpected_device` with no excuse, since no probe records which GPUs a pool
-service holds; a GPU on a node that hosts neither a worker nor a pool is
-`unexpected_device` too.
+including idle GPUs on an exclusive worker node. GPU energy totals include all
+planned GPUs (engine workers and service pools) and exclude unplanned idle GPUs
+on an exclusive worker node; CPU energy remains whole socket. Per-role rows in
+the energy report break out each engine role and service pool separately. A
+service pool node (`services[].nodes`) is planned whole: each of the job's
+`gpus_per_node` GPUs on it is expected under the service's name (`worker_role`,
+with `kind: "pool"` on its manifest assignment; engine assignments omit `kind`
+and default to `"engine"`, preserving v1 manifest compatibility), with the
+node's ordinal in its pool as `worker_index`. A pool node that reports more
+GPUs than planned is `unexpected_device` with no excuse, since no probe records
+which GPUs a pool service holds; a GPU on a node that hosts neither a worker
+nor a pool is `unexpected_device` too.
 
 Idle GPUs on a worker node are excused only by `worker_identity_proof`: once the
 server is healthy, one bare-host step per worker node (DCGM exporters only) joins

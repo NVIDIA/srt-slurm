@@ -19,16 +19,22 @@ if TYPE_CHECKING:
 DeviceKey = tuple[str, int]
 
 WORKER_ROLES = ("prefill", "decode", "agg")
+ASSIGNMENT_KINDS = ("engine", "pool")
 
 
 @dataclass(frozen=True)
 class DeviceAssignment:
-    """One backend process's claim on a physical GPU."""
+    """One backend process's or service pool's claim on a physical GPU."""
 
     worker_role: str
     worker_index: int
     worker_process: int
     het_group: int | None
+    kind: str = "engine"
+
+    def __post_init__(self) -> None:
+        if self.kind not in ASSIGNMENT_KINDS:
+            raise ValueError(f"assignment kind must be one of {ASSIGNMENT_KINDS}, got {self.kind!r}")
 
     @classmethod
     def from_process(cls, process: Process) -> DeviceAssignment:
@@ -37,20 +43,25 @@ class DeviceAssignment:
             worker_index=process.endpoint_index,
             worker_process=process.node_rank,
             het_group=process.het_group,
+            kind="engine",
         )
 
     @property
     def is_engine_worker(self) -> bool:
         """An engine role's process, the only kind the worker GPU identity probe can attribute."""
-        return self.worker_role in WORKER_ROLES
+        return self.kind == "engine"
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "worker_role": self.worker_role,
             "worker_index": self.worker_index,
             "worker_process": self.worker_process,
             "het_group": self.het_group,
         }
+        # Omit the default "engine" kind so existing v1 engine manifests stay byte-identical.
+        if self.kind != "engine":
+            payload["kind"] = self.kind
+        return payload
 
 
 @dataclass(frozen=True)
@@ -105,7 +116,15 @@ def build_pool_expected_devices(pools: Mapping[str, Sequence[str]], gpus_per_nod
         ExpectedDevice(
             hostname=node,
             gpu_index=gpu_index,
-            assignments=(DeviceAssignment(worker_role=name, worker_index=ordinal, worker_process=0, het_group=None),),
+            assignments=(
+                DeviceAssignment(
+                    worker_role=name,
+                    worker_index=ordinal,
+                    worker_process=0,
+                    het_group=None,
+                    kind="pool",
+                ),
+            ),
         )
         for name, nodes in pools.items()
         for ordinal, node in enumerate(nodes)
@@ -117,10 +136,10 @@ def resolve_roles(devices: Sequence[ExpectedDevice]) -> tuple[dict[DeviceKey, st
     """Resolve one semantic role per device, or report the conflict."""
     roles: dict[DeviceKey, str] = {}
     for device in devices:
-        distinct = {assignment.worker_role for assignment in device.assignments}
+        distinct = {(assignment.kind, assignment.worker_role) for assignment in device.assignments}
         if len(distinct) != 1:
             return {}, (Reason.CONFLICTING_WORKER_ROLES,)
-        roles[device.key] = distinct.pop()
+        _, roles[device.key] = distinct.pop()
     return roles, ()
 
 

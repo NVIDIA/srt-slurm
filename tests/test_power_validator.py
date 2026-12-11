@@ -198,6 +198,16 @@ class TestRetainedPackage:
         assert report.ok is True, report.failures
         assert report.summary["expected_devices"] == 8
 
+    def test_a_pool_named_decode_is_ignored_by_engine_role_counts(self, package):
+        """An explicit pool kind keeps a colliding service name out of ``--expect-role`` counts."""
+        pool = build_pool_expected_devices({"decode": ("node-a",)}, gpus_per_node=4)
+        log_dir, power_dir = package(expected=pool)
+
+        report = _validate(power_dir, log_dir, expected_roles={"prefill": 0, "decode": 0})
+
+        assert report.ok is True, report.failures
+        assert report.summary["expected_devices"] == 4
+
     def test_cli_exits_zero_on_a_valid_package(self, package, capsys):
         log_dir, power_dir = package()
 
@@ -883,7 +893,12 @@ class TestDamagedManifest:
                 lambda m: m["expected_devices"][0]["assignments"][0].update(worker_index="first"),
                 id="non-numeric-worker-index",
             ),
-            pytest.param(lambda m: m["expected_devices"][0]["assignments"][0].update(worker_role=""), id="empty-role"),
+            pytest.param(lambda m: m["expected_devices"][0]["assignments"][0].update(worker_role="bogus"), id="role"),
+            pytest.param(
+                lambda m: m["expected_devices"][0]["assignments"][0].update(kind="pool", worker_role=""),
+                id="empty-pool-role",
+            ),
+            pytest.param(lambda m: m["expected_devices"][0]["assignments"][0].update(kind="bogus"), id="bad-kind"),
             pytest.param(lambda m: m["expected_windows"][0].update(concurrency=True), id="bool-concurrency"),
             pytest.param(lambda m: m["expected_windows"][0].update(concurrency=0), id="zero-concurrency"),
             pytest.param(lambda m: m["expected_devices"][0].update(gpu_index=-1), id="negative-index"),
@@ -917,6 +932,36 @@ class TestDamagedManifest:
                     "hostname": "node-a",
                     "assignment": {"worker_role": "sim", "worker_index": 0, "worker_process": 0, "het_group": None},
                     "step_name": "sim_0",
+                    "step_id": "1.0",
+                    "gpu_uuids": ["GPU-node-a0"],
+                }
+            ],
+        }
+        atomic_write_json(power_dir / MANIFEST_FILENAME, manifest)
+
+        report = _validate(power_dir, log_dir)
+
+        assert report.ok is False
+        assert any("manifest malformed" in failure for failure in report.failures)
+
+    def test_an_identity_proof_worker_with_pool_kind_is_malformed(self, package):
+        """Even with a valid engine role string, a pool-kind assignment cannot appear in identity proof."""
+        log_dir, power_dir = package()
+        manifest = json.loads((power_dir / MANIFEST_FILENAME).read_text())
+        manifest["worker_identity_proof"] = {
+            "captured_at_unix": START,
+            "error": None,
+            "workers": [
+                {
+                    "hostname": "node-a",
+                    "assignment": {
+                        "worker_role": "decode",
+                        "worker_index": 0,
+                        "worker_process": 0,
+                        "het_group": None,
+                        "kind": "pool",
+                    },
+                    "step_name": "decode_0",
                     "step_id": "1.0",
                     "gpu_uuids": ["GPU-node-a0"],
                 }

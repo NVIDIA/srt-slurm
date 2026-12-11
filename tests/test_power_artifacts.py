@@ -411,10 +411,10 @@ class TestExpectedTopology:
 
         assert [d.key for d in devices] == [("node-c", 0), ("node-c", 1), ("node-d", 0), ("node-d", 1)]
         assert [d.assignments for d in devices] == [
-            (DeviceAssignment("sim", 0, 0, None),),
-            (DeviceAssignment("sim", 0, 0, None),),
-            (DeviceAssignment("sim", 1, 0, None),),
-            (DeviceAssignment("sim", 1, 0, None),),
+            (DeviceAssignment("sim", 0, 0, None, kind="pool"),),
+            (DeviceAssignment("sim", 0, 0, None, kind="pool"),),
+            (DeviceAssignment("sim", 1, 0, None, kind="pool"),),
+            (DeviceAssignment("sim", 1, 0, None, kind="pool"),),
         ]
         assert not any(a.is_engine_worker for d in devices for a in d.assignments)
         assert resolve_roles(devices) == ({d.key: "sim" for d in devices}, ())
@@ -781,6 +781,19 @@ class TestDeviceValidation:
         assert excused.reason_codes == ()
         assert pool_extra.valid is False
         assert pool_extra.reason_codes == (Reason.UNEXPECTED_DEVICE,)
+
+    def test_a_pool_named_like_an_engine_role_is_still_treated_as_a_pool(self):
+        pool = build_pool_expected_devices({"decode": ("node-p",)}, gpus_per_node=2)
+        unprobed = WorkerIdentityProof(100.0, error="no engine workers to probe")
+
+        assert not any(a.is_engine_worker for d in pool for a in d.assignments)
+        exact = validate_devices(pool, derive_observed_devices(self._pool_rows(count=2)), unprobed)
+        extra = validate_devices(pool, derive_observed_devices(self._pool_rows(count=3)), unprobed)
+
+        assert exact.valid is True
+        assert exact.reason_codes == ()
+        assert extra.valid is False
+        assert extra.reason_codes == (Reason.UNEXPECTED_DEVICE,)
 
 
 class TestManifest:
