@@ -596,6 +596,8 @@ def test_real_pip_installs_from_local_wheelhouse(venv_python: str, tmp_path: Pat
 
 
 def test_real_pip_offline_install_preserves_configured_target(venv_python: str, tmp_path: Path):
+    """Clearing find-links for the offline install keeps every other pip setting: `target` under
+    `[global]` in a pip config file still decides where the packages go."""
     env = _stage_fake_dynamo(tmp_path, "1.0.1", "gooddep")
     _write_wheel(tmp_path / "wheels", "gooddep", "1.0", ["gooddep/__init__.py"])
     target = tmp_path / "target"
@@ -763,6 +765,9 @@ def test_real_pip_installs_online_with_find_links_from_install_section(venv_pyth
 
 @pytest.mark.parametrize("find_links_source", ["env", "global"])
 def test_real_pip_offline_install_ignores_remote_find_links(venv_python: str, tmp_path: Path, find_links_source: str):
+    """Regression: `find-links` from PIP_FIND_LINKS or `[global]` points to an HTTP page that links the
+    dependency. --no-index leaves it active, so the offline install fetched the page and the wheel
+    again. No request may reach the page once the wheel is in the wheelhouse."""
     env = _stage_fake_dynamo(tmp_path, "1.0.5", "linkdep")
     wheel = _write_wheel(tmp_path / "files", "linkdep", "1.0", ["linkdep/__init__.py"])
     artifact = wheel.read_bytes()

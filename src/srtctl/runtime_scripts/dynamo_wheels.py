@@ -523,7 +523,10 @@ def install_via_wheelhouse(pip: Sequence[str], source_args: Sequence[str], requi
         # rather than by the temporary wheelhouse path.
         pins = [_pin(item) for item in dependencies]
         print(f"Installing {len(requirements)} staged wheels and {len(pins)} dependencies offline")
-        # pip skips empty config values, but splits whitespace into an empty find-links list.
+        # --no-index leaves find-links from pip config files and PIP_FIND_LINKS active, so pip could
+        # fetch a dependency again here. A blank PIP_FIND_LINKS clears them and keeps every other
+        # setting: pip skips an empty value but splits whitespace into an empty list.
+        # --find-links then adds only the wheelhouse.
         offline_env = {**os.environ, "PIP_FIND_LINKS": " "}
         subprocess.run(
             [*pip, "install", "--no-index", "--no-deps", *wheelhouse_args, *requirements, *pins],
