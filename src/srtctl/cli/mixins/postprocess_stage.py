@@ -21,15 +21,25 @@ import shlex
 import shutil
 import subprocess
 import time
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 
 from srtctl.benchmarks.base import SCRIPTS_DIR
 from srtctl.core.config import load_cluster_config
 from srtctl.core.git_state import GIT_STATE_FILENAME
+from srtctl.core.launcher import setup_script_preamble
 from srtctl.core.lockfile import collect_worker_fingerprints, generate_reproduction_report, write_lockfile
-from srtctl.core.schema import DEFAULT_S3_ARCHIVE, DEFAULT_S3_EXCLUDE, AIAnalysisConfig, S3Config
+from srtctl.core.processes import terminate_and_reap
+from srtctl.core.schema import (
+    DEFAULT_S3_ARCHIVE,
+    DEFAULT_S3_EXCLUDE,
+    AIAnalysisConfig,
+    S3Config,
+    container_creation_env,
+)
 from srtctl.core.slurm import AllocationShrink, get_batch_host, shrink_job_allocation, start_srun_process
 
 if TYPE_CHECKING:
@@ -39,6 +49,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+NSYS_EXTRACT_TIMEOUT_SECONDS = 900
 POSTPROCESS_UPLOAD_FAILED_EXIT = 11
 
 # Written to the log directory by release_idle_nodes(), so the release ships with the uploaded logs.
@@ -376,6 +387,15 @@ class PostProcessStageMixin:
         # rewrites; the upload and AI analysis below run on the retained node.
         self.release_idle_nodes(received_signal)
 
+        if self.config.profiling.is_nsys:
+            if received_signal:
+                logger.warning("Skipping Nsight extraction during shutdown on %s", received_signal)
+            else:
+                try:
+                    self._dump_nsys_extract()
+                except Exception as exc:
+                    logger.warning("Nsight extraction failed: %s", exc, exc_info=True)
+
         # Upload the log directory to S3 (if configured)
         s3_url = self._run_postprocess_container()
 
@@ -394,6 +414,86 @@ class PostProcessStageMixin:
             if ai_config and ai_config.enabled:
                 logger.info("Running AI-powered failure analysis...")
                 self._run_ai_analysis(ai_config)
+
+    def _dump_nsys_extract(self) -> None:
+        settings = self.config.profiling
+        if settings.nsys_extract_tables is None:
+            return
+        deadline = time.monotonic() + NSYS_EXTRACT_TIMEOUT_SECONDS
+        node, het_group = self._postprocess_node()
+        profiles = self.runtime.log_dir / "profiles"
+        reports = sorted(report for role in self.config.roles for report in (profiles / role).rglob("*.nsys-rep"))
+        if not reports:
+            logger.warning("Nsight extract skipped: no native worker reports found in %s", profiles)
+            return
+
+        filename = Path(settings.nsys_extract_output_file).name
+        if filename in {"", ".."}:
+            logger.warning("Nsight extract skipped: missing output filename")
+            return
+        targets = [report.with_name(filename.replace("{stem}", report.stem)) for report in reports]
+        inputs = {report.resolve() for report in reports}
+        destinations = Counter(target.resolve() for target in targets)
+        command = [settings.nsys_binary, "export", "--type=sqlite"]
+        if settings.nsys_extract_tables:
+            command.append(f"--tables={settings.nsys_extract_tables}")
+        for report, target in zip(reports, targets, strict=True):
+            destination = target.resolve()
+            if destination in inputs or destinations[destination] > 1:
+                logger.warning("Skipping conflicting Nsight extract destination %s for %s", target, report)
+                continue
+            if time.monotonic() >= deadline:
+                logger.warning("Nsight extraction exceeded its %ds budget", NSYS_EXTRACT_TIMEOUT_SECONDS)
+                return
+            try:
+                self._export_nsys_report(report, target, command, node, het_group, deadline)
+            except subprocess.TimeoutExpired:
+                logger.warning("Nsight extraction timed out on %s; skipping remaining reports", report)
+                return
+            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                logger.warning("Could not extract Nsight data for %s: %s", report, exc)
+
+    def _export_nsys_report(
+        self, report: Path, target: Path, command: list[str], node: str, het_group: int | None, deadline: float
+    ) -> None:
+        role = report.relative_to(self.runtime.log_dir / "profiles").parts[0]
+        container_dir = self.runtime.container_log_dir / report.parent.relative_to(self.runtime.log_dir)
+        step_name = f"nsys-export-{role}"
+        with TemporaryDirectory(dir=report.parent) as tmp:
+            output = Path(tmp) / "extract.sqlite"
+            proc = start_srun_process(
+                command=[
+                    *command,
+                    "-o",
+                    str(container_dir / output.relative_to(report.parent)),
+                    str(container_dir / report.name),
+                ],
+                step_name=step_name,
+                nodelist=[node],
+                het_group=het_group,
+                output=str(report.with_suffix(".export.log")),
+                container_image=(
+                    self.config.worker_container_for_role(role)
+                    if role in self.config.role_containers
+                    else str(self.runtime.container_image)
+                ),
+                container_mounts=self.runtime.container_mounts,
+                bash_preamble=setup_script_preamble(self.config),
+                srun_export_env=container_creation_env(self.config),
+                reuse_container=self.runtime.reuse_container,
+                container_prepare_timeout_seconds=min(
+                    self.runtime.container_prepare_timeout_seconds, max(0, deadline - time.monotonic())
+                ),
+            )
+            try:
+                exit_code = proc.wait(timeout=max(0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                terminate_and_reap(proc, step_name=step_name)
+                raise
+            if exit_code:
+                logger.warning("Nsight extract failed for %s; see its .export.log", report)
+                return
+            output.replace(target)
 
     def _build_power_energy_report(self) -> None:
         """Best-effort CPU/GPU trapezoidal energy report, written next to the samples.

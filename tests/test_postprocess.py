@@ -219,6 +219,16 @@ class TestPostProcessStageMixin:
         # logs_url is stashed on self for do_sweep's final report_completed PUT
         assert mixin._last_logs_url is None  # no S3 configured in this mock
 
+    @pytest.mark.parametrize("signal", [None, "SIGTERM"])
+    def test_upload_after_nsys_failure_or_shutdown(self, signal, caplog):
+        mixin = self._create_mixin_with_mocks()
+        mixin.config.profiling.is_nsys = True
+        mixin._dump_nsys_extract = MagicMock(side_effect=KeyError("unreadable report"))
+        mixin.run_postprocess(0, received_signal=signal)
+        assert mixin._dump_nsys_extract.call_count == (0 if signal else 1)
+        assert ("Skipping Nsight extraction" if signal else "unreadable report") in caplog.text
+        mixin._run_postprocess_container.assert_called_once()
+
     def test_run_postprocess_eagerly_pushes_logs_url_to_reporter(self):
         """When a reporter is passed and S3 sync produces a URL, push eagerly."""
         mixin = self._create_mixin_with_mocks()

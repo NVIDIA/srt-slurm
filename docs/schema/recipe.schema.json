@@ -2059,6 +2059,23 @@
           "description": "Non-TRT-LLM Nsight activity domains. ``cuda-sw`` can be selected explicitly where software tracing is preferred over hardware tracing.",
           "default": "cuda,nvtx"
         },
+        "nsys_extract_tables": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Comma-separated Nsight table patterns. Null disables extraction. An empty string exports all available tables.",
+          "default": "^StringIds$,^CUPTI_ACTIVITY_KIND_KERNEL$"
+        },
+        "nsys_extract_output_file": {
+          "type": "string",
+          "description": "Output filename beside the report. {stem} expands to its basename without .nsys-rep.",
+          "default": "{stem}.nsys-extract.sqlite"
+        },
         "trace_fork_before_exec": {
           "anyOf": [
             {

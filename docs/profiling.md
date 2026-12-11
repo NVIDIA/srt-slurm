@@ -320,6 +320,28 @@ do not warn, so existing all-worker recipes remain unchanged.
 
 ### nsys-specific behavior
 
+After explicit Nsight profiling, SRT exports kernel names and individual GPU executions
+from each completed worker report to a sibling `*.nsys-extract.sqlite` before upload.
+Recipes can override the defaults:
+
+```yaml
+profiling:
+  type: nsys
+  nsys_extract_tables: '^StringIds$,^CUPTI_ACTIVITY_KIND_KERNEL$'
+  nsys_extract_output_file: '{stem}.nsys-extract.sqlite'
+```
+
+Use YAML `null` to disable extraction or `""` to export all available tables.
+For a full export SRT omits `--tables`. Filtered export is documented in the
+[Nsight Systems 2025.3 CLI guide](https://docs.nvidia.com/nsight-systems/2025.3/UserGuide/index.html#cli-export-command-switch-options).
+All reports share a 900-second extraction budget. On expiry SRT stops the active export,
+skips the remaining reports, and proceeds to upload. Export errors produce a warning.
+Only the filename is used; the extract is written beside its native report.
+A literal filename works for a single report per directory. Use `{stem}` when multiple
+reports share a directory so each extract has a unique filename.
+
+Summed kernel durations can exceed elapsed time when streams overlap.
+
 When using `nsys`, workers are wrapped with:
 
 ```bash

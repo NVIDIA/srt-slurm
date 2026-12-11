@@ -22,10 +22,10 @@ import threading
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from srtctl.core.health import WorkerHealthResult
+from srtctl.core.launcher import setup_script_preamble
 from srtctl.core.slurm import get_hostname_ip, start_srun_process
 from srtctl.frontends.base import Frontend, numactl_prefix, register_frontend
 from srtctl.frontends.dynamic_frontend import DynamicFrontend
-from srtctl.frontends.static_router import setup_script_preamble
 from srtctl.ports import ETCD_CLIENT_PORT
 from srtctl.services.config import ServiceConfig
 from srtctl.services.implicit import ETCD_SERVICE_NAME, EffectiveService, infra_placement

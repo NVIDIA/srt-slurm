@@ -1,0 +1,172 @@
+# examples/features/nsys-extract.yaml
+# exit_code: 0
+# srun calls: 10
+
+## agg_0_node-01
+nodelist: node-01
+output: <output>/logs/node-01_agg_w0.out
+container_image: sglang
+container_mounts:
+    <repo>/src/srtctl/benchmarks/scripts: /srtctl-benchmarks
+    <repo>/src/srtctl/runtime_scripts: /srtctl-runtime
+    <model>: /model
+    <output>/logs: /logs
+env_to_set:
+    CUDA_VISIBLE_DEVICES: 0
+    HEAD_NODE_IP: 127.0.0.1
+    PROFILE_AGG_START_STEP: 0
+    PROFILE_AGG_STOP_STEP: 5
+    PROFILE_TYPE: nsys
+    PROFILING_MODE: agg
+    PYTHONUNBUFFERED: 1
+    SGLANG_CUDA_COREDUMP_BEFORE_CRASH: 0
+    SGLANG_PYSPY_DUMP_BEFORE_CRASH: 0
+    TLLM_LLMAPI_ENABLE_NVTX: 1
+    TLLM_PROFILE_START_STOP: 0-5
+bash_preamble: |
+    setup_script=install-nsys-cli.sh && script_path="/configs/${setup_script}" && patch_script_path="/configs/patches/${setup_script}" && echo "Running setup script: ${script_path} (fallback ${patch_script_path})" && if [ -f "${script_path}" ]; then bash "${script_path}"; elif [ -f "${patch_script_path}" ]; then bash "${patch_script_path}"; else echo "WARNING: ${script_path} or ${patch_script_path} not found"; fi && ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    <fingerprint script>
+    __FINGERPRINT_EOF__
+    ) || true )
+command: |
+    nsys profile -t cuda,nvtx --cuda-graph-trace=node -c cudaProfilerApi --capture-range-end stop --force-overwrite true -o /logs/profiles/agg/node-01_agg_w0_profile_gpu0 python3 -m sglang.launch_server --model-path /model --served-model-name Qwen/Qwen3-0.6B --host 0.0.0.0 --port 8000 --nccl-port 17500 --enable-metrics --context-length 4096 --disable-cuda-graph --mem-fraction-static 0.5 --tensor-parallel-size 1
+
+## service_dcgm-exporter_node-01
+nodelist: node-01
+output: <output>/logs/service_dcgm-exporter_node-01.out
+container_image: nvcr.io#nvidia/k8s/dcgm-exporter:3.3.9-3.6.1-ubuntu22.04
+container_mounts:
+    <repo>/src/srtctl/benchmarks/scripts: /srtctl-benchmarks
+    <repo>/src/srtctl/runtime_scripts: /srtctl-runtime
+    <model>: /model
+    <output>/logs: /logs
+srun_export_env:
+    ETCD_ENDPOINTS: http://127.0.0.1:2379
+use_bash_wrapper: False
+command: |
+    dcgm-exporter --collect-interval=1000 --address :9401
+
+## service_dcgm-exporter_node-02
+nodelist: node-02
+output: <output>/logs/service_dcgm-exporter_node-02.out
+container_image: nvcr.io#nvidia/k8s/dcgm-exporter:3.3.9-3.6.1-ubuntu22.04
+container_mounts:
+    <repo>/src/srtctl/benchmarks/scripts: /srtctl-benchmarks
+    <repo>/src/srtctl/runtime_scripts: /srtctl-runtime
+    <model>: /model
+    <output>/logs: /logs
+srun_export_env:
+    ETCD_ENDPOINTS: http://127.0.0.1:2379
+use_bash_wrapper: False
+command: |
+    dcgm-exporter --collect-interval=1000 --address :9401
+
+## service_dcgm-exporter_node-03
+nodelist: node-03
+output: <output>/logs/service_dcgm-exporter_node-03.out
+container_image: nvcr.io#nvidia/k8s/dcgm-exporter:3.3.9-3.6.1-ubuntu22.04
+container_mounts:
+    <repo>/src/srtctl/benchmarks/scripts: /srtctl-benchmarks
+    <repo>/src/srtctl/runtime_scripts: /srtctl-runtime
+    <model>: /model
+    <output>/logs: /logs
+srun_export_env:
+    ETCD_ENDPOINTS: http://127.0.0.1:2379
+use_bash_wrapper: False
+command: |
+    dcgm-exporter --collect-interval=1000 --address :9401
+
+## service_node-exporter_node-01
+nodelist: node-01
+output: <output>/logs/service_node-exporter_node-01.out
+container_image: quay.io#prometheus/node-exporter:v1.8.2
+container_mounts:
+    <repo>/src/srtctl/benchmarks/scripts: /srtctl-benchmarks
+    <repo>/src/srtctl/runtime_scripts: /srtctl-runtime
+    <model>: /model
+    <output>/logs: /logs
+srun_export_env:
+    ETCD_ENDPOINTS: http://127.0.0.1:2379
+use_bash_wrapper: False
+command: |
+    /bin/node_exporter --web.listen-address=:9101 --collector.disable-defaults --collector.cpu --collector.infiniband --collector.meminfo --collector.processes --collector.stat --collector.vmstat --collector.pressure --collector.meminfo_numa '--collector.vmstat.fields=^(oom_kill|pgpg|pswp|pgsteal|pg.*fault).*'
+
+## service_node-exporter_node-02
+nodelist: node-02
+output: <output>/logs/service_node-exporter_node-02.out
+container_image: quay.io#prometheus/node-exporter:v1.8.2
+container_mounts:
+    <repo>/src/srtctl/benchmarks/scripts: /srtctl-benchmarks
+    <repo>/src/srtctl/runtime_scripts: /srtctl-runtime
+    <model>: /model
+    <output>/logs: /logs
+srun_export_env:
+    ETCD_ENDPOINTS: http://127.0.0.1:2379
+use_bash_wrapper: False
+command: |
+    /bin/node_exporter --web.listen-address=:9101 --collector.disable-defaults --collector.cpu --collector.infiniband --collector.meminfo --collector.processes --collector.stat --collector.vmstat --collector.pressure --collector.meminfo_numa '--collector.vmstat.fields=^(oom_kill|pgpg|pswp|pgsteal|pg.*fault).*'
+
+## service_node-exporter_node-03
+nodelist: node-03
+output: <output>/logs/service_node-exporter_node-03.out
+container_image: quay.io#prometheus/node-exporter:v1.8.2
+container_mounts:
+    <repo>/src/srtctl/benchmarks/scripts: /srtctl-benchmarks
+    <repo>/src/srtctl/runtime_scripts: /srtctl-runtime
+    <model>: /model
+    <output>/logs: /logs
+srun_export_env:
+    ETCD_ENDPOINTS: http://127.0.0.1:2379
+use_bash_wrapper: False
+command: |
+    /bin/node_exporter --web.listen-address=:9101 --collector.disable-defaults --collector.cpu --collector.infiniband --collector.meminfo --collector.processes --collector.stat --collector.vmstat --collector.pressure --collector.meminfo_numa '--collector.vmstat.fields=^(oom_kill|pgpg|pswp|pgsteal|pg.*fault).*'
+
+## tachometer
+nodelist: node-01
+output: <output>/logs/tachometer.out
+srun_export_env:
+    POLARS_MAX_THREADS: 4
+use_bash_wrapper: False
+command: |
+    tachometer-scraper --config <output>/logs/tachometer_config.toml --local-dir <output>/logs/tachometer/local --sync-interval 120
+
+## benchmark
+nodelist: node-01
+output: <output>/logs/benchmark.out
+container_image: sglang
+container_mounts:
+    <repo>/src/srtctl/benchmarks/scripts: /srtctl-benchmarks
+    <repo>/src/srtctl/runtime_scripts: /srtctl-runtime
+    <model>: /model
+    <output>/logs: /logs
+env_to_set:
+    BENCH_MODEL_NAME: Qwen/Qwen3-0.6B
+    HEAD_NODE: node-01
+    HEAD_PORT: 8000
+    PROFILE_AGG_ENDPOINTS: 127.0.0.1:8000
+    PROFILE_AGG_IPS: 127.0.0.1
+    PROFILE_AGG_START_STEP: 0
+    PROFILE_AGG_STOP_STEP: 5
+    PROFILE_OUTPUT_DIR: /logs/profiles
+    PROFILE_TYPE: nsys
+    PROFILE_WORKER_PORT: 6100
+    SRTCTL_FRONTEND_TYPE: sglang
+    SRTCTL_PROFILE_CONTROL_PREFIX:
+    SRT_FRONTEND_HOST: 127.0.0.1
+    SRT_FRONTEND_PORT: 8000
+command: |
+    bash /srtctl-benchmarks/sa-bench/bench.sh http://localhost:8000 128 128 1 inf /model Qwen/Qwen3-0.6B false 8 0 0 0.8 8 1 '' true random '' false
+
+## nsys-export-agg
+nodelist: node-01
+output: <output>/logs/profiles/agg/node-01_agg_w0_profile_gpu0.export.log
+container_image: sglang
+container_mounts:
+    <repo>/src/srtctl/benchmarks/scripts: /srtctl-benchmarks
+    <repo>/src/srtctl/runtime_scripts: /srtctl-runtime
+    <model>: /model
+    <output>/logs: /logs
+bash_preamble: |
+    setup_script=install-nsys-cli.sh && script_path="/configs/${setup_script}" && patch_script_path="/configs/patches/${setup_script}" && echo "Running setup script: ${script_path} (fallback ${patch_script_path})" && if [ -f "${script_path}" ]; then bash "${script_path}"; elif [ -f "${patch_script_path}" ]; then bash "${patch_script_path}"; else echo "WARNING: ${script_path} or ${patch_script_path} not found"; fi
+command: |
+    nsys export --type=sqlite '--tables=^StringIds$,^CUPTI_ACTIVITY_KIND_KERNEL$' -o /logs/profiles/agg/<tmp>/extract.sqlite /logs/profiles/agg/node-01_agg_w0_profile_gpu0.nsys-rep
