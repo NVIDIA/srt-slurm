@@ -523,7 +523,13 @@ def install_via_wheelhouse(pip: Sequence[str], source_args: Sequence[str], requi
         # rather than by the temporary wheelhouse path.
         pins = [_pin(item) for item in dependencies]
         print(f"Installing {len(requirements)} staged wheels and {len(pins)} dependencies offline")
-        subprocess.run([*pip, "install", "--no-index", "--no-deps", *wheelhouse_args, *requirements, *pins], check=True)
+        offline_env = {key: value for key, value in os.environ.items() if key != "PIP_FIND_LINKS"}
+        offline_env["PIP_CONFIG_FILE"] = os.devnull
+        subprocess.run(
+            [*pip, "install", "--no-index", "--no-deps", *wheelhouse_args, *requirements, *pins],
+            check=True,
+            env=offline_env,
+        )
 
 
 def main() -> None:

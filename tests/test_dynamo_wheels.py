@@ -199,7 +199,7 @@ def _install(
     requirement_files: list[str] = []
     flaky = _flaky_run(calls, exit_codes)
 
-    def fake_run(command, check):
+    def fake_run(command, check, env=None):
         flaky(command, check)
         if "--report" in command:
             Path(command[command.index("--report") + 1]).write_text(json.dumps({"install": items}))
@@ -742,3 +742,42 @@ def test_real_pip_installs_online_with_find_links_from_install_section(venv_pyth
     assert "offline" not in result.stdout
     assert "retrying" not in result.stdout
     assert (_site_packages(venv_python) / "configdep-1.0.dist-info").is_dir()
+
+
+@pytest.mark.parametrize("find_links_source", ["env", "global"])
+def test_real_pip_offline_install_ignores_remote_find_links(venv_python: str, tmp_path: Path, find_links_source: str):
+    env = _stage_fake_dynamo(tmp_path, "1.0.5", "linkdep")
+    wheel = _write_wheel(tmp_path / "files", "linkdep", "1.0", ["linkdep/__init__.py"])
+    artifact = wheel.read_bytes()
+    sha256 = hashlib.sha256(artifact).hexdigest()
+    late_requests: list[str] = []
+
+    class FindLinks(_QuietHandler):
+        def do_GET(self):
+            if any(tmp_path.glob(f"srtctl-dynamo-*/wheels/{wheel.name}")):
+                late_requests.append(self.path)
+                if self.path == f"/files/{wheel.name}":
+                    self.reply(404)
+                    return
+            if self.path == "/links":
+                page = f'<a href="/files/{wheel.name}#sha256={sha256}">{wheel.name}</a>'
+                self.reply(200, page.encode(), {"Content-Type": "text/html"})
+            elif self.path == f"/files/{wheel.name}":
+                self.reply(200, artifact, {"Content-Type": "application/octet-stream"})
+            else:
+                self.reply(404)
+
+    with _serve(FindLinks) as port:
+        links = f"http://127.0.0.1:{port}/links"
+        if find_links_source == "env":
+            env["PIP_FIND_LINKS"] = links
+        else:
+            config = tmp_path / "pip.conf"
+            config.write_text(f"[global]\nfind-links = {links}\n")
+            env["PIP_CONFIG_FILE"] = str(config)
+        result = _run_install(venv_python, tmp_path, {**env, "TMPDIR": str(tmp_path), "PIP_NO_CACHE_DIR": "true"})
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Installing 2 staged wheels and 1 dependencies offline" in result.stdout
+    assert late_requests == []
+    assert (_site_packages(venv_python) / "linkdep-1.0.dist-info").is_dir()
