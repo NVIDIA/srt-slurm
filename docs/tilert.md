@@ -1,7 +1,8 @@
 # TileRT decode
 
-Use `roles.prefill.engine: vllm`, `roles.decode.engine: tilert`, and
-`frontend.type: tilert-router`. Do not set a top-level `engine` alongside role engines.
+Use `roles.prefill.engine: vllm` and `roles.decode.engine: tilert`. Do not set a
+top-level `engine` alongside role engines. Use `frontend.type: tilert-router` for
+the recipes below, or see [Dynamo frontend](#dynamo-frontend).
 Set `frontend.enable_multiple_frontends: false`.
 Recipes:
 
@@ -9,7 +10,7 @@ Recipes:
 - [MI355X / Mooncake](https://github.com/NVIDIA/srt-slurm/blob/main/examples/tilert/glm5-rocm-mooncake-disagg.yaml)
 - [GB300 / TileRT 0.2.0, DEP32 decode and the Rust front](https://github.com/NVIDIA/srt-slurm/blob/main/examples/tilert/dsv41flash-gb300-dep32-decode.yaml)
 
-The supported pairing is **vLLM prefill + TileRT decode + TileRT router**.
+The TileRT router supports **vLLM prefill + TileRT decode**.
 Configuration loading rejects other engine/router combinations before Slurm
 submission. Other prefill engines need a TileRT protocol integration and an
 update to the frontend adapter's validation; using NIXL or Mooncake alone is not
@@ -66,6 +67,32 @@ come from `roles.decode.args`. Workers must pass `/health` before the router
 starts. TileRT decode has no `/metrics`, so only prefill metrics are scraped.
 
 The [role-engine restrictions](topology.md#roles) also apply.
+
+## Dynamo frontend
+
+Use `frontend.type: dynamo` with vLLM prefill and **one** TileRT decode worker.
+This uses worker registration, not `dynamo-direct` or Dynamo sidecars. See the
+[GB300 DEP32 example](https://github.com/NVIDIA/srt-slurm/blob/main/examples/tilert/dsv41flash-gb300-dynamo.yaml).
+Use worker images with Dynamo 1.7 and the
+[TileRT 0.2.2 wheel](https://pypi.org/project/tilert/0.2.2/); the frontend image
+must also contain Dynamo when `dynamo.install: false`.
+
+Set [`roles.decode.engine.dynamo`](schema-reference.md#tilertdynamoconfig)
+to the number of front processes the release starts and the environment they
+read. In TileRT 0.2.2, `dyn_worker.py` reads
+`TILERT_EP_DYN_MODEL_PATH` for tokenizer files and
+`TILERT_EP_DYN_MODEL_NAME` for the served model name. Use the same name as the
+prefill's `served-model-name`. Set `DYN_DISCOVERY_BACKEND: "etcd"` for the decode
+fronts: TileRT otherwise defaults to file discovery, even when srtctl supplies
+`ETCD_ENDPOINTS`. The example uses the release's 16-front leader-isolation
+path (`TILERT_EP_BATCH` at least 16). `front_procs` only sets the health gate's
+expected registration count; it does not change how many fronts start.
+
+Give the prefill exactly one TileRT KV connector, either on its own or in a
+`MultiConnector` alongside a non-PD connector. srtctl starts the prefill through
+TileRT's Dynamo entry and sets `tilert_host`, `tilert_ctrl_port`, and
+`tilert_dynamo` on the connector at launch. Leave those three keys out of the
+recipe.
 
 ## Multi-node decode
 

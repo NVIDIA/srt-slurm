@@ -282,7 +282,7 @@ def _dynamo_recipe() -> dict:
         "multi_node_launch": "node-env",
         "dynamo": {
             "front_procs": 16,
-            "registration_env": {"TILERT_WEP_DYN_MODEL_NAME": "org/model", "TILERT_WEP_DYN_MODEL_PATH": "/model"},
+            "registration_env": {"TILERT_EP_DYN_MODEL_NAME": "org/model", "TILERT_EP_DYN_MODEL_PATH": "/model"},
         },
     }
     data["dynamo"] = {"install": True, "source": {"wheel": "1.7.0"}}
@@ -300,12 +300,12 @@ def test_dynamo_frontend_loads_the_vllm_prefill_tilert_decode_pairing(tmp_path: 
 
 def test_dynamo_registration_env_is_injected_and_the_role_env_wins() -> None:
     data = _dynamo_recipe()
-    data["roles"]["decode"]["env"] = {"TILERT_WEP_DYN_MODEL_NAME": "org/other"}
+    data["roles"]["decode"]["env"] = {"TILERT_EP_DYN_MODEL_NAME": "org/other"}
     config = _load(data)
     env = config.backend_for_role("decode").get_environment_for_mode("decode")
     # The release reads no srtctl-owned registration switch, so only its own variables
     # are injected; roles.decode.env overrides every one of them.
-    assert env == {"TILERT_WEP_DYN_MODEL_NAME": "org/other", "TILERT_WEP_DYN_MODEL_PATH": "/model"}
+    assert env == {"TILERT_EP_DYN_MODEL_NAME": "org/other", "TILERT_EP_DYN_MODEL_PATH": "/model"}
     assert config.backend_for_role("decode").get_environment_for_mode("prefill") == {}
 
 
@@ -408,6 +408,34 @@ def test_dynamo_prefill_needs_one_tilert_connector() -> None:
         {"kv_connector": "SimpleCPUOffloadConnector", "kv_role": "kv_both"}
     )
     with pytest.raises(ValidationError, match="exactly one TileRT connector"):
+        _load(data)
+
+
+def test_dynamo_prefill_binds_null_connector_extra_config(tmp_path: Path) -> None:
+    data = _dynamo_recipe()
+    args = data["roles"]["prefill"]["args"]
+    transfer = json.loads(args["kv-transfer-config"])
+    transfer["kv_connector_extra_config"] = None
+    args["kv-transfer-config"] = json.dumps(transfer)
+    orchestrator = _orchestrator(_load(data), tmp_path, ("p0", "d0"))
+    prefill = orchestrator.backend_processes[0]
+    command = ["python3", "-m", "dynamo.vllm", "--kv-transfer-config", json.dumps(transfer)]
+    with patch("srtctl.cli.mixins.worker_stage.get_hostname_ip", return_value="10.0.0.11"):
+        bound = orchestrator._bind_tilert_prefill_handoff(prefill, command)
+    assert json.loads(_flag(bound, "--kv-transfer-config"))["kv_connector_extra_config"] == {
+        "tilert_host": "10.0.0.11",
+        "tilert_ctrl_port": orchestrator.backend_processes[1].nixl_port,
+        "tilert_dynamo": True,
+    }
+
+
+def test_dynamo_prefill_rejects_non_object_connector_extra_config() -> None:
+    data = _dynamo_recipe()
+    args = data["roles"]["prefill"]["args"]
+    transfer = json.loads(args["kv-transfer-config"])
+    transfer["kv_connector_extra_config"] = []
+    args["kv-transfer-config"] = json.dumps(transfer)
+    with pytest.raises(ValidationError, match="kv_connector_extra_config must be an object or null"):
         _load(data)
 
 

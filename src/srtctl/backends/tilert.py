@@ -113,14 +113,15 @@ def is_dynamo_tilert_pairing(config: Any) -> bool:
     return isinstance(decode, TileRTBackend) and decode.dynamo is not None
 
 
-def _prefill_connector(payload: Any) -> dict[str, Any]:
-    """The one TileRT connector entry of a prefill `--kv-transfer-config` payload."""
+def _prefill_connector_extra(payload: Any) -> dict[str, Any]:
+    """The writable extra config on the one TileRT connector in the prefill payload."""
     found: list[dict[str, Any]] = []
 
     def visit(node: Any) -> None:
         if not isinstance(node, dict):
             return
-        if node.get("kv_connector") in PREFILL_CONNECTORS:
+        name = node.get("kv_connector")
+        if isinstance(name, str) and name in PREFILL_CONNECTORS:
             found.append(node)
         extra = node.get("kv_connector_extra_config")
         if isinstance(extra, dict) and isinstance(extra.get("connectors"), list):
@@ -133,12 +134,18 @@ def _prefill_connector(payload: Any) -> dict[str, Any]:
             f"the prefill kv-transfer-config must hold exactly one TileRT connector "
             f"({', '.join(sorted(PREFILL_CONNECTORS))}); found {len(found)}"
         )
-    return found[0]
+    connector = found[0]
+    extra = connector.get("kv_connector_extra_config")
+    if extra is None:
+        extra = connector["kv_connector_extra_config"] = {}
+    elif not isinstance(extra, dict):
+        raise ValueError("the prefill TileRT connector's kv_connector_extra_config must be an object or null")
+    return extra
 
 
 def prefill_handoff_keys(kv_transfer_config: str) -> list[str]:
     """The handoff keys a prefill `--kv-transfer-config` sets on its TileRT connector itself."""
-    extra = _prefill_connector(json.loads(kv_transfer_config)).get("kv_connector_extra_config") or {}
+    extra = _prefill_connector_extra(json.loads(kv_transfer_config))
     return [key for key in PREFILL_HANDOFF_KEYS if key in extra]
 
 
@@ -153,7 +160,7 @@ def bind_prefill_handoff(kv_transfer_config: str, host: str, ctrl_port: int) -> 
     leg). The recipe sets none of the three (see `SrtConfig._validate_role_engines_dynamo`).
     """
     payload = json.loads(kv_transfer_config)
-    extra = _prefill_connector(payload).setdefault("kv_connector_extra_config", {})
+    extra = _prefill_connector_extra(payload)
     extra["tilert_host"] = host
     extra["tilert_ctrl_port"] = int(ctrl_port)
     extra["tilert_dynamo"] = True
