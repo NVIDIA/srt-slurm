@@ -734,9 +734,27 @@ def test_nixl_mixed_dp_pools_reject_a_configured_router_expansion() -> None:
         _mixed_dp_pd_config("nixl", {"intra-node-data-parallel-size": 2})
 
 
-def test_non_nixl_mixed_dp_pools_keep_the_uniform_expansion_rule() -> None:
+@pytest.mark.parametrize(
+    "connector",
+    [
+        "lmcache",
+        json.dumps(
+            {
+                "kv_connector": "MultiConnector",
+                "kv_role": "kv_both",
+                "kv_connector_extra_config": {
+                    "connectors": [
+                        {"kv_connector": "NixlConnector", "kv_role": "kv_both"},
+                        {"kv_connector": "LMCacheConnectorV1", "kv_role": "kv_both"},
+                    ]
+                },
+            }
+        ),
+    ],
+)
+def test_non_nixl_mixed_dp_pools_keep_the_uniform_expansion_rule(connector: str) -> None:
     with pytest.raises(ValidationError, match="different expansion factors: prefill=2, decode=1"):
-        _mixed_dp_pd_config("lmcache")
+        _mixed_dp_pd_config(connector)
 
 
 def test_cross_node_model_parallel_base_is_not_dp_expanded() -> None:
