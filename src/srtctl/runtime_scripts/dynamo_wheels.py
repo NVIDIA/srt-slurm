@@ -38,6 +38,7 @@ RETRY_BASE_DELAY_SECONDS = 15.0
 RETRY_MAX_DELAY_SECONDS = 120.0
 # `pip install --dry-run --report`, which lists what an install would add, needs pip 22.2.
 MIN_PIP_FOR_DRY_RUN_REPORT = (22, 2)
+WHEELHOUSE_INCOMPATIBLE_PIP_OPTIONS = frozenset({"constraint", "find-links", "no-binary", "requirement"})
 
 
 class ArchiveInfo(TypedDict, total=False):
@@ -410,6 +411,8 @@ def _online_install_reason() -> str | None:
     if sections := sorted({section for section, _ in keys} & {"install", "wheel"}):
         named = " and ".join(f"[{section}]" for section in sections)
         return f"pip config has settings under {named}, read by only one of pip install and pip wheel"
+    if options := sorted({key for _, key in keys} & WHEELHOUSE_INCOMPATIBLE_PIP_OPTIONS):
+        return f"pip config has package-selection settings: {', '.join(options)}"
     return None
 
 
@@ -523,15 +526,9 @@ def install_via_wheelhouse(pip: Sequence[str], source_args: Sequence[str], requi
         # rather than by the temporary wheelhouse path.
         pins = [_pin(item) for item in dependencies]
         print(f"Installing {len(requirements)} staged wheels and {len(pins)} dependencies offline")
-        # --no-index leaves find-links from pip config files and PIP_FIND_LINKS active, so pip could
-        # fetch a dependency again here. A blank PIP_FIND_LINKS clears them and keeps every other
-        # setting: pip skips an empty value but splits whitespace into an empty list.
-        # --find-links then adds only the wheelhouse.
-        offline_env = {**os.environ, "PIP_FIND_LINKS": " "}
         subprocess.run(
             [*pip, "install", "--no-index", "--no-deps", *wheelhouse_args, *requirements, *pins],
             check=True,
-            env=offline_env,
         )
 
 

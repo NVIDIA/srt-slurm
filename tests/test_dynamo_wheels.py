@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import subprocess
+import tarfile
 import threading
 import venv
 import zipfile
@@ -199,7 +200,7 @@ def _install(
     requirement_files: list[str] = []
     flaky = _flaky_run(calls, exit_codes)
 
-    def fake_run(command, check, env=None):
+    def fake_run(command, check):
         flaky(command, check)
         if "--report" in command:
             Path(command[command.index("--report") + 1]).write_text(json.dumps({"install": items}))
@@ -308,6 +309,9 @@ def test_install_without_missing_dependencies_installs_only_staged_wheels(monkey
         pytest.param((22, 0), [], id="pip-without-install-report"),
         pytest.param((25, 3), ["install.find-links='/links'"], id="install-section"),
         pytest.param((25, 3), ["wheel.no-binary=':all:'"], id="wheel-section"),
+        pytest.param((25, 3), ["global.no-binary='dep'"], id="global-no-binary"),
+        pytest.param((25, 3), ["global.requirement='requirements.txt'"], id="global-requirement"),
+        pytest.param((25, 3), ["global.constraint='constraints.txt'"], id="global-constraint"),
         pytest.param((25, 3), None, id="no-config-listing"),
     ],
 )
@@ -564,7 +568,12 @@ def _stage_fake_dynamo(tmp_path: Path, version: str, dependency: str) -> dict[st
 
 def _run_install(python: str, tmp_path: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [python, str(SCRIPT), "install"], env=_pip_env(tmp_path, **env), capture_output=True, text=True, timeout=300
+        [python, str(SCRIPT), "install"],
+        check=False,
+        env=_pip_env(tmp_path, **env),
+        capture_output=True,
+        text=True,
+        timeout=300,
     )
 
 
@@ -764,10 +773,7 @@ def test_real_pip_installs_online_with_find_links_from_install_section(venv_pyth
 
 
 @pytest.mark.parametrize("find_links_source", ["env", "global"])
-def test_real_pip_offline_install_ignores_remote_find_links(venv_python: str, tmp_path: Path, find_links_source: str):
-    """Regression: `find-links` from PIP_FIND_LINKS or `[global]` points to an HTTP page that links the
-    dependency. --no-index leaves it active, so the offline install fetched the page and the wheel
-    again. No request may reach the page once the wheel is in the wheelhouse."""
+def test_real_pip_installs_online_with_remote_find_links(venv_python: str, tmp_path: Path, find_links_source: str):
     env = _stage_fake_dynamo(tmp_path, "1.0.5", "linkdep")
     wheel = _write_wheel(tmp_path / "files", "linkdep", "1.0", ["linkdep/__init__.py"])
     artifact = wheel.read_bytes()
@@ -800,6 +806,78 @@ def test_real_pip_offline_install_ignores_remote_find_links(venv_python: str, tm
         result = _run_install(venv_python, tmp_path, {**env, "TMPDIR": str(tmp_path), "PIP_NO_CACHE_DIR": "true"})
 
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "Installing 2 staged wheels and 1 dependencies offline" in result.stdout
+    assert "pip config has package-selection settings: find-links" in result.stdout
+    assert "offline" not in result.stdout
     assert late_requests == []
     assert (_site_packages(venv_python) / "linkdep-1.0.dist-info").is_dir()
+
+
+def test_real_pip_installs_online_with_no_binary(venv_python: str, tmp_path: Path):
+    env = _stage_fake_dynamo(tmp_path, "1.0.5", "sourcedep")
+    source = tmp_path / "sourcedep-1.0"
+    wheel = _write_wheel(source, "sourcedep", "1.0", ["sourcedep/__init__.py"])
+    (source / "pyproject.toml").write_text(
+        '[build-system]\nrequires = []\nbuild-backend = "backend"\nbackend-path = ["."]\n'
+    )
+    (source / "backend.py").write_text(
+        "from pathlib import Path\n"
+        "from shutil import copyfile\n"
+        "def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):\n"
+        f"    name = {wheel.name!r}\n"
+        "    copyfile(name, Path(wheel_directory) / name)\n"
+        "    return name\n"
+    )
+    with tarfile.open(tmp_path / "wheels" / f"{source.name}.tar.gz", "w:gz") as archive:
+        archive.add(source, arcname=source.name)
+
+    result = _run_install(venv_python, tmp_path, {**env, "PIP_NO_BINARY": "sourcedep"})
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "pip config has package-selection settings: no-binary" in result.stdout
+    assert "offline" not in result.stdout
+    assert (_site_packages(venv_python) / "sourcedep-1.0.dist-info").is_dir()
+
+
+@pytest.mark.parametrize("transitive", [True, False], ids=["hashed-download", "no-download"])
+def test_real_pip_installs_online_with_requirement(venv_python: str, tmp_path: Path, transitive: bool):
+    env = _stage_fake_dynamo(tmp_path, "1.0.5", "gooddep" if transitive else "ai-dynamo-runtime")
+    local_wheels = tmp_path / "wheels"
+    if transitive:
+        _write_wheel(local_wheels, "gooddep", "1.0", ["gooddep/__init__.py"])
+    _write_wheel(local_wheels, "extra", "1.0", ["extra.py"])
+    requirements = tmp_path / "requirements.txt"
+    requirements.write_text("extra==1.0\n")
+
+    result = _run_install(venv_python, tmp_path, {**env, "PIP_REQUIREMENT": str(requirements)})
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "pip config has package-selection settings: requirement" in result.stdout
+    assert "offline" not in result.stdout
+    assert (_site_packages(venv_python) / "extra-1.0.dist-info").is_dir()
+
+
+def test_real_pip_installs_online_with_remote_constraint(venv_python: str, tmp_path: Path):
+    env = _stage_fake_dynamo(tmp_path, "1.0.5", "gooddep")
+    wheel = _write_wheel(tmp_path / "wheels", "gooddep", "1.0", ["gooddep/__init__.py"])
+    requests: list[str] = []
+
+    class Constraints(_QuietHandler):
+        def do_GET(self):
+            requests.append(self.path)
+            if any(tmp_path.glob(f"srtctl-dynamo-*/wheels/{wheel.name}")):
+                self.reply(404)
+                return
+            self.reply(200, b"gooddep==1.0\n")
+
+    with _serve(Constraints) as port:
+        result = _run_install(
+            venv_python,
+            tmp_path,
+            {**env, "PIP_CONSTRAINT": f"http://127.0.0.1:{port}/constraints.txt", "TMPDIR": str(tmp_path)},
+        )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "pip config has package-selection settings: constraint" in result.stdout
+    assert "offline" not in result.stdout
+    assert requests == ["/constraints.txt"]
+    assert (_site_packages(venv_python) / "gooddep-1.0.dist-info").is_dir()
