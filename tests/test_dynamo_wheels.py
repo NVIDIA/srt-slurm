@@ -595,6 +595,23 @@ def test_real_pip_installs_from_local_wheelhouse(venv_python: str, tmp_path: Pat
     assert (_site_packages(venv_python) / "gooddep-1.0.dist-info").is_dir()
 
 
+def test_real_pip_offline_install_preserves_configured_target(venv_python: str, tmp_path: Path):
+    env = _stage_fake_dynamo(tmp_path, "1.0.1", "gooddep")
+    _write_wheel(tmp_path / "wheels", "gooddep", "1.0", ["gooddep/__init__.py"])
+    target = tmp_path / "target"
+    target.mkdir()
+    config = tmp_path / "pip.conf"
+    config.write_text(f"[global]\ntarget = {target}\n")
+
+    result = _run_install(venv_python, tmp_path, {**env, "PIP_CONFIG_FILE": str(config), "PYTHONPATH": str(target)})
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Installing 2 staged wheels and 1 dependencies offline" in result.stdout
+    assert (target / "gooddep-1.0.dist-info").is_dir()
+    assert (target / "dynamo" / "llm.py").is_file()
+    assert not (_site_packages(venv_python) / "gooddep-1.0.dist-info").exists()
+
+
 def test_real_pip_write_failure_before_metadata_is_not_retried(venv_python: str, tmp_path: Path):
     """pip writes the dependency's first file, fails on the second (its destination is a directory)
     before any of its metadata exists, and the install is not run again."""
