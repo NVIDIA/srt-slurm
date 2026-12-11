@@ -41,6 +41,18 @@ def routed_process_dp_size(backend: Any, process: Process) -> int:
     return local_gpu_count // replica_size
 
 
+def _connector_pairs_dp_ranks(config: Any) -> bool:
+    """Whether prefill and decode both run only a connector that returns its DP rank's transfer target.
+
+    For NIXL pull mode, each prefill rank returns its own engine ID, host, and
+    side-channel port in ``kv_transfer_params`` (vllm-project/vllm 1bafc737
+    ``pull_scheduler.py``), and Router forwards them unchanged
+    (vllm-project/router 305549cf2f ``vllm_pd_router.rs``), so pools with
+    different DP sizes need no Router expansion.
+    """
+    return all(config.backend_for_role(mode).pairs_dp_ranks_in_transfer_params(mode) for mode in ("prefill", "decode"))
+
+
 def node_local_data_parallel_size(config: Any, backend_processes: list[Process]) -> int:
     """Return Router's single DP expansion factor for all advertised URLs."""
     routable = [process for process in backend_processes if process.http_port > 0]
@@ -57,6 +69,8 @@ def node_local_data_parallel_size(config: Any, backend_processes: list[Process])
     routed_sizes = {
         routed_process_dp_size(config.backend_for_role(process.endpoint_mode), process) for process in routable
     }
+    if len(routed_sizes) > 1 and _connector_pairs_dp_ranks(config):
+        return 1
     if len(routed_sizes) > 1:
         sizes = ", ".join(str(size) for size in sorted(routed_sizes))
         raise ValueError(f"vLLM Router requires one uniform node-local DP expansion factor; derived {sizes}")
@@ -82,7 +96,9 @@ class VLLMRouterFrontend(StaticRouterFrontend):
 
         Every routable worker must be an independently addressable ``vllm serve``
         (``per_node`` DP), its GPU count must equal DP*TP*PP*PCP, and every pool
-        must derive the same ``--intra-node-data-parallel-size``.
+        must derive the same ``--intra-node-data-parallel-size``, unless both
+        roles run a connector whose prefill returns its DP rank's transfer
+        target, in which case differing pools route with no expansion.
         """
         resources = config.topology
         endpoint_gpu_counts: dict[str, int] = {
@@ -135,6 +151,8 @@ class VLLMRouterFrontend(StaticRouterFrontend):
         # A single global Router expansion cannot express later pools' DP-rank offsets.
         # Match node_local_data_parallel_size: any multi-node pool disables expansion.
         expansions = {1} if has_multinode_pools else set(expansion_by_mode.values())
+        if len(expansions) > 1 and _connector_pairs_dp_ranks(config):
+            expansions = {1}
         if len(expansions) > 1:
             detail = ", ".join(f"{mode}={size}" for mode, size in expansion_by_mode.items())
             raise ValueError(

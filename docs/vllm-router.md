@@ -146,6 +146,16 @@ endpoints remain unexpanded node-local pools because each later pool starts at
 a nonzero global DP rank. Do not set the option manually unless it exactly
 matches the allocated topology.
 
+Pools whose node-local DP sizes differ (for example a TP1 DP2 prefill and a
+TP4 decode) cannot share one expansion factor. When both roles run only
+`NixlConnector`, srtctl runs Router without expansion: each prefill API
+server's own DP load balancer picks the rank, and that rank returns its own
+engine ID, host and side-channel port in `kv_transfer_params`
+(vllm-project/vllm `1bafc737` `vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_scheduler.py`),
+which Router forwards to decode unchanged
+(vllm-project/router `305549cf2f` `src/routers/http/vllm_pd_router.rs`). With
+any other connector such a topology is rejected.
+
 ### Mooncake
 
 `engine.connector: mooncake` runs the P/D pair over vLLM's `MooncakeConnector`. Its prefill returns no `kv_transfer_params`; the Router supplies them instead. It reads each prefill's engine IDs from that prefill's Mooncake bootstrap server and adds the bootstrap address and engine ID to every decode request.

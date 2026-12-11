@@ -243,7 +243,7 @@ def test_multinode_trt_packing_is_explicitly_rejected():
     [
         (1, "vllm", "prefill parallelism requires.*2 GPUs"),
         (2, {"type": "vllm", "dp_launch_mode": "per_gpu"}, "requires backend.dp_launch_mode: per_node"),
-        (2, "vllm", "different expansion factors"),
+        (2, {"type": "vllm", "connector": "lmcache"}, "different expansion factors"),
     ],
 )
 def test_vllm_router_validates_prefill_for_shared_and_role_engines(role_engines, prefill_gpus, prefill_engine, message):

@@ -562,6 +562,13 @@ class VLLMBackend(Backend):
         name = self.bootstrap_connector(mode)
         return _CONNECTOR_MAP[name].bootstrap_port_env if name is not None else None
 
+    def pairs_dp_ranks_in_transfer_params(self, mode: WorkerMode) -> bool:
+        """Whether ``mode`` runs only a connector whose prefill returns its DP rank's transfer target."""
+        classes = self.kv_connector_classes(mode)
+        if len(classes) != 1:
+            return False
+        return any(row.returns_dp_transfer_params and row.kv_connector == classes[0] for row in _CONNECTOR_MAP.values())
+
     def kv_transfer_config(
         self,
         mode: WorkerMode,
@@ -2002,6 +2009,8 @@ class KVConnector:
     extra_config: dict[str, Any] | None = None
     # Service kind the connector talks to on its worker's node; implied when the recipe declares none.
     service_type: str | None = None
+    # Prefill returns its DP rank's engine ID, host, and side-channel port in kv_transfer_params.
+    returns_dp_transfer_params: bool = False
 
     def transfer_config(self, mode: WorkerMode) -> dict[str, Any]:
         """The ``--kv-transfer-config`` payload for a worker mode, before any topology-derived extras."""
@@ -2016,7 +2025,7 @@ class KVConnector:
 
 # Connector shorthands a recipe may name in engine.connector or roles.<role>.args.connector.
 _CONNECTOR_MAP: dict[str, KVConnector] = {
-    "nixl": KVConnector("NixlConnector"),
+    "nixl": KVConnector("NixlConnector", returns_dp_transfer_params=True),
     "lmcache": KVConnector("LMCacheConnectorV1"),
     # Out-of-process LMCache MP server (services[].type: lmcache-server) on the worker's own node.
     "lmcache-mp": KVConnector(
