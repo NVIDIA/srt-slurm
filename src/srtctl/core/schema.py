@@ -51,6 +51,7 @@ from srtctl.backends import (
     VLLMMooncakeKVStoreConfig,
 )
 from srtctl.backends.base import RoleSettings, WorkerMode
+from srtctl.backends.tilert import prefill_handoff_keys
 from srtctl.backends.trtllm import (
     trtllm_mooncake_block_only_key_problem,
     trtllm_mooncake_role_key_problem,
@@ -3332,6 +3333,7 @@ class SrtConfig:
         self._validate_roles()
         _ = self.backend  # bind the roles onto the engine now, so a bad role setting fails at load
         self._validate_role_backends()
+        self._validate_tilert_dynamo_registration()
         self._validate_frontend_router_policy()
         self._validate_profiling()
         self._validate_observability()
@@ -3540,7 +3542,13 @@ class SrtConfig:
         if self.dynamo.sidecar or (
             self.frontend.type != FRONTEND_NONE and get_frontend(self.frontend.type).runs_dynamo
         ):
-            raise ValidationError("role-specific engines do not yet support the Dynamo frontend or sidecars")
+            # Only the registered-workers ``dynamo`` type (and any sidecar job) takes the one
+            # role-engine shape below; dynamo-direct dials native gRPC engines and keeps the
+            # rejection.
+            if self.frontend.type == "dynamo" or self.dynamo.sidecar:
+                self._validate_role_engines_dynamo()
+            else:
+                raise ValidationError("role-specific engines do not yet support the Dynamo frontend or sidecars")
         if self.resources.het_jobs is True:
             raise ValidationError("role-specific engines do not yet support resources.het_jobs")
         if self.profiling.enabled or self.observability_nsys_enabled:
@@ -3562,6 +3570,55 @@ class SrtConfig:
                         f"roles.{role}: role-specific engines require whole-node multi-node workers; "
                         "multi-node TRT-LLM packing is not yet supported"
                     )
+
+    def _validate_role_engines_dynamo(self) -> None:
+        """The one role-engine shape the Dynamo frontend supports.
+
+        vLLM prefill workers register in-process (``python3 -m dynamo.vllm``), and a TileRT
+        decode worker registers its own front processes (``engine.dynamo``); any other
+        pairing, and the job-wide sidecar mode, still fail here.
+        """
+        if self.dynamo.sidecar:
+            raise ValidationError("role-specific engines do not yet support Dynamo sidecars (TileRT rejects them)")
+        prefill = self.backend_for_role("prefill")
+        decode = self.backend_for_role("decode")
+        if not (isinstance(prefill, VLLMBackend) and isinstance(decode, TileRTBackend)):
+            raise ValidationError(
+                "the Dynamo frontend with role-specific engines supports a vLLM prefill engine and a "
+                f"TileRT decode engine; got prefill={prefill.type}, decode={decode.type}"
+            )
+        if self.topology.num_agg:
+            raise ValidationError("the Dynamo frontend with role-specific engines does not support aggregate workers")
+        if decode.dynamo is None:
+            raise ValidationError(
+                "roles.decode.engine.dynamo must configure the decode fronts' registration (front_procs) "
+                "under the Dynamo frontend"
+            )
+        # The prefill's TileRT connector hands every prompt to one decode worker, whose address
+        # srtctl binds into the connector when the job starts (bind_prefill_handoff).
+        if self.topology.num_decode != 1:
+            raise ValidationError(
+                "the Dynamo frontend with a TileRT decode engine supports one decode worker "
+                f"(the prefill connector hands every prompt to it); got {self.topology.num_decode}"
+            )
+        try:
+            preset = prefill_handoff_keys(prefill.kv_transfer_config("prefill") or "")
+        except ValueError as e:
+            raise ValidationError(f"roles.prefill: {e}") from e
+        if preset:
+            raise ValidationError(
+                f"roles.prefill kv-transfer-config sets {', '.join(preset)}: srtctl binds the TileRT "
+                "connector to the decode worker's first node and its allocated control port at job start"
+            )
+
+    def _validate_tilert_dynamo_registration(self) -> None:
+        """``engine.dynamo`` registers a TileRT decode worker with a Dynamo frontend; nothing else consumes it."""
+        for role, backend in self.active_role_backends():
+            if isinstance(backend, TileRTBackend) and backend.dynamo is not None and self.frontend.type != "dynamo":
+                raise ValidationError(
+                    f"roles.{role}.engine.dynamo registers the decode fronts with the Dynamo frontend; "
+                    "it needs frontend.type: dynamo"
+                )
 
     def _validate_services_only(self) -> None:
         """Rules for ``frontend.type: none`` and for services that own nodes (pools).
@@ -4603,25 +4660,11 @@ class SrtConfig:
         if self.frontend.type == "none" or get_frontend(self.frontend.type).worker_launch != "dynamo":
             return set()
 
-        resources = self.topology
         nodes = [f"validation-worker-{index}" for index in range(self.total_nodes)]
-        endpoints = self.backend.allocate_endpoints(
-            num_prefill=resources.num_prefill,
-            num_decode=resources.num_decode,
-            num_agg=resources.num_agg,
-            gpus_per_prefill=resources.gpus_per_prefill,
-            gpus_per_decode=resources.gpus_per_decode,
-            gpus_per_agg=resources.gpus_per_agg,
-            gpus_per_node=resources.gpus_per_node,
-            available_nodes=nodes,
-            spread_workers=self.resources.spread_workers,
-            gpu_indices_by_mode=resources.gpu_indices_by_mode,
-        )
-        processes = self.backend.endpoints_to_processes(
-            endpoints,
-            frontend_type=self.frontend.type,
-            dynamo_sidecar=self.engines_serve_native_grpc,
-        )
+        endpoints = self.allocate_worker_endpoints(nodes)
+        # Role-specific engines expand their own endpoints (a TileRT decode engine rejects
+        # prefill ones), exactly like the runtime's worker_processes.
+        processes = self.worker_processes(endpoints)
         if self.backend.get_srun_config().launch_per_endpoint:
             processes = [process for process in processes if process.node_rank == 0]
         return {process.sys_port for process in processes}

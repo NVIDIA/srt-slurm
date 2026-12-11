@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import TYPE_CHECKING, Any
 
 from srtctl.backends.base import WorkerMode
+from srtctl.backends.tilert import TileRTBackend, bind_prefill_handoff
 from srtctl.backends.vllm import VLLMBackend, VLLMFailoverConfig
 from srtctl.contract.failures import Cause, FailureCode, SrtFailure
 from srtctl.core.fingerprint import generate_capture_script
@@ -284,6 +285,37 @@ class WorkerStageMixin:
             )
         env_to_set[DWDP_MASTER_ADDR_ENV] = get_hostname_ip(master.node, self.runtime.network_interface)
 
+    def _bind_tilert_prefill_handoff(self, process: "Process", cmd: list[str]) -> list[str]:
+        """Point a prefill worker's TileRT connector at the TileRT decode worker under the Dynamo frontend.
+
+        Only the vLLM prefill of the vLLM-prefill / TileRT-decode pairing with
+        ``roles.decode.engine.dynamo`` is bound (see ``bind_prefill_handoff``): the IP of the
+        decode worker's first node, resolved now, and the ``--ctrl-port`` allocated for it.
+        Behind the TileRT router the router passes that target with each request instead.
+        """
+        # (getattr: tests drive this stage with plain namespaces standing in for the config.)
+        if process.endpoint_mode != "prefill" or not getattr(self.config, "has_role_backends", False):
+            return cmd
+        decode = self.config.backend_for_role("decode")
+        if not isinstance(decode, TileRTBackend) or decode.dynamo is None:
+            return cmd
+        leader = next(
+            (
+                p
+                for p in self.backend_processes
+                if p.endpoint_mode == "decode" and p.endpoint_index == 0 and p.is_leader
+            ),
+            None,
+        )
+        if leader is None or leader.nixl_port is None:
+            raise SrtFailure(
+                FailureCode.WORKER_FAILED,
+                "the TileRT prefill connector found no decode worker leader with a control port to hand KV to",
+            )
+        host = get_hostname_ip(leader.node, self.runtime.network_interface)
+        flag = cmd.index("--kv-transfer-config")
+        return [*cmd[: flag + 1], bind_prefill_handoff(cmd[flag + 1], host, leader.nixl_port), *cmd[flag + 2 :]]
+
     def _dwdp_preamble(self, backend: Any, process: "Process", env_to_set: dict[str, str]) -> str | None:
         """``mkdir -p`` for a DWDP worker's private cache dir (transformers and the autotuner create files, not dirs)."""
         from srtctl.backends.trtllm import DWDP_RANK_ENV, TRTLLMBackend
@@ -397,6 +429,7 @@ class WorkerStageMixin:
             dump_config_path=config_dump,
             profiling=profiling if profiling_selects_process else None,
         )
+        cmd = self._bind_tilert_prefill_handoff(process, cmd)
 
         automatic_nsys = getattr(self.config, "observability_nsys_enabled", False) is True
         nsys_env: dict[str, str] = {}

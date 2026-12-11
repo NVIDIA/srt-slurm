@@ -788,6 +788,7 @@ Launch TileRT's decode server with recipe-owned model and transport settings.
 | `type` | one of `'tilert'` | `'tilert'` | Engine type discriminator. |
 | `served_model_name` | str \| None | `None` | Model name the server reports to clients; unset uses the default served name. |
 | `multi_node_launch` | one of `'node-env'`, `'torchrun'` \| None | `None` | How a decode worker that spans several nodes starts on each node; unset keeps decode workers single-node. `node-env` (recommended) runs one `python -m tilert.pd_vllm.decode_server ...` per node under TILERT_PD_NNODES, TILERT_PD_NODE_RANK and TILERT_PD_RDZV, and the server starts its local ranks; `torchrun` starts them with `torchrun --nnodes --nproc-per-node --node-rank --master-addr --master-port -m tilert.pd_vllm.decode_server ...`. Only the worker's first node is advertised to the router; see docs/tilert.md#multi-node-decode. |
+| `dynamo` | [TileRTDynamoConfig](#tilertdynamoconfig) \| None | `None` | Dynamo frontend registration (`frontend.type: dynamo`): the decode worker's front processes register with the frontend's discovery plane. None keeps the worker unregistered (the static TileRT router topology); the schema rejects this block under any other frontend. |
 
 ### TokenSpeedBackend
 
@@ -856,6 +857,15 @@ Dynamo Mocker backend configuration and launch implementation.
 | `enable_prefix_caching` | bool | `True` | Simulate prefix caching; false passes --no-enable-prefix-caching |
 | `enable_chunked_prefill` | bool | `True` | Simulate chunked prefill; false passes --no-enable-chunked-prefill |
 | `preemption_mode` | str \| None | `None` | Scheduler preemption policy; unset uses the mocker default |
+
+### TileRTDynamoConfig
+
+Dynamo registration of a TileRT decode worker (`roles.decode.engine.dynamo`).
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `front_procs` | int | required | How many front processes the release starts on the decode worker's leader node; the frontend's health gate counts exactly this many generate instances (the release reads no env for it). |
+| `registration_env` | dict[str, str] | `{}` | Environment the registering fronts read beyond srtctl's discovery variables, layered under `roles.decode.env` so a recipe can still override every key. |
 
 ### VLLMFailoverConfig
 

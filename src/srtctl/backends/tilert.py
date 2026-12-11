@@ -7,13 +7,14 @@
 from __future__ import annotations
 
 import builtins
+import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass as plain_dataclass
 from dataclasses import field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
-from marshmallow import Schema
+from marshmallow import Schema, ValidationError
 from marshmallow_dataclass import dataclass
 
 from srtctl.backends.base import Backend, BoundRolesField, RoleSettings, WorkerMode
@@ -83,11 +84,95 @@ def _node_env_launcher(rdzv: DecodeRendezvous) -> list[str]:
     ]
 
 
+# The vLLM prefill connectors of a TileRT release (`kv_connector` of `--kv-transfer-config`, alone or
+# under a MultiConnector) and the keys of their `kv_connector_extra_config` that name the decode
+# worker's control listener the prefill hands each prompt's KV to.
+PREFILL_CONNECTORS = frozenset({"TileRTConnector", "TileRTOfficialConnector"})
+PREFILL_HANDOFF_KEYS = ("tilert_host", "tilert_ctrl_port")
+
+
+def _prefill_connector(payload: Any) -> dict[str, Any]:
+    """The one TileRT connector entry of a prefill `--kv-transfer-config` payload."""
+    found: list[dict[str, Any]] = []
+
+    def visit(node: Any) -> None:
+        if not isinstance(node, dict):
+            return
+        if node.get("kv_connector") in PREFILL_CONNECTORS:
+            found.append(node)
+        extra = node.get("kv_connector_extra_config")
+        if isinstance(extra, dict) and isinstance(extra.get("connectors"), list):
+            for child in extra["connectors"]:
+                visit(child)
+
+    visit(payload)
+    if len(found) != 1:
+        raise ValueError(
+            f"the prefill kv-transfer-config must hold exactly one TileRT connector "
+            f"({', '.join(sorted(PREFILL_CONNECTORS))}); found {len(found)}"
+        )
+    return found[0]
+
+
+def prefill_handoff_keys(kv_transfer_config: str) -> list[str]:
+    """The handoff keys a prefill `--kv-transfer-config` sets on its TileRT connector itself."""
+    extra = _prefill_connector(json.loads(kv_transfer_config)).get("kv_connector_extra_config") or {}
+    return [key for key in PREFILL_HANDOFF_KEYS if key in extra]
+
+
+def bind_prefill_handoff(kv_transfer_config: str, host: str, ctrl_port: int) -> str:
+    """Point a prefill's TileRT connector at the decode worker's control listener.
+
+    Behind the TileRT router each request carries its decode target. Under the Dynamo frontend
+    srtctl binds the connector's `tilert_host` / `tilert_ctrl_port` once, when the job starts: the
+    IP of the decode worker's first node and the control port srtctl allocated for it
+    (`--ctrl-port`). The recipe sets neither (see `SrtConfig._validate_role_engines_dynamo`).
+    """
+    payload = json.loads(kv_transfer_config)
+    extra = _prefill_connector(payload).setdefault("kv_connector_extra_config", {})
+    extra["tilert_host"] = host
+    extra["tilert_ctrl_port"] = int(ctrl_port)
+    return json.dumps(payload)
+
+
 # `engine.multi_node_launch` values and the launcher each one renders for a decode worker spanning nodes.
 MULTI_NODE_LAUNCHERS: dict[str, Callable[[DecodeRendezvous], list[str]]] = {
     "node-env": _node_env_launcher,
     "torchrun": _torchrun_launcher,
 }
+
+
+@dataclass(frozen=True)
+class TileRTDynamoConfig:
+    """Dynamo registration of a TileRT decode worker (`roles.decode.engine.dynamo`).
+
+    Under a Dynamo frontend the decode worker registers through its front processes:
+    the release starts a fixed number of them on the worker's leader node and each
+    registers with the frontend's discovery plane (etcd by default; the worker stage
+    already hands every worker `ETCD_ENDPOINTS` and the `DYN_*` plane variables).
+    The release reads no srtctl-owned registration switches, so srtctl injects none:
+    `front_procs` is only the health expectation (the frontend's gate counts exactly
+    that many generate instances), and `registration_env` carries the variables the
+    fronts themselves read (the served model name and tokenizer path they advertise,
+    the discovery backend, ...); the recipe owns them because they follow the TileRT
+    release.
+    """
+
+    # How many front processes the release starts on the decode worker's leader node; the
+    # frontend's health gate counts exactly this many generate instances.
+    front_procs: int
+    # Environment the registering fronts read beyond srtctl's discovery variables, layered
+    # under `roles.decode.env` so a recipe can still override every key.
+    registration_env: dict[str, str] = field(default_factory=dict)
+
+    Schema: ClassVar[builtins.type[Schema]] = Schema
+
+    def __post_init__(self) -> None:
+        if self.front_procs < 1:
+            raise ValidationError("engine.dynamo.front_procs must be at least 1")
+        for key in self.registration_env:
+            if not key.strip():
+                raise ValidationError("engine.dynamo.registration_env keys must be non-empty")
 
 
 @dataclass(frozen=True)
@@ -105,6 +190,11 @@ class TileRTBackend(Backend):
     # tilert.pd_vllm.decode_server ...`. Only the worker's first node is advertised to the router; see
     # docs/tilert.md#multi-node-decode.
     multi_node_launch: Literal["node-env", "torchrun"] | None = None
+    # Dynamo frontend registration (`frontend.type: dynamo`): the decode worker's front
+    # processes register with the frontend's discovery plane. None keeps the worker
+    # unregistered (the static TileRT router topology); the schema rejects this block
+    # under any other frontend.
+    dynamo: TileRTDynamoConfig | None = None
     # The roles this engine runs (`roles.<role>` of the recipe), bound by SrtConfig and
     # never written on `engine:`. The decode role's env and args are read from here.
     roles: Mapping[str, RoleSettings] = field(default_factory=dict, metadata={"marshmallow_field": BoundRolesField()})
@@ -113,6 +203,27 @@ class TileRTBackend(Backend):
 
     def get_served_model_name(self, default: str) -> str:
         return self.served_model_name or default
+
+    def get_environment_for_mode(self, mode: WorkerMode) -> dict[str, str]:
+        """`roles.<role>.env` plus the Dynamo registration variables of a registering decode role.
+
+        The release's registration variables come from `engine.dynamo.registration_env`
+        (it reads no srtctl-owned switch, and it fixes its front count itself, so srtctl
+        injects neither). Role env wins, so a recipe stays in control of every key.
+        """
+        env = super().get_environment_for_mode(mode)
+        if mode == "decode" and self.dynamo is not None:
+            for key, value in self.dynamo.registration_env.items():
+                env.setdefault(key, value)
+        return env
+
+    def dynamo_decode_registrations(self, logical_workers: int) -> int:
+        """Generate instances a decode worker registers with a Dynamo frontend.
+
+        One per front process (`engine.dynamo.front_procs`); without the registration
+        block the worker never registers and the count stays logical.
+        """
+        return self.dynamo.front_procs if self.dynamo is not None else logical_workers
 
     def allocate_endpoints(
         self,

@@ -13,6 +13,7 @@ import pytest
 import yaml
 from marshmallow import ValidationError
 
+from srtctl.backends.tilert import TileRTBackend
 from srtctl.benchmarks.sa_bench import SABenchRunner
 from srtctl.cli.do_sweep import SweepOrchestrator
 from srtctl.core.config import resolve_config_with_defaults
@@ -260,7 +261,7 @@ def test_conflicting_decode_model_alias_is_rejected():
         ("sglang", "tilert", "tilert-router", "requires vLLM prefill"),
         ("vllm", "vllm", "tilert-router", "requires a TileRT decode engine"),
         ("vllm", "tilert", "vllm-router", "requires backend.type: vllm"),
-        ("vllm", "tilert", "dynamo", "do not yet support the Dynamo frontend"),
+        ("vllm", "tilert", "dynamo", "engine.dynamo must configure"),
     ],
 )
 def test_unsupported_engine_frontend_pairing_fails_at_load(prefill, decode, frontend, message):
@@ -270,6 +271,162 @@ def test_unsupported_engine_frontend_pairing_fails_at_load(prefill, decode, fron
     data["frontend"]["type"] = frontend
     with pytest.raises(ValidationError, match=message):
         _load(data)
+
+
+def _dynamo_recipe() -> dict:
+    """The one role-engine shape the Dynamo frontend supports: vLLM prefill, TileRT decode."""
+    data = _recipe()
+    data["roles"]["prefill"]["engine"] = {"type": "vllm", "dp_launch_mode": "per_node"}
+    data["roles"]["decode"]["engine"] = {
+        "type": "tilert",
+        "multi_node_launch": "node-env",
+        "dynamo": {
+            "front_procs": 16,
+            "registration_env": {"TILERT_WEP_DYN_MODEL_NAME": "org/model", "TILERT_WEP_DYN_MODEL_PATH": "/model"},
+        },
+    }
+    data["dynamo"] = {"install": True, "source": {"wheel": "1.7.0"}}
+    data["frontend"] = {"type": "dynamo", "enable_multiple_frontends": False}
+    return data
+
+
+def test_dynamo_frontend_loads_the_vllm_prefill_tilert_decode_pairing(tmp_path: Path) -> None:
+    config = _load(_dynamo_recipe())
+    assert config.frontend.type == "dynamo"
+    assert config.backend_for_role("prefill").type == "vllm"
+    assert config.backend_for_role("decode").type == "tilert"
+    assert config.backend_for_role("decode").dynamo_decode_registrations(1) == 16
+
+
+def test_dynamo_registration_env_is_injected_and_the_role_env_wins() -> None:
+    data = _dynamo_recipe()
+    data["roles"]["decode"]["env"] = {"TILERT_WEP_DYN_MODEL_NAME": "org/other"}
+    config = _load(data)
+    env = config.backend_for_role("decode").get_environment_for_mode("decode")
+    # The release reads no srtctl-owned registration switch, so only its own variables
+    # are injected; roles.decode.env overrides every one of them.
+    assert env == {"TILERT_WEP_DYN_MODEL_NAME": "org/other", "TILERT_WEP_DYN_MODEL_PATH": "/model"}
+    assert config.backend_for_role("decode").get_environment_for_mode("prefill") == {}
+
+
+def test_dynamo_registration_env_stays_off_without_the_block() -> None:
+    backend = TileRTBackend()
+    assert backend.get_environment_for_mode("decode") == {}
+    assert backend.dynamo_decode_registrations(4) == 4
+
+
+def test_dynamo_registration_block_needs_a_dynamo_frontend() -> None:
+    data = _dynamo_recipe()
+    data["frontend"] = {"type": "tilert-router", "enable_multiple_frontends": False}
+    with pytest.raises(ValidationError, match="needs frontend.type: dynamo"):
+        _load(data)
+
+
+def test_dynamo_frontend_rejects_a_non_vllm_prefill_engine() -> None:
+    data = _dynamo_recipe()
+    data["roles"]["prefill"]["engine"] = "sglang"
+    with pytest.raises(ValidationError, match="vLLM prefill engine and a TileRT decode engine"):
+        _load(data)
+
+
+def test_dynamo_frontend_rejects_the_job_wide_sidecar_mode() -> None:
+    data = _dynamo_recipe()
+    data["dynamo"]["sidecar"] = True
+    with pytest.raises(ValidationError, match="Dynamo sidecars"):
+        _load(data)
+
+
+def _dynamo_handoff_recipe() -> dict:
+    """The Dynamo pairing with the release's MultiConnector: the TileRT connector plus a CPU tier."""
+    data = _dynamo_recipe()
+    data["roles"]["decode"].update(nodes=2, gpus=16)
+    data["roles"]["prefill"]["args"]["kv-transfer-config"] = json.dumps(
+        {
+            "kv_connector": "MultiConnector",
+            "kv_role": "kv_both",
+            "kv_connector_extra_config": {
+                "connectors": [
+                    {
+                        "kv_connector": "TileRTOfficialConnector",
+                        "kv_connector_module_path": "tilert.pd_vllm.official_connector",
+                        "kv_role": "kv_producer",
+                        "kv_connector_extra_config": {"tilert_model": "dsv41", "tilert_transport": "nvlink"},
+                    },
+                    {"kv_connector": "SimpleCPUOffloadConnector", "kv_role": "kv_both"},
+                ]
+            },
+        }
+    )
+    return data
+
+
+def test_dynamo_prefill_connector_is_bound_to_the_decode_leader(tmp_path: Path) -> None:
+    config = _load(_dynamo_handoff_recipe())
+    orchestrator = _orchestrator(config, tmp_path, ("p0", "d0", "d1"))
+    hosts = {"p0": "10.0.0.10", "d0": "10.0.0.11", "d1": "10.0.0.12"}
+    with (
+        patch("srtctl.core.slurm.get_hostname_ip", side_effect=lambda node, _=None: hosts[node]),
+        patch("srtctl.cli.mixins.worker_stage.get_hostname_ip", side_effect=lambda node, _=None: hosts[node]),
+        patch("srtctl.cli.mixins.worker_stage.start_srun_process") as srun,
+    ):
+        orchestrator.start_all_workers()
+    calls = [call.kwargs for call in srun.call_args_list]
+    (prefill,) = [c for c in calls if c["nodelist"] == ["p0"]]
+    leader = next(c for c in calls if c["nodelist"] == ["d0"])
+    transfer = json.loads(_flag(prefill["command"], "--kv-transfer-config"))
+    tilert, offload = transfer["kv_connector_extra_config"]["connectors"]
+    assert tilert["kv_connector_extra_config"] == {
+        "tilert_model": "dsv41",
+        "tilert_transport": "nvlink",
+        "tilert_host": "10.0.0.11",  # the decode worker's first node, not the prefill's or the second
+        "tilert_ctrl_port": int(_flag(leader["command"], "--ctrl-port")),
+    }
+    assert offload == {"kv_connector": "SimpleCPUOffloadConnector", "kv_role": "kv_both"}
+
+
+@pytest.mark.parametrize("key, value", [("tilert_host", "10.0.0.99"), ("tilert_ctrl_port", 5556)])
+def test_dynamo_prefill_connector_rejects_a_recipe_handoff_target(key: str, value: object) -> None:
+    data = _dynamo_handoff_recipe()
+    transfer = json.loads(data["roles"]["prefill"]["args"]["kv-transfer-config"])
+    transfer["kv_connector_extra_config"]["connectors"][0]["kv_connector_extra_config"][key] = value
+    data["roles"]["prefill"]["args"]["kv-transfer-config"] = json.dumps(transfer)
+    with pytest.raises(ValidationError, match=f"sets {key}: srtctl binds"):
+        _load(data)
+
+
+def test_dynamo_prefill_needs_one_tilert_connector() -> None:
+    data = _dynamo_handoff_recipe()
+    data["roles"]["prefill"]["args"]["kv-transfer-config"] = json.dumps(
+        {"kv_connector": "SimpleCPUOffloadConnector", "kv_role": "kv_both"}
+    )
+    with pytest.raises(ValidationError, match="exactly one TileRT connector"):
+        _load(data)
+
+
+def test_dynamo_tilert_decode_is_one_worker() -> None:
+    data = _dynamo_handoff_recipe()
+    data["roles"]["decode"].update(nodes=4, workers=2)
+    with pytest.raises(ValidationError, match="one decode worker"):
+        _load(data)
+
+
+def test_dynamo_role_engines_accept_a_cpu_power_exporter() -> None:
+    """The exporter-port check expands each role with its own engine.
+
+    A recipe with per-role engines under the Dynamo frontend used to fail this check with
+    "TileRT serves decode workers only": it asked the serving decode engine to expand the
+    prefill endpoints too. The expansion now goes through the same role-aware path the
+    runtime uses.
+    """
+    data = _dynamo_recipe()
+    data["telemetry"] = {
+        "enabled": True,
+        "required": False,
+        "cpu_power_exporter": {"port": 9405, "source": "acpi"},
+    }
+    config = _load(data)
+    assert config.telemetry.cpu_power_exporter is not None
+    assert config.telemetry.cpu_power_exporter.port == 9405
 
 
 def test_decode_cannot_override_allocated_listener(tmp_path: Path) -> None:
