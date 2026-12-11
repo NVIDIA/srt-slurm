@@ -81,6 +81,15 @@ def test_cluster_gpu_visibility_is_visible(tmp_path, monkeypatch, capsys):
     assert "GPU subset visibility variable: ROCR_VISIBLE_DEVICES" in capsys.readouterr().out
 
 
+def test_tilert_dynamo_registration_environment_is_visible(capsys):
+    recipe = Path("examples/tilert/dsv41flash-gb300-dynamo.yaml")
+    show_config_details(SrtConfig.from_yaml(recipe))
+    output = capsys.readouterr().out
+    assert "TILERT_EP_DYN_MODEL_PATH" in output
+    assert "DYN_DISCOVERY_BACKEND" in output
+    assert "/model" in output
+
+
 def test_client_frontend_load_balancing_is_visible(capsys):
     config = _make_config(
         {

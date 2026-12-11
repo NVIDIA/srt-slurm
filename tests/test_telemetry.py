@@ -191,6 +191,10 @@ class TestTachometerConfig:
             ("sglang::data_parallel_controller", "sglang_dp_controller"),
             ("sglang::detokenizer", "sglang_detokenizer"),
             ("python3 -m dynamo.vllm --disaggregation-mode decode", "dynamo_vllm"),
+            # The TileRT Dynamo pairing's prefill runs the release's entry, which runs
+            # dynamo.vllm's worker in-process; the TileRT decode server stays unmatched.
+            ("python3 -m tilert.pd_vllm.dynamo_prefill --disaggregation-mode prefill", "dynamo_vllm"),
+            ("env TILERT_PD_NNODES=1 python -m tilert.pd_vllm.decode_server", None),
             ("VLLM::EngineCore", "vllm_engine_core"),
             ("VLLM::EngineCore_DP3", "vllm_engine_core"),
             ("VLLM::Worker_DP0_TP1_EP1", "vllm_worker"),

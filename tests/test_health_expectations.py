@@ -6,10 +6,11 @@
 from types import SimpleNamespace
 
 from srtctl.backends import SGLangBackend, VLLMBackend
+from srtctl.backends.tilert import TileRTBackend, TileRTDynamoConfig
 from srtctl.cli.mixins.benchmark_stage import _get_health_expectations
-from srtctl.frontends.dynamo import vllm_data_parallel_size
 from srtctl.core.schema import RoleConfig
 from srtctl.core.topology import Endpoint
+from srtctl.frontends.dynamo import vllm_data_parallel_size
 
 
 def _config(
@@ -237,3 +238,60 @@ def test_vllm_data_parallel_size_reads_both_key_styles_and_defaults():
 
     non_vllm = _config("dynamo", "sglang")
     assert vllm_data_parallel_size(non_vllm, "prefill") == 1
+
+
+def _role_engines_config(prefill: VLLMBackend, decode: TileRTBackend, *, num_prefill=10, num_decode=1):
+    """A role-specific-engines stand-in: vLLM prefill workers plus a TileRT decode worker."""
+    return SimpleNamespace(
+        frontend=SimpleNamespace(type="dynamo"),
+        backend=decode,
+        backend_for_role=lambda mode: {"prefill": prefill, "decode": decode}[mode],
+        has_role_backends=True,
+        dynamo=SimpleNamespace(sidecar=False),
+        topology=SimpleNamespace(num_prefill=num_prefill, num_decode=num_decode, num_agg=0),
+    )
+
+
+def test_dynamo_role_engines_count_prefill_dp_processes_and_decode_front_procs():
+    """vLLM prefill registers per node-local process; a TileRT decode registers per front process."""
+    prefill = VLLMBackend(
+        roles={"prefill": RoleConfig(args={"tensor-parallel-size": 1, "data-parallel-size": 2})},
+        dp_launch_mode="per_node",
+    )
+    decode = TileRTBackend(
+        roles={"decode": RoleConfig()},
+        dynamo=TileRTDynamoConfig(front_procs=16, registration_env={}),
+    )
+    config = _role_engines_config(prefill, decode)
+
+    n_prefill, n_decode, count_desc, num_workers = _get_health_expectations(config, _processes(prefill=10, decode=8))
+
+    assert (n_prefill, n_decode, num_workers) == (10, 16, 26)
+    assert count_desc == "10P + 16D Dynamo generate instances; logical workers: 10P + 1D"
+
+
+def test_dynamo_role_engines_without_registration_count_logical_decode_workers():
+    """A TileRT decode worker without engine.dynamo registers nothing the frontend would count."""
+    prefill = VLLMBackend(
+        roles={"prefill": RoleConfig(args={"tensor-parallel-size": 1, "data-parallel-size": 2})},
+        dp_launch_mode="per_node",
+    )
+    decode = TileRTBackend(roles={"decode": RoleConfig()})
+    config = _role_engines_config(prefill, decode)
+
+    n_prefill, n_decode, _count_desc, num_workers = _get_health_expectations(config, _processes(prefill=10, decode=8))
+
+    assert (n_prefill, n_decode, num_workers) == (10, 1, 11)
+
+
+def test_dynamo_role_engines_default_the_prefill_count_when_prefill_is_not_vllm():
+    """A non-vLLM prefill engine keeps the logical count; only the vLLM rules expand it."""
+    decode = TileRTBackend(
+        roles={"decode": RoleConfig()},
+        dynamo=TileRTDynamoConfig(front_procs=16, registration_env={}),
+    )
+    config = _role_engines_config(SGLangBackend(roles={"prefill": RoleConfig(args={"tp-size": 2})}), decode)
+
+    n_prefill, n_decode, _count_desc, _num_workers = _get_health_expectations(config, _processes(prefill=10, decode=8))
+
+    assert (n_prefill, n_decode) == (10, 16)

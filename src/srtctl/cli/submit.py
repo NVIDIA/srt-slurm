@@ -39,7 +39,7 @@ from rich.table import Table
 from rich.text import Text
 from ruamel.yaml.error import YAMLError as RuamelYAMLError
 
-from srtctl.backends import SGLangBackend, VLLMBackend, VLLMMooncakeKVStoreConfig
+from srtctl.backends import SGLangBackend, TileRTBackend, VLLMBackend, VLLMMooncakeKVStoreConfig
 from srtctl.backends.base import WorkerMode
 from srtctl.cli.apply_report import ApplyReport
 from srtctl.contract.failures import FailureCode, InvocationError, SrtFailure, reraise_as
@@ -470,13 +470,13 @@ def show_config_details(config: SrtConfig) -> None:
     has_env = bool(config.environment or dynamo_environment)
     backend = config.backend
     mode_envs: list[tuple[str, dict[str, str]]] = []
-    for mode_name, env in [
-        (mode_name, config.roles[role].env if role in config.roles else {})
-        for mode_name, role in (("prefill", "prefill"), ("decode", "decode"), ("aggregated", "agg"))
-    ]:
+    for role, role_backend in config.active_role_backends():
+        env = config.roles[role].env
+        if isinstance(role_backend, TileRTBackend):
+            env = role_backend.get_environment_for_mode(cast(WorkerMode, role))
         if env:
             has_env = True
-            mode_envs.append((mode_name, dict(env)))
+            mode_envs.append(("aggregated" if role == "agg" else role, dict(env)))
     if config.benchmark.env:
         has_env = True
         mode_envs.append(("benchmark", dict(config.benchmark.env)))

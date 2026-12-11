@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 import requests
 import yaml
 
+from srtctl.backends.tilert import TileRTBackend
 from srtctl.backends.vllm import VLLMBackend
 from srtctl.core.health import WorkerHealthResult, check_dynamo_health
 from srtctl.core.observability_nsys import wrap_observability_nsys
@@ -66,9 +67,13 @@ def _vllm_mode_config(backend: VLLMBackend, mode: str) -> dict[str, Any]:
     return backend.get_config_for_mode(cast("WorkerMode", "agg" if mode == "aggregated" else mode))
 
 
-def vllm_data_parallel_size(config: Any, mode: str) -> int:
-    """Return vLLM data parallel size for a mode, defaulting to one."""
-    backend = config.backend
+def vllm_data_parallel_size(config: Any, mode: str, backend: VLLMBackend | None = None) -> int:
+    """Return vLLM data parallel size for a mode, defaulting to one.
+
+    ``backend`` overrides ``config.backend``, so a role-specific prefill engine counts
+    with its own role's arguments.
+    """
+    backend = backend if backend is not None else config.backend
     if not isinstance(backend, VLLMBackend):
         return 1
     mode_config = _vllm_mode_config(backend, mode)
@@ -80,17 +85,18 @@ def vllm_health_entries(
     mode: str,
     logical_workers: int,
     backend_processes: list["Process"] | None,
+    backend: VLLMBackend | None = None,
 ) -> int:
     """Return expected Dynamo generate registrations for a vLLM worker mode.
 
     Per-GPU DP launch registers one entry per DP rank; per-node launch registers
     one entry per node-local process, or one per logical worker when a replica
-    spans nodes.
+    spans nodes. ``backend`` overrides ``config.backend`` for role-specific engines.
     """
-    backend = config.backend
+    backend = backend if backend is not None else config.backend
     if not isinstance(backend, VLLMBackend):
         return logical_workers
-    dp_size = vllm_data_parallel_size(config, mode)
+    dp_size = vllm_data_parallel_size(config, mode, backend)
     if dp_size > 1 and backend.dp_launch_mode == "per_node":
         if backend_processes is None:
             raise ValueError("backend_processes are required for per-node DP health expectations")
@@ -253,9 +259,34 @@ class DynamoFrontend(DynamicFrontend):
         A vLLM worker registers one per DP rank (per_gpu launch) or one per
         node-local process (per_node launch). With native-gRPC sidecars, another
         engine registers one per sidecar (``dynamo_sidecar_health_entries``);
-        otherwise it registers one per logical worker.
+        otherwise it registers one per logical worker. Role-specific engines count
+        per role: a vLLM prefill engine keeps the vLLM rules, and a TileRT decode
+        engine registers one per front process (``engine.dynamo.front_procs``).
         """
         logical_prefill, logical_decode, worker_desc = logical_health_expectations(config)
+        if (
+            getattr(config, "has_role_backends", False)
+            and config.topology.num_agg == 0
+            and not isinstance(config.backend, VLLMBackend)
+        ):
+            # Role-specific engines behind the Dynamo frontend: the serving role is not
+            # vLLM, but the prefill role may still run vLLM workers that register
+            # in-process, and the decode engine names its own registrations.
+            n_prefill = logical_prefill
+            prefill_backend = config.backend_for_role("prefill")
+            if isinstance(prefill_backend, VLLMBackend):
+                n_prefill = vllm_health_entries(config, "prefill", logical_prefill, processes, backend=prefill_backend)
+            decode_backend = config.backend_for_role("decode")
+            n_decode = (
+                decode_backend.dynamo_decode_registrations(logical_decode)
+                if isinstance(decode_backend, TileRTBackend)
+                else logical_decode
+            )
+            return (
+                n_prefill,
+                n_decode,
+                f"{n_prefill}P + {n_decode}D Dynamo generate instances; logical workers: {worker_desc}",
+            )
         if not isinstance(config.backend, VLLMBackend):
             if processes is None or not (config.dynamo.sidecar or self.dials_native_grpc):
                 return logical_prefill, logical_decode, worker_desc
