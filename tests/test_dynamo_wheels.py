@@ -317,6 +317,25 @@ def test_install_with_pip_before_22_2_runs_one_online_attempt(monkeypatch, tmp_p
     assert no_sleep == []
 
 
+def test_install_with_dependency_declared_by_url_runs_one_online_attempt(monkeypatch, tmp_path: Path, no_sleep):
+    """A missing dependency declared by URL switches to one online install of the staged wheels, not retried."""
+    calls: list[list[str]] = []
+    by_url = _report_item("tool", "1.0", "https://files.example/tool.whl", {"hashes": {"sha256": "ee"}}, direct=True)
+
+    with pytest.raises(dynamo_wheels.subprocess.CalledProcessError):
+        _install(monkeypatch, tmp_path, calls, [0, 1], items=[*STAGED_ITEMS, *DEPENDENCY_ITEMS, by_url])
+
+    resolve, online = calls
+    assert _step(resolve) == "resolve"
+    assert online[3] == "install"
+    assert "--dry-run" not in online
+    assert "--no-index" not in online
+    assert "--no-deps" not in online
+    assert _option(online, "--index-url") == "https://pypi.org/simple"
+    assert online[-2:] == [str(tmp_path / "wheels" / RUNTIME_WHEEL), str(tmp_path / "wheels" / DYNAMO_WHEEL)]
+    assert no_sleep == []
+
+
 def test_install_keeps_pip_network_settings_from_env(monkeypatch, pip_config, tmp_path: Path):
     """Regression: PIP_RETRIES / PIP_DEFAULT_TIMEOUT are not overridden by the fallbacks."""
     pip_config.extend(PIP_CONFIG_FROM_ENV)
@@ -337,11 +356,6 @@ def test_install_keeps_pip_network_settings_from_env(monkeypatch, pip_config, tm
         (
             [*DEPENDENCY_ITEMS, _report_item("six", "1.16.0", "https://files.example/six.whl", {})],
             ["jax==0.4.38", "PyYAML==6.0.2", "six==1.16.0"],
-        ),
-        # A dependency declared as a URL cannot be found by name.
-        (
-            [_report_item("tool", "1.0", "https://files.example/tool.whl", {"hashes": {"sha256": "ee"}}, direct=True)],
-            ["https://files.example/tool.whl --hash=sha256:ee"],
         ),
     ],
 )
@@ -630,13 +644,10 @@ class _QuietHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-def test_real_pip_downloads_dependency_from_authenticated_second_host(venv_python: str, tmp_path: Path):
-    """Regression: the index links a dependency on a second host with credentials in the link. pip
-    strips them from the report's URLs, so the download finds the dependency by name again."""
-    env = _stage_fake_dynamo(tmp_path, "1.0.2", "authdep")
-    wheel = _write_wheel(tmp_path / "files", "authdep", "1.0", ["authdep/__init__.py"])
+def _authenticated_file_host(wheel: Path, unauthorized: list[str]) -> type[_QuietHandler]:
+    """A host that serves ``wheel`` at /files/<name> only with Basic auth user:secret, and records
+    the path of every request without it."""
     authorization = "Basic " + base64.b64encode(b"user:secret").decode()
-    unauthorized: list[str] = []
 
     class FileHost(_QuietHandler):
         def do_GET(self):
@@ -648,7 +659,17 @@ def test_real_pip_downloads_dependency_from_authenticated_second_host(venv_pytho
             else:
                 self.reply(404)
 
-    with _serve(FileHost) as file_port:
+    return FileHost
+
+
+def test_real_pip_downloads_dependency_from_authenticated_second_host(venv_python: str, tmp_path: Path):
+    """Regression: the index links a dependency on a second host with credentials in the link. pip
+    strips them from the report's URLs, so the download finds the dependency by name again."""
+    env = _stage_fake_dynamo(tmp_path, "1.0.2", "authdep")
+    wheel = _write_wheel(tmp_path / "files", "authdep", "1.0", ["authdep/__init__.py"])
+    unauthorized: list[str] = []
+
+    with _serve(_authenticated_file_host(wheel, unauthorized)) as file_port:
         sha256 = hashlib.sha256(wheel.read_bytes()).hexdigest()
         link = f"http://user:secret@127.0.0.1:{file_port}/files/{wheel.name}#sha256={sha256}"
 
@@ -669,3 +690,23 @@ def test_real_pip_downloads_dependency_from_authenticated_second_host(venv_pytho
     assert result.returncode == 0, result.stdout + result.stderr
     assert unauthorized == []
     assert (_site_packages(venv_python) / "authdep-1.0.dist-info").is_dir()
+
+
+def test_real_pip_installs_dependency_declared_by_authenticated_url(venv_python: str, tmp_path: Path):
+    """Regression: a staged wheel declares a dependency by a URL with credentials in it. The report
+    has that URL without them, so the install runs online once, from the URL as declared, and pip
+    freeze records the URL as the dependency's origin."""
+    wheel = _write_wheel(tmp_path / "files", "directdep", "1.0", ["directdep/__init__.py"])
+    unauthorized: list[str] = []
+
+    with _serve(_authenticated_file_host(wheel, unauthorized)) as file_port:
+        url = f"http://127.0.0.1:{file_port}/files/{wheel.name}"
+        declared = f"directdep @ http://user:secret@127.0.0.1:{file_port}/files/{wheel.name}"
+        result = _run_install(venv_python, tmp_path, _stage_fake_dynamo(tmp_path, "1.0.4", declared))
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert unauthorized == []
+    assert "declared by URL" in result.stdout
+    assert "retrying" not in result.stdout
+    freeze = subprocess.run([venv_python, "-m", "pip", "freeze"], capture_output=True, text=True, check=True)
+    assert any(line.startswith(f"directdep @ {url}") for line in freeze.stdout.splitlines()), freeze.stdout

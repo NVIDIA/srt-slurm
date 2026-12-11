@@ -379,11 +379,17 @@ def install(env: Env | None = None) -> None:
     if pip_version < MIN_PIP_FOR_DRY_RUN_REPORT:
         found = ".".join(map(str, pip_version)) or "missing"
         print(f"WARNING: pip {found} has no install report (needs 22.2); installing in one attempt without retries")
-        subprocess.run([*pip, "install", *pip_network_args("install"), *source_args, *requirements], check=True)
+        install_online(pip, source_args, requirements)
     else:
         install_via_wheelhouse(pip, source_args, requirements)
 
     importlib.import_module("dynamo.llm")
+
+
+def install_online(pip: Sequence[str], source_args: Sequence[str], requirements: Sequence[str]) -> None:
+    """Resolve, download and install in a single ``pip install``. It writes to site-packages, so it
+    is never retried."""
+    subprocess.run([*pip, "install", *pip_network_args("install"), *source_args, *requirements], check=True)
 
 
 def _pip_version() -> tuple[int, ...]:
@@ -403,30 +409,31 @@ def _sha256(download_info: DownloadInfo) -> str | None:
     return sha256
 
 
+def _pin(item: ReportItem) -> str:
+    return f"{item['metadata']['name']}=={item['metadata']['version']}"
+
+
 def dependency_requirements(dependencies: Sequence[ReportItem]) -> list[str]:
     """Requirement-file lines that download exactly the dependencies a dry run resolved.
 
-    A dependency found by name is requested again as ``name==version``, so pip reads the same
-    indexes and uses the same credentials as the dry run; the report's URLs have credentials
-    stripped. Each line carries the sha256 pip resolved, so pip picks and checks that file. pip
+    Each dependency, which the dry run found by name, is requested again as ``name==version``, so
+    pip reads the same indexes and uses the same credentials as the dry run; the report's URLs have
+    credentials stripped. Each line carries the sha256 pip resolved, so pip picks and checks that file. pip
     needs a hash on every line once one has one, so hashes are left out when any is unknown.
     """
+    pins = [_pin(item) for item in dependencies]
     hashes = [_sha256(item["download_info"]) for item in dependencies]
-    lines: list[str] = []
-    for item, sha256 in zip(dependencies, hashes, strict=True):
-        if item.get("is_direct"):
-            line = item["download_info"]["url"]
-        else:
-            line = f"{item['metadata']['name']}=={item['metadata']['version']}"
-        lines.append(f"{line} --hash=sha256:{sha256}" if all(hashes) else line)
-    return lines
+    if not all(hashes):
+        return pins
+    return [f"{pin} --hash=sha256:{sha256}" for pin, sha256 in zip(pins, hashes, strict=True)]
 
 
 def install_via_wheelhouse(pip: Sequence[str], source_args: Sequence[str], requirements: Sequence[str]) -> None:
     """Resolve and download with retries, then install offline in one attempt.
 
     Only the last step writes to site-packages. A failure there can leave files of a package
-    behind before its metadata is written, so that step is never retried.
+    behind before its metadata is written, so that step is never retried. When a missing
+    dependency is declared by URL, install_online runs instead.
     """
     with tempfile.TemporaryDirectory(prefix="srtctl-dynamo-") as tmp:
         report_path = Path(tmp) / "report.json"
@@ -453,6 +460,15 @@ def install_via_wheelhouse(pip: Sequence[str], source_args: Sequence[str], requi
 
         # The staged wheels are installed from their own paths, which stay the same across jobs.
         dependencies = [item for item in items if not item.get("requested")]
+        if declared_by_url := [item["metadata"]["name"] for item in dependencies if item.get("is_direct")]:
+            # A dependency declared as `name @ url` in package metadata cannot be found by name.
+            # The report has its URL with any credentials stripped, and installing it from a
+            # wheelhouse would make pip freeze record `name==version` instead of the URL. Only an
+            # install from the URL as declared keeps both.
+            print(f"WARNING: {', '.join(declared_by_url)} declared by URL; installing in one attempt without retries")
+            install_online(pip, source_args, requirements)
+            return
+
         wheelhouse_args: list[str] = []
         if dependencies:
             # Exactly the distributions the dry run would install, not every dependency. pip wheel
@@ -478,7 +494,7 @@ def install_via_wheelhouse(pip: Sequence[str], source_args: Sequence[str], requi
 
         # Dependencies are installed by name and version, so pip records them as `name==version`
         # rather than by the temporary wheelhouse path.
-        pins = [f"{item['metadata']['name']}=={item['metadata']['version']}" for item in dependencies]
+        pins = [_pin(item) for item in dependencies]
         print(f"Installing {len(requirements)} staged wheels and {len(pins)} dependencies offline")
         subprocess.run([*pip, "install", "--no-index", "--no-deps", *wheelhouse_args, *requirements, *pins], check=True)
 
