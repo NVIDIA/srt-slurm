@@ -177,6 +177,8 @@ srtctl launches one `vllm serve` process per node. The endpoint leader (`node_ra
 
 `master-port` / `master_port` remains an optional recipe override and is passed to every node rank. Set it when jobs may share a leader node and need distinct vLLM rendezvous ports; otherwise vLLM's default is used.
 
+When one `vllm serve` runs a `data-parallel-size` pool with internal load balancing across nodes (this frontend, and routers that address one URL per pool, such as SMG), its engines handshake over vLLM's fixed `--data-parallel-rpc-port` (default 29550) on the leader; vLLM opens that port only when the pool has engines on other nodes, and takes the DP address from `--master-addr` ([vLLM `9c1d45c`](https://github.com/vllm-project/vllm/blob/9c1d45c21836370104d4eb51d3b46eda20719c47/vllm/engine/arg_utils.py#L2560-L2586)). srtctl gives each such pool its own port from the `dp_rpc` port block, so two pools led from one node do not collide. A recipe `data-parallel-rpc-port` is kept as is. Single-node pools keep vLLM's defaults.
+
 **Topology-managed `args` keys**
 
 The following keys are owned by srtctl and are stripped at runtime if present in `roles.<role>.args` for a vLLM role:
