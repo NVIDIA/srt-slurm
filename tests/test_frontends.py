@@ -972,6 +972,7 @@ class TestNumaBind:
             container_image=Path("/container.sqsh"),
             reuse_container=False,
             container_prepare_timeout_seconds=1800.0,
+            frontend_log_dir=None,
             srun_options={},
             container_mounts={},
             environment={},
@@ -1012,6 +1013,7 @@ def test_dynamo_frontend_is_a_named_step_with_a_drain_timeout():
         container_image=Path("/container.sqsh"),
         reuse_container=False,
         container_prepare_timeout_seconds=1800.0,
+        frontend_log_dir=None,
         srun_options={},
         container_mounts={},
         environment={},
@@ -1031,6 +1033,54 @@ def test_dynamo_frontend_is_a_named_step_with_a_drain_timeout():
     assert proc.terminate_timeout == FRONTEND_TERMINATE_TIMEOUT_SECONDS
 
 
+def _start_dynamo_frontends(frontend_log_dir: Path | None):
+    """Start two Dynamo frontends; return the srun calls and the managed processes."""
+    topology = SimpleNamespace(frontend_nodes=["node-a", "node-b"], frontend_port=8180)
+    runtime = SimpleNamespace(
+        log_dir=Path("/lustre/job/logs"),
+        nodes=SimpleNamespace(infra="infra-node", het_group_for=lambda node: None),
+        infra_node_ip="10.0.0.9",
+        head_node_ip="10.0.0.8",
+        container_image=Path("/container.sqsh"),
+        reuse_container=False,
+        container_prepare_timeout_seconds=1800.0,
+        frontend_log_dir=frontend_log_dir,
+        srun_options={},
+        container_mounts={},
+        environment={},
+    )
+    config = SimpleNamespace(
+        frontend=SimpleNamespace(type="dynamo", args=None, env=None, router_policy_config=None),
+        observability=ObservabilityConfig(),
+        services=[],
+        dynamo=SimpleNamespace(install=False, get_install_commands=lambda: "", request_plane="tcp", event_plane=None),
+        setup_script=None,
+    )
+    with patch("srtctl.frontends.dynamo.start_srun_process", return_value=MagicMock()) as mock_srun:
+        processes = DynamoFrontend().start_frontends(topology, runtime, config, MagicMock(), [])
+    return mock_srun.call_args_list, processes
+
+
+def test_dynamo_frontend_log_goes_to_the_job_log_dir_by_default():
+    calls, processes = _start_dynamo_frontends(frontend_log_dir=None)
+    expected = ["/lustre/job/logs/node-a_frontend_0.out", "/lustre/job/logs/node-b_frontend_1.out"]
+    assert [call.kwargs["output"] for call in calls] == expected
+    assert [str(proc.log_file) for proc in processes] == expected
+
+
+def test_dynamo_frontend_log_goes_to_node_local_dir_when_set():
+    calls, processes = _start_dynamo_frontends(frontend_log_dir=Path("/tmp/srtctl-frontend-logs/4242"))
+    assert [call.kwargs["output"] for call in calls] == [
+        "/tmp/srtctl-frontend-logs/4242/node-a_frontend_0.out",
+        "/tmp/srtctl-frontend-logs/4242/node-b_frontend_1.out",
+    ]
+    # Readers (failure details, postprocess) find the copied-back file under its usual name.
+    assert [str(proc.log_file) for proc in processes] == [
+        "/lustre/job/logs/node-a_frontend_0.out",
+        "/lustre/job/logs/node-b_frontend_1.out",
+    ]
+
+
 def _dynamo_frontend_call(*, dynamo_install: bool, event_plane: str | None = "zmq"):
     """Invoke DynamoFrontend.start_frontends with a minimal config; return the mock srun call."""
     frontend = DynamoFrontend()
@@ -1043,6 +1093,7 @@ def _dynamo_frontend_call(*, dynamo_install: bool, event_plane: str | None = "zm
         container_image=Path("/container.sqsh"),
         reuse_container=False,
         container_prepare_timeout_seconds=1800.0,
+        frontend_log_dir=None,
         srun_options={},
         container_mounts={},
         environment={},
@@ -1107,6 +1158,7 @@ def test_dynamo_frontend_materializes_inline_router_policy_config(tmp_path):
         container_image=Path("/container.sqsh"),
         reuse_container=False,
         container_prepare_timeout_seconds=1800.0,
+        frontend_log_dir=None,
         srun_options={},
         container_mounts={tmp_path: Path("/logs")},
         environment={},
@@ -1171,6 +1223,7 @@ def test_dynamo_frontend_passes_a_router_policy_config_path(tmp_path):
         container_image=Path("/container.sqsh"),
         reuse_container=False,
         container_prepare_timeout_seconds=1800.0,
+        frontend_log_dir=None,
         srun_options={},
         container_mounts={tmp_path: Path("/logs")},
         environment={},

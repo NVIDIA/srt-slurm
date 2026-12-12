@@ -1779,3 +1779,31 @@ class TestChaosDryRun:
         config = _make_config()
         show_config_details(config)
         assert "Chaos Fault Injection" not in capsys.readouterr().out
+
+
+class TestFrontendLogDir:
+    def test_default_shows_the_job_log_dir(self, capsys) -> None:
+        show_config_details(_make_config())
+        output = " ".join(capsys.readouterr().out.split())
+        assert "Frontend log: <log_dir>/<node>_frontend_<i>.out (srun writes it there directly)" in output
+
+    def test_node_local_dir_and_copy_back_are_shown(self, capsys) -> None:
+        show_config_details(_make_config({"frontend": {"log_dir": "/tmp/srtctl-frontend-logs"}}))
+        output = " ".join(capsys.readouterr().out.split())
+        assert (
+            "Frontend log: /tmp/srtctl-frontend-logs/<job_id>/<node>_frontend_<i>.out on each frontend node "
+            "(frontend.log_dir), copied to <log_dir>/<node>_frontend_<i>.out at teardown"
+        ) in output
+
+    @pytest.mark.parametrize(
+        ("frontend", "message"),
+        [
+            ({"log_dir": "tmp/frontend-logs"}, "must be an absolute node-local path"),
+            ({"type": "sglang-router", "log_dir": "/tmp/frontend-logs"}, "not supported with frontend.type"),
+        ],
+    )
+    def test_rejected_where_it_cannot_apply(self, frontend, message) -> None:
+        from marshmallow import ValidationError
+
+        with pytest.raises(ValidationError, match=message):
+            _make_config({"frontend": frontend})

@@ -152,6 +152,7 @@ class DynamoFrontend(DynamicFrontend):
     # dynamo.<engine> workers register over the request plane; they bind no OpenAI port.
     worker_launch: ClassVar[Literal["dynamo", "direct"]] = "dynamo"
     runs_dynamo: ClassVar[bool] = True
+    accepts_log_dir: ClassVar[bool] = True
     profiling_control_prefix: ClassVar[str] = "/engine/control"
     # Workers register over etcd (and NATS when a plane rides on it). ``--direct`` keeps discovery in-process.
     uses_discovery_plane: ClassVar[bool] = True
@@ -332,6 +333,10 @@ class DynamoFrontend(DynamicFrontend):
             logger.info("Starting dynamo frontend %d on %s", idx, node)
 
             frontend_log = runtime.log_dir / f"{node}_frontend_{idx}.out"
+            # srun opens --output on the node that runs the step; the orchestrator copies it to frontend_log.
+            srun_output = (
+                frontend_log if runtime.frontend_log_dir is None else runtime.frontend_log_dir / frontend_log.name
+            )
             cmd = ["python3", "-m", "dynamo.frontend", f"--http-port={topology.frontend_port}"]
             cmd.extend(self.get_managed_frontend_args(config, backend, backend_processes, runtime))
             cmd.extend(self.get_frontend_args_list(frontend_args))
@@ -378,7 +383,7 @@ class DynamoFrontend(DynamicFrontend):
             proc = start_srun_process(
                 command=cmd,
                 nodelist=[node],
-                output=str(frontend_log),
+                output=str(srun_output),
                 container_image=str(runtime.container_image),
                 reuse_container=runtime.reuse_container,
                 container_prepare_timeout_seconds=runtime.container_prepare_timeout_seconds,

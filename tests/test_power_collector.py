@@ -1206,6 +1206,7 @@ class TestRequiredReadinessGate:
         runtime = MagicMock()
         runtime.log_dir = tmp_path
         runtime.job_id = "12345"
+        runtime.frontend_log_dir = None
         orchestrator = SweepOrchestrator(config=config, runtime=runtime)
         orchestrator._power_session = MagicMock()
         orchestrator._power_telemetry_ready = ready

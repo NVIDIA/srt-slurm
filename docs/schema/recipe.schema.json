@@ -1367,6 +1367,18 @@
           "description": "Prefix the frontend process command with ``numactl --cpunodebind=0 --membind=0``. Off by default. Has no effect on direct frontends (``sglang``, ``vllm``, aggregate ``trtllm_serve``) that launch no separate frontend process.",
           "default": false
         },
+        "log_dir": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Absolute node-local directory (e.g. ``/tmp/srtctl-frontend-logs``) for the Dynamo frontend's log. Unset (default), srun writes ``<node>_frontend_<i>.out`` straight into the job's log directory. Set, srun writes it to ``<log_dir>/<job_id>/`` on the frontend's own node, so a stalled shared-filesystem write cannot block the frontend, and srtctl copies it back to the job's log directory under the usual name at teardown, on success and failure. ``dynamo`` and ``dynamo-direct`` only.",
+          "default": null
+        },
         "ctx_router": {
           "anyOf": [
             {

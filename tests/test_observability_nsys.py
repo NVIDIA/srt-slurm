@@ -148,6 +148,7 @@ def test_every_dynamo_frontend_is_wrapped_and_gets_shutdown_budget(tmp_path, ena
         container_image=Path("/container.sqsh"),
         reuse_container=False,
         container_prepare_timeout_seconds=1800.0,
+        frontend_log_dir=None,
         srun_options={},
         container_mounts={},
         environment={},
