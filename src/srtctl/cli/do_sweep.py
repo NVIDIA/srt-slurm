@@ -17,6 +17,7 @@ import functools
 import json
 import logging
 import os
+import shlex
 import subprocess
 import sys
 import textwrap
@@ -88,6 +89,9 @@ POST_EVAL_PASSTHROUGH_ENV = (
     "DECODE_DP_ATTN",
     "DECODE_NUM_WORKERS",
 )
+
+# Seconds the frontend.log_dir create or copy-back step may take on one node before it is abandoned.
+FRONTEND_LOG_STEP_TIMEOUT = 600
 
 
 @dataclass
@@ -301,18 +305,26 @@ class SweepOrchestrator(
             nodes = [self.runtime.nodes.head, self.runtime.nodes.infra, *nodes]
         return list(dict.fromkeys(nodes))
 
-    def _run_host_commands(self, commands: list[str], *, phase: str) -> list[str]:
+    def _run_host_commands(
+        self,
+        commands: list[str],
+        *,
+        phase: str,
+        nodes: list[str] | None = None,
+        timeout: int | None = None,
+    ) -> list[str]:
         """Run commands on each node's bare host, one srun per node, in parallel.
 
         Passing container_image=None keeps these on the host: the orchestrator
         already runs outside the container, so this is the only launch path that
         can touch node state the container cannot reach (GPU clocks, modules).
 
+        ``nodes`` and ``timeout`` default to the host_setup targets and timeout.
         Returns the nodes that failed; the caller decides whether that is fatal.
         """
-        nodes = self._host_setup_nodes()
+        nodes = self._host_setup_nodes() if nodes is None else nodes
         script = " && ".join(commands)
-        timeout = self.config.host_setup.timeout_seconds
+        timeout = self.config.host_setup.timeout_seconds if timeout is None else timeout
         logger.info("host_setup (%s): running on %d node(s): %s", phase, len(nodes), script)
 
         procs = []
@@ -550,6 +562,59 @@ class SweepOrchestrator(
                 "host_setup teardown failed on %s; those nodes may be left in a modified state",
                 ", ".join(failures),
             )
+
+    def _prepare_frontend_log_dir(self) -> None:
+        """frontend.log_dir: create this job's node-local log directory on every frontend node.
+
+        srun does not create the directory of ``--output``; the frontend step would fail without it.
+        """
+        local_dir = self.runtime.frontend_log_dir
+        if local_dir is None:
+            return
+        nodes = list(dict.fromkeys(self._compute_frontend_topology().frontend_nodes))
+        self._frontend_log_nodes = nodes
+        failures = self._run_host_commands(
+            [f"mkdir -p {shlex.quote(str(local_dir))}"],
+            phase="frontend_log_dir",
+            nodes=nodes,
+            timeout=FRONTEND_LOG_STEP_TIMEOUT,
+        )
+        if failures:
+            raise RuntimeError(f"frontend.log_dir: could not create {local_dir} on: {', '.join(failures)}")
+        logger.info("frontend.log_dir: frontend logs go to %s on %s", local_dir, ", ".join(nodes))
+
+    def _collect_frontend_logs(self) -> None:
+        """Copy the node-local frontend logs into log_dir under their usual names, then remove them.
+
+        Runs on the way out of every job that prepared the directory, after the frontends stopped.
+        Never raises: a failed copy must not change the job's exit code.
+        """
+        local_dir = self.runtime.frontend_log_dir
+        nodes = getattr(self, "_frontend_log_nodes", None)
+        if local_dir is None or not nodes:
+            return
+        src = shlex.quote(str(local_dir))
+        dst = shlex.quote(str(self.runtime.log_dir))
+        # One script for every node: each node's directory holds only that node's frontend logs.
+        script = (
+            f'rc=0; for f in {src}/*; do [ -e "$f" ] || continue; '
+            f'cp "$f" {dst}/ && rm -f "$f" || rc=1; done; rmdir {src} 2>/dev/null; exit $rc'
+        )
+        try:
+            failures = self._run_host_commands(
+                [script], phase="frontend_log_copy", nodes=nodes, timeout=FRONTEND_LOG_STEP_TIMEOUT
+            )
+        except Exception:
+            logger.exception("frontend.log_dir: copy-back raised; frontend logs may remain in %s", local_dir)
+            return
+        if failures:
+            logger.error(
+                "frontend.log_dir: could not copy every frontend log from %s on %s; what was not copied stays there",
+                local_dir,
+                ", ".join(failures),
+            )
+        else:
+            logger.info("frontend.log_dir: copied frontend logs from %s into %s", local_dir, self.runtime.log_dir)
 
     def _stage_model(self) -> None:
         """Copy the model from shared storage to node-local storage on every
@@ -901,6 +966,7 @@ class SweepOrchestrator(
 
             # Stage 3: Frontend
             reporter.report(JobStatus.FRONTEND, JobStage.FRONTEND, "Starting frontend")
+            self._prepare_frontend_log_dir()
             frontend_procs = self.start_frontend(registry, stop_event)
             for proc in frontend_procs:
                 registry.add_process(proc)
@@ -997,6 +1063,8 @@ class SweepOrchestrator(
             registry.cleanup()
             # After cleanup so the GPUs are idle before node state is reverted.
             self._run_host_teardown()
+            # Before print_failure_details and postprocess, which read the frontend log from log_dir.
+            self._collect_frontend_logs()
             if exit_code != 0:
                 registry.print_failure_details()
             if restart_summary := supervisor.summary_line():

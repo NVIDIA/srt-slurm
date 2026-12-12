@@ -3108,6 +3108,14 @@ class FrontendConfig:
             ``numactl --cpunodebind=0 --membind=0``. Off by default. Has no
             effect on direct frontends (``sglang``, ``vllm``, aggregate
             ``trtllm_serve``) that launch no separate frontend process.
+        log_dir: Absolute node-local directory (e.g. ``/tmp/srtctl-frontend-logs``)
+            for the Dynamo frontend's log. Unset (default), srun writes
+            ``<node>_frontend_<i>.out`` straight into the job's log directory.
+            Set, srun writes it to ``<log_dir>/<job_id>/`` on the frontend's own
+            node, so a stalled shared-filesystem write cannot block the
+            frontend, and srtctl copies it back to the job's log directory under
+            the usual name at teardown, on success and failure. ``dynamo`` and
+            ``dynamo-direct`` only.
     """
 
     type: str = "dynamo"
@@ -3124,6 +3132,7 @@ class FrontendConfig:
     env: dict[str, str] | None = None
     container_image: str | None = None
     numa_bind: bool = False
+    log_dir: str | None = None
     # trtllm_serve orchestrator (ser.yaml) options; ignored by other frontends.
     ctx_router: dict[str, Any] | None = None  # context_servers.router, e.g. {type: conversation}
     gen_router: dict[str, Any] | None = None  # generation_servers.router
@@ -4075,6 +4084,13 @@ class SrtConfig:
             raise ValidationError(
                 "frontend.router_policy_config requires a Dynamo frontend (frontend.type: dynamo or dynamo-direct)"
             )
+        if self.frontend.log_dir is not None:
+            if frontend is None or not frontend.accepts_log_dir:
+                raise ValidationError(f"frontend.log_dir is not supported with frontend.type: {self.frontend.type}")
+            if not self.frontend.log_dir.startswith("/"):
+                raise ValidationError(
+                    f"frontend.log_dir must be an absolute node-local path, got {self.frontend.log_dir!r}"
+                )
         if frontend is None:
             if self.frontend.client_side_load_balancing:
                 raise ValidationError("frontend.load_balancer: client requires a serving frontend")

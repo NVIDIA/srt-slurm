@@ -67,6 +67,9 @@ class Frontend(ABC):
     #: Whether ``frontend.epp_config`` configures this frontend; ``_validate_frontend`` rejects it otherwise.
     accepts_epp_config: ClassVar[bool] = False
 
+    #: Whether this frontend writes its log to ``frontend.log_dir``; ``_validate_frontend`` rejects it otherwise.
+    accepts_log_dir: ClassVar[bool] = False
+
     #: Role that accepts the public request's model name; None uses decode/agg/prefill order.
     model_name_role: ClassVar[str | None] = None
 

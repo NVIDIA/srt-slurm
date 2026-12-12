@@ -140,6 +140,7 @@ Frontend/router configuration.
 | `env` | dict[str, str] \| None | `None` | Environment variables for frontend processes |
 | `container_image` | str \| None | `None` | Optional router-specific image. Static routers use the model/backend image when omitted. |
 | `numa_bind` | bool | `False` | Prefix the frontend process command with ``numactl --cpunodebind=0 --membind=0``. Off by default. Has no effect on direct frontends (``sglang``, ``vllm``, aggregate ``trtllm_serve``) that launch no separate frontend process. |
+| `log_dir` | str \| None | `None` | Absolute node-local directory (e.g. ``/tmp/srtctl-frontend-logs``) for the Dynamo frontend's log. Unset (default), srun writes ``<node>_frontend_<i>.out`` straight into the job's log directory. Set, srun writes it to ``<log_dir>/<job_id>/`` on the frontend's own node, so a stalled shared-filesystem write cannot block the frontend, and srtctl copies it back to the job's log directory under the usual name at teardown, on success and failure. ``dynamo`` and ``dynamo-direct`` only. |
 | `ctx_router` | dict[str, Any] \| None | `None` | trtllm_serve orchestrator (ser.yaml) options; ignored by other frontends. |
 | `gen_router` | dict[str, Any] \| None | `None` | generation_servers.router |
 | `server_config_extra` | dict[str, Any] \| None | `None` | extra top-level ser.yaml keys |

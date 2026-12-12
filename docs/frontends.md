@@ -109,6 +109,35 @@ An inline document is part of the recipe, so it can be overridden and swept like
 
 See [SGLang Router](sglang-router.md) for detailed architecture.
 
+### Frontend log on node-local disk
+
+The Dynamo frontend writes its log synchronously to stderr, and srun sends that stream to `<log_dir>/<node>_frontend_<i>.out`. When the job's log directory is on a shared filesystem, a write that blocks there blocks the frontend with it, and every request it is serving waits. `frontend.log_dir` moves that file to a directory on the frontend's own node:
+
+```yaml
+frontend:
+  type: dynamo
+  log_dir: /tmp/srtctl-frontend-logs
+```
+
+With it set:
+
+- Before the frontends start, srtctl creates `<frontend.log_dir>/<job_id>/` on every frontend node with one bare-host srun per node (the same launcher as `host_setup`; its output is `host_frontend_log_dir_<node>.out`). srun does not create the directory of `--output`, so a node where this fails fails the job.
+- Each frontend runs with `srun --output <frontend.log_dir>/<job_id>/<node>_frontend_<i>.out`. srun opens that file on the node that runs the step, so the writes go to local disk.
+- On the way out of every job, after the frontends have stopped and before failure details and post-processing, srtctl copies each file to `<log_dir>/<node>_frontend_<i>.out` (the name it has without the option) and removes the node-local copy (`host_frontend_log_copy_<node>.out`). A failed copy is logged with the node, leaves the file where it was, and does not change the job's exit code. If the orchestrator itself is killed before its cleanup runs, nothing is copied.
+
+Readers of the frontend log:
+
+| Reader | With `frontend.log_dir` |
+| --- | --- |
+| Readiness (`/health`, worker URLs) | Unaffected: it polls HTTP and never reads the log. |
+| Failure details at the end of a failed job | Reads `<log_dir>/<node>_frontend_<i>.out` after the copy. |
+| Post-processing (log archive and upload, failure analysis) | Runs after the copy and finds the file under its usual name. |
+| DSight and other post-run tools that glob `*_frontend_*.out` | Find the copied file. |
+| Status log streaming (`reporting.status`) | No live frontend log; the copied file is uploaded by the streamer's remaining flushes during post-processing and its final flush. |
+| `srtctl monitor`, the MCP job tools, `tail -f` on the log directory | No live frontend log while the job runs; read it on the frontend node under `<frontend.log_dir>/<job_id>/`, or in the log directory once the job has ended. |
+
+`frontend.log_dir` must be an absolute path and is rejected for every frontend type other than `dynamo` and `dynamo-direct`. `srtctl dry-run` prints where the frontend log goes. When `SRTCTL_OUTPUT_SUFFIX` is set (two orchestrators in one allocation), the per-job directory is `<job_id><suffix>`.
+
 ### trtllm_serve frontend
 
 `type: trtllm_serve` runs the `trtllm-serve disaggregated` orchestrator as the router (for `engine: trtllm`). Instead of the dynamo request plane, srtctl collects the prefill/decode worker addresses and writes a static `ser.yaml` (`context_servers` = prefill, `generation_servers` = decode), then launches the orchestrator on the head node. The trtllm workers are started as `trtllm-serve` OpenAI servers rather than `dynamo.trtllm`.

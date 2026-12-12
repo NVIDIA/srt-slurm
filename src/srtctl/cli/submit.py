@@ -83,6 +83,7 @@ from srtctl.core.runtime import Nodes, resolve_local_model_mount, resolve_model_
 from srtctl.core.schema import SrtConfig, installs_dynamo
 from srtctl.core.status import create_job_record
 from srtctl.core.validation import preflight_config_variants
+from srtctl.frontends import FRONTEND_NONE, get_frontend
 from srtctl.frontends.dynamo import router_policy_config_path
 from srtctl.launch_plan import LAUNCH_PLAN_FILENAME, write_launch_plan
 from srtctl.ports import FRONTEND_PUBLIC_PORT, MOONCAKE_MASTER_PORT
@@ -307,6 +308,16 @@ def show_config_details(config: SrtConfig) -> None:
     if config.role_backends or config.role_containers:
         for role, backend in config.active_role_backends():
             console.print(f"{role}: engine={backend.type}, container={config.worker_container_for_role(role)}")
+
+    if config.frontend.type != FRONTEND_NONE and get_frontend(config.frontend.type).accepts_log_dir:
+        if config.frontend.log_dir is None:
+            console.print("Frontend log: <log_dir>/<node>_frontend_<i>.out (srun writes it there directly)", crop=False)
+        else:
+            console.print(
+                f"Frontend log: {config.frontend.log_dir}/<job_id>/<node>_frontend_<i>.out on each frontend node "
+                "(frontend.log_dir), copied to <log_dir>/<node>_frontend_<i>.out at teardown",
+                crop=False,
+            )
 
     if config.frontend.type == "dynamo" and not config.dynamo.sidecar:
         from srtctl.backends.trtllm import TRTLLMBackend
