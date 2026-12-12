@@ -3562,6 +3562,7 @@ dependencies = [
  "clap",
  "env_logger",
  "futures",
+ "libc",
  "log",
  "object_store",
  "parquet",
