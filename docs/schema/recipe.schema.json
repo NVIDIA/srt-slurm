@@ -1291,6 +1291,18 @@
           "description": "Header hashed when affinity is on (default ``X-Dynamo-Session-ID``). Set ``X-Correlation-ID`` for clients (e.g. aiperf) that carry the session id in that header instead.",
           "default": "X-Dynamo-Session-ID"
         },
+        "nginx_session_affinity_parent_header": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional parent-session header checked before ``nginx_session_affinity_header`` when affinity is on (e.g. ``X-Dynamo-Parent-Session-ID``). Subagent requests carrying this header hash on the parent session ID so they land on the same frontend as their parent; requests without it fall back to ``nginx_session_affinity_header`` and then ``$request_id``.",
+          "default": null
+        },
         "nginx_keepalive_timeout": {
           "type": "string",
           "description": "Idle timeout for client and upstream keepalive connections in the generated nginx.conf (default \"600s\"). nginx's own default is 75s, which closes a session's connection during the long recorded think-time of an agentic replay; the client's next write on that pooled socket then fails with \"broken pipe\" / \"server disconnected\" and nothing is logged server-side.",

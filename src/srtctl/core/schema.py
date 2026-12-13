@@ -3085,6 +3085,12 @@ class FrontendConfig:
         nginx_session_affinity_header: Header hashed when affinity is on (default
             ``X-Dynamo-Session-ID``). Set ``X-Correlation-ID`` for clients (e.g. aiperf) that
             carry the session id in that header instead.
+        nginx_session_affinity_parent_header: Optional parent-session header checked
+            before ``nginx_session_affinity_header`` when affinity is on (e.g.
+            ``X-Dynamo-Parent-Session-ID``). Subagent requests carrying this header
+            hash on the parent session ID so they land on the same frontend as their
+            parent; requests without it fall back to ``nginx_session_affinity_header``
+            and then ``$request_id``.
         router_policy_config: Dynamo's ``--router-policy-config`` document, as a path or
             inline. A string is a path to the YAML file: relative to srtctl's
             ``configs/`` directory (mounted at ``/configs``), or an absolute path
@@ -3117,6 +3123,7 @@ class FrontendConfig:
     nginx_raise_ulimit: bool = False
     nginx_session_affinity: bool = False
     nginx_session_affinity_header: str = "X-Dynamo-Session-ID"
+    nginx_session_affinity_parent_header: str | None = None
     nginx_keepalive_timeout: str = "600s"
     router_policy_config: dict[str, Any] | str | None = None
     epp_config: dict[str, Any] | None = None
@@ -4091,6 +4098,12 @@ class SrtConfig:
             frontend.validate(self)
         except ValueError as exc:
             raise ValidationError(str(exc)) from exc
+        if self.frontend.nginx_session_affinity_parent_header is not None and not (
+            self.frontend.nginx_session_affinity_parent_header.strip()
+        ):
+            raise ValidationError(
+                "frontend.nginx_session_affinity_parent_header must be a non-empty HTTP header name or null"
+            )
         if self.frontend.client_side_load_balancing:
             ignored = [
                 f"frontend.{item.name}"

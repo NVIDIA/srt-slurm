@@ -128,6 +128,7 @@ def test_client_frontend_load_balancing_warns_about_nginx_settings(caplog):
     nginx_options = {
         "nginx_session_affinity": True,
         "nginx_session_affinity_header": "X-Correlation-ID",
+        "nginx_session_affinity_parent_header": "X-Dynamo-Parent-Session-ID",
         "nginx_raise_ulimit": True,
         "nginx_container": "custom-nginx:1.0",
         "nginx_keepalive_timeout": "30s",
@@ -136,6 +137,13 @@ def test_client_frontend_load_balancing_warns_about_nginx_settings(caplog):
 
     warning = next(message for message in caplog.messages if message.startswith("frontend.load_balancer: client"))
     assert all(f"frontend.{option}" in warning for option in nginx_options)
+
+
+def test_nginx_session_affinity_parent_header_rejects_empty_string():
+    from marshmallow import ValidationError
+
+    with pytest.raises(ValidationError, match=r"frontend\.nginx_session_affinity_parent_header"):
+        _make_config({"frontend": {"nginx_session_affinity_parent_header": "   "}})
 
 
 # "release ... post-process" on one logical line, or the srtslurm.yaml key itself.
