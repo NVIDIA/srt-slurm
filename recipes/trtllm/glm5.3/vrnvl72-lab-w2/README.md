@@ -25,10 +25,10 @@ benchmark client, which share one node.
 | [DEP16 c720 EGM](glm5.3-disagg-4p1d-tp4-dep16-c720-egm-4x256.yaml) | pareto06 | 4 / 4 | 1 / 16 | 720 | 9 |
 | [DEP16 c920 EGM](glm5.3-disagg-5p1d-tp4-dep16-c920-egm-4x256.yaml) | pareto07 | 5 / 4 | 1 / 16 | 920 | 10 |
 
-See the [wave 2 README](../vrnvl72-w2/README.md) for routing and the image. The
-lab recipes use the same image with the GLM-5 megakernel fixed for
-GLM-5.3-NVFP4 (`-glm53mk.sqsh`), except for the optimized DEP16 EGM image below;
-see [RapLab differences](#raplab-differences).
+See the [wave 2 README](../vrnvl72-w2/README.md) for routing. Every recipe uses
+the [optimized EGM image](#optimized-egm-transport), which also carries the
+GLM-5 megakernel fix for GLM-5.3-NVFP4; see
+[RapLab differences](#raplab-differences).
 
 ## EGM over NVLink
 
@@ -55,7 +55,7 @@ for build, HOST_NUMA, Fabric/IMEX and staging requirements.
 
 ### Optimized EGM transport
 
-The DEP16 EGM recipes use
+Every recipe, including the DEP16 EGM recipes, uses
 `/home/rihuo/tensorrt-llm-arm64-feat_rubin-glm5-mega-30454-mooncake-egm-optimization.sqsh`,
 the image used by the
 [optimized c620 FP8 recipe](../vrnvl72-lab-w2-fp8/README.md#optimized-c620-fp8-egm-recipe).
@@ -120,9 +120,10 @@ honors. No Dynamo wheel is installed.
   node. The image, flashinfer cache, Dynamo wheels and the AgentX checkout live
   under `/home/rihuo`, which is mounted at the same path; the aiperf mmap cache
   is `/tmp/aiperf-mmap-cache`.
-- Except for the optimized DEP16 EGM recipes above, the image is wave 2's image
-  with `glm52_plain_layer.py` and `glm52_plain_layer.cu` replaced by a TensorRT-LLM patch that applies the MoE
-  activation global scales in the megakernel. The stock megakernel asserts
+- The image is the optimized EGM image above, not wave 2's. Like the earlier
+  `-glm53mk` image, it replaces `glm52_plain_layer.py` and `glm52_plain_layer.cu`
+  with a TensorRT-LLM patch that applies the MoE activation global scales in the
+  megakernel. The stock megakernel asserts
   `fc31_input_scale == 1`, which holds for GLM-5.2-NVFP4 but not for
   GLM-5.3-NVFP4, so the TP16 c1 decode worker (`TRTLLM_GLM5_MEGAKERNEL=1`) fails
   at startup on the stock image.
@@ -130,11 +131,14 @@ honors. No Dynamo wheel is installed.
   `/etc/environment` names a package index RapLab cannot resolve.
 - Workers pin UCX, MPI and NCCL to the RapLab NICs (`mlx5_0`-`mlx5_2`,
   `mlx5_5`-`mlx5_8`, `mlx5_11`).
-- Every recipe gives the job and each of its steps all host memory on their
-  nodes (`sbatch_directives.mem: 0`, `srun_options.mem: 0`), so neither the
-  native host KV cache nor the EGM providers depend on the cluster's default
-  step memory. The DEP16 recipes also request exclusive nodes for the EGM pools
-  and cap enroot at 8 processors.
+- Every recipe gives the job and its helper steps, including the EGM providers,
+  all host memory on their nodes (`sbatch_directives.mem: 0`,
+  `srun_options.mem: 0`), so they do not depend on the cluster's default step
+  memory. As InferenceX binds them, the prefill and decode worker steps are
+  capped at the node's available host DRAM, 1389437 MiB on `vrnvl72-nv`
+  (`roles.<role>.srun_options.mem: 1389437M`); that still covers the native host
+  KV cache. The DEP16 recipes also request exclusive nodes for the EGM pools and
+  cap enroot at 8 processors.
 - There is no GPU memory-clock host setup, and only the disabled OpenTelemetry
   collector is declared.
 
@@ -146,8 +150,12 @@ The recipes install the local Dynamo wheel through
 build. `reuse_container: true` shares one Pyxis container per image on each node
 instead of extracting the root filesystem for every step; see
 [host memory used by container filesystems](../../../../docs/slurm-faq.md#host-memory-used-by-container-filesystems).
-The benchmark runs `inferencex-agentx-mvp` for 3600 measured seconds, as
-in wave 2.
+The benchmark installs the AgentX harness checkout at `/home/rihuo/agentx-harness`
+(`agentx-v1.0.14`) and runs its `agentx` scenario, as InferenceX's AgentX client
+does. The scenario's defaults give wave 2's workload: 3600 measured seconds, 393
+traces starting 25-75% into their trajectories, seed 42, 10 warmup requests per
+lane and a 300-second idle-gap cap. The recipes pass only the endpoint, model,
+concurrency, dataset, context limit, metrics and output settings.
 
 Set account, partition, network interface and allocation policy in
 `srtslurm.yaml`, and keep participating nodes in one NVLink domain. Walltime is

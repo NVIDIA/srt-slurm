@@ -10,13 +10,14 @@ schema: 2
 name: glm5.3-disagg-1p3d-tp4-tp4-c56
 model:
   path: /raid/common-models/glm-5.3-nvfp4
-  container: /home/rihuo/tensorrt-llm-arm64-rubin-glm5-4bad965-feat_rubin-glm5-mega-30454-mooncake-cuda13-0.3.14.dev20261021-glm53mk.sqsh
+  container: /home/rihuo/tensorrt-llm-arm64-feat_rubin-glm5-mega-30454-mooncake-egm-optimization.sqsh
   precision: nvfp4
 resources:
   gpu_type: vrnvl72
   gpus_per_node: 4
   het_jobs: false
-# The job and every step get all host memory on their nodes, for the native host KV cache.
+# The job and its helper steps get all host memory on their nodes. Prefill and decode steps are
+# capped at the node's available host DRAM (1389437M on vrnvl72-nv), as InferenceX binds them.
 sbatch_directives:
   mem: '0'
 srun_options:
@@ -59,6 +60,8 @@ roles:
     nodes: 1
     workers: 1
     gpus: 4
+    srun_options:
+      mem: 1389437M
     env:
       FLASHINFER_CACHE_DIR: /home/rihuo/flashinfer-1016
       FLASHINFER_WORKSPACE_BASE: /home/rihuo/flashinfer-1016
@@ -156,6 +159,8 @@ roles:
     nodes: 3
     workers: 3
     gpus: 4
+    srun_options:
+      mem: 1389437M
     env:
       FLASHINFER_CACHE_DIR: /home/rihuo/flashinfer-1016
       FLASHINFER_WORKSPACE_BASE: /home/rihuo/flashinfer-1016
@@ -268,33 +273,19 @@ benchmark:
       "/home/rihuo/agentx-harness"
     IFS=',' read -r -a worker_metrics_urls <<< "${AIPERF_SERVER_METRICS_URLS:?Worker metrics URLs were not provided}"
     ulimit -n 600000 2>/dev/null || ulimit -n 65536 2>/dev/null || true
+    # The agentx scenario supplies AgentX's defaults (3600 s, chat streaming, 393 traces,
+    # seed 42, trajectory starts 0.25-0.75, warmup and idle-gap caps, server token counts).
     "$aiperf_venv/bin/aiperf" profile \
-        --scenario inferencex-agentx-mvp \
+        --scenario agentx \
         --server-metrics "${worker_metrics_urls[@]}" \
         --server-metrics-formats json csv parquet jsonl \
         --url "http://$SRT_FRONTEND_HOST:$SRT_FRONTEND_PORT" \
-        --endpoint /v1/chat/completions \
-        --endpoint-type chat \
         --model "$MODEL" \
         --tokenizer "${TOKENIZER:-/model}" \
-        --streaming \
         --concurrency "$CONC" \
-        --benchmark-duration 3600 \
         --public-dataset semianalysis_cc_traces_weka_062126 \
-        --num-dataset-entries 393 \
-        --failed-request-threshold 0.1 \
         --max-context-length 1048576 \
-        --random-seed 42 \
-        --trajectory-start-min-ratio 0.25 \
-        --trajectory-start-max-ratio 0.75 \
-        --use-server-token-count \
-        --no-gpu-telemetry \
         --tokenizer-trust-remote-code \
-        --slice-duration 1.0 \
-        --warmup-requests-per-lane 10 \
-        --warmup-grace-period 1800 \
-        --stats-interval 30 \
-        --trace-idle-gap-cap-seconds 300 \
         --output-artifact-dir /logs/agentic/aiperf_results
   env:
     MODEL: GLM-5.3
