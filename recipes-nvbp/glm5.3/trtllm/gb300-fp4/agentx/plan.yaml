@@ -1,0 +1,106 @@
+# The seven AgentX points of InferenceX PR 5399 (config key
+# glm5.3-fp4-gb300-dynamo-trt-agentic-disagg-mtp-fp8kv) on oci-jhb-slurm-1.
+# Each row is one allocation with a freshly started server, as InferenceX runs it.
+# The override names are upstream's: c480 runs the "c512" override, c640 the "c720"
+# override without the bounce, and c512 the "c640" override.
+#
+#   row   variant                                         nodes  layout
+#   c480  override_3p1d_dep16_c512_b8_mtp6_pool             7    3 DEP4 + DEP16 b8, MTP 6
+#   c720  override_4p1d_dep32_c720_b5_mtp6_pool_bounce     12    4 DEP4 + DEP32 b5, MTP 6, decode bounce on
+#   c640  override_4p1d_dep32_c720_b5_mtp6_pool            12    4 DEP4 + DEP32 b5, MTP 6
+#   c512  override_4p1d_dep32_c640_b4_mtp6_pool            12    4 DEP4 + DEP32 b4, MTP 6
+#   c384  override_4p1d_dep32_c384_b3_mtp6_pool            12    4 DEP4 + DEP32 b3, MTP 6
+#   c46   override_1p4d_tp8_c46_b2_mtp5                     9    1 DEP4 + 4 TP8 b2, MTP 5, stream interval 20
+#   c30   override_1p4d_tp8_c30_b1_mtp5_si60                9    1 DEP4 + 4 TP8 b1, MTP 5
+#
+# Cluster facts for oci-jhb-slurm-1 (tcp_iface, rdma_devices) are the interface and RDMA
+# device names that completed GLM-5.3 AgentX runs there under
+# glm-5-3-nvfp4-gb300-dynamo-trtllm-disagg-agentx-forced-al (submission 01a25078).
+kind: deployment-benchmarking-plan
+key: glm-5-3-nvfp4-gb300-dynamo-trtllm-disagg-agentx-fp8kv
+name: GLM-5.3 NVFP4 GB300 AgentX FP8 KV on JHB, forced MTP acceptance (InferenceX PR 5399)
+description: >-
+  The seven disaggregated Dynamo + TensorRT-LLM AgentX points of InferenceX PR 5399
+  (GLM-5.3 NVFP4, GB300, FP8 KV, DRAM KV offload) on oci-jhb-slurm-1, one allocation
+  per concurrency, with MTP drafts forced at InferenceX's golden acceptance.
+maintainers: [rihuo]
+
+deployments:
+  - glm-5-3-nvfp4-gb300-dynamo-trtllm-disagg-agentx-fp8kv
+models:
+  # nvidia/GLM-5.3-NVFP4 at revision e3b8f9f2, already run on oci-jhb-slurm-1.
+  - lair-nvidia-glm-5-3-nvfp4-92f3704b:1
+clusters:
+  # batch caps a job at 14400 s, the deployment's time limit; its NVL72 blocks are 18
+  # nodes, so the 12-node points fit in one block.
+  - {cluster: oci-jhb-slurm-1, partition: batch}
+
+matrix:
+  strategy: explicit
+  parameters:
+    - recipe_variant: override_3p1d_dep16_c512_b8_mtp6_pool
+      conc: '480'
+      duration: '3600'
+      srt_repo: https://github.com/NVIDIA/srt-slurm
+      # The srt-slurm commit InferenceX runs this PR with (its utils/srt-slurm submodule).
+      srt_commit: e2b674a7c3b1b0d01cef607fdeff823a06253b58
+      # The PR's merge base on InferenceX main; the PR changes no AgentX client code.
+      inferencex_ref: 8a4bef40012d6f4fc906eb8dced7771e3728d31f
+      tcp_iface: eth0
+      rdma_devices: rdma_vf_rail0,rdma_vf_rail1,rdma_vf_rail2,rdma_vf_rail3
+    - recipe_variant: override_4p1d_dep32_c720_b5_mtp6_pool_bounce
+      conc: '720'
+      duration: '3600'
+      srt_repo: https://github.com/NVIDIA/srt-slurm
+      srt_commit: e2b674a7c3b1b0d01cef607fdeff823a06253b58
+      inferencex_ref: 8a4bef40012d6f4fc906eb8dced7771e3728d31f
+      tcp_iface: eth0
+      rdma_devices: rdma_vf_rail0,rdma_vf_rail1,rdma_vf_rail2,rdma_vf_rail3
+    - recipe_variant: override_4p1d_dep32_c720_b5_mtp6_pool
+      conc: '640'
+      duration: '3600'
+      srt_repo: https://github.com/NVIDIA/srt-slurm
+      srt_commit: e2b674a7c3b1b0d01cef607fdeff823a06253b58
+      inferencex_ref: 8a4bef40012d6f4fc906eb8dced7771e3728d31f
+      tcp_iface: eth0
+      rdma_devices: rdma_vf_rail0,rdma_vf_rail1,rdma_vf_rail2,rdma_vf_rail3
+    - recipe_variant: override_4p1d_dep32_c640_b4_mtp6_pool
+      conc: '512'
+      duration: '3600'
+      srt_repo: https://github.com/NVIDIA/srt-slurm
+      srt_commit: e2b674a7c3b1b0d01cef607fdeff823a06253b58
+      inferencex_ref: 8a4bef40012d6f4fc906eb8dced7771e3728d31f
+      tcp_iface: eth0
+      rdma_devices: rdma_vf_rail0,rdma_vf_rail1,rdma_vf_rail2,rdma_vf_rail3
+    - recipe_variant: override_4p1d_dep32_c384_b3_mtp6_pool
+      conc: '384'
+      duration: '3600'
+      srt_repo: https://github.com/NVIDIA/srt-slurm
+      srt_commit: e2b674a7c3b1b0d01cef607fdeff823a06253b58
+      inferencex_ref: 8a4bef40012d6f4fc906eb8dced7771e3728d31f
+      tcp_iface: eth0
+      rdma_devices: rdma_vf_rail0,rdma_vf_rail1,rdma_vf_rail2,rdma_vf_rail3
+    - recipe_variant: override_1p4d_tp8_c46_b2_mtp5
+      conc: '46'
+      duration: '3600'
+      srt_repo: https://github.com/NVIDIA/srt-slurm
+      srt_commit: e2b674a7c3b1b0d01cef607fdeff823a06253b58
+      inferencex_ref: 8a4bef40012d6f4fc906eb8dced7771e3728d31f
+      tcp_iface: eth0
+      rdma_devices: rdma_vf_rail0,rdma_vf_rail1,rdma_vf_rail2,rdma_vf_rail3
+    - recipe_variant: override_1p4d_tp8_c30_b1_mtp5_si60
+      conc: '30'
+      duration: '3600'
+      srt_repo: https://github.com/NVIDIA/srt-slurm
+      srt_commit: e2b674a7c3b1b0d01cef607fdeff823a06253b58
+      inferencex_ref: 8a4bef40012d6f4fc906eb8dced7771e3728d31f
+      tcp_iface: eth0
+      rdma_devices: rdma_vf_rail0,rdma_vf_rail1,rdma_vf_rail2,rdma_vf_rail3
+
+metadata:
+  origin: inferencex
+  source_pr: https://github.com/SemiAnalysisAI/InferenceX/pull/5399
+  source_commit: 114de0156760b34eb5e5e67fe7dcff066faeae45
+  source_config_key: glm5.3-fp4-gb300-dynamo-trt-agentic-disagg-mtp-fp8kv
+
+tags: [srt, inferencex, agentx, gb300, glm5.3, override, forced-acceptance]

@@ -1,0 +1,1190 @@
+# InferenceX PR 5399 as an NVBP srt-deployment: GLM-5.3 NVFP4 on GB300, Dynamo +
+# TensorRT-LLM disaggregated, AgentX, seven points from one override recipe.
+#
+# The recipe is the PR's own file, inferencex-e2e/benchmarks/multi_node/srt-slurm-recipes/
+# glm5.3/trtllm/gb300-fp4/agentx/dynamo-trt-disagg-variants.yaml at 114de015. Every
+# engine, frontend and role setting is kept as written. The edits are marked `# NVBP:`:
+#   - base: name, model and benchmark.type/command, which InferenceX's launcher binds;
+#   - base: the benchmark.env values InferenceX's workflow exports to the AgentX client;
+#   - each override: TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS on prefill and decode,
+#     the golden acceptance InferenceX's launcher forces for AgentX throughput runs;
+#   - each override: the topology values the AgentX summary reads;
+#   - gb300-nv's NIC (enP22s22f0np0) and IB rails (mlx5_0..3) become the <<tcp_iface>>
+#     and <<rdma_devices>> inputs, which the plan sets for its cluster;
+#   - base prefill and decode: UCX_NET_DEVICES lists oci-jhb's IB rails and eth0, and MPI's
+#     UCX uses rails 0 and 2 with rc,ud,sm,self (upstream: gb300-nv's TCP NIC, MPI over tcp);
+#     OMPI_MCA_pml and OMPI_MCA_btl are removed (upstream: ob1 and self,tcp).
+#   - engine: numa_memory_bind: preferred alongside the upstream numa_cpu_bind: true.
+#   - each KV-pool override: upstream's UCX_CUDA_COPY_DMABUF: 'no' removed on prefill and decode.
+kind: srt-deployment
+key: glm-5-3-nvfp4-gb300-dynamo-trtllm-disagg-agentx-fp8kv
+name: GLM-5.3 NVFP4 GB300 Dynamo TRT-LLM disagg AgentX, FP8 KV (InferenceX PR 5399)
+description: >-
+  InferenceX AgentX (agentic-coding trace replay) against GLM-5.3 NVFP4 on GB300:
+  Dynamo + TensorRT-LLM disaggregated prefill/decode with NIXL KV transfer, FP8 KV
+  cache on both roles, a 1M-token context, DRAM KV offload and MTP at InferenceX's
+  golden acceptance. Seven topologies (3 DEP4 + DEP16, 4 DEP4 + DEP32, 1 DEP4 + 4 TP8)
+  from one srt-slurm override recipe, selected per plan row with recipe_variant.
+maintainers: [rihuo]
+tags: [srt, inferencex, agentx, dynamo, trtllm, gb300, glm5.3, override, forced-acceptance]
+result_profile: agentx/v1
+
+metadata:
+  origin: inferencex
+  source_pr: https://github.com/SemiAnalysisAI/InferenceX/pull/5399
+  source_commit: 114de0156760b34eb5e5e67fe7dcff066faeae45
+  source_recipe: inferencex-e2e/benchmarks/multi_node/srt-slurm-recipes/glm5.3/trtllm/gb300-fp4/agentx/dynamo-trt-disagg-variants.yaml
+  source_config_key: glm5.3-fp4-gb300-dynamo-trt-agentic-disagg-mtp-fp8kv
+  srt_slurm_commit: e2b674a7c3b1b0d01cef607fdeff823a06253b58
+  forced_acceptance_source: InferenceX infx/srt_slurm/synthetic_acceptance.py; infx/golden_al_distribution/glm-5.3-nvfp4__mtp__native__default-default.yaml
+
+containers:
+  # NVBP's container staging imports this image on the cluster (enroot, by digest, with
+  # the tag as fallback), stores the .sqsh on the cluster's storage before the job starts,
+  # and points the recipe's `model` alias at that file. No node pulls from nvcr.io at job
+  # start. Every container of the job uses it: frontend, workers and the AgentX client.
+  model:
+    strategy: image
+    image: nvcr.io/nvidia/tensorrt-llm/release:glm5.3-1.4.0rc5.dev202612011737@sha256:fb77e228e154560a4d4c6b524585a00c9cb34c055f9bd357e483675ec4706ca4
+
+inputs:
+  - {name: srt_repo, type: str, required: true, description: srt-slurm source repository}
+  - {name: srt_commit, type: str, required: true, description: full srt-slurm commit SHA}
+  - name: recipe_variant
+    type: str
+    required: true
+    description: The override_<name> section of the recipe this row runs.
+  - {name: conc, type: str, required: true, description: 'AgentX CONC, one concurrency per allocation'}
+  - {name: duration, type: str, required: true, description: AgentX DURATION in seconds (InferenceX default 3600)}
+  - name: inferencex_ref
+    type: str
+    required: true
+    description: AGENTX_INFERENCEX_REF, the full InferenceX commit SHA the AgentX launcher clones.
+  - name: tcp_iface
+    type: str
+    required: true
+    description: >-
+      The node's TCP interface, for UCX, NCCL and MPI bootstrap and Dynamo's TCP request,
+      response and event planes. A cluster fact, so the plan sets it (upstream gb300-nv:
+      enP22s22f0np0).
+  - name: rdma_devices
+    type: str
+    required: true
+    description: >-
+      The four IB rails as comma-separated RDMA device names, for NCCL_IB_HCA and the KV
+      pool's transfer agent. A cluster fact, so the plan sets it (upstream gb300-nv:
+      mlx5_0,mlx5_1,mlx5_2,mlx5_3).
+
+requires:
+  compute:
+    # The Slurm time limit of each row's allocation: InferenceX's gb300-nv lane (4:00:00),
+    # also the cap of the batch partition on oci-jhb-slurm-1. Nodes come from each
+    # variant's roles: 7 (c480), 12 (c720, c640, c512, c384) or 9 (c46, c30).
+    time_limit_seconds: 14400
+
+script: |
+  set -euo pipefail
+  : {srt_repo}
+  : {srt_commit}
+  srtctl apply -f - -y --json --no-preflight < "$NVBP_RECIPE_PATH" > "$NVBP_SUBMIT_JSON"
+
+recipe: |
+  schema: 2
+
+  base:
+    # NVBP: names the run and fills the weights path; the image is the deployment's
+    # `containers.model`. InferenceX's launcher writes these three from nvidia-master.yaml.
+    name: <<run_name>>
+    model:
+      path: <<model_path>>
+      container: model
+      precision: fp4
+    dynamo:
+      install: true
+      source:
+        wheel: 1.7.0.dev20261030
+      request_plane: tcp
+      sidecar: true
+      sidecar_args:
+      - --grpc-connections
+      - '8'
+      - --grpc-startup-deadline-secs
+      - '3600'
+    health_check:
+      max_attempts: 720
+      interval_seconds: 10
+    resources:
+      gpu_type: gb300
+      gpus_per_node: 4
+    engine:
+      type: trtllm
+      publish_metrics: true
+      served_model_name: GLM-5.3-NVFP4
+      numa_cpu_bind: true
+      # NVBP: prefer the GPU's NUMA node for memory, falling back to other nodes when it is full
+      # (upstream: unset, so prefill and decode run under numactl -m 0,1).
+      numa_memory_bind: preferred
+    roles:
+      prefill:
+        gpus: 4
+        env:
+          HF_HUB_OFFLINE: '1'
+          TRANSFORMERS_OFFLINE: '1'
+          TQDM_DISABLE: '1'
+          HF_HUB_DISABLE_PROGRESS_BARS: '1'
+          TLLM_LOG_LEVEL: INFO
+          TRTLLM_SERVER_DISABLE_GC: '1'
+          TRTLLM_WORKER_DISABLE_GC: '1'
+          TRTLLM_ENABLE_PDL: '1'
+          NCCL_GRAPH_MIXING_SUPPORT: '0'
+          MIMALLOC_PURGE_DELAY: '0'
+          PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+          TRTLLM_FUSED_DSA_METADATA: '1'
+          TRTLLM_DSA_INDEXER_BF16: '1'
+          TRTLLM_SERVE_ENABLE_MSGSPEC: '1'
+          TLLM_ADP_ROUTER_MATCH_RATE_THRESHOLD: '0.10'
+          TRTLLM_KV_CACHE_TRANSFER_TIMEOUT_SEC: '600'
+          UCX_CUDA_IPC_ENABLE_MNNVL: y
+          UCX_RNDV_SCHEME: put_zcopy
+          TRTLLM_KVCACHE_SEND_BUFFER_COUNT: '1'
+          TRTLLM_KVCACHE_RECV_BUFFER_COUNT: '1'
+          DYN_TRTLLM_ENABLE_ATTENTION_DP: '1'
+          DYN_ENGINE_CONV_AFFINITY: '1'
+          DYN_TOKENIZER: fastokens
+          DYN_PUBLISH_KV_EVENTS: '0'
+          UCX_TLS: cuda_ipc,cuda_copy,sm,self,tcp
+          # NVBP: oci-jhb's IB rails and TCP NIC (upstream: enP22s22f0np0, gb300-nv's TCP NIC).
+          UCX_NET_DEVICES: 'rdma_vf_rail0:1,rdma_vf_rail1:1,rdma_vf_rail2:1,rdma_vf_rail3:1,eth0'
+          # NVBP: the cluster's NIC and IB rails, from the plan (upstream gb300-nv values in
+          # the inputs' descriptions).
+          NCCL_SOCKET_IFNAME: <<tcp_iface>>
+          NCCL_IB_HCA: <<rdma_devices>>
+          # NVBP: MPI's UCX over oci-jhb's IB rails (upstream: gb300-nv's TCP NIC with tcp,sm,self).
+          MPI_UCX_NET_DEVICES: 'rdma_vf_rail0:1,rdma_vf_rail2:1'
+          MPI_UCX_TLS: rc,ud,sm,self
+          PMIX_MCA_gds: hash
+          # NVBP: upstream's OMPI_MCA_pml: ob1 and OMPI_MCA_btl: self,tcp removed, so Open MPI
+          # chooses its own pml and btl.
+          OMPI_MCA_btl_tcp_if_include: <<tcp_iface>>
+          TLLM_PROFILE_LOG_RANKS: '0'
+          DYN_TCP_RPC_HOST: <<tcp_iface>>
+          DYN_TCP_RESPONSE_STREAM_HOST: <<tcp_iface>>
+          DYN_EVENT_PLANE_HOST: <<tcp_iface>>
+        args:
+          attention_dp_config:
+            enable_kv_cache_aware_routing: false
+            kv_cache_routing_conversation_affinity: true
+            kv_cache_routing_max_sessions: 65536
+          cache_transceiver_config:
+            agent_bounce_buffer_enable: true
+            agent_bounce_params:
+              max_average_descriptor_size: 4MB
+              min_descriptor_count: '1'
+            backend: NIXL
+            kv_cache_bounce_size_mb: 1024
+            kv_transfer_timeout_ms: 600000
+            max_tokens_in_buffer: 1048576
+            transceiver_runtime: PYTHON
+          cuda_graph_config: null
+          enable_attention_dp: true
+          enable_chunked_prefill: true
+          enable_iter_perf_stats: true
+          iter_perf_stats_interval: 40
+          kv_cache_config:
+            dtype: fp8
+            enable_block_reuse: true
+            event_buffer_max_size: 0
+            tokens_per_block: 64
+          max_batch_size: 256
+          max_num_tokens: 8192
+          max_seq_len: 1048576
+          moe_expert_parallel_size: 4
+          num_postprocess_workers: 8
+          pipeline_parallel_size: 1
+          print_iter_log: true
+          return_perf_metrics: true
+          scheduler_config:
+            capacity_scheduler_policy: MAX_UTILIZATION
+          sparse_attention_config:
+            algorithm: dsa
+            enable_heuristic_topk: true
+          speculative_config:
+            decoding_type: MTP
+            max_draft_len: 5
+          tensor_parallel_size: 4
+          trust_remote_code: true
+          stream_interval: 20
+      decode:
+        env:
+          HF_HUB_OFFLINE: '1'
+          TRANSFORMERS_OFFLINE: '1'
+          TQDM_DISABLE: '1'
+          HF_HUB_DISABLE_PROGRESS_BARS: '1'
+          TLLM_LOG_LEVEL: INFO
+          TRTLLM_SERVER_DISABLE_GC: '1'
+          TRTLLM_WORKER_DISABLE_GC: '1'
+          TRTLLM_ENABLE_PDL: '1'
+          NCCL_GRAPH_MIXING_SUPPORT: '0'
+          MIMALLOC_PURGE_DELAY: '0'
+          PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+          TRTLLM_FUSED_DSA_METADATA: '1'
+          TRTLLM_DSA_INDEXER_BF16: '1'
+          TRTLLM_SERVE_ENABLE_MSGSPEC: '1'
+          TLLM_ADP_ROUTER_MATCH_RATE_THRESHOLD: '0.10'
+          TRTLLM_KV_CACHE_TRANSFER_TIMEOUT_SEC: '600'
+          UCX_CUDA_IPC_ENABLE_MNNVL: y
+          UCX_RNDV_SCHEME: put_zcopy
+          TRTLLM_KVCACHE_SEND_BUFFER_COUNT: '1'
+          TRTLLM_KVCACHE_RECV_BUFFER_COUNT: '1'
+          DYN_TRTLLM_ENABLE_ATTENTION_DP: '1'
+          DYN_TOKENIZER: fastokens
+          DYN_PUBLISH_KV_EVENTS: '0'
+          UCX_TLS: cuda_ipc,cuda_copy,sm,self,tcp
+          # NVBP: oci-jhb's IB rails and TCP NIC (upstream: enP22s22f0np0, gb300-nv's TCP NIC).
+          UCX_NET_DEVICES: 'rdma_vf_rail0:1,rdma_vf_rail1:1,rdma_vf_rail2:1,rdma_vf_rail3:1,eth0'
+          # NVBP: the cluster's NIC and IB rails, from the plan.
+          NCCL_SOCKET_IFNAME: <<tcp_iface>>
+          NCCL_IB_HCA: <<rdma_devices>>
+          # NVBP: MPI's UCX over oci-jhb's IB rails (upstream: gb300-nv's TCP NIC with tcp,sm,self).
+          MPI_UCX_NET_DEVICES: 'rdma_vf_rail0:1,rdma_vf_rail2:1'
+          MPI_UCX_TLS: rc,ud,sm,self
+          PMIX_MCA_gds: hash
+          # NVBP: upstream's OMPI_MCA_pml: ob1 and OMPI_MCA_btl: self,tcp removed, so Open MPI
+          # chooses its own pml and btl.
+          OMPI_MCA_btl_tcp_if_include: <<tcp_iface>>
+          DYN_TCP_RPC_HOST: <<tcp_iface>>
+          DYN_TCP_RESPONSE_STREAM_HOST: <<tcp_iface>>
+          DYN_EVENT_PLANE_HOST: <<tcp_iface>>
+        args:
+          cache_transceiver_config:
+            backend: NIXL
+            transceiver_runtime: PYTHON
+            agent_bounce_buffer_enable: true
+            agent_bounce_params:
+              max_average_descriptor_size: 4MB
+              min_descriptor_count: '1'
+            max_tokens_in_buffer: 1048576
+            kv_transfer_timeout_ms: 600000
+            kv_cache_bounce_size_mb: 1024
+          cuda_graph_config:
+            enable_padding: true
+          trust_remote_code: true
+          kv_cache_config:
+            iteration_stats_interval: 20
+            enable_block_reuse: false
+            event_buffer_max_size: 0
+            host_cache_size: 0
+            tokens_per_block: 64
+            dtype: fp8
+          max_num_tokens: 128
+          max_seq_len: 1048576
+          moe_config:
+            use_low_precision_moe_combine: true
+          num_postprocess_workers: 4
+          pipeline_parallel_size: 1
+          print_iter_log: true
+          enable_iter_perf_stats: true
+          iter_perf_stats_interval: 40
+          return_perf_metrics: true
+          sparse_attention_config:
+            algorithm: dsa
+            enable_heuristic_topk: true
+            use_cute_dsl_paged_mqa_logits: true
+            use_cute_dsl_topk: true
+          speculative_config:
+            decoding_type: MTP
+            max_draft_len: 5
+          stream_interval: 20
+    frontend:
+      type: dynamo
+      enable_multiple_frontends: false
+      env:
+        ETCD_LEASE_TTL: '120'
+        DYN_ROUTER_QUEUE_THRESHOLD: None
+        DYN_ROUTER_TEMPERATURE: '0'
+        DYN_TOKENIZER_CACHE: '1'
+        DYN_TOKENIZER_CACHE_BYTES: '1073741824'
+        DYN_TOKENIZER: fastokens
+        DYN_TCP_REQUEST_TIMEOUT: '30'
+        DYN_LOG: warn
+        DYN_ROUTER_DECODE_ACTIVE_REQUEST_WEIGHT: '100000'
+        # NVBP: the cluster's NIC, from the plan.
+        DYN_TCP_RPC_HOST: <<tcp_iface>>
+        DYN_TCP_RESPONSE_STREAM_HOST: <<tcp_iface>>
+        DYN_EVENT_PLANE_HOST: <<tcp_iface>>
+      args:
+        router-mode: kv
+        no-kv-events: true
+        active-decode-blocks-threshold: None
+        active-prefill-tokens-threshold: None
+        active-prefill-tokens-threshold-frac: None
+    benchmark:
+      # NVBP: srt-slurm's own AgentX launcher. It clones InferenceX at
+      # AGENTX_INFERENCEX_REF and runs benchmarks/srt_agentic.sh, the client InferenceX CI
+      # runs, inside the model container.
+      type: custom
+      command: /benchmarks/agentx.sh
+      env:
+        # NVBP: what InferenceX's workflow exports for this config key from
+        # nvidia-master.yaml (infx/srt_slurm/generate.py point_environment). Each override
+        # adds its worker shape and RESULT_FILENAME.
+        MODEL: nvidia/GLM-5.3-NVFP4
+        MODEL_PREFIX: glm5.3
+        FRAMEWORK: dynamo-trt
+        PRECISION: fp4
+        IMAGE: nvcr.io/nvidia/tensorrt-llm/release:glm5.3-1.4.0rc5.dev202612011737@sha256:fb77e228e154560a4d4c6b524585a00c9cb34c055f9bd357e483675ec4706ca4
+        RUNNER_TYPE: gb300
+        SCENARIO_TYPE: agentic-coding
+        IS_AGENTIC: '1'
+        IS_MULTINODE: 'true'
+        DISAGG: 'true'
+        SPEC_DECODING: mtp
+        SPEC_ALGORITHM: mtp
+        SPEC_DRAFT_MODEL: native
+        KV_OFFLOADING: dram
+        KV_OFFLOAD_BACKEND: native
+        KV_OFFLOAD_BACKEND_METADATA: '{"name": "native", "version": "1.4.0rc5+g095d87ef"}'
+        ROUTER_METADATA: '{"name": "dynamo-router", "version": "1.7.0.dev20261030"}'
+        KV_P2P_TRANSFER: nixl
+        PREFILL_PP_SIZE: '1'
+        DECODE_PP_SIZE: '1'
+        CONC: '<<conc>>'
+        DURATION: '<<duration>>'
+        AGENTX_INFERENCEX_REF: '<<inferencex_ref>>'
+        # The PR's own benchmark settings.
+        AIPERF_REQUIRED_SERVER_METRIC_PREFIX: trtllm_kv_cache_utilization
+        AIPERF_DYNAMO_SESSION_TIMEOUT_SECONDS: '14400'
+        SERVED_MODEL_NAME: GLM-5.3-NVFP4
+        AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID: 'true'
+        AIPERF_USE_DYNAMO_CONV_AWARE_ROUTING: '0'
+        AIPERF_MAX_CONTEXT_LENGTH: '1048576'
+
+  # c480 in the plan.
+  override_3p1d_dep16_c512_b8_mtp6_pool:
+    name: dynamo-disagg-gb300-3p1d-dep16-c512-b8-mtp6-pool-fp8kv
+    roles:
+      prefill:
+        env:
+          UCX_TLS: rc,ud,cuda_ipc,cuda_copy,sm,self,tcp
+          UCX_CUDA_IPC_CACHE_MAX_REGIONS: '65536'
+          TRTLLM_THROWAWAY_TOPK: '1'
+          # NVBP: upstream's UCX_CUDA_COPY_DMABUF: 'no' removed (UCX default: try), so the KV pool can
+          # register GPU memory with the IB rails through dmabuf where nvidia-peermem is absent.
+          # NVBP: InferenceX golden AL 3.70 (glm-5.3-nvfp4 MTP, 6 draft tokens, thinking_on);
+          # TensorRT-LLM forces AL - 1 accepted drafts.
+          TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS: '2.7'
+        args:
+          kv_cache_config:
+            iteration_stats_interval: 20
+            free_gpu_memory_fraction: 0.75
+            host_cache_size: 0
+            use_kv_cache_manager_v2: true
+          moe_config:
+            backend: MEGAMOE_CUTEDSL
+          scheduler_config:
+            context_chunking_policy: EQUAL_PROGRESS
+            context_scheduling_policy: shortest_uncached_first
+            context_starvation_iterations: 64
+          speculative_config:
+            max_draft_len: 6
+          stream_interval: 60
+          disable_overlap_scheduler: false
+          prefill_cuda_graph_backend: breakable
+          prefill_capture_num_tokens:
+          - 256
+          - 512
+          - 1024
+          - 2048
+          - 3072
+          - 4096
+          - 6144
+          - 8192
+          kv_pool_config:
+            role: context
+            master_address_file: /logs/kv_pool.master.addr
+            host_memory: 206158430208
+            gpu_room: ctx
+            check: false
+            transport_parameters:
+              device_list: <<rdma_devices>>
+              engine_config: '[T]LS=^cuda_ipc'
+        nodes: 3
+        workers: 3
+      decode:
+        env:
+          UCX_TLS: rc,ud,cuda_ipc,cuda_copy,sm,self,tcp
+          TLLM_PROFILE_LOG_RANKS: 0,4,8,12
+          UCX_CUDA_IPC_CACHE_MAX_REGIONS: '65536'
+          PYTORCH_KERNEL_CACHE_PATH: /tmp/pt_kernels
+          # NVBP: upstream's UCX_CUDA_COPY_DMABUF: 'no' removed (UCX default: try), so the KV pool can
+          # register GPU memory with the IB rails through dmabuf where nvidia-peermem is absent.
+          # NVBP: golden AL 3.70 at MTP 6, as on prefill.
+          TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS: '2.7'
+        args:
+          cache_transceiver_config:
+            agent_bounce_buffer_enable: null
+            agent_bounce_params: null
+            kv_cache_bounce_size_mb: 0
+          cuda_graph_config:
+            batch_sizes:
+            - 1
+            - 2
+            - 3
+            - 4
+            - 5
+            - 6
+            - 7
+            - 8
+          kv_cache_config:
+            free_gpu_memory_fraction: 0.9
+            use_kv_cache_manager_v2: true
+          moe_config:
+            backend: MEGAMOE_CUTEDSL
+          speculative_config:
+            max_draft_len: 6
+          stream_interval: 60
+          enable_attention_dp: true
+          enable_lm_head_tp_in_adp: true
+          max_batch_size: 8
+          moe_expert_parallel_size: 16
+          tensor_parallel_size: 16
+          scheduler_config:
+            capacity_scheduler_policy: GUARANTEED_NO_EVICT
+          kv_pool_config:
+            role: generation
+            master_address_file: /logs/kv_pool.master.addr
+            host_memory: 188978561024
+            gpu_room: ctx
+            check: false
+            transport_parameters:
+              device_list: <<rdma_devices>>
+              engine_config: '[T]LS=^cuda_ipc'
+          attention_dp_config:
+            enable_kv_balanced_admission: true
+        nodes: 4
+        workers: 1
+        gpus: 16
+    frontend:
+      env:
+        DYN_ROUTER_SESSION_AFFINITY_TTL_SECS: '14400'
+        DYN_ROUTER_SESSION_AFFINITY_MODE: soft
+      placement:
+        node: first_decode
+      router_policy_config:
+        worker_selection:
+          decode: decode-least-loaded
+          instances:
+          - name: decode-least-loaded
+            type: dynamo-two-tier-cost-fn
+            parameters:
+              balance_abs_threshold: 1
+              balance_rel_threshold: 1.1
+    benchmark:
+      placement:
+        node: last_decode
+      env:
+        # NVBP: the worker shape and experiment name InferenceX derives for this point.
+        RESULT_FILENAME: glm5.3_p3x4ep4dpa_d1x16ep16dpa_conc<<conc>>_kvdram-native
+        PREFILL_NUM_WORKERS: '3'
+        PREFILL_GPUS_PER_WORKER: '4'
+        PREFILL_TP: '4'
+        PREFILL_EP: '4'
+        PREFILL_DP_ATTN: 'true'
+        DECODE_NUM_WORKERS: '1'
+        DECODE_GPUS_PER_WORKER: '16'
+        DECODE_TP: '16'
+        DECODE_EP: '16'
+        DECODE_DP_ATTN: 'true'
+    observability:
+      tachometer:
+        enabled: false
+
+  # c720 in the plan.
+  override_4p1d_dep32_c720_b5_mtp6_pool_bounce:
+    name: dynamo-disagg-gb300-4p1d-dep32-c720-b5-mtp6-pool-fp8kv-bounce
+    roles:
+      prefill:
+        env:
+          UCX_TLS: rc,ud,cuda_ipc,cuda_copy,sm,self,tcp
+          UCX_CUDA_IPC_CACHE_MAX_REGIONS: '32768'
+          TRTLLM_THROWAWAY_TOPK: '1'
+          # NVBP: upstream's UCX_CUDA_COPY_DMABUF: 'no' removed (UCX default: try), so the KV pool can
+          # register GPU memory with the IB rails through dmabuf where nvidia-peermem is absent.
+          # NVBP: InferenceX golden AL 3.70 (glm-5.3-nvfp4 MTP, 6 draft tokens, thinking_on);
+          # TensorRT-LLM forces AL - 1 accepted drafts.
+          TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS: '2.7'
+        args:
+          kv_cache_config:
+            iteration_stats_interval: 20
+            free_gpu_memory_fraction: 0.75
+            host_cache_size: 0
+            use_kv_cache_manager_v2: true
+          moe_config:
+            backend: MEGAMOE_CUTEDSL
+          scheduler_config:
+            context_chunking_policy: EQUAL_PROGRESS
+            context_scheduling_policy: shortest_uncached_first
+            context_starvation_iterations: 64
+          speculative_config:
+            max_draft_len: 6
+          stream_interval: 60
+          disable_overlap_scheduler: false
+          prefill_cuda_graph_backend: breakable
+          prefill_capture_num_tokens:
+          - 256
+          - 512
+          - 1024
+          - 2048
+          - 3072
+          - 4096
+          - 6144
+          - 8192
+          kv_pool_config:
+            role: context
+            master_address_file: /logs/kv_pool.master.addr
+            host_memory: 206158430208
+            gpu_room: ctx
+            check: false
+            transport_parameters:
+              device_list: <<rdma_devices>>
+              engine_config: '[T]LS=^cuda_ipc'
+        nodes: 4
+        workers: 4
+      decode:
+        env:
+          UCX_TLS: rc,ud,cuda_ipc,cuda_copy,sm,self,tcp
+          TLLM_PROFILE_LOG_RANKS: 0,8,16,24
+          UCX_CUDA_IPC_CACHE_MAX_REGIONS: '32768'
+          PYTORCH_KERNEL_CACHE_PATH: /tmp/pt_kernels
+          # NVBP: upstream's UCX_CUDA_COPY_DMABUF: 'no' removed (UCX default: try), so the KV pool can
+          # register GPU memory with the IB rails through dmabuf where nvidia-peermem is absent.
+          # NVBP: golden AL 3.70 at MTP 6, as on prefill.
+          TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS: '2.7'
+        args:
+          # Without the bounce each new decode KV region is a fabric import, slow enough on gb300-nv to push c720's
+          # TTFT p90 over 10 s.
+          cache_transceiver_config:
+            agent_bounce_buffer_enable: true
+            agent_bounce_params:
+              max_average_descriptor_size: 4MB
+              min_descriptor_count: '1'
+            kv_cache_bounce_size_mb: 1024
+          cuda_graph_config:
+            batch_sizes:
+            - 1
+            - 2
+            - 3
+            - 4
+            - 5
+          kv_cache_config:
+            free_gpu_memory_fraction: 0.9
+            use_kv_cache_manager_v2: true
+          moe_config:
+            backend: MEGAMOE_CUTEDSL
+          speculative_config:
+            max_draft_len: 6
+          stream_interval: 60
+          enable_attention_dp: true
+          enable_lm_head_tp_in_adp: true
+          max_batch_size: 5
+          moe_expert_parallel_size: 32
+          tensor_parallel_size: 32
+          scheduler_config:
+            capacity_scheduler_policy: GUARANTEED_NO_EVICT
+          kv_pool_config:
+            role: generation
+            master_address_file: /logs/kv_pool.master.addr
+            host_memory: 188978561024
+            gpu_room: ctx
+            check: false
+            transport_parameters:
+              device_list: <<rdma_devices>>
+              engine_config: '[T]LS=^cuda_ipc'
+          attention_dp_config:
+            enable_kv_balanced_admission: true
+        nodes: 8
+        workers: 1
+        gpus: 32
+    frontend:
+      env:
+        DYN_ROUTER_SESSION_AFFINITY_TTL_SECS: '14400'
+        DYN_ROUTER_SESSION_AFFINITY_MODE: soft
+      placement:
+        node: first_decode
+      router_policy_config:
+        worker_selection:
+          decode: decode-least-loaded
+          instances:
+          - name: decode-least-loaded
+            type: dynamo-two-tier-cost-fn
+            parameters:
+              balance_abs_threshold: 1
+              balance_rel_threshold: 1.1
+    benchmark:
+      placement:
+        node: last_decode
+      env:
+        # NVBP: the worker shape and experiment name InferenceX derives for this point.
+        RESULT_FILENAME: glm5.3_p4x4ep4dpa_d1x32ep32dpa_conc<<conc>>_kvdram-native
+        PREFILL_NUM_WORKERS: '4'
+        PREFILL_GPUS_PER_WORKER: '4'
+        PREFILL_TP: '4'
+        PREFILL_EP: '4'
+        PREFILL_DP_ATTN: 'true'
+        DECODE_NUM_WORKERS: '1'
+        DECODE_GPUS_PER_WORKER: '32'
+        DECODE_TP: '32'
+        DECODE_EP: '32'
+        DECODE_DP_ATTN: 'true'
+    observability:
+      tachometer:
+        enabled: false
+
+  # c640 in the plan: the c720 layout with the decode KV-transfer bounce off.
+  override_4p1d_dep32_c720_b5_mtp6_pool:
+    name: dynamo-disagg-gb300-4p1d-dep32-c720-b5-mtp6-pool-fp8kv
+    roles:
+      prefill:
+        env:
+          UCX_TLS: rc,ud,cuda_ipc,cuda_copy,sm,self,tcp
+          UCX_CUDA_IPC_CACHE_MAX_REGIONS: '32768'
+          TRTLLM_THROWAWAY_TOPK: '1'
+          # NVBP: upstream's UCX_CUDA_COPY_DMABUF: 'no' removed (UCX default: try), so the KV pool can
+          # register GPU memory with the IB rails through dmabuf where nvidia-peermem is absent.
+          # NVBP: InferenceX golden AL 3.70 (glm-5.3-nvfp4 MTP, 6 draft tokens, thinking_on);
+          # TensorRT-LLM forces AL - 1 accepted drafts.
+          TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS: '2.7'
+        args:
+          kv_cache_config:
+            iteration_stats_interval: 20
+            free_gpu_memory_fraction: 0.75
+            host_cache_size: 0
+            use_kv_cache_manager_v2: true
+          moe_config:
+            backend: MEGAMOE_CUTEDSL
+          scheduler_config:
+            context_chunking_policy: EQUAL_PROGRESS
+            context_scheduling_policy: shortest_uncached_first
+            context_starvation_iterations: 64
+          speculative_config:
+            max_draft_len: 6
+          stream_interval: 60
+          disable_overlap_scheduler: false
+          prefill_cuda_graph_backend: breakable
+          prefill_capture_num_tokens:
+          - 256
+          - 512
+          - 1024
+          - 2048
+          - 3072
+          - 4096
+          - 6144
+          - 8192
+          kv_pool_config:
+            role: context
+            master_address_file: /logs/kv_pool.master.addr
+            host_memory: 206158430208
+            gpu_room: ctx
+            check: false
+            transport_parameters:
+              device_list: <<rdma_devices>>
+              engine_config: '[T]LS=^cuda_ipc'
+        nodes: 4
+        workers: 4
+      decode:
+        env:
+          UCX_TLS: rc,ud,cuda_ipc,cuda_copy,sm,self,tcp
+          TLLM_PROFILE_LOG_RANKS: 0,8,16,24
+          UCX_CUDA_IPC_CACHE_MAX_REGIONS: '32768'
+          PYTORCH_KERNEL_CACHE_PATH: /tmp/pt_kernels
+          # NVBP: upstream's UCX_CUDA_COPY_DMABUF: 'no' removed (UCX default: try), so the KV pool can
+          # register GPU memory with the IB rails through dmabuf where nvidia-peermem is absent.
+          # NVBP: golden AL 3.70 at MTP 6, as on prefill.
+          TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS: '2.7'
+        args:
+          cache_transceiver_config:
+            agent_bounce_buffer_enable: null
+            agent_bounce_params: null
+            kv_cache_bounce_size_mb: 0
+          cuda_graph_config:
+            batch_sizes:
+            - 1
+            - 2
+            - 3
+            - 4
+            - 5
+          kv_cache_config:
+            free_gpu_memory_fraction: 0.9
+            use_kv_cache_manager_v2: true
+          moe_config:
+            backend: MEGAMOE_CUTEDSL
+          speculative_config:
+            max_draft_len: 6
+          stream_interval: 60
+          enable_attention_dp: true
+          enable_lm_head_tp_in_adp: true
+          max_batch_size: 5
+          moe_expert_parallel_size: 32
+          tensor_parallel_size: 32
+          scheduler_config:
+            capacity_scheduler_policy: GUARANTEED_NO_EVICT
+          kv_pool_config:
+            role: generation
+            master_address_file: /logs/kv_pool.master.addr
+            host_memory: 188978561024
+            gpu_room: ctx
+            check: false
+            transport_parameters:
+              device_list: <<rdma_devices>>
+              engine_config: '[T]LS=^cuda_ipc'
+          attention_dp_config:
+            enable_kv_balanced_admission: true
+        nodes: 8
+        workers: 1
+        gpus: 32
+    frontend:
+      env:
+        DYN_ROUTER_SESSION_AFFINITY_TTL_SECS: '14400'
+        DYN_ROUTER_SESSION_AFFINITY_MODE: soft
+      placement:
+        node: first_decode
+      router_policy_config:
+        worker_selection:
+          decode: decode-least-loaded
+          instances:
+          - name: decode-least-loaded
+            type: dynamo-two-tier-cost-fn
+            parameters:
+              balance_abs_threshold: 1
+              balance_rel_threshold: 1.1
+    benchmark:
+      placement:
+        node: last_decode
+      env:
+        # NVBP: the worker shape and experiment name InferenceX derives for this point.
+        RESULT_FILENAME: glm5.3_p4x4ep4dpa_d1x32ep32dpa_conc<<conc>>_kvdram-native
+        PREFILL_NUM_WORKERS: '4'
+        PREFILL_GPUS_PER_WORKER: '4'
+        PREFILL_TP: '4'
+        PREFILL_EP: '4'
+        PREFILL_DP_ATTN: 'true'
+        DECODE_NUM_WORKERS: '1'
+        DECODE_GPUS_PER_WORKER: '32'
+        DECODE_TP: '32'
+        DECODE_EP: '32'
+        DECODE_DP_ATTN: 'true'
+    observability:
+      tachometer:
+        enabled: false
+
+  # c512 in the plan.
+  override_4p1d_dep32_c640_b4_mtp6_pool:
+    name: dynamo-disagg-gb300-4p1d-dep32-c640-b4-mtp6-pool-fp8kv
+    roles:
+      prefill:
+        env:
+          UCX_TLS: rc,ud,cuda_ipc,cuda_copy,sm,self,tcp
+          UCX_CUDA_IPC_CACHE_MAX_REGIONS: '32768'
+          TRTLLM_THROWAWAY_TOPK: '1'
+          # NVBP: upstream's UCX_CUDA_COPY_DMABUF: 'no' removed (UCX default: try), so the KV pool can
+          # register GPU memory with the IB rails through dmabuf where nvidia-peermem is absent.
+          # NVBP: InferenceX golden AL 3.70 (glm-5.3-nvfp4 MTP, 6 draft tokens, thinking_on);
+          # TensorRT-LLM forces AL - 1 accepted drafts.
+          TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS: '2.7'
+        args:
+          kv_cache_config:
+            iteration_stats_interval: 20
+            free_gpu_memory_fraction: 0.75
+            host_cache_size: 0
+            use_kv_cache_manager_v2: true
+          moe_config:
+            backend: MEGAMOE_CUTEDSL
+          scheduler_config:
+            context_chunking_policy: EQUAL_PROGRESS
+            context_scheduling_policy: shortest_uncached_first
+            context_starvation_iterations: 64
+          speculative_config:
+            max_draft_len: 6
+          stream_interval: 60
+          disable_overlap_scheduler: false
+          prefill_cuda_graph_backend: breakable
+          prefill_capture_num_tokens:
+          - 256
+          - 512
+          - 1024
+          - 2048
+          - 3072
+          - 4096
+          - 6144
+          - 8192
+          kv_pool_config:
+            role: context
+            master_address_file: /logs/kv_pool.master.addr
+            host_memory: 206158430208
+            gpu_room: ctx
+            check: false
+            transport_parameters:
+              device_list: <<rdma_devices>>
+              engine_config: '[T]LS=^cuda_ipc'
+        nodes: 4
+        workers: 4
+      decode:
+        env:
+          UCX_TLS: rc,ud,cuda_ipc,cuda_copy,sm,self,tcp
+          TLLM_PROFILE_LOG_RANKS: 0,8,16,24
+          UCX_CUDA_IPC_CACHE_MAX_REGIONS: '32768'
+          PYTORCH_KERNEL_CACHE_PATH: /tmp/pt_kernels
+          # NVBP: upstream's UCX_CUDA_COPY_DMABUF: 'no' removed (UCX default: try), so the KV pool can
+          # register GPU memory with the IB rails through dmabuf where nvidia-peermem is absent.
+          # NVBP: golden AL 3.70 at MTP 6, as on prefill.
+          TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS: '2.7'
+        args:
+          cache_transceiver_config:
+            agent_bounce_buffer_enable: null
+            agent_bounce_params: null
+            kv_cache_bounce_size_mb: 0
+          cuda_graph_config:
+            batch_sizes:
+            - 1
+            - 2
+            - 3
+            - 4
+          kv_cache_config:
+            free_gpu_memory_fraction: 0.9
+            use_kv_cache_manager_v2: true
+          moe_config:
+            backend: MEGAMOE_CUTEDSL
+          speculative_config:
+            max_draft_len: 6
+          stream_interval: 60
+          enable_attention_dp: true
+          enable_lm_head_tp_in_adp: true
+          max_batch_size: 4
+          moe_expert_parallel_size: 32
+          tensor_parallel_size: 32
+          scheduler_config:
+            capacity_scheduler_policy: GUARANTEED_NO_EVICT
+          kv_pool_config:
+            role: generation
+            master_address_file: /logs/kv_pool.master.addr
+            host_memory: 188978561024
+            gpu_room: ctx
+            check: false
+            transport_parameters:
+              device_list: <<rdma_devices>>
+              engine_config: '[T]LS=^cuda_ipc'
+          attention_dp_config:
+            enable_kv_balanced_admission: true
+        nodes: 8
+        workers: 1
+        gpus: 32
+    frontend:
+      env:
+        DYN_ROUTER_SESSION_AFFINITY_TTL_SECS: '14400'
+        DYN_ROUTER_SESSION_AFFINITY_MODE: soft
+      placement:
+        node: first_decode
+      router_policy_config:
+        worker_selection:
+          decode: decode-least-loaded
+          instances:
+          - name: decode-least-loaded
+            type: dynamo-two-tier-cost-fn
+            parameters:
+              balance_abs_threshold: 1
+              balance_rel_threshold: 1.1
+    benchmark:
+      placement:
+        node: last_decode
+      env:
+        # NVBP: the worker shape and experiment name InferenceX derives for this point.
+        RESULT_FILENAME: glm5.3_p4x4ep4dpa_d1x32ep32dpa_conc<<conc>>_kvdram-native
+        PREFILL_NUM_WORKERS: '4'
+        PREFILL_GPUS_PER_WORKER: '4'
+        PREFILL_TP: '4'
+        PREFILL_EP: '4'
+        PREFILL_DP_ATTN: 'true'
+        DECODE_NUM_WORKERS: '1'
+        DECODE_GPUS_PER_WORKER: '32'
+        DECODE_TP: '32'
+        DECODE_EP: '32'
+        DECODE_DP_ATTN: 'true'
+    observability:
+      tachometer:
+        enabled: false
+
+  # c46 in the plan.
+  override_1p4d_tp8_c46_b2_mtp5:
+    name: dynamo-disagg-gb300-1p4d-tp8-c46-b2-mtp5-fp8kv
+    roles:
+      prefill:
+        env:
+          # NVBP: InferenceX golden AL 3.48 (glm-5.3-nvfp4 MTP, 5 draft tokens, thinking_on);
+          # TensorRT-LLM forces AL - 1 accepted drafts.
+          TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS: '2.48'
+        args:
+          kv_cache_config:
+            iteration_stats_interval: 20
+            free_gpu_memory_fraction: 0.85
+            host_cache_size: 206158430208
+          moe_config:
+            backend: CUTEDSL
+          scheduler_config:
+            context_chunking_policy: EQUAL_PROGRESS
+          disable_overlap_scheduler: true
+        nodes: 1
+        workers: 1
+      decode:
+        env:
+          TLLM_PROFILE_LOG_RANKS: '0'
+          # NVBP: golden AL 3.48 at MTP 5, as on prefill.
+          TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS: '2.48'
+        args:
+          cuda_graph_config:
+            batch_sizes:
+            - 1
+            - 2
+          kv_cache_config:
+            free_gpu_memory_fraction: 0.8
+          moe_config:
+            backend: TRTLLM
+          enable_attention_dp: false
+          max_batch_size: 2
+          moe_expert_parallel_size: 1
+          tensor_parallel_size: 8
+          modeling_v2: auto
+        nodes: 8
+        workers: 4
+        gpus: 8
+    frontend:
+      env:
+        DYN_ROUTER_SESSION_AFFINITY_TTL_SECS: '14400'
+        DYN_ROUTER_SESSION_AFFINITY_MODE: soft
+      placement:
+        node: head
+      router_policy_config:
+        worker_selection:
+          decode: decode-least-loaded
+          instances:
+          - name: decode-least-loaded
+            type: dynamo-two-tier-cost-fn
+            parameters:
+              balance_abs_threshold: 1
+              balance_rel_threshold: 1.1
+    benchmark:
+      placement:
+        node: head
+      env:
+        # NVBP: the worker shape and experiment name InferenceX derives for this point.
+        RESULT_FILENAME: glm5.3_p1x4ep4dpa_d4x8_conc<<conc>>_kvdram-native
+        PREFILL_NUM_WORKERS: '1'
+        PREFILL_GPUS_PER_WORKER: '4'
+        PREFILL_TP: '4'
+        PREFILL_EP: '4'
+        PREFILL_DP_ATTN: 'true'
+        DECODE_NUM_WORKERS: '4'
+        DECODE_GPUS_PER_WORKER: '8'
+        DECODE_TP: '8'
+        DECODE_EP: '1'
+        DECODE_DP_ATTN: 'false'
+    observability:
+      tachometer:
+        enabled: false
+
+  # c30 in the plan.
+  override_1p4d_tp8_c30_b1_mtp5_si60:
+    name: dynamo-disagg-gb300-1p4d-tp8-c30-b1-mtp5-si60-fp8kv
+    roles:
+      prefill:
+        env:
+          # NVBP: InferenceX golden AL 3.48 (glm-5.3-nvfp4 MTP, 5 draft tokens, thinking_on);
+          # TensorRT-LLM forces AL - 1 accepted drafts.
+          TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS: '2.48'
+        args:
+          disable_overlap_scheduler: false
+          kv_cache_config:
+            free_gpu_memory_fraction: 0.85
+            host_cache_size: 137438953472
+          moe_config:
+            backend: CUTEDSL
+          stream_interval: 60
+        nodes: 1
+        workers: 1
+      decode:
+        env:
+          TLLM_PROFILE_LOG_RANKS: '0'
+          # NVBP: golden AL 3.48 at MTP 5, as on prefill.
+          TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS: '2.48'
+        args:
+          cuda_graph_config:
+            batch_sizes:
+            - 1
+          kv_cache_config:
+            free_gpu_memory_fraction: 0.8
+          moe_config:
+            backend: TRTLLM
+          stream_interval: 60
+          enable_attention_dp: false
+          max_batch_size: 1
+          moe_expert_parallel_size: 1
+          tensor_parallel_size: 8
+          modeling_v2: auto
+        nodes: 8
+        workers: 4
+        gpus: 8
+    frontend:
+      env:
+        DYN_TOKENIZER_CACHE_BYTES: '8000000000'
+      placement:
+        node: head
+    benchmark:
+      placement:
+        node: head
+      env:
+        # NVBP: the worker shape and experiment name InferenceX derives for this point.
+        RESULT_FILENAME: glm5.3_p1x4ep4dpa_d4x8_conc<<conc>>_kvdram-native
+        PREFILL_NUM_WORKERS: '1'
+        PREFILL_GPUS_PER_WORKER: '4'
+        PREFILL_TP: '4'
+        PREFILL_EP: '4'
+        PREFILL_DP_ATTN: 'true'
+        DECODE_NUM_WORKERS: '4'
+        DECODE_GPUS_PER_WORKER: '8'
+        DECODE_TP: '8'
+        DECODE_EP: '1'
+        DECODE_DP_ATTN: 'false'
+
+  # c384 in the plan: the c512 override with decode max_batch_size 3 and CUDA graphs 1-3.
+  override_4p1d_dep32_c384_b3_mtp6_pool:
+    name: dynamo-disagg-gb300-4p1d-dep32-c384-b3-mtp6-pool-fp8kv
+    roles:
+      prefill:
+        env:
+          UCX_TLS: rc,ud,cuda_ipc,cuda_copy,sm,self,tcp
+          UCX_CUDA_IPC_CACHE_MAX_REGIONS: '32768'
+          TRTLLM_THROWAWAY_TOPK: '1'
+          # NVBP: upstream's UCX_CUDA_COPY_DMABUF: 'no' removed (UCX default: try), so the KV pool can
+          # register GPU memory with the IB rails through dmabuf where nvidia-peermem is absent.
+          # NVBP: InferenceX golden AL 3.70 (glm-5.3-nvfp4 MTP, 6 draft tokens, thinking_on);
+          # TensorRT-LLM forces AL - 1 accepted drafts.
+          TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS: '2.7'
+        args:
+          kv_cache_config:
+            iteration_stats_interval: 20
+            free_gpu_memory_fraction: 0.75
+            host_cache_size: 0
+            use_kv_cache_manager_v2: true
+          moe_config:
+            backend: MEGAMOE_CUTEDSL
+          scheduler_config:
+            context_chunking_policy: EQUAL_PROGRESS
+            context_scheduling_policy: shortest_uncached_first
+            context_starvation_iterations: 64
+          speculative_config:
+            max_draft_len: 6
+          stream_interval: 60
+          disable_overlap_scheduler: false
+          prefill_cuda_graph_backend: breakable
+          prefill_capture_num_tokens:
+          - 256
+          - 512
+          - 1024
+          - 2048
+          - 3072
+          - 4096
+          - 6144
+          - 8192
+          kv_pool_config:
+            role: context
+            master_address_file: /logs/kv_pool.master.addr
+            host_memory: 206158430208
+            gpu_room: ctx
+            check: false
+            transport_parameters:
+              device_list: <<rdma_devices>>
+              engine_config: '[T]LS=^cuda_ipc'
+        nodes: 4
+        workers: 4
+      decode:
+        env:
+          UCX_TLS: rc,ud,cuda_ipc,cuda_copy,sm,self,tcp
+          TLLM_PROFILE_LOG_RANKS: 0,8,16,24
+          UCX_CUDA_IPC_CACHE_MAX_REGIONS: '32768'
+          PYTORCH_KERNEL_CACHE_PATH: /tmp/pt_kernels
+          # NVBP: upstream's UCX_CUDA_COPY_DMABUF: 'no' removed (UCX default: try), so the KV pool can
+          # register GPU memory with the IB rails through dmabuf where nvidia-peermem is absent.
+          # NVBP: golden AL 3.70 at MTP 6, as on prefill.
+          TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS: '2.7'
+        args:
+          cache_transceiver_config:
+            agent_bounce_buffer_enable: null
+            agent_bounce_params: null
+            kv_cache_bounce_size_mb: 0
+          cuda_graph_config:
+            batch_sizes:
+            - 1
+            - 2
+            - 3
+          kv_cache_config:
+            free_gpu_memory_fraction: 0.9
+            use_kv_cache_manager_v2: true
+          moe_config:
+            backend: MEGAMOE_CUTEDSL
+          speculative_config:
+            max_draft_len: 6
+          stream_interval: 60
+          enable_attention_dp: true
+          enable_lm_head_tp_in_adp: true
+          max_batch_size: 3
+          moe_expert_parallel_size: 32
+          tensor_parallel_size: 32
+          scheduler_config:
+            capacity_scheduler_policy: GUARANTEED_NO_EVICT
+          kv_pool_config:
+            role: generation
+            master_address_file: /logs/kv_pool.master.addr
+            host_memory: 188978561024
+            gpu_room: ctx
+            check: false
+            transport_parameters:
+              device_list: <<rdma_devices>>
+              engine_config: '[T]LS=^cuda_ipc'
+          attention_dp_config:
+            enable_kv_balanced_admission: true
+        nodes: 8
+        workers: 1
+        gpus: 32
+    frontend:
+      env:
+        DYN_ROUTER_SESSION_AFFINITY_TTL_SECS: '14400'
+        DYN_ROUTER_SESSION_AFFINITY_MODE: soft
+      placement:
+        node: first_decode
+      router_policy_config:
+        worker_selection:
+          decode: decode-least-loaded
+          instances:
+          - name: decode-least-loaded
+            type: dynamo-two-tier-cost-fn
+            parameters:
+              balance_abs_threshold: 1
+              balance_rel_threshold: 1.1
+    benchmark:
+      placement:
+        node: last_decode
+      env:
+        # NVBP: the worker shape and experiment name InferenceX derives for this point.
+        RESULT_FILENAME: glm5.3_p4x4ep4dpa_d1x32ep32dpa_conc<<conc>>_kvdram-native
+        PREFILL_NUM_WORKERS: '4'
+        PREFILL_GPUS_PER_WORKER: '4'
+        PREFILL_TP: '4'
+        PREFILL_EP: '4'
+        PREFILL_DP_ATTN: 'true'
+        DECODE_NUM_WORKERS: '1'
+        DECODE_GPUS_PER_WORKER: '32'
+        DECODE_TP: '32'
+        DECODE_EP: '32'
+        DECODE_DP_ATTN: 'true'
+    observability:
+      tachometer:
+        enabled: false
