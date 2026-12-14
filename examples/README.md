@@ -32,6 +32,7 @@ Every example is written in the 2.0 layout: `engine:` names the engine (a string
 | `features/profiling.yaml` | `profiling:` torch capture on an aggregated worker |
 | `features/observability-vllm.yaml` | `observability.enabled: true` on a TP2 vLLM worker behind the Dynamo frontend: nsys with vLLM's NVTX scopes, tachometer, and the DCGM, node and process exporters. See [../docs/profiling.md](../docs/profiling.md#observability-capture) |
 | [`features/amd-power-telemetry.yaml`](features/amd-power-telemetry.yaml) | SGLang on MI300X with AMD device-metrics-exporter power collection. Set the `sglang-rocm` container alias and `visible_devices_env: ROCR_VISIBLE_DEVICES` in `srtslurm.yaml`. See [power telemetry](../docs/power-telemetry.md#amd-amd-device-metrics) |
+| [`features/ascend-power-telemetry.yaml`](features/ascend-power-telemetry.yaml) | vLLM on Ascend 950DT with Huawei npu-exporter power collection. Set the `vllm-ascend` and `npu-exporter` container aliases and `visible_devices_env: ASCEND_RT_VISIBLE_DEVICES` in `srtslurm.yaml`. See [power telemetry](../docs/power-telemetry.md#ascend-npu-exporter) |
 | `features/services.yaml` | `services:` sidecar (an HTTP log browser on the head node) with a `readiness:` port gate |
 | [`features/file-readiness.yaml`](features/file-readiness.yaml) | Services publish a marker file per instance; `readiness.file` waits for initialization through the shared logs directory |
 | `features/mlperf-client.yaml` | `benchmark.type: custom` driving the MLPerf inference-endpoint client in its own image; placeholder paths, a reference rather than a runnable example |
@@ -63,6 +64,8 @@ model_paths:
 containers:
   sglang: /path/to/sglang.sqsh              # SGLang image; Dynamo examples pip-install ai-dynamo into it
   sglang-rocm: /path/to/sglang-rocm.sqsh    # SGLang ROCm image, for features/amd-power-telemetry.yaml
+  vllm-ascend: /path/to/vllm-ascend.sqsh    # vLLM Ascend image, for features/ascend-power-telemetry.yaml
+  npu-exporter: /path/to/npu-exporter.sqsh  # Huawei npu-exporter image, for features/ascend-power-telemetry.yaml
   vllm: /path/to/vllm.sqsh                  # vLLM image with the vllm-router executable
   trtllm: /path/to/tensorrtllm-runtime.sqsh # Dynamo TRT-LLM runtime image (ships ai-dynamo and trtllm-serve); the trtllm/dynamo-* examples need TensorRT-LLM 1.4.0rc3 or later
   tokenspeed: /path/to/dynamo-tokenspeed.sqsh # TokenSpeed image with ai-dynamo's dynamo.tokenspeed (see ../docs/tokenspeed.md)
