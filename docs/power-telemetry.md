@@ -203,6 +203,45 @@ For any `kind: custom` exporter:
   (compute partitions, for example) fail device validation (`gpu_uuid_changed`),
   as MIG instances do on NVIDIA.
 
+### Ascend npu-exporter
+
+Huawei's npu-exporter exposes per-chip power, temperature and AI Core
+utilization for Ascend NPUs. Configure it as a `kind: custom` exporter, either
+cluster-wide with `default_gpu_exporter` or in a recipe under
+`telemetry.dcgm_exporter`. Map `visible_devices_env: ASCEND_RT_VISIBLE_DEVICES`
+for the workers, and give the exporter image the same Ascend device nodes,
+driver and DCMI mounts a worker container needs. The complete single-node vLLM
+recipe is
+[`examples/features/ascend-power-telemetry.yaml`](https://github.com/NVIDIA/srt-slurm/blob/main/examples/features/ascend-power-telemetry.yaml).
+
+```yaml
+# srtslurm.yaml
+visible_devices_env: ASCEND_RT_VISIBLE_DEVICES
+default_gpu_exporter:
+  container_image: npu-exporter
+  command: /usr/local/bin/npu-exporter -port={port} -ip=0.0.0.0 -updateTime=1
+  port: 8082
+  kind: custom
+  gpu_labels:
+    index: id
+    identity: id
+  gpu_metrics:
+    power:
+      metric: npu_chip_info_power
+      scope: npu_chip_power_as_reported_by_npu_exporter
+    gpu_util:
+      metric: npu_chip_info_utilization
+    temperature:
+      metric: npu_chip_info_temperature
+```
+
+`npu_chip_info_power` is chip power, not board or module power; the recorded
+`power_scope` states that distinction. npu-exporter leaves its `vdie_id` label
+empty on Ascend 950DT, so the example uses the node-local `id` label for both
+`index` and `identity`; the identity stays stable for the run. As with any
+`kind: custom` exporter, pin the exporter image and verify the command, port,
+labels and metric names against that version.
+
 ## Artifacts
 
 ```text

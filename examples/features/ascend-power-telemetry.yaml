@@ -1,0 +1,70 @@
+# Single-node vLLM with Ascend npu-exporter power collection.
+# In srtslurm.yaml, set visible_devices_env: ASCEND_RT_VISIBLE_DEVICES and map
+# the vllm-ascend container alias to a vLLM Ascend image for your NPU. Map the
+# npu-exporter alias to an image containing Huawei's npu-exporter at
+# /usr/local/bin/npu-exporter and mount the Ascend device nodes, driver and DCMI
+# the image needs. Use unpartitioned NPUs. See docs/power-telemetry.md for
+# artifact limitations.
+schema: 2
+name: qwen3-0.6b-ascend-power
+
+slurm:
+  time_limit: "00:30:00"
+
+model:
+  path: hf:Qwen/Qwen3-0.6B
+  container: vllm-ascend
+  precision: bf16
+
+resources:
+  gpu_type: ascend950dt
+  gpus_per_node: 16
+
+frontend:
+  type: vllm
+  enable_multiple_frontends: false
+
+engine:
+  type: vllm
+  # Ascend vLLM builds bind devices through ASCEND_RT_VISIBLE_DEVICES, not --device-ids.
+  set_visible_devices: true
+roles:
+  agg:
+    nodes: 1
+    workers: 1
+    gpus: 1
+    args:
+      served-model-name: Qwen/Qwen3-0.6B
+      tensor-parallel-size: 1
+      gpu-memory-utilization: 0.5
+      max-model-len: 4096
+
+telemetry:
+  enabled: true
+  # Record samples without failing the benchmark for missing measurement windows.
+  required: false
+  # This block can instead be default_gpu_exporter in srtslurm.yaml.
+  dcgm_exporter:
+    container_image: npu-exporter
+    command: /usr/local/bin/npu-exporter -port={port} -ip=0.0.0.0 -updateTime=1
+    port: 8082
+    kind: custom
+    gpu_labels:
+      index: id
+      # npu-exporter leaves vdie_id empty on Ascend 950DT; id is node-local and
+      # stable for the run, and must be non-empty to form a device identity.
+      identity: id
+    gpu_metrics:
+      power:
+        metric: npu_chip_info_power
+        scope: npu_chip_power_as_reported_by_npu_exporter
+      gpu_util:
+        metric: npu_chip_info_utilization
+      temperature:
+        metric: npu_chip_info_temperature
+
+benchmark:
+  type: sa-bench
+  isl: 128
+  osl: 128
+  concurrencies: "4x8"
