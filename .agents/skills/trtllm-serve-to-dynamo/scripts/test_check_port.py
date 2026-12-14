@@ -277,6 +277,31 @@ def test_split_detected_from_python_worker_source():
     assert not any("expected 'trtllm_serve'" in m for m in msgs)
 
 
+def test_split_detected_when_python_source_uses_default_frontend_type():
+    src = copy.deepcopy(GOOD)
+    del src["frontend"]["type"]
+    for role in src["roles"].values():
+        role.pop("sidecar")
+    src["roles"]["prefill"]["env"]["DYN_ROUTER_SESSION_AFFINITY_TTL_SECS"] = "14400"
+    msgs = messages(GOOD, src)
+    assert any("route differently" in m for m in msgs)
+    assert not any("expected 'trtllm_serve'" in m for m in msgs)
+
+
+def test_split_python_worker_source_requires_ttl_on_sidecar_frontend():
+    src = copy.deepcopy(GOOD)
+    for role in src["roles"].values():
+        role.pop("sidecar")
+    src["roles"]["prefill"]["env"]["DYN_ROUTER_SESSION_AFFINITY_TTL_SECS"] = "14400"
+    dst = copy.deepcopy(GOOD)
+    del dst["frontend"]["args"]["router-session-affinity-ttl-secs"]
+    assert ("ERROR", "routing") in findings(dst, src)
+    assert any("set a session affinity TTL" in m for m in messages(dst, src))
+
+    dst["environment"] = {"DYN_ROUTER_SESSION_AFFINITY_TTL_SECS": "14400"}
+    assert ("ERROR", "routing") not in findings(dst, src)
+
+
 def test_sensitive_values_are_redacted():
     src = copy.deepcopy(SOURCE)
     src["roles"]["prefill"]["args"]["internal_request_auth_key"] = "SRC-SECRET"
@@ -296,6 +321,15 @@ def test_agentperf_concurrency_is_compared():
     dst = copy.deepcopy(GOOD)
     dst["benchmark"]["concurrency"] = 7000
     assert any("concurrency differs" in m for m in messages(dst, src))
+
+
+def test_equivalent_agentperf_concurrency_forms_match():
+    src = copy.deepcopy(SOURCE)
+    src["benchmark"].update(concurrency=140, concurrencies="8x16")
+    dst = copy.deepcopy(GOOD)
+    for levels in ([140], "140"):
+        dst["benchmark"]["concurrencies"] = levels
+        assert ("ERROR", "same-setup") not in findings(dst, src)
 
 
 def test_sidecar_on_one_role_makes_the_job_sidecar():

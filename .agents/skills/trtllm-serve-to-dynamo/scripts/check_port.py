@@ -145,7 +145,17 @@ def drift(key: str, a: Any, b: Any) -> str:
 def effective_concurrency(recipe: dict) -> Any:
     # AgentPerf passes benchmark.concurrency when set, else benchmark.concurrencies.
     c = get(recipe, "benchmark.concurrency")
-    return c if c is not None else get(recipe, "benchmark.concurrencies")
+    levels = get(recipe, "benchmark.concurrencies")
+    if get(recipe, "benchmark.type") != "agentperf":
+        return c if c is not None else levels
+    if c is not None:
+        return [c]
+    if isinstance(levels, str):
+        try:
+            return [int(level) for level in levels.split("x")]
+        except ValueError:
+            return levels
+    return levels
 
 
 def split_role_routing(recipe: dict) -> bool:
@@ -207,10 +217,12 @@ def check(src: dict, dst: dict, trtllm_src: Path | None, dynamo_src: Path | None
     mode = "sidecar" if sidecar else "python-worker"
     rep.add("INFO", "mode", f"target worker mode: {mode}")
 
-    if get(src, "frontend.type") == "dynamo" and not is_sidecar(src):
+    source_frontend = get(src, "frontend.type", "dynamo")
+    python_source = source_frontend == "dynamo" and not is_sidecar(src)
+    if python_source:
         rep.add("INFO", "input", "source is a Python-worker Dynamo recipe; checking a move to the target's worker mode")
-    elif get(src, "frontend.type") != "trtllm_serve":
-        rep.add("WARN", "input", f"source frontend.type is {get(src, 'frontend.type')!r}, expected 'trtllm_serve'")
+    elif source_frontend != "trtllm_serve":
+        rep.add("WARN", "input", f"source frontend.type is {source_frontend!r}, expected 'trtllm_serve'")
     if get(dst, "frontend.type", "dynamo") != "dynamo":
         rep.add("ERROR", "input", f"target frontend.type is {get(dst, 'frontend.type')!r}, expected 'dynamo'")
 
@@ -218,11 +230,12 @@ def check(src: dict, dst: dict, trtllm_src: Path | None, dynamo_src: Path | None
     for path in ("model.container", "model.path", "resources.gpu_type", "benchmark.type"):
         if get(src, path) != get(dst, path):
             rep.add("ERROR", "same-setup", f"{path} differs: {get(src, path)!r} -> {get(dst, path)!r}")
-    if effective_concurrency(src) != effective_concurrency(dst):
+    source_concurrency, target_concurrency = effective_concurrency(src), effective_concurrency(dst)
+    if source_concurrency != target_concurrency:
         rep.add(
             "ERROR",
             "same-setup",
-            f"benchmark concurrency differs: {effective_concurrency(src)!r} -> {effective_concurrency(dst)!r}",
+            f"benchmark concurrency differs: {source_concurrency!r} -> {target_concurrency!r}",
         )
     for path in ("host_setup", "slurm.constraint"):
         if get(src, path) != get(dst, path):
@@ -278,7 +291,7 @@ def check(src: dict, dst: dict, trtllm_src: Path | None, dynamo_src: Path | None
                 "orchestrator",
                 f"frontend.{block}.{k}={shown(k, v)} has no Dynamo equivalent; state what replaces it",
             )
-    if get(src, "frontend.type") == "trtllm_serve" and not (get(src, "frontend.args") or {}).get("request_timeout"):
+    if source_frontend == "trtllm_serve" and not (get(src, "frontend.args") or {}).get("request_timeout"):
         rep.add(
             "WARN",
             "source",
@@ -290,7 +303,7 @@ def check(src: dict, dst: dict, trtllm_src: Path | None, dynamo_src: Path | None
 
     # Routing translation.
     fargs = get(dst, "frontend.args") or {}
-    fenv = get(dst, "frontend.env") or {}
+    fenv = {**(dst.get("environment") or {}), **(get(dst, "frontend.env") or {})}
     router_mode = fargs.get("router-mode") or fenv.get("DYN_ROUTER_MODE") or "round-robin"
     types = {str(get(src, f"frontend.{b}.type") or "round_robin").lower() for b in ("ctx_router", "gen_router")}
     one_ctx = get(src, "roles.prefill.workers") == 1
@@ -355,11 +368,14 @@ def check(src: dict, dst: dict, trtllm_src: Path | None, dynamo_src: Path | None
         and gen_type != "conversation"
     )
     # A Python-worker recipe (the source, or role env left in the target) that routes the roles differently.
-    py_split = sidecar and (
-        (get(src, "frontend.type") == "dynamo" and not is_sidecar(src) and split_role_routing(src))
-        or split_role_routing(dst)
-    )
-    if (sticky_ctx_only or py_split) and has_ttl:
+    py_split = sidecar and ((python_source and split_role_routing(src)) or split_role_routing(dst))
+    if py_split and not has_ttl:
+        rep.add(
+            "ERROR",
+            "routing",
+            "the Python-worker roles route differently (session TTL on prefill only); set a session affinity TTL on the target frontend to preserve sticky prefill",
+        )
+    elif (sticky_ctx_only or py_split) and has_ttl:
         ws = get(dst, "frontend.router_policy_config.worker_selection") or {}
         mode = str(
             fargs.get("router-session-affinity-mode") or fenv.get("DYN_ROUTER_SESSION_AFFINITY_MODE") or "hard"
