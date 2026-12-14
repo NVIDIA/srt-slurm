@@ -56,10 +56,10 @@ for build, HOST_NUMA, Fabric/IMEX and staging requirements.
 ### Optimized EGM transport
 
 Every recipe, including the DEP16 EGM recipes, uses
-`/home/rihuo/tensorrt-llm-arm64-feat_rubin-glm5-mega-30454-mooncake-egm-optimization.sqsh`,
-the image used by the
-[optimized c620 FP8 recipe](../vrnvl72-lab-w2-fp8/README.md#optimized-c620-fp8-egm-recipe).
-It is built from tekit `bcc8ec9e65`, which also carries the GLM-5 megakernel
+`/home/rihuo/tensorrt-llm-arm64-feat_rubin-glm5-mega-30454-mooncake-egm-optimization-1203.sqsh`,
+the `-1203` image InferenceMAX runs these points on; the
+[optimized c620 FP8 recipe](../vrnvl72-lab-w2-fp8/README.md#optimized-c620-fp8-egm-recipe)
+still uses the unsuffixed `-egm-optimization.sqsh`. It is built from tekit `bcc8ec9e65`, which also carries the GLM-5 megakernel
 fixes of the `-glm53mk` image, and supplies the native EGM connector, the
 ARM64 CUDA 13 Mooncake `0.3.14rc3` client and the Release sf4 master. Pyxis
 reads this image from its host-side path.
