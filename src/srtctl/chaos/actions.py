@@ -13,6 +13,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from srtctl.backends.tilert import DYNAMO_PREFILL_MODULE, is_dynamo_tilert_pairing
 from srtctl.core.processes import list_step_ids, signal_step
 from srtctl.core.schema import CHAOS_PROCESS_ALIASES
 from srtctl.core.slurm import start_srun_process
@@ -416,6 +417,11 @@ def _resolve_process_pattern(event: ChaosEventConfig, ctx: ChaosContext) -> str 
             f"No default process pattern for process={proc!r} on backend {backend.type!r}; "
             "set process to an explicit cmdline substring"
         )
+    # The vLLM prefill of the TileRT Dynamo pairing starts through the release's Dynamo entry
+    # instead of ``python3 -m dynamo.vllm`` (worker_stage._bind_tilert_prefill_handoff), so the
+    # vLLM "main" alias must follow it to keep finding the worker's main process.
+    if proc == "main" and event.role == "prefill" and is_dynamo_tilert_pairing(ctx.config):
+        pattern = DYNAMO_PREFILL_MODULE
     return pattern
 
 

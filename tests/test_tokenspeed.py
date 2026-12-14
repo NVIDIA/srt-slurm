@@ -77,6 +77,19 @@ def test_unsupported_settings_fail_at_load(change: dict[str, Any], message: str)
         _load(_recipe(**change))
 
 
+@pytest.mark.parametrize(
+    "args,expected",
+    [
+        ({"world-size": 16}, 1),
+        ({"world-size": 16, "tensor_parallel_size": 2, "pipeline-parallel-size": 2}, 4),
+        ({"world-size": 16, "tensor-parallel-size": 2, "tp": 4}, 4),
+    ],
+)
+def test_inferred_attention_dp_width(args: dict, expected: int) -> None:
+    backend = TokenSpeedBackend(roles={"decode": RoleConfig(args=args)})
+    assert backend.num_dp_ranks("decode") == expected
+
+
 def _flag(command: list[str], flag: str) -> str | None:
     return command[command.index(flag) + 1] if flag in command else None
 

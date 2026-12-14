@@ -15,7 +15,9 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import TYPE_CHECKING, Any
 
 from srtctl.backends.base import WorkerMode
+from srtctl.backends.tilert import DYNAMO_PREFILL_MODULE, bind_prefill_handoff, is_dynamo_tilert_pairing
 from srtctl.backends.vllm import VLLMBackend, VLLMFailoverConfig
+from srtctl.contract.failures import Cause, FailureCode, SrtFailure
 from srtctl.core.fingerprint import generate_capture_script
 from srtctl.core.health import wait_for_health
 from srtctl.core.observability_nsys import wrap_observability_nsys
@@ -182,7 +184,7 @@ class WorkerStageMixin:
 
         # 2. Dynamo installation (required for dynamo.sglang when using dynamo frontend)
         # Skip if dynamo.install is False (container already has dynamo installed)
-        if installs_dynamo(self.config):
+        if installs_dynamo(self.config) and get_frontend(self.config.frontend.type).worker_launch == "dynamo":
             parts.append(self.config.dynamo.get_install_commands())
 
         if not parts:
@@ -278,8 +280,47 @@ class WorkerStageMixin:
             None,
         )
         if master is None:
-            raise RuntimeError(f"DWDP {mode} worker found no rank-0 {mode} endpoint to rendezvous with")
+            raise SrtFailure(
+                FailureCode.WORKER_FAILED, f"DWDP {mode} worker found no rank-0 {mode} endpoint to rendezvous with"
+            )
         env_to_set[DWDP_MASTER_ADDR_ENV] = get_hostname_ip(master.node, self.runtime.network_interface)
+
+    def _bind_tilert_prefill_handoff(self, process: "Process", cmd: list[str]) -> list[str]:
+        """Start a prefill worker of the TileRT Dynamo pairing through the release's Dynamo entry.
+
+        Only the vLLM prefill of the vLLM-prefill / TileRT-decode pairing with
+        ``roles.decode.engine.dynamo`` is touched (see ``bind_prefill_handoff``): it runs
+        ``python3 -m tilert.pd_vllm.dynamo_prefill`` — the release's entry, which registers the
+        TileRT connector names in Dynamo's KV-connector protocol registry and then runs
+        ``dynamo.vllm``'s worker with every CLI argument unchanged — and its TileRT connector is
+        pointed at the decode worker: the IP of its first node, resolved now, and the
+        ``--ctrl-port`` allocated for it, with the Dynamo handoff switched on. Behind the TileRT
+        router the prefill keeps ``python3 -m dynamo.vllm`` and the router passes that target with
+        each request instead.
+        """
+        # (is_dynamo_tilert_pairing getattr's has_role_backends: tests drive this stage with plain
+        # namespaces standing in for the config.)
+        if process.endpoint_mode != "prefill" or not is_dynamo_tilert_pairing(self.config):
+            return cmd
+        leader = next(
+            (
+                p
+                for p in self.backend_processes
+                if p.endpoint_mode == "decode" and p.endpoint_index == 0 and p.is_leader
+            ),
+            None,
+        )
+        if leader is None or leader.nixl_port is None:
+            raise SrtFailure(
+                FailureCode.WORKER_FAILED,
+                "the TileRT prefill connector found no decode worker leader with a control port to hand KV to",
+            )
+        if "dynamo.vllm" in cmd:  # ``python3 -m dynamo.vllm`` -> the release's Dynamo prefill entry
+            entry = cmd.index("dynamo.vllm")
+            cmd = [*cmd[:entry], DYNAMO_PREFILL_MODULE, *cmd[entry + 1 :]]
+        host = get_hostname_ip(leader.node, self.runtime.network_interface)
+        flag = cmd.index("--kv-transfer-config")
+        return [*cmd[: flag + 1], bind_prefill_handoff(cmd[flag + 1], host, leader.nixl_port), *cmd[flag + 2 :]]
 
     def _dwdp_preamble(self, backend: Any, process: "Process", env_to_set: dict[str, str]) -> str | None:
         """``mkdir -p`` for a DWDP worker's private cache dir (transformers and the autotuner create files, not dirs)."""
@@ -299,8 +340,8 @@ class WorkerStageMixin:
             # Installed plugins may replace native engine output types and
             # break the fixed Rust/Python MessagePack contract used by vllm-rs.
             environment.setdefault("VLLM_PLUGINS", "")
-        if self.config.dynamo.sidecar and backend.type == "sglang":
-            # The sidecar talks to SGLang's native gRPC server, a prebuilt Rust extension. In
+        if backend.type == "sglang" and self.config.engines_serve_native_grpc:
+            # The sidecar (or a frontend that dials the engine itself) talks to SGLang's native gRPC server, a prebuilt Rust extension. In
             # images that run SGLang from a source checkout (the nightlies), the extension
             # loader's default "auto" mode ignores the bundled .so and tries to rebuild it
             # with cargo, which those images do not ship, so the engine dies before gRPC is up.
@@ -394,6 +435,7 @@ class WorkerStageMixin:
             dump_config_path=config_dump,
             profiling=profiling if profiling_selects_process else None,
         )
+        cmd = self._bind_tilert_prefill_handoff(process, cmd)
 
         automatic_nsys = getattr(self.config, "observability_nsys_enabled", False) is True
         nsys_env: dict[str, str] = {}
@@ -654,6 +696,7 @@ class WorkerStageMixin:
         # nodes explicitly, while preserving a recipe-provided override.
         if (
             backend.type == "trtllm"
+            and not self.config.dynamo.sidecar
             and len(endpoint_nodes) > 1
             and env_to_set.get("DYN_TRTLLM_PUBLISH_KV_EVENTS", "").lower() == "true"
         ):
@@ -822,7 +865,9 @@ class WorkerStageMixin:
             max_attempts=health_cfg.max_attempts,
             interval=health_cfg.interval_seconds,
         ):
-            raise RuntimeError(f"Sequential node start: worker on {leader.node}:{port} did not become healthy")
+            worker = f"{leader.node}:{port}"
+            message = f"Sequential node start: worker on {worker} did not become healthy"
+            raise SrtFailure(FailureCode.HEALTH_CHECK_TIMEOUT, message, cause=Cause(producer=worker))
 
     def worker_endpoint_groups(self, processes: list["Process"] | None = None) -> dict[EndpointKey, list["Process"]]:
         """The physical processes of every restart unit, keyed by ``(mode, index, engine)``, in launch order.

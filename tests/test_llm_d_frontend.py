@@ -229,6 +229,7 @@ def test_without_epp_config_srtctl_runs_the_guide_scorers(path: Path, tmp_path: 
         environment={},
         srun_options={},
         nodes=SimpleNamespace(het_group_for=lambda node: None),
+        port_bases={},
     )
     processes = [Process("node0", frozenset({0}), 7500, 6100, "agg", 0)]
     with (
@@ -361,6 +362,7 @@ def test_start_frontends_writes_the_router_files_and_starts_epp_then_envoy(tmp_p
         environment={},
         srun_options={},
         nodes=SimpleNamespace(het_group_for=lambda node: None),
+        port_bases={},
     )
     processes = [
         Process("node0", frozenset({0}), 7500, 6100, "prefill", 0),
@@ -385,7 +387,7 @@ def test_start_frontends_writes_the_router_files_and_starts_epp_then_envoy(tmp_p
     ]
     epp = yaml.safe_load((tmp_path / EPP_CONFIG_FILE).read_text())
     assert epp["dataLayer"]["discovery"] == {"pluginRef": DISCOVERY_PLUGIN}
-    assert {"name": "prefill", "plugins": epp["schedulingProfiles"][0]["plugins"]} == epp["schedulingProfiles"][0]
+    assert epp["schedulingProfiles"][0] == {"name": "prefill", "plugins": epp["schedulingProfiles"][0]["plugins"]}
     envoy = yaml.safe_load((tmp_path / ENVOY_CONFIG_FILE).read_text())
     assert envoy["admin"]["address"]["socket_address"]["port_value"] == LLM_D_ENVOY_ADMIN_PORT
     listener = envoy["static_resources"]["listeners"][0]["address"]["socket_address"]
@@ -515,7 +517,8 @@ def test_sglang_agg_example_launches_epp_and_envoy(tmp_path: Path) -> None:
     assert "pd-sidecar" not in plan
 
 
-def test_sglang_pd_launches_sidecar_with_sglang_connector_and_bootstrap_port(tmp_path: Path) -> None:
+@pytest.mark.parametrize("transfer", ("nixl", "mooncake"))
+def test_sglang_pd_launches_sidecar_with_sglang_connector_and_bootstrap_port(tmp_path: Path, transfer: str) -> None:
     recipe = _sglang_disagg_recipe()
     recipe["resources"] = {"gpu_type": "gb200", "gpus_per_node": 4}
     recipe["roles"]["prefill"].update(
@@ -527,7 +530,7 @@ def test_sglang_pd_launches_sidecar_with_sglang_connector_and_bootstrap_port(tmp
                 "served-model-name": "Qwen/Qwen3-0.6B",
                 "tensor-parallel-size": 1,
                 "pipeline-parallel-size": 8,
-                "disaggregation-transfer-backend": "nixl",
+                "disaggregation-transfer-backend": transfer,
             },
         }
     )
@@ -542,7 +545,7 @@ def test_sglang_pd_launches_sidecar_with_sglang_connector_and_bootstrap_port(tmp
                 "data-parallel-size": 16,
                 "expert-parallel-size": 16,
                 "enable-dp-attention": True,
-                "disaggregation-transfer-backend": "nixl",
+                "disaggregation-transfer-backend": transfer,
             },
         }
     )
@@ -567,8 +570,8 @@ def test_sglang_pd_launches_sidecar_with_sglang_connector_and_bootstrap_port(tmp
     decode0 = plan.split("## decode_0_node-05")[1].split("## ")[0]
     assert f"--disaggregation-bootstrap-port {SGLANG_BOOTSTRAP_PORT_BASE}" in prefill0
     assert f"--disaggregation-bootstrap-port {SGLANG_BOOTSTRAP_PORT_BASE}" in prefill1
-    assert "--disaggregation-transfer-backend nixl" in prefill0
-    assert "--disaggregation-transfer-backend nixl" in decode0
+    assert f"--disaggregation-transfer-backend {transfer}" in prefill0
+    assert f"--disaggregation-transfer-backend {transfer}" in decode0
     assert "--skip-server-warmup" in prefill0 and "--skip-server-warmup" in decode0
 
 
@@ -576,16 +579,22 @@ def test_sglang_pd_launches_sidecar_with_sglang_connector_and_bootstrap_port(tmp
     ("edit", "message"),
     [
         (
+            lambda r: (
+                r["roles"]["prefill"]["args"].update({"disaggregation-transfer-backend": "fake"}),
+                r["roles"]["decode"]["args"].update({"disaggregation-transfer-backend": "fake"}),
+            ),
+            "no protocol for the sglang decode KV connector 'fake'",
+        ),
+        (
+            lambda r: (
+                r["roles"]["prefill"]["args"].update({"disaggregation-transfer-backend": "NixlConnector"}),
+                r["roles"]["decode"]["args"].update({"disaggregation-transfer-backend": "NixlConnector"}),
+            ),
+            r"no protocol for the sglang decode KV connector 'NixlConnector'; supported for sglang: nixl \(sglang\), mooncake \(sglang\)",
+        ),
+        (
             lambda r: r["roles"]["decode"]["args"].update({"disaggregation-transfer-backend": "mooncake"}),
-            "no protocol for the sglang decode KV connector 'mooncake'",
-        ),
-        (
-            lambda r: r["roles"]["decode"]["args"].update({"disaggregation-transfer-backend": "NixlConnector"}),
-            r"no protocol for the sglang decode KV connector 'NixlConnector'; supported for sglang: nixl \(sglang\)",
-        ),
-        (
-            lambda r: r["roles"]["decode"]["args"].pop("disaggregation-transfer-backend"),
-            "no protocol for the sglang decode KV connector None",
+            "needs the same disaggregation-transfer-backend in both roles",
         ),
         (
             lambda r: (
@@ -621,6 +630,18 @@ def test_sglang_pd_spread_prefill_workers_across_nodes_succeeds() -> None:
     assert sidecar_kv_connector(config.backend) == "sglang"
 
 
+@pytest.mark.parametrize("transfer", ("mooncake", None))
+def test_sglang_pd_mooncake_transfer_uses_sglang_sidecar_protocol(transfer: str | None) -> None:
+    recipe = _sglang_disagg_recipe()
+    for role in ("prefill", "decode"):
+        if transfer is None:
+            recipe["roles"][role]["args"].pop("disaggregation-transfer-backend")
+        else:
+            recipe["roles"][role]["args"]["disaggregation-transfer-backend"] = transfer
+    config = _load(recipe)
+    assert sidecar_kv_connector(config.backend) == "sglang"
+
+
 def _sglang_dp_prefill_recipe(force_query: bool = True) -> dict:
     recipe = _sglang_disagg_recipe()
     recipe["roles"]["prefill"]["gpus"] = 4
@@ -649,6 +670,7 @@ def test_sglang_dp_prefill_ranks_are_endpoints_behind_a_proxy_on_their_node(tmp_
         srun_options={},
         nodes=SimpleNamespace(het_group_for=lambda node: None),
         model_path=Path("/model"),
+        port_bases={},
     )
     processes = [
         Process("node0", frozenset(range(4)), 7500, 6100, "prefill", 0),
@@ -858,6 +880,7 @@ def test_start_frontends_points_the_token_producer_at_the_prefill_worker(tmp_pat
         srun_options={},
         model_path=Path("/models/qwen"),
         nodes=SimpleNamespace(het_group_for=lambda node: None),
+        port_bases={},
     )
     processes = [
         Process("node1", frozenset({0}), 7501, 6100, "decode", 0, proxy_port=9600),

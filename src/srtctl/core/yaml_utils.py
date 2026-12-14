@@ -17,6 +17,8 @@ from typing import IO, Any
 from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedMap
 
+from srtctl.contract.failures import RecipeInvalidError
+
 
 def _make_yaml() -> YAML:
     y = YAML()
@@ -40,7 +42,7 @@ def load_yaml_text_with_comments(text: str) -> CommentedMap:
     y = _make_yaml()
     result = y.load(text)
     if not isinstance(result, CommentedMap):
-        raise TypeError(f"Expected a YAML mapping at top level, got {type(result).__name__}")
+        raise RecipeInvalidError(f"Expected a YAML mapping at top level, got {type(result).__name__}")
     return result
 
 

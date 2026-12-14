@@ -62,8 +62,7 @@ class TestHostSamplerProcessSelection:
         psi = {
             "/proc/pressure/cpu": "some avg10=0.00 avg60=0.10 avg300=0.05 total=123456\n",
             "/proc/pressure/memory": (
-                "some avg10=0.00 avg60=0.00 avg300=0.00 total=7890\n"
-                "full avg10=0.00 avg60=0.00 avg300=0.00 total=4200\n"
+                "some avg10=0.00 avg60=0.00 avg300=0.00 total=7890\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=4200\n"
             ),
             "/proc/pressure/io": "some avg10=0.00 avg60=0.00 avg300=0.00 total=99\nfull avg10=0.00 total=55\n",
         }
@@ -83,4 +82,3 @@ class TestHostSamplerProcessSelection:
 
         monkeypatch.setattr(hs, "_read", lambda path: None)  # kernel without CONFIG_PSI
         assert hs._pressure() == {}
-

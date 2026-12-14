@@ -1,0 +1,76 @@
+# vLLM prefill and one DEP32 TileRT decode worker registered with Dynamo.
+# The worker images must contain TileRT 0.2.2 and Dynamo 1.7.0. Define the
+# image aliases in srtslurm.yaml; see docs/tilert.md.
+schema: 2
+name: dsv41flash-tilert-gb300-dynamo
+model:
+  path: hf:deepseek-ai/DeepSeek-V4.1-Flash
+  container: tilert-decode
+  precision: fp4
+resources:
+  gpu_type: gb300
+  gpus_per_node: 4
+dynamo:
+  install: false
+roles:
+  prefill:
+    engine:
+      type: vllm
+      dp_launch_mode: per_node
+      set_visible_devices: true
+    container: tilert-prefill
+    nodes: 3
+    workers: 6
+    gpus: 2
+    env:
+      NCCL_MNNVL_ENABLE: "1"
+    args:
+      served-model-name: deepseek-ai/DeepSeek-V4.1-Flash
+      tokenizer-mode: deepseek_v41
+      language-model-only: true
+      max-model-len: 1048576
+      tensor-parallel-size: 1
+      data-parallel-size: 2
+      enable-expert-parallel: true
+      gpu-memory-utilization: 0.95
+      kv-cache-dtype: fp8
+      attention-config: '{"indexer_kv_dtype":"mxfp4"}'
+      speculative-config: '{"method":"dspark","num_speculative_tokens":5}'
+      kv-transfer-config: >-
+        {"kv_connector":"TileRTOfficialConnector","kv_connector_module_path":"tilert.pd_vllm.official_connector",
+         "kv_role":"kv_producer","kv_connector_extra_config":{
+           "tilert_model":"dsv41","tilert_max_seq_len":1048576,"tilert_transport":"nvlink"}}
+  decode:
+    engine:
+      type: tilert
+      multi_node_launch: node-env
+      dynamo:
+        front_procs: 16
+        registration_env:
+          DYN_DISCOVERY_BACKEND: etcd
+          TILERT_EP_DYN_MODEL_NAME: deepseek-ai/DeepSeek-V4.1-Flash
+          TILERT_EP_DYN_MODEL_PATH: /model
+    container: tilert-decode
+    nodes: 8
+    workers: 1
+    gpus: 32
+    env:
+      TILERT_EP_BATCH: "16"
+    args:
+      model: dsv41
+      model-weights-dir: /model
+      max-seq-len: 1048576
+      transport: nvlink
+      with-mtp: true
+      num-mtp: 5
+frontend:
+  type: dynamo
+  container_image: tilert-dynamo-frontend
+  enable_multiple_frontends: false
+  placement:
+    node: dedicated
+health_check:
+  max_attempts: 2160
+  interval_seconds: 10
+benchmark:
+  type: manual

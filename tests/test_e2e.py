@@ -613,9 +613,7 @@ roles:
         config = SrtConfig.Schema().load(raw)
         assert config.backend.mooncake_kv_store is not None
         assert config.backend.mooncake_kv_store.container == "nvcr.io/nvidia/mooncake:latest"
-        assert config.backend.mooncake_kv_store.master_extra_args == [
-            "--nof_eviction_high_watermark_ratio=0.9"
-        ]
+        assert config.backend.mooncake_kv_store.master_extra_args == ["--nof_eviction_high_watermark_ratio=0.9"]
         assert config.backend.mooncake_kv_store.env["MOONCAKE_PROTOCOL"] == "rdma"
         assert config.backend.mooncake_kv_store.env["MOONCAKE_GLOBAL_SEGMENT_SIZE"] == "4gb"
 
@@ -781,9 +779,7 @@ class TestVLLMMooncakeKVStore:
         from srtctl.ports import MOONCAKE_MASTER_PORT
 
         backend = VLLMBackend(
-            mooncake_kv_store=VLLMMooncakeKVStoreConfig(
-                env={"MOONCAKE_MASTER": "should-be-ignored:9999"}
-            )
+            mooncake_kv_store=VLLMMooncakeKVStoreConfig(env={"MOONCAKE_MASTER": "should-be-ignored:9999"})
         )
         env = backend.get_mooncake_worker_env("10.0.0.1", "10.0.0.42")
         assert env["MOONCAKE_MASTER"] == f"10.0.0.1:{MOONCAKE_MASTER_PORT}"
@@ -793,9 +789,7 @@ class TestVLLMMooncakeKVStore:
         from srtctl.backends.vllm import VLLMMooncakeKVStoreConfig, VLLMBackend
 
         backend = VLLMBackend(
-            mooncake_kv_store=VLLMMooncakeKVStoreConfig(
-                env={"MOONCAKE_LOCAL_HOSTNAME": "rdma-nic-ip"}
-            )
+            mooncake_kv_store=VLLMMooncakeKVStoreConfig(env={"MOONCAKE_LOCAL_HOSTNAME": "rdma-nic-ip"})
         )
         env = backend.get_mooncake_worker_env("10.0.0.1", "10.0.0.42")
         assert env["MOONCAKE_LOCAL_HOSTNAME"] == "rdma-nic-ip"
@@ -837,9 +831,7 @@ roles:
         config = SrtConfig.Schema().load(raw)
         assert config.backend.mooncake_kv_store is not None
         assert config.backend.mooncake_kv_store.container == "inferactinc/public:mk-int-20260507"
-        assert config.backend.mooncake_kv_store.master_extra_args == [
-            "--nof_eviction_high_watermark_ratio=0.9"
-        ]
+        assert config.backend.mooncake_kv_store.master_extra_args == ["--nof_eviction_high_watermark_ratio=0.9"]
         assert config.backend.mooncake_kv_store.env["MOONCAKE_PROTOCOL"] == "rdma"
 
     def test_vllm_mooncake_disagg_without_kv_transfer_config_raises(self):

@@ -1,0 +1,147 @@
+schema_version: 1
+srtctl: <version>
+job:
+  name: qwen3-0.6b-sglang-llm-d-agg
+  total_nodes: 1
+processes:
+  agg/0/0:
+    command:
+    - python3 -m sglang.launch_server
+    - --context-length 4096
+    - --disable-piecewise-cuda-graph
+    - --enable-metrics
+    - --host 0.0.0.0
+    - --mem-fraction-static 0.5
+    - --model-path /model
+    - --nccl-port 17500
+    - --port 6100
+    - --served-model-name Qwen/Qwen3-0.6B
+    - --tensor-parallel-size 1
+    env:
+      CUDA_VISIBLE_DEVICES: '0'
+      HEAD_NODE_IP: <ip:node0>
+      PYTHONUNBUFFERED: '1'
+      SGLANG_CUDA_COREDUMP_BEFORE_CRASH: '0'
+      SGLANG_PYSPY_DUMP_BEFORE_CRASH: '0'
+    gpus:
+    - 0
+    node: node0
+    paths:
+      container: null
+      image: llm-d-sglang
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - qwen3-0.6b:/model
+    ports:
+      flag:--nccl-port: 17500 (serves, nccl)
+      flag:--port: 6100 (serves, http)
+  agg/1/0:
+    command:
+    - python3 -m sglang.launch_server
+    - --context-length 4096
+    - --disable-piecewise-cuda-graph
+    - --enable-metrics
+    - --host 0.0.0.0
+    - --mem-fraction-static 0.5
+    - --model-path /model
+    - --nccl-port 17501
+    - --port 6132
+    - --served-model-name Qwen/Qwen3-0.6B
+    - --tensor-parallel-size 1
+    env:
+      CUDA_VISIBLE_DEVICES: '1'
+      HEAD_NODE_IP: <ip:node0>
+      PYTHONUNBUFFERED: '1'
+      SGLANG_CUDA_COREDUMP_BEFORE_CRASH: '0'
+      SGLANG_PYSPY_DUMP_BEFORE_CRASH: '0'
+    gpus:
+    - 1
+    node: node0
+    paths:
+      container: null
+      image: llm-d-sglang
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - qwen3-0.6b:/model
+    ports:
+      flag:--nccl-port: 17501 (serves, nccl)
+      flag:--port: 6132 (serves, http)
+  benchmark/0/0:
+    command:
+    - bash /srtctl-benchmarks/sa-bench/bench.sh http://localhost:8000 128 128 4x8 inf /model Qwen/Qwen3-0.6B false 8 0 0 0.8 10 2  true random  false
+    env:
+      SRTCTL_FRONTEND_TYPE: llm-d
+      SRT_FRONTEND_HOST: <ip:node0>
+      SRT_FRONTEND_PORT: '8000'
+    gpus: null
+    node: node0
+    paths:
+      container: null
+      image: llm-d-sglang
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - qwen3-0.6b:/model
+    ports:
+      env:SRT_FRONTEND_PORT: 8000 (frontend_public)
+  llm-d-envoy/0/0:
+    command:
+    - envoy -c /logs/llm-d-envoy.yaml
+    - --disable-hot-restart
+    env: {}
+    gpus: null
+    node: node0
+    paths:
+      container: null
+      image: llm-d-sglang
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - qwen3-0.6b:/model
+    ports: {}
+  llm-d-epp/0/0:
+    command:
+    - epp
+    - --config-file /logs/llm-d-epp-config.yaml
+    - --grpc-health-port 9003
+    - --grpc-port 9002
+    - --metrics-port 9090
+    - --pool-name srtctl
+    - --pool-namespace srtctl
+    - --secure-serving false
+    env: {}
+    gpus: null
+    node: node0
+    paths:
+      container: null
+      image: llm-d-sglang
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - qwen3-0.6b:/model
+    ports:
+      flag:--grpc-health-port: 9003 (serves, llm_d_epp_health)
+      flag:--grpc-port: 9002 (serves, llm_d_epp_grpc)
+      flag:--metrics-port: 9090 (serves, llm_d_epp_metrics)

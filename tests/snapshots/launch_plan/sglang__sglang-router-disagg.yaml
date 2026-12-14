@@ -1,0 +1,136 @@
+schema_version: 1
+srtctl: <version>
+job:
+  name: qwen3-0.6b-sglang-router-disagg
+  total_nodes: 1
+processes:
+  benchmark/0/0:
+    command:
+    - bash /srtctl-benchmarks/sa-bench/bench.sh http://localhost:8000 128 128 4x8 inf /model Qwen/Qwen3-0.6B true 2 1 1 0.8 10 2  true random  false
+    env:
+      SRTCTL_FRONTEND_TYPE: sglang-router
+      SRT_FRONTEND_HOST: <ip:node0>
+      SRT_FRONTEND_PORT: '8000'
+    gpus: null
+    node: node0
+    paths:
+      container: null
+      image: sglang
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - qwen3-0.6b:/model
+    ports:
+      env:SRT_FRONTEND_PORT: 8000 (frontend_public)
+  decode/0/0:
+    command:
+    - python3 -m sglang.launch_server
+    - --context-length 4096
+    - --disable-piecewise-cuda-graph
+    - --disaggregation-mode decode
+    - --enable-metrics
+    - --host 0.0.0.0
+    - --mem-fraction-static 0.5
+    - --model-path /model
+    - --nccl-port 17501
+    - --port 6132
+    - --served-model-name Qwen/Qwen3-0.6B
+    - --skip-server-warmup
+    - --tensor-parallel-size 1
+    env:
+      CUDA_VISIBLE_DEVICES: '1'
+      HEAD_NODE_IP: <ip:node0>
+      PYTHONUNBUFFERED: '1'
+      SGLANG_CUDA_COREDUMP_BEFORE_CRASH: '0'
+      SGLANG_PYSPY_DUMP_BEFORE_CRASH: '0'
+    gpus:
+    - 1
+    node: node0
+    paths:
+      container: null
+      image: sglang
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - qwen3-0.6b:/model
+    ports:
+      flag:--nccl-port: 17501 (serves, nccl)
+      flag:--port: 6132 (serves, http)
+  prefill/0/0:
+    command:
+    - python3 -m sglang.launch_server
+    - --context-length 4096
+    - --disable-piecewise-cuda-graph
+    - --disaggregation-bootstrap-port 7200
+    - --disaggregation-mode prefill
+    - --enable-metrics
+    - --host 0.0.0.0
+    - --mem-fraction-static 0.5
+    - --model-path /model
+    - --nccl-port 17500
+    - --port 6100
+    - --served-model-name Qwen/Qwen3-0.6B
+    - --skip-server-warmup
+    - --tensor-parallel-size 1
+    env:
+      CUDA_VISIBLE_DEVICES: '0'
+      HEAD_NODE_IP: <ip:node0>
+      PYTHONUNBUFFERED: '1'
+      SGLANG_CUDA_COREDUMP_BEFORE_CRASH: '0'
+      SGLANG_PYSPY_DUMP_BEFORE_CRASH: '0'
+    gpus:
+    - 0
+    node: node0
+    paths:
+      container: null
+      image: sglang
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - qwen3-0.6b:/model
+    ports:
+      flag:--disaggregation-bootstrap-port: 7200 (serves, bootstrap)
+      flag:--nccl-port: 17500 (serves, nccl)
+      flag:--port: 6100 (serves, http)
+  sglang_router/0/0:
+    command:
+    - python -m sglang_router.launch_router
+    - --decode http://<ip:node0>:6132
+    - --host 0.0.0.0
+    - --pd-disaggregation
+    - --policy cache_aware
+    - --port 8000
+    - --prefill http://<ip:node0>:6100 7200
+    - --prometheus-host 0.0.0.0
+    - --prometheus-port 29000
+    env: {}
+    gpus: null
+    node: node0
+    paths:
+      container: null
+      image: sglang
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - qwen3-0.6b:/model
+    ports:
+      flag:--decode: <ip:node0>:6132 -> decode/0/0 flag:--port (http)
+      flag:--port: 8000 (serves, frontend_public)
+      flag:--prefill: <ip:node0>:6100 -> prefill/0/0 flag:--port (http)
+      flag:--prometheus-port: 29000 (serves)

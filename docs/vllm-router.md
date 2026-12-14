@@ -146,6 +146,16 @@ endpoints remain unexpanded node-local pools because each later pool starts at
 a nonzero global DP rank. Do not set the option manually unless it exactly
 matches the allocated topology.
 
+Pools whose node-local DP sizes differ (for example a TP1 DP2 prefill and a
+TP4 decode) cannot share one expansion factor. When both roles run only
+`NixlConnector`, srtctl runs Router without expansion: each prefill API
+server's own DP load balancer picks the rank, and that rank returns its own
+engine ID, host and side-channel port in `kv_transfer_params`
+(vllm-project/vllm `1bafc737` `vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_scheduler.py`),
+which Router forwards to decode unchanged
+(vllm-project/router `305549cf2f` `src/routers/http/vllm_pd_router.rs`). With
+any other connector such a topology is rejected.
+
 ### Mooncake
 
 `engine.connector: mooncake` runs the P/D pair over vLLM's `MooncakeConnector`. Its prefill returns no `kv_transfer_params`; the Router supplies them instead. It reads each prefill's engine IDs from that prefill's Mooncake bootstrap server and adds the bootstrap address and engine ID to every decode request.
@@ -263,7 +273,9 @@ Apply this template to the prefill role of `examples/vllm/vllm-router-moriio-dis
 
 ## Multiple Router processes
 
-With `enable_multiple_frontends: true`, srtctl starts nginx on the public port
-and multiple identical Router processes on the internal frontend port. Each
-Router receives the same backend topology. Use nginx session affinity when a
-client session must remain on one Router process.
+With `enable_multiple_frontends: true` and the default `load_balancer: nginx`,
+srtctl starts nginx on the public port and identical Router processes on the
+internal frontend port. Each Router receives the same backend topology. Use
+nginx session affinity when a client session must remain on one Router process.
+To expose each Router to the benchmark client, use `load_balancer: client`.
+[Client-side load balancing](frontends.md#client-side-load-balancing)

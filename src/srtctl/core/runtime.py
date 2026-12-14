@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING
 from srtctl.core.power.contract import CONTAINER_LOG_DIR
 from srtctl.ports import FRONTEND_PUBLIC_PORT
 
-from .config import get_srtslurm_setting
+from .config import cluster_port_bases, get_srtslurm_setting
 from .launcher import get_launcher
 from .slurm import (
     DEFAULT_CONTAINER_PREPARE_TIMEOUT_SECONDS,
@@ -446,7 +446,7 @@ class RuntimeContext:
     frontend_port: int = FRONTEND_PUBLIC_PORT
     # Listener node from the frontend topology, supplied to worker command builders.
     frontend_node: str | None = None
-    # Override benchmark endpoint when benchmark.target_service routes requests through a service.
+    # Resolved endpoint override for a target service or the primary frontend in client mode.
     benchmark_target_host: str | None = None
     benchmark_target_port: int | None = None
 
@@ -460,15 +460,17 @@ class RuntimeContext:
     dynamo: "DynamoConfig | None" = None
     # srtslurm.yaml release_nodes_before_postprocess: shrink the job to the batch host before post-processing.
     release_nodes_before_postprocess: bool = False
+    # srtslurm.yaml port_bases: first port per port kind, merged into the job's NodePortAllocator bases.
+    port_bases: dict[str, int] = field(default_factory=dict)
 
     @property
     def benchmark_host(self) -> str:
-        """Host the benchmark client targets: the target service's IP when set, else ``localhost``."""
+        """Resolved benchmark target host, with a ``localhost`` fallback."""
         return self.benchmark_target_host or "localhost"
 
     @property
     def benchmark_port(self) -> int:
-        """Port the benchmark client targets: the target service's port when set, else ``frontend_port``."""
+        """Resolved benchmark target port, defaulting to ``frontend_port``."""
         return self.benchmark_target_port if self.benchmark_target_port is not None else self.frontend_port
 
     @property
@@ -638,6 +640,7 @@ class RuntimeContext:
             config.health_check.max_attempts * config.health_check.interval_seconds
         )
         release_nodes_before_postprocess = bool(get_srtslurm_setting("release_nodes_before_postprocess", False))
+        port_bases = cluster_port_bases()
         temp_context = cls(
             job_id=job_id,
             run_name=run_name,
@@ -662,6 +665,7 @@ class RuntimeContext:
             request_plane=config.dynamo.request_plane,
             dynamo=config.dynamo,
             release_nodes_before_postprocess=release_nodes_before_postprocess,
+            port_bases=port_bases,
         )
 
         # Expand FormattablePath mounts
@@ -696,6 +700,7 @@ class RuntimeContext:
             request_plane=config.dynamo.request_plane,
             dynamo=config.dynamo,
             release_nodes_before_postprocess=release_nodes_before_postprocess,
+            port_bases=port_bases,
         )
 
     @property

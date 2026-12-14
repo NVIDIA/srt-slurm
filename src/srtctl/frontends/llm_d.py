@@ -36,7 +36,7 @@ import requests
 import yaml
 
 from srtctl.core.health import WorkerHealthResult
-from srtctl.frontends.base import numactl_prefix, register_frontend
+from srtctl.frontends.base import frontend_arg_names, numactl_prefix, register_frontend
 from srtctl.frontends.static_router import StaticRouterFrontend
 from srtctl.ports import (
     LLM_D_ENVOY_ADMIN_PORT,
@@ -47,7 +47,7 @@ from srtctl.ports import (
 )
 from srtctl.services.config import ServiceConfig, ServicePlacementConfig
 from srtctl.services.implicit import EffectiveService, effective_services
-from srtctl.services.llm_d_sidecar import LLM_D_SIDECAR_TYPE, sidecar_kv_connector
+from srtctl.services.llm_d_sidecar import LLM_D_SIDECAR_TYPE, sglang_transfer_backend, sidecar_kv_connector
 
 if TYPE_CHECKING:
     from srtctl.core.processes import ManagedProcess
@@ -291,6 +291,16 @@ class LLMDFrontend(StaticRouterFrontend):
             if prefill_backend.type != decode_backend.type:
                 raise ValueError(f"frontend.type: {self.type} prefill/decode needs the same engine in both roles")
             if isinstance(prefill_backend, SGLangBackend):
+                if isinstance(decode_backend, SGLangBackend):
+                    prefill_transfer = sglang_transfer_backend(prefill_backend, "prefill")
+                    decode_transfer = sglang_transfer_backend(decode_backend, "decode")
+                    if prefill_transfer != decode_transfer:
+                        raise ValueError(
+                            f"frontend.type: llm-d with SGLang prefill/decode needs the same "
+                            f"disaggregation-transfer-backend in both roles "
+                            f"(prefill: {prefill_transfer}, decode: {decode_transfer}); "
+                            "SGLang uses mooncake when unset"
+                        )
                 endpoints = config.allocate_worker_endpoints([f"node{i}" for i in range(config.engine_node_count)])
                 prefill_endpoints = [ep for ep in endpoints if ep.mode == "prefill"]
                 if len({ep.leader_node for ep in prefill_endpoints}) != len(prefill_endpoints):
@@ -493,7 +503,11 @@ class LLMDFrontend(StaticRouterFrontend):
         return {"endpoints": endpoints}
 
     def pin_dp_ranks(
-        self, config: Any, endpoints: list[dict[str, Any]], backend_processes: list[Process]
+        self,
+        config: Any,
+        endpoints: list[dict[str, Any]],
+        backend_processes: list[Process],
+        port_bases: dict[str, int] | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, list[str]]]:
         """Give the EPP one endpoint per DP rank of every SGLang agg/prefill server.
 
@@ -508,7 +522,7 @@ class LLMDFrontend(StaticRouterFrontend):
         from srtctl.core.topology import NodePortAllocator
         from srtctl.ports import LLM_D_DP_RANK_PORTS
 
-        allocator = NodePortAllocator()
+        allocator = NodePortAllocator(bases=dict(port_bases or {}))
         routable = [process for process in backend_processes if process.http_port > 0]
         pinned: list[dict[str, Any]] = []
         routes: dict[str, list[str]] = {}
@@ -565,7 +579,7 @@ class LLMDFrontend(StaticRouterFrontend):
         return f"http://{self.resolve_worker_host(process.node, network_interface)}:{process.http_port}"
 
     def _validate_epp_args(self, args: dict[str, Any] | None) -> None:
-        managed = {str(key).replace("_", "-") for key in (args or {})} & _MANAGED_EPP_FLAGS
+        managed = frontend_arg_names(args) & _MANAGED_EPP_FLAGS
         if managed:
             raise ValueError(f"frontend.args sets {', '.join(sorted(managed))}, which srtctl manages for llm-d")
 
@@ -600,7 +614,9 @@ class LLMDFrontend(StaticRouterFrontend):
         )
 
         endpoints = self.endpoints_document(backend_processes, runtime.network_interface, backend.type)
-        endpoints["endpoints"], rank_routes = self.pin_dp_ranks(config, endpoints["endpoints"], backend_processes)
+        endpoints["endpoints"], rank_routes = self.pin_dp_ranks(
+            config, endpoints["endpoints"], backend_processes, runtime.port_bases
+        )
         (runtime.log_dir / ENDPOINTS_FILE).write_text(yaml.safe_dump(endpoints, sort_keys=False))
         epp_config = config.frontend.epp_config
         epp_document = epp_config_document(

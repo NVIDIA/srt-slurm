@@ -40,6 +40,7 @@ from srtctl.core.power.identity import WorkerGpuIdentity, WorkerIdentityProof, i
 from srtctl.core.power.manifest import STATUS_COMPLETE, ArtifactError, ExpectedWindow, WindowValidation
 from srtctl.core.power.samples import ObservedDevice, SampleRow, derive_observed_devices, read_samples
 from srtctl.core.power.topology import (
+    ASSIGNMENT_KINDS,
     WORKER_ROLES,
     DeviceAssignment,
     ExpectedDevice,
@@ -526,6 +527,30 @@ def _role(value: Any) -> str:
     return value
 
 
+def _assignment_kind(value: Any) -> str:
+    if value not in ASSIGNMENT_KINDS:
+        raise ValueError(f"assignment kind is not one of {ASSIGNMENT_KINDS}: {value!r}")
+    return value
+
+
+def _parse_assignment(assignment: dict[str, Any], *, require_engine: bool = False) -> DeviceAssignment:
+    if not isinstance(assignment, dict):
+        raise TypeError(f"assignment is not an object: {assignment!r}")
+    kind = _assignment_kind(assignment.get("kind", "engine"))
+    if require_engine and kind != "engine":
+        raise ValueError(f"worker_identity_proof assignment must have kind 'engine': {kind!r}")
+    role = _role(assignment["worker_role"]) if kind == "engine" else _text(assignment["worker_role"], "worker_role")
+    return DeviceAssignment(
+        worker_role=role,
+        worker_index=_whole(assignment["worker_index"], "worker_index", minimum=0),
+        worker_process=_whole(assignment["worker_process"], "worker_process", minimum=0),
+        het_group=(
+            None if assignment.get("het_group") is None else _whole(assignment["het_group"], "het_group", minimum=0)
+        ),
+        kind=kind,
+    )
+
+
 def _whole(value: Any, label: str, *, minimum: int) -> int:
     """A JSON integer. ``bool`` is excluded because ``int(True)`` silently passes."""
     if not isinstance(value, int) or isinstance(value, bool) or value < minimum:
@@ -579,16 +604,7 @@ def _worker_identity(manifest: dict[str, Any]) -> WorkerIdentityProof | None:
         workers.append(
             WorkerGpuIdentity(
                 hostname=_text(entry["hostname"], "hostname"),
-                assignment=DeviceAssignment(
-                    worker_role=_role(assignment["worker_role"]),
-                    worker_index=_whole(assignment["worker_index"], "worker_index", minimum=0),
-                    worker_process=_whole(assignment["worker_process"], "worker_process", minimum=0),
-                    het_group=(
-                        None
-                        if assignment.get("het_group") is None
-                        else _whole(assignment["het_group"], "het_group", minimum=0)
-                    ),
-                ),
+                assignment=_parse_assignment(assignment, require_engine=True),
                 step_name=_text(entry["step_name"], "step_name"),
                 step_id=_text(entry["step_id"], "step_id"),
                 gpu_uuids=tuple(uuids),
@@ -606,19 +622,7 @@ def _expected_devices(manifest: dict[str, Any]) -> list[ExpectedDevice]:
         raw_assignments = entry.get("assignments") or []
         if not isinstance(raw_assignments, list) or not raw_assignments:
             raise ValueError(f"assignments is not a non-empty list: {raw_assignments!r}")
-        assignments = tuple(
-            DeviceAssignment(
-                worker_role=_role(assignment["worker_role"]),
-                worker_index=_whole(assignment["worker_index"], "worker_index", minimum=0),
-                worker_process=_whole(assignment["worker_process"], "worker_process", minimum=0),
-                het_group=(
-                    None
-                    if assignment.get("het_group") is None
-                    else _whole(assignment["het_group"], "het_group", minimum=0)
-                ),
-            )
-            for assignment in raw_assignments
-        )
+        assignments = tuple(_parse_assignment(assignment) for assignment in raw_assignments)
         devices.append(
             ExpectedDevice(
                 hostname=_text(entry["hostname"], "hostname"),
@@ -652,8 +656,11 @@ def _check_topology(
         return failures
 
     counts: dict[str, int] = {}
-    for role in roles.values():
-        counts[role] = counts.get(role, 0) + 1
+    for device in expected_devices:
+        # A pool device carries its service's name; ``--expect-role`` names engine roles only.
+        if any(a.is_engine_worker for a in device.assignments):
+            role = roles[device.key]
+            counts[role] = counts.get(role, 0) + 1
 
     if expected_roles is not None:
         unknown = sorted(set(expected_roles) - set(WORKER_ROLES))
