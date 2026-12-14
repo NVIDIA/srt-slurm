@@ -462,8 +462,8 @@ class RuntimeContext:
     release_nodes_before_postprocess: bool = False
     # srtslurm.yaml port_bases: first port per port kind, merged into the job's NodePortAllocator bases.
     port_bases: dict[str, int] = field(default_factory=dict)
-    # frontend.log_dir: this job's node-local directory srun writes the frontend log to.
-    frontend_log_dir: Path | None = None
+    # output.spool_dir: this attempt's directory on the orchestrator's node that srun writes step logs to.
+    log_spool_dir: Path | None = None
 
     @property
     def benchmark_host(self) -> str:
@@ -676,10 +676,11 @@ class RuntimeContext:
             container_path = container_template.get_path(temp_context, make_absolute=False, ensure_exists=False)
             container_mounts[host_path] = container_path
 
-        frontend_log_dir: Path | None = None
-        if config.frontend.log_dir is not None:
-            # Keyed by job (and SRTCTL_OUTPUT_SUFFIX), so co-scheduled jobs on one node keep their logs apart.
-            frontend_log_dir = Path(config.frontend.log_dir) / f"{job_id}{os.environ.get('SRTCTL_OUTPUT_SUFFIX', '')}"
+        log_spool_dir: Path | None = None
+        if config.output.spool_dir is not None:
+            # A requeued job keeps its job ID, so the attempt number keeps a previous attempt's leftovers apart.
+            attempt = os.environ.get("SLURM_RESTART_COUNT", "0")
+            log_spool_dir = Path(config.output.spool_dir) / f"{job_id}.{attempt}"
 
         return cls(
             job_id=job_id,
@@ -704,11 +705,11 @@ class RuntimeContext:
             stage_dir=stage_dir,
             staged_model_path=staged_model_path,
             container_model_path=container_model_path,
-            frontend_log_dir=frontend_log_dir,
             request_plane=config.dynamo.request_plane,
             dynamo=config.dynamo,
             release_nodes_before_postprocess=release_nodes_before_postprocess,
             port_bases=port_bases,
+            log_spool_dir=log_spool_dir,
         )
 
     @property

@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 from srtctl.core.cpu_power_session import CpuPowerSessionSettings as CpuPowerHostSessionSettings
 from srtctl.core.cpu_power_session import CpuPowerTelemetrySession
 from srtctl.core.git_state import head_commit
+from srtctl.core.log_spool import live_path
 from srtctl.core.power.contract import Reason
 from srtctl.core.power.cpu_session import CpuPowerCollector, CpuPowerSessionSettings
 from srtctl.core.power.identity import WORKER_PROBE_SCRIPTS, WorkerGpuIdentity, WorkerIdentityProof, parse_node_probe
@@ -344,7 +345,7 @@ class TelemetryStageMixin:
                 raise ValueError(f"worker GPU probe timed out on {hostname}") from None
             if exit_code != 0:
                 raise ValueError(f"worker GPU probe exited {exit_code} on {hostname}")
-            held = parse_node_probe(log_path.read_text())
+            held = parse_node_probe(live_path(log_path).read_text())
             for managed, process in by_host[hostname]:
                 step_id = steps[managed.step_name or ""]
                 identities.append(

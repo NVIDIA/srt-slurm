@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from srtctl.contract.failures import FailureCode
+from srtctl.core.log_spool import live_path
 from srtctl.core.topology import Process
 
 logger = logging.getLogger(__name__)
@@ -159,7 +160,7 @@ class ManagedProcess:
         if self._fatal_regexes is None:
             self._fatal_regexes = [re.compile(pattern) for pattern in self.fatal_log_patterns]
         try:
-            with self.log_file.open("rb") as log:
+            with live_path(self.log_file).open("rb") as log:
                 size = os.fstat(log.fileno()).st_size
                 if size < self._log_offset:  # truncated or replaced: start over
                     self._log_offset, self._log_tail = 0, b""
@@ -522,9 +523,9 @@ class ProcessRegistry:
                 logger.error("Node: %s", proc.node or "unknown")
                 logger.error("Log file: %s", proc.log_file or "none")
 
-                if proc.log_file and proc.log_file.exists():
+                if proc.log_file and live_path(proc.log_file).exists():
                     try:
-                        lines = _log_tail(proc.log_file, tail_lines)
+                        lines = _log_tail(live_path(proc.log_file), tail_lines)
                         if lines:
                             logger.error("\nLast %d lines of log:", tail_lines)
                             for line in lines:
@@ -547,9 +548,9 @@ class ProcessRegistry:
         details = []
         for name, proc, reason in failed:
             detail = reason or ""
-            if not detail and proc.log_file and proc.log_file.exists():
+            if not detail and proc.log_file and live_path(proc.log_file).exists():
                 with contextlib.suppress(OSError):
-                    detail = "\n".join(_log_tail(proc.log_file, tail_lines))
+                    detail = "\n".join(_log_tail(live_path(proc.log_file), tail_lines))
             # A log-line failure was detected while the step ran; its exit code is cleanup's.
             exit_code = None if reason is not None else proc.exit_code
             details.append((name, proc.failure_code, exit_code, detail))

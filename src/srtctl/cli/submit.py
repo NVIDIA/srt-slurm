@@ -79,11 +79,11 @@ from srtctl.core.image_bake import (
 )
 from srtctl.core.launcher import get_launcher
 from srtctl.core.lockfile import load_lockfile_fingerprints
+from srtctl.core.log_spool import SYNC_INTERVAL_SECONDS as SPOOL_SYNC_INTERVAL_SECONDS
 from srtctl.core.runtime import Nodes, resolve_local_model_mount, resolve_model_path
 from srtctl.core.schema import SrtConfig, installs_dynamo
 from srtctl.core.status import create_job_record
 from srtctl.core.validation import preflight_config_variants
-from srtctl.frontends import FRONTEND_NONE, get_frontend
 from srtctl.frontends.dynamo import router_policy_config_path
 from srtctl.launch_plan import LAUNCH_PLAN_FILENAME, write_launch_plan
 from srtctl.ports import FRONTEND_PUBLIC_PORT, MOONCAKE_MASTER_PORT
@@ -283,6 +283,15 @@ def show_config_details(config: SrtConfig) -> None:
     config is correct before submitting.
     """
     console.print(f"Launcher: {get_launcher().name}")
+    if config.output.spool_dir is None:
+        console.print("Step logs: written into the log directory directly", crop=False)
+    else:
+        console.print(
+            f"Step logs: written to {config.output.spool_dir}/<job_id>.<restart count>/ on the orchestrator's node "
+            f"(output.spool_dir), copied into the log directory every {SPOOL_SYNC_INTERVAL_SECONDS:.0f} s "
+            "and at teardown",
+            crop=False,
+        )
     if config.frontend.client_side_load_balancing:
         console.print("frontend.load_balancer: client (SRT_FRONTEND_URLS is resolved at job startup)", crop=False)
     docker_args = get_srtslurm_setting("docker_args")
@@ -308,16 +317,6 @@ def show_config_details(config: SrtConfig) -> None:
     if config.role_backends or config.role_containers:
         for role, backend in config.active_role_backends():
             console.print(f"{role}: engine={backend.type}, container={config.worker_container_for_role(role)}")
-
-    if config.frontend.type != FRONTEND_NONE and get_frontend(config.frontend.type).accepts_log_dir:
-        if config.frontend.log_dir is None:
-            console.print("Frontend log: <log_dir>/<node>_frontend_<i>.out (srun writes it there directly)", crop=False)
-        else:
-            console.print(
-                f"Frontend log: {config.frontend.log_dir}/<job_id>/<node>_frontend_<i>.out on each frontend node "
-                "(frontend.log_dir), copied to <log_dir>/<node>_frontend_<i>.out at teardown",
-                crop=False,
-            )
 
     if config.frontend.type == "dynamo" and not config.dynamo.sidecar:
         from srtctl.backends.trtllm import TRTLLMBackend

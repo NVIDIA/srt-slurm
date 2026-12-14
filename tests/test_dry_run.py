@@ -1781,29 +1781,26 @@ class TestChaosDryRun:
         assert "Chaos Fault Injection" not in capsys.readouterr().out
 
 
-class TestFrontendLogDir:
-    def test_default_shows_the_job_log_dir(self, capsys) -> None:
+class TestOutputSpoolDir:
+    def test_default_writes_step_logs_into_the_log_dir(self, capsys) -> None:
         show_config_details(_make_config())
         output = " ".join(capsys.readouterr().out.split())
-        assert "Frontend log: <log_dir>/<node>_frontend_<i>.out (srun writes it there directly)" in output
+        assert "Step logs: written into the log directory directly" in output
 
-    def test_node_local_dir_and_copy_back_are_shown(self, capsys) -> None:
-        show_config_details(_make_config({"frontend": {"log_dir": "/tmp/srtctl-frontend-logs"}}))
+    def test_spool_dir_and_copy_interval_are_shown(self, capsys) -> None:
+        show_config_details(_make_config({"output": {"spool_dir": "/tmp/srtctl-logs"}}))
         output = " ".join(capsys.readouterr().out.split())
         assert (
-            "Frontend log: /tmp/srtctl-frontend-logs/<job_id>/<node>_frontend_<i>.out on each frontend node "
-            "(frontend.log_dir), copied to <log_dir>/<node>_frontend_<i>.out at teardown"
+            "Step logs: written to /tmp/srtctl-logs/<job_id>.<restart count>/ on the orchestrator's node "
+            "(output.spool_dir), copied into the log directory every 30 s and at teardown"
         ) in output
 
     @pytest.mark.parametrize(
-        ("frontend", "message"),
-        [
-            ({"log_dir": "tmp/frontend-logs"}, "must be an absolute node-local path"),
-            ({"type": "sglang-router", "log_dir": "/tmp/frontend-logs"}, "not supported with frontend.type"),
-        ],
+        ("spool_dir", "message"),
+        [("tmp/srtctl-logs", "must be an absolute local path"), ("/tmp/logs-%N", "must not contain '%'")],
     )
-    def test_rejected_where_it_cannot_apply(self, frontend, message) -> None:
+    def test_rejected_values(self, spool_dir: str, message: str) -> None:
         from marshmallow import ValidationError
 
         with pytest.raises(ValidationError, match=message):
-            _make_config({"frontend": frontend})
+            _make_config({"output": {"spool_dir": spool_dir}})

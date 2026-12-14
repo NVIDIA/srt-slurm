@@ -23,11 +23,12 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
+from srtctl.core.log_spool import redirect_output
 from srtctl.core.slurm import AllocationShrink
 
 if TYPE_CHECKING:
@@ -39,6 +40,9 @@ __all__ = [
     "mock_infrastructure",
     "run_mock_sweep",
 ]
+
+#: Directory under ``output_dir`` that stands in for the orchestrator node's root filesystem (``output.spool_dir``).
+MOCK_NODE_LOCAL = "node-local"
 
 
 # ---------------------------------------------------------------------------
@@ -242,6 +246,9 @@ def mock_infrastructure(*, options: MockOptions, output_dir: Path):
             cmd = kwargs.get("command") or (args[0] if args else [])
             if not isinstance(cmd, list):
                 cmd = [str(cmd)]
+            # The real start_srun_process sends --output through output.spool_dir; record what srun would get.
+            if "output" in kwargs:
+                kwargs = {**kwargs, "output": redirect_output(kwargs["output"])}
             if options.on_srun is not None:
                 options.on_srun({**kwargs, "command": cmd, "launched_from": module})
             return FakePopen(
@@ -467,8 +474,9 @@ def _set_slurm_env(job_id: str, nodelist: Iterable[str]) -> dict[str, str | None
 
     Returns a snapshot so callers can restore the prior values.
     """
-    keys = ["SLURM_JOB_ID", "SLURM_JOBID", "SLURM_NODELIST", "SLURM_NNODES"]
+    keys = ["SLURM_JOB_ID", "SLURM_JOBID", "SLURM_NODELIST", "SLURM_NNODES", "SLURM_RESTART_COUNT"]
     prior = {k: os.environ.get(k) for k in keys}
+    os.environ["SLURM_RESTART_COUNT"] = "0"
     os.environ["SLURM_JOB_ID"] = job_id
     os.environ["SLURM_JOBID"] = job_id
     nodes_csv = ",".join(nodelist)
@@ -530,6 +538,11 @@ def run_mock_sweep(
         with mock_infrastructure(options=opts, output_dir=output_dir) as sink:
             config = load_config(config_path)
             runtime = RuntimeContext.from_config(config, job_id=job_id)
+            if runtime.log_spool_dir is not None:
+                # Keep the orchestrator node's local disk inside output_dir; the snapshots print it back as the real path.
+                runtime = replace(
+                    runtime, log_spool_dir=output_dir / MOCK_NODE_LOCAL / runtime.log_spool_dir.relative_to("/")
+                )
             failures = FailureLog(log_dir, slurm_job_id=job_id, restart_count=0)
             failures.configure(config.reporting)
             orchestrator = SweepOrchestrator(
