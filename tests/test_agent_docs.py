@@ -22,7 +22,15 @@ SRC = REPO_ROOT / "src" / "srtctl"
 # Paths that name user or job files, not files in this repository.
 RUNTIME_PATHS = {"logs/", "srtslurm.yaml", "sbatch_script.sh"}
 # Names from Python, third-party packages, or upstream engines.
-EXTERNAL_NAMES = {"TypedDict", "RequestException", "MPI_Abort", "get_open_port", "isinstance"}
+EXTERNAL_NAMES = {
+    "TypedDict",
+    "RequestException",
+    "MPI_Abort",
+    "get_open_port",
+    "isinstance",
+    "load_balancing",
+    "use_tokens",
+}
 
 _FENCE = re.compile(r"^```.*?^```", re.DOTALL | re.MULTILINE)
 _INLINE = re.compile(r"`([^`\n]+)`")
