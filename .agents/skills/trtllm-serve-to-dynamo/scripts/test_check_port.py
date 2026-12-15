@@ -8,6 +8,8 @@ import copy
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).parent))
 
 from check_port import check
@@ -115,6 +117,145 @@ def test_prefill_token_tracking_warning():
     dst = copy.deepcopy(GOOD)
     del dst["frontend"]["args"]["no-router-track-prefill-tokens"]
     assert any("no-router-track-prefill-tokens" in m for m in messages(dst))
+
+
+def token_weighted_pair():
+    src, dst = copy.deepcopy(SOURCE), copy.deepcopy(GOOD)
+    src["frontend"]["ctx_router"] = {"type": "load_balancing", "use_tokens": True}
+    src["frontend"]["gen_router"] = {"type": "load_balancing"}
+    src["roles"]["prefill"]["workers"] = dst["roles"]["prefill"]["workers"] = 2
+    dst["frontend"]["args"] = {"router-mode": "kv"}
+    for role in dst["roles"].values():
+        role.pop("sidecar")
+    dst["roles"]["prefill"]["env"].update(DYN_ROUTER_MODE="kv", DYN_ROUTER_LOAD_AWARE="1")
+    dst["roles"]["decode"]["env"]["DYN_ROUTER_MODE"] = "least-loaded"
+    return src, dst
+
+
+def test_token_weighted_prefill_keeps_load_tracking_and_request_count_decode():
+    src, dst = token_weighted_pair()
+    assert ("ERROR", "routing") not in findings(dst, src)
+    assert not any("no-router-track-prefill-tokens" in m or "use_tokens=True has no" in m for m in messages(dst, src))
+
+
+@pytest.mark.parametrize("load_aware", [None, False, "0"])
+def test_token_weighted_prefill_requires_effective_load_aware_preset(load_aware):
+    src, dst = token_weighted_pair()
+    dst["roles"]["prefill"]["env"]["DYN_ROUTER_LOAD_AWARE"] = load_aware
+    assert ("ERROR", "routing") in findings(dst, src)
+    assert any("needs DYN_ROUTER_LOAD_AWARE=1" in m for m in messages(dst, src))
+
+
+@pytest.mark.parametrize("worker_mode", ["kv", "least-loaded"])
+def test_frontend_preset_does_not_replace_python_worker_advertisement(worker_mode):
+    src, dst = token_weighted_pair()
+    dst["frontend"]["env"] = {"DYN_ROUTER_LOAD_AWARE": "1"}
+    dst["roles"]["prefill"]["env"].pop("DYN_ROUTER_LOAD_AWARE")
+    dst["roles"]["prefill"]["env"]["DYN_ROUTER_MODE"] = worker_mode
+    assert ("ERROR", "routing") in findings(dst, src)
+
+
+def test_worker_preset_without_advertised_mode_uses_frontend_routing():
+    src, dst = token_weighted_pair()
+    dst["roles"]["prefill"]["env"].pop("DYN_ROUTER_MODE")
+    assert ("ERROR", "routing") in findings(dst, src)
+    dst["frontend"]["env"] = {"DYN_ROUTER_LOAD_AWARE": "1"}
+    assert ("ERROR", "routing") not in findings(dst, src)
+
+
+def test_token_weighted_sidecar_uses_frontend_preset():
+    src, dst = token_weighted_pair()
+    for role in dst["roles"].values():
+        role["sidecar"] = True
+    assert ("ERROR", "routing") in findings(dst, src)
+    dst["frontend"]["args"]["load-aware"] = True
+    assert ("ERROR", "routing") not in findings(dst, src)
+    assert ("WARN", "sidecar-env") in findings(dst, src)
+
+
+def test_token_weighted_routing_accepts_job_environment_preset():
+    src, dst = token_weighted_pair()
+    dst["roles"]["prefill"]["env"].pop("DYN_ROUTER_LOAD_AWARE")
+    dst["environment"] = {"DYN_ROUTER_LOAD_AWARE": "1"}
+    assert ("ERROR", "routing") not in findings(dst, src)
+
+
+def test_token_weighted_routing_flags_policy_tracking_override():
+    src, dst = token_weighted_pair()
+    dst["roles"]["prefill"]["env"].pop("DYN_ROUTER_MODE")
+    dst["frontend"]["env"] = {"DYN_ROUTER_LOAD_AWARE": "1"}
+    dst["frontend"]["router_policy_config"] = {"router": {"router_track_prefill_tokens": False}}
+    assert ("ERROR", "routing") in findings(dst, src)
+    assert any("keep router_track_prefill_tokens enabled" in m for m in messages(dst, src))
+
+
+def test_frontend_tracking_scalar_does_not_override_worker_advertisement():
+    src, dst = token_weighted_pair()
+    dst["frontend"]["router_policy_config"] = {"router": {"router_track_prefill_tokens": False}}
+    assert ("ERROR", "routing") not in findings(dst, src)
+    assert not any("keep router_track_prefill_tokens enabled" in m for m in messages(dst, src))
+
+
+def test_mixed_sidecar_routing_needs_explicit_request_count_selector():
+    src, dst = token_weighted_pair()
+    for role in dst["roles"].values():
+        role["sidecar"] = True
+        role["env"] = {k: v for k, v in role["env"].items() if not k.startswith("DYN_ROUTER_")}
+    dst["frontend"]["args"]["load-aware"] = True
+    assert any("frontend-wide load-aware preset" in m for m in messages(dst, src))
+    dst["frontend"]["router_policy_config"] = {"worker_selection": {"decode": "least-loaded"}}
+    assert not any("frontend-wide load-aware preset" in m for m in messages(dst, src))
+    assert ("ERROR", "routing") not in findings(dst, src)
+
+
+def test_token_weighted_routing_explains_legacy_tracking_flag_precedence():
+    src, dst = token_weighted_pair()
+    dst["roles"]["prefill"]["env"]["DYN_ROUTER_TRACK_PREFILL_TOKENS"] = "false"
+    assert ("ERROR", "routing") not in findings(dst, src)
+    assert any("preset overrides legacy flags" in m for m in messages(dst, src))
+
+
+def test_token_weighted_routing_flags_request_count_policy_override():
+    src, dst = token_weighted_pair()
+    dst["frontend"]["router_policy_config"] = {"worker_selection": {"prefill": "least-loaded"}}
+    assert ("ERROR", "routing") in findings(dst, src)
+
+
+def test_explicit_load_policy_requires_review_without_legacy_preset():
+    src, dst = token_weighted_pair()
+    dst["roles"]["prefill"]["env"].pop("DYN_ROUTER_LOAD_AWARE")
+    dst["frontend"]["router_policy_config"] = {"worker_selection": {"prefill": "default"}}
+    assert ("ERROR", "routing") not in findings(dst, src)
+    assert any("verify an equivalent load-only policy" in m for m in messages(dst, src))
+
+
+@pytest.mark.parametrize("ttl", [None, 0, "0", "14400"])
+def test_token_weighted_prefill_warns_only_for_enabled_affinity(ttl):
+    src, dst = token_weighted_pair()
+    dst["roles"]["prefill"]["env"]["DYN_ROUTER_SESSION_AFFINITY_TTL_SECS"] = ttl
+    assert any("TTL can bypass load-aware" in m for m in messages(dst, src)) == (ttl == "14400")
+
+
+def test_single_token_weighted_prefill_does_not_recommend_least_loaded():
+    src, dst = token_weighted_pair()
+    src["roles"]["prefill"]["workers"] = dst["roles"]["prefill"]["workers"] = 1
+    dst["frontend"]["args"]["router-session-affinity-ttl-secs"] = "14400"
+    assert not any("least-loaded without a TTL" in m for m in messages(dst, src))
+
+
+def test_request_count_balancing_does_not_require_load_aware():
+    src, dst = token_weighted_pair()
+    src["frontend"]["ctx_router"]["use_tokens"] = False
+    dst["roles"]["prefill"]["env"] = {"DYN_ROUTER_MODE": "least-loaded"}
+    assert ("ERROR", "routing") not in findings(dst, src)
+
+
+def test_token_weighted_generation_checks_decode_role_too():
+    src, dst = token_weighted_pair()
+    src["frontend"]["gen_router"]["use_tokens"] = True
+    assert ("ERROR", "routing") in findings(dst, src)
+    dst["roles"]["decode"]["env"].update(DYN_ROUTER_MODE="kv", DYN_ROUTER_LOAD_AWARE="1")
+    assert ("ERROR", "routing") not in findings(dst, src)
 
 
 def test_parser_mismatch_and_extra_parser():

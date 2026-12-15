@@ -44,7 +44,14 @@ ALLOWED_ARG_CHANGES = (
 )
 
 # trtllm-serve orchestrator keys checked elsewhere in this script.
-CHECKED_ORCH_KEYS = {"ctx_router.type", "gen_router.type", "ctx_router.max_sessions", "gen_router.max_sessions"}
+CHECKED_ORCH_KEYS = {
+    "ctx_router.type",
+    "gen_router.type",
+    "ctx_router.use_tokens",
+    "gen_router.use_tokens",
+    "ctx_router.max_sessions",
+    "gen_router.max_sessions",
+}
 
 # Orchestrator keys whose Dynamo replacement is known; reported as INFO.
 MAPPED_ORCH_NOTES = {
@@ -306,11 +313,92 @@ def check(src: dict, dst: dict, trtllm_src: Path | None, dynamo_src: Path | None
     fenv = {**(dst.get("environment") or {}), **(get(dst, "frontend.env") or {})}
     router_mode = fargs.get("router-mode") or fenv.get("DYN_ROUTER_MODE") or "round-robin"
     types = {str(get(src, f"frontend.{b}.type") or "round_robin").lower() for b in ("ctx_router", "gen_router")}
+    token_weighted_roles = {
+        role
+        for role, block in (("prefill", "ctx_router"), ("decode", "gen_router"))
+        if str(get(src, f"frontend.{block}.type") or "").lower() == "load_balancing"
+        and truthy(get(src, f"frontend.{block}.use_tokens"))
+    }
+    for role in sorted(token_weighted_roles):
+        env = role_env(dst, role)
+        worker_router = not sidecar and env.get("DYN_ROUTER_MODE") is not None
+        # A Python worker advertises a complete router config only with an explicit mode.
+        # Sidecars and Python workers without an advertisement inherit the frontend config.
+        args, env = ({}, env) if worker_router else (fargs, fenv)
+        load_aware = truthy(args.get("load-aware", env.get("DYN_ROUTER_LOAD_AWARE")))
+        target_mode = str(args.get("router-mode") or env.get("DYN_ROUTER_MODE") or router_mode).lower()
+        if not worker_router and load_aware:
+            target_mode = "kv"  # Dynamo frontend validation applies this implication.
+        policy = (
+            get(dst, "frontend.router_policy_config")
+            or args.get("router-policy-config")
+            or env.get("DYN_ROUTER_POLICY_CONFIG")
+        )
+        if target_mode != "kv":
+            rep.add(
+                "ERROR",
+                "routing",
+                f"{role}: source load_balancing with use_tokens: true needs router-mode kv with load-aware selection; target mode is {target_mode!r}",
+            )
+        if not load_aware:
+            rep.add(
+                "WARN" if policy else "ERROR",
+                "routing",
+                f"{role}: source load_balancing with use_tokens: true needs DYN_ROUTER_LOAD_AWARE=1 (or --load-aware) on the effective router; verify an equivalent load-only policy when using router_policy_config",
+            )
+        if isinstance(policy, dict):
+            selection = policy_type(policy.get("worker_selection") or {}, role)
+            if selection in {"least-loaded", "round-robin", "random"}:
+                rep.add(
+                    "ERROR",
+                    "routing",
+                    f"{role}: router policy {selection!r} overrides token-weighted load-aware selection with request-count or non-load routing",
+                )
+        # Frontend selectors overlay worker advertisements, but frontend scalar router
+        # settings do not: tracking belongs to the effective router's own policy.
+        scalar_policy = env.get("DYN_ROUTER_POLICY_CONFIG") if worker_router else policy
+        tracking = get(scalar_policy, "router.router_track_prefill_tokens")
+        if tracking is not None and not truthy(tracking):
+            rep.add(
+                "ERROR",
+                "routing",
+                f"{role}: source uses token-weighted load_balancing; keep router_track_prefill_tokens enabled in router_policy_config",
+            )
+        disabled_tracking = truthy(args.get("no-router-track-prefill-tokens")) or not truthy(
+            args.get("router-track-prefill-tokens", env.get("DYN_ROUTER_TRACK_PREFILL_TOKENS", True))
+        )
+        if load_aware and disabled_tracking:
+            rep.add(
+                "WARN",
+                "routing",
+                f"{role}: token-weighted routing needs prefill-token tracking; remove the contradictory disable-tracking flag (the pinned load-aware preset overrides legacy flags; explicit policy YAML can override the preset)",
+            )
+        ttl = args.get("router-session-affinity-ttl-secs", env.get("DYN_ROUTER_SESSION_AFFINITY_TTL_SECS"))
+        if ttl is not None and str(ttl).strip().lower() not in ("", "0", "0.0", "none", "false"):
+            rep.add(
+                "WARN",
+                "routing",
+                f"{role}: source uses token-weighted load_balancing; a session-affinity TTL can bypass load-aware selection, so do not add stickiness unless the source requires it",
+            )
+    if sidecar and token_weighted_roles and truthy(fargs.get("load-aware", fenv.get("DYN_ROUTER_LOAD_AWARE"))):
+        policy = get(dst, "frontend.router_policy_config")
+        selections = policy.get("worker_selection") or {} if isinstance(policy, dict) else {}
+        for role, block in (("prefill", "ctx_router"), ("decode", "gen_router")):
+            if (
+                role not in token_weighted_roles
+                and str(get(src, f"frontend.{block}.type") or "").lower() == "load_balancing"
+                and policy_type(selections, role) is None
+            ):
+                rep.add(
+                    "WARN",
+                    "routing",
+                    f"{role}: a frontend-wide load-aware preset also applies to this sidecar role, but the source uses request-count load_balancing; set an explicit per-role selector such as least-loaded in frontend.router_policy_config",
+                )
     one_ctx = get(src, "roles.prefill.workers") == 1
     gen_type = str(get(src, "frontend.gen_router.type") or "round_robin").lower()
     has_ttl = fargs.get("router-session-affinity-ttl-secs") or fenv.get("DYN_ROUTER_SESSION_AFFINITY_TTL_SECS")
     # One prefill worker and a non-sticky decode router: affinity has nothing to keep sticky.
-    single_prefill_rule = one_ctx and gen_type != "conversation"
+    single_prefill_rule = one_ctx and gen_type != "conversation" and not token_weighted_roles
     if single_prefill_rule and "conversation" in types:
         rep.add(
             "INFO",
@@ -434,7 +522,7 @@ def check(src: dict, dst: dict, trtllm_src: Path | None, dynamo_src: Path | None
                 )
     if "kv_cache_aware" in types and router_mode != "kv":
         rep.add("ERROR", "routing", f"source uses kv_cache_aware; target router-mode is {router_mode!r}")
-    if router_mode == "kv":
+    if router_mode == "kv" and "conversation" in types and not token_weighted_roles:
         track = fargs.get("no-router-track-prefill-tokens") or not truthy(
             fenv.get("DYN_ROUTER_TRACK_PREFILL_TOKENS", "true")
         )
