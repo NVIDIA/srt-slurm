@@ -264,6 +264,16 @@ def test_terminal_service_run_is_a_benchmark_stage(tmp_path, exit_code, outcome)
     assert _finished(tmp_path, "benchmark")["outcome"] == outcome
 
 
+def test_worker_death_during_terminal_service_copies_worker_failed(tmp_path):
+    orch = _orchestrator(tmp_path, BenchmarkConfig(type="manual"), registry=_failed_registry())
+    orch.terminal_processes["client"] = [SimpleNamespace(name="client", is_running=True, exit_code=None)]
+
+    assert _run_benchmark(orch) == 1
+
+    finish = _finished(tmp_path, "benchmark")
+    assert (finish["outcome"], finish["code"]) == ("failed", "worker_failed")
+
+
 @pytest.mark.parametrize("serve_only", [True, False], ids=["serve_only", "manual"])
 def test_serve_only_has_no_benchmark_stage(tmp_path, serve_only):
     orch = _orchestrator(tmp_path, BenchmarkConfig(type="manual"))
