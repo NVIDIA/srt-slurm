@@ -126,9 +126,9 @@ Frontend/router configuration.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `type` | str | `'dynamo'` | Frontend type - "dynamo" (default) and "infera" (Infera router, SGLang workers register in etcd); "sglang-router" (SGLang Model Gateway), "vllm-router", "smg" (Shepherd Model Gateway, any backend), "llm-d" (llm-d Endpoint Picker behind Envoy, vLLM), "atomesh", and "tilert-router" (static routers); "sglang", "vllm", and "trtllm_serve" (direct: the single aggregate worker binds the public port, no router process); "none" (services-only job: no router, no OpenAI endpoint, no worker-count health gate; requires no engine roles). Pre-2.0 recipes spelled the router "sglang"; ``srtctl migrate`` rewrites that to "sglang-router". |
-| `enable_multiple_frontends` | bool | `True` | Scale with nginx + multiple routers. When ``True`` (default), srtctl stands up nginx and fans out to ``num_additional_frontends + 1`` router replicas. When ``False``, there is NO nginx proxy — the benchmark must target the single master router (or a worker) directly at ``http://localhost:<port>``. ``benchmark.command`` has no placeholder substitution, so write the URL out literally. |
-| `num_additional_frontends` | int | `9` | Additional routers beyond master (default: 9) |
+| `type` | str | `'dynamo'` | Frontend type - "dynamo" (default), "dynamo-direct" (the Dynamo frontend dialing native SGLang gRPC engines itself, no etcd) and "infera" (Infera router, SGLang workers register in etcd); "sglang-router" (SGLang Model Gateway), "sgl-router" (SGLang's Rust router), "vllm-router", "smg" (Shepherd Model Gateway, any backend), "llm-d" (llm-d Endpoint Picker behind Envoy, vLLM), "atomesh", and "tilert-router" (static routers); "sglang", "vllm", and "trtllm_serve" (direct: the single aggregate worker binds the public port, no router process); "none" (services-only job: no router, no OpenAI endpoint, no worker-count health gate; requires no engine roles). Pre-2.0 recipes spelled the router "sglang"; ``srtctl migrate`` rewrites that to "sglang-router". |
+| `enable_multiple_frontends` | bool | `True` | Launch router replicas across worker nodes when the job has multiple worker nodes. Set to ``False`` for one router. |
+| `num_additional_frontends` | int | `9` | Maximum number of router replicas beyond the first (default: 9). |
 | `nginx_container` | str | `'nginx:1.27.4'` | Custom nginx container image (default: nginx:1.27.4) |
 | `nginx_raise_ulimit` | bool | `False` | Raise nofile before nginx and set ``worker_rlimit_nofile`` in generated nginx.conf. Off by default; enable on clusters that allow it. Override per job or set ``nginx_raise_ulimit`` in srtslurm.yaml for the cluster. |
 | `nginx_session_affinity` | bool | `False` | Consistently hash ``nginx_session_affinity_header`` to a frontend. Requests without that header use a generated request ID and stay distributed. |
@@ -144,6 +144,7 @@ Frontend/router configuration.
 | `gen_router` | dict[str, Any] \| None | `None` | generation_servers.router |
 | `server_config_extra` | dict[str, Any] \| None | `None` | extra top-level ser.yaml keys |
 | `placement` | [PlacementConfig](#placementconfig) | `PlacementConfig()` | Where the frontend (trtllm_serve: the disaggregated orchestrator) runs. placement.node is "head" (default: the first prefill/CTX node), "first_decode" (the first decode/GEN worker-leader node), or "dedicated" (a node reserved for the frontend: needs at least 2 nodes, not supported with resources.het_jobs: true). |
+| `load_balancer` | one of `'nginx'`, `'client'` | `'nginx'` | ``nginx`` (default) proxies traffic to router replicas. ``client`` exposes the routers directly and sets ``SRT_FRONTEND_URLS`` to comma-separated HTTP base URLs in the benchmark step. |
 
 ### DynamoConfig
 
@@ -209,7 +210,7 @@ Benchmark configuration.
 | `reuse_http_connections` | bool | `False` | SA-Bench Dynamo adapter: reuse a benchmark-scoped HTTP connection pool. Opt-in to preserve the historical per-request ClientSession behavior. |
 | `command` | str \| None | `None` | Custom benchmark hook. ``command`` is passed to ``bash -lc`` verbatim; srtctl does NOT substitute placeholders like ``{nginx_url}`` or ``{slurm_job_id}``. Render any parameters when generating the recipe. See srtctl.benchmarks.custom.CustomBenchmarkRunner for details. |
 | `container_image` | str \| None | `None` | Image the benchmark client runs in (custom, agentperf); unset uses `model.container`. |
-| `env` | dict[str, str] | `{}` | Extra environment variables for the benchmark client (custom, agentperf). |
+| `env` | dict[str, str] | `{}` | Extra environment variables for the benchmark client (custom, agentperf). A value of $SRT_FRONTEND_URLS or ${SRT_FRONTEND_URLS} resolves to the discovered endpoint list and requires frontend.load_balancer: client. |
 | `target_service` | str \| None | `None` | Name of a services[] entry the benchmark client sends requests to instead of the frontend (targets instance 0). |
 | `target_port` | int \| None | `None` | Port on target_service to send benchmark requests to; defaults to that service's tcp/http readiness port. |
 | `aiperf_package` | str \| None | `None` | aiperf pip install spec (e.g., "aiperf>=0.7.0", "aiperf @ git+https://...@commit") If set, runs pip install <spec> before benchmarking. Upgrades if already installed. |
@@ -264,6 +265,7 @@ Output configuration with formattable paths.
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `log_dir` | [FormattablePath](#formattablepath) | `<lambda>()` | Directory for job logs and results; a FormattablePath, so `{job_id}` and `$VARS` expand. |
+| `spool_dir` | str \| None | `None` | Absolute directory on the orchestrator's node (e.g. `/tmp/srtctl-logs`) that srun writes step logs to during the run, under `<job_id>.<restart count>/`; srtctl copies them into the log directory under their usual names every 30 s and at teardown. Unset: srun writes them into the log directory directly. |
 
 ### HealthCheckConfig
 
@@ -797,6 +799,7 @@ Launch TileRT's decode server with recipe-owned model and transport settings.
 | `type` | one of `'tilert'` | `'tilert'` | Engine type discriminator. |
 | `served_model_name` | str \| None | `None` | Model name the server reports to clients; unset uses the default served name. |
 | `multi_node_launch` | one of `'node-env'`, `'torchrun'` \| None | `None` | How a decode worker that spans several nodes starts on each node; unset keeps decode workers single-node. `node-env` (recommended) runs one `python -m tilert.pd_vllm.decode_server ...` per node under TILERT_PD_NNODES, TILERT_PD_NODE_RANK and TILERT_PD_RDZV, and the server starts its local ranks; `torchrun` starts them with `torchrun --nnodes --nproc-per-node --node-rank --master-addr --master-port -m tilert.pd_vllm.decode_server ...`. Only the worker's first node is advertised to the router; see docs/tilert.md#multi-node-decode. |
+| `dynamo` | [TileRTDynamoConfig](#tilertdynamoconfig) \| None | `None` | Dynamo frontend registration (`frontend.type: dynamo`): the decode worker's front processes register with the frontend's discovery plane. None keeps the worker unregistered (the static TileRT router topology); the schema rejects this block under any other frontend. With it, srtctl starts the recipe's vLLM prefill through the release's Dynamo prefill entry (`python3 -m tilert.pd_vllm.dynamo_prefill`, which registers the TileRT connector names with Dynamo and runs Dynamo's vLLM worker unchanged) and binds the prefill connector's `tilert_host`, `tilert_ctrl_port` and `tilert_dynamo` itself; a recipe that sets any of the three is rejected. |
 
 ### TokenSpeedBackend
 
@@ -834,7 +837,7 @@ vLLM backend configuration and launch implementation.
 |---|---|---|---|
 | `type` | one of `'vllm'` | `'vllm'` | Engine type discriminator. |
 | `set_visible_devices` | bool | `False` | Use an environment mask instead of the engine's --device-ids option. |
-| `connector` | str \| None | `'nixl'` | Default KV connector: "nixl", "lmcache", "lmcache-mp", "kvbm", "moriio", "mooncake", or a raw JSON string for --kv-transfer-config. Can be overridden per role by setting "connector" in roles.<role>.args; connector_for_mode resolves it. "moriio" (ROCm MoRI-IO) registers workers with the vLLM Router and needs frontend.type: vllm-router. "mooncake" (vLLM MooncakeConnector) runs the vLLM Router in --kv-connector mooncake mode. dynamo 1.0.0+: translated to --kv-transfer-config (--connector was removed). |
+| `connector` | str \| None | `'nixl'` | Default KV connector: "nixl", "lmcache", "lmcache-mp", "kvbm", "moriio", "mooncake", or a raw JSON string for --kv-transfer-config. Can be overridden per role by setting "connector" in roles.<role>.args; connector_for_mode resolves it. "moriio" (ROCm MoRI-IO) uses vLLM Router discovery or ATOMesh static MoRI routing. "mooncake" (vLLM MooncakeConnector) runs the vLLM Router in --kv-connector mooncake mode. dynamo 1.0.0+: translated to --kv-transfer-config (--connector was removed). |
 | `failover` | [VLLMFailoverConfig](#vllmfailoverconfig) \| None | `None` | Shadow engine recovery: when set, every worker runs shadow_engines standby engines on its GPUs next to an implied `gms` service that owns the weights. Dynamo frontend only. |
 | `allow_prefill_decode_colocation` | bool | `False` | Allow prefill and decode workers to share one node when the combined GPU request fits within gpus_per_node. Defaults off to preserve existing P/D node separation. |
 | `allow_prefill_decode_colocation_across_nodes` | bool | `False` | Extend P/D colocation to multi-node topologies. When enabled together with allow_prefill_decode_colocation, workers are packed contiguously across the minimum number of nodes instead of reserving separate P/D node pools. Defaults off to preserve the original one-node-only policy. |
@@ -865,6 +868,15 @@ Dynamo Mocker backend configuration and launch implementation.
 | `enable_prefix_caching` | bool | `True` | Simulate prefix caching; false passes --no-enable-prefix-caching |
 | `enable_chunked_prefill` | bool | `True` | Simulate chunked prefill; false passes --no-enable-chunked-prefill |
 | `preemption_mode` | str \| None | `None` | Scheduler preemption policy; unset uses the mocker default |
+
+### TileRTDynamoConfig
+
+Dynamo registration of a TileRT decode worker (`roles.decode.engine.dynamo`).
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `front_procs` | int | required | How many front processes the release starts on the decode worker's leader node; the frontend's health gate counts exactly this many generate instances. |
+| `registration_env` | dict[str, str] | `{}` | Environment the registering fronts read beyond srtctl's discovery variables, layered under `roles.decode.env` so a recipe can still override every key. |
 
 ### VLLMFailoverConfig
 

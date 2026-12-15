@@ -19,7 +19,7 @@ env_to_set:
     MASTER_ADDR: 127.0.0.1
     MASTER_PORT: 29500
     TLLM_NUMA_AWARE_WORKER_AFFINITY: 0
-    TRTLLM_EPLB_SHM_NAME: <random>
+    TRTLLM_EPLB_SHM_NAME: moe_shared_<random>
 srun_options:
     kill-on-bad-exit: 1
     ntasks-per-node: 1

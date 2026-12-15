@@ -51,6 +51,7 @@ from srtctl.backends import (
     VLLMMooncakeKVStoreConfig,
 )
 from srtctl.backends.base import RoleSettings, WorkerMode
+from srtctl.backends.tilert import prefill_handoff_keys
 from srtctl.backends.trtllm import (
     trtllm_mooncake_block_only_key_problem,
     trtllm_mooncake_role_key_problem,
@@ -81,6 +82,8 @@ if TYPE_CHECKING:
     from srtctl.core.topology import Endpoint, NodePortAllocator, Process
 
 logger = logging.getLogger(__name__)
+
+FRONTEND_URL_ENV_REFERENCES = ("$SRT_FRONTEND_URLS", "${SRT_FRONTEND_URLS}")
 
 
 def _dataclass_default(item: dataclasses.Field) -> Any:
@@ -1633,7 +1636,8 @@ class BenchmarkConfig:
     command: str | None = None
     # Image the benchmark client runs in (custom, agentperf); unset uses `model.container`.
     container_image: str | None = None
-    # Extra environment variables for the benchmark client (custom, agentperf).
+    # Extra environment variables for the benchmark client (custom, agentperf). A value of $SRT_FRONTEND_URLS
+    # or ${SRT_FRONTEND_URLS} resolves to the discovered endpoint list and requires frontend.load_balancer: client.
     env: dict[str, str] = field(default_factory=dict)
     # Name of a services[] entry the benchmark client sends requests to instead of the frontend (targets instance 0).
     target_service: str | None = None
@@ -2879,7 +2883,7 @@ class DynamoConfig:
     """
 
     # PyPI release installed when a recipe names no source and does not ask for top_of_tree.
-    DEFAULT_PYPI_VERSION: ClassVar[str] = "0.8.0"
+    DEFAULT_PYPI_VERSION: ClassVar[str] = "1.7.0"
     _VALID_REQUEST_PLANES: ClassVar[tuple[str, ...]] = get_args(RequestPlane)
     _VALID_EVENT_PLANES: ClassVar[tuple[str, ...]] = get_args(EventPlane)
 
@@ -3062,9 +3066,11 @@ class FrontendConfig:
     """Frontend/router configuration.
 
     Attributes:
-        type: Frontend type - "dynamo" (default) and "infera" (Infera router,
-            SGLang workers register in etcd); "sglang-router" (SGLang Model
-            Gateway), "vllm-router", "smg" (Shepherd Model Gateway, any backend), "llm-d"
+        type: Frontend type - "dynamo" (default), "dynamo-direct" (the Dynamo
+            frontend dialing native SGLang gRPC engines itself, no etcd) and
+            "infera" (Infera router, SGLang workers register in etcd);
+            "sglang-router" (SGLang Model Gateway), "sgl-router" (SGLang's Rust
+            router), "vllm-router", "smg" (Shepherd Model Gateway, any backend), "llm-d"
             (llm-d Endpoint Picker behind Envoy, vLLM), "atomesh", and
             "tilert-router" (static routers); "sglang", "vllm", and
             "trtllm_serve" (direct: the single aggregate worker binds the public
@@ -3072,14 +3078,12 @@ class FrontendConfig:
             OpenAI endpoint, no worker-count health gate; requires no engine
             roles). Pre-2.0 recipes spelled the router "sglang"; ``srtctl migrate``
             rewrites that to "sglang-router".
-        enable_multiple_frontends: Scale with nginx + multiple routers.
-            When ``True`` (default), srtctl stands up nginx and fans out
-            to ``num_additional_frontends + 1`` router replicas. When
-            ``False``, there is NO nginx proxy — the benchmark must
-            target the single master router (or a worker) directly at
-            ``http://localhost:<port>``. ``benchmark.command`` has no
-            placeholder substitution, so write the URL out literally.
-        num_additional_frontends: Additional routers beyond master (default: 9)
+        enable_multiple_frontends: Launch router replicas across worker nodes when
+            the job has multiple worker nodes. Set to ``False`` for one router.
+        num_additional_frontends: Maximum number of router replicas beyond the first (default: 9).
+        load_balancer: ``nginx`` (default) proxies traffic to router replicas.
+            ``client`` exposes the routers directly and sets ``SRT_FRONTEND_URLS``
+            to comma-separated HTTP base URLs in the benchmark step.
         nginx_container: Custom nginx container image (default: nginx:1.27.4)
         nginx_raise_ulimit: Raise nofile before nginx and set ``worker_rlimit_nofile``
             in generated nginx.conf. Off by default; enable on clusters that allow it.
@@ -3143,6 +3147,11 @@ class FrontendConfig:
     # (the first decode/GEN worker-leader node), or "dedicated" (a node reserved for
     # the frontend: needs at least 2 nodes, not supported with resources.het_jobs: true).
     placement: PlacementConfig = field(default_factory=PlacementConfig)
+    load_balancer: Literal["nginx", "client"] = "nginx"
+
+    @property
+    def client_side_load_balancing(self) -> bool:
+        return self.load_balancer == "client"
 
     Schema: ClassVar[builtins.type[Schema]] = Schema
 
@@ -3155,8 +3164,21 @@ class OutputConfig:
     log_dir: Annotated[FormattablePath, FormattablePathField()] = field(
         default_factory=lambda: FormattablePath(template="./outputs/{job_id}/logs")
     )
+    # Absolute directory on the orchestrator's node (e.g. `/tmp/srtctl-logs`) that srun writes step logs to during
+    # the run, under `<job_id>.<restart count>/`; srtctl copies them into the log directory under their usual names
+    # every 30 s and at teardown. Unset: srun writes them into the log directory directly.
+    spool_dir: str | None = None
 
     Schema: ClassVar[type[Schema]] = Schema
+
+    def __post_init__(self) -> None:
+        if self.spool_dir is None:
+            return
+        if not self.spool_dir.startswith("/"):
+            raise ValidationError(f"output.spool_dir must be an absolute local path, got {self.spool_dir!r}")
+        if "%" in self.spool_dir:
+            # srun reads % in --output as a filename pattern.
+            raise ValidationError(f"output.spool_dir must not contain '%', got {self.spool_dir!r}")
 
 
 @dataclass(frozen=True)
@@ -3338,6 +3360,7 @@ class SrtConfig:
         self._validate_roles()
         _ = self.backend  # bind the roles onto the engine now, so a bad role setting fails at load
         self._validate_role_backends()
+        self._validate_tilert_dynamo_registration()
         self._validate_frontend_router_policy()
         self._validate_profiling()
         self._validate_observability()
@@ -3348,6 +3371,7 @@ class SrtConfig:
         self._validate_vllm_router_connector()
         self._validate_frontend()
         self._validate_dynamo_sidecar()
+        self._validate_trtllm_kv_events()
         self._validate_vllm_failover()
         self._validate_host_setup()
         self._validate_chaos()
@@ -3458,7 +3482,7 @@ class SrtConfig:
             engine_type = engine.type if engine is not None else "sglang"
             if spec.extra_args and engine_type != "trtllm":
                 raise ValidationError(f"roles.{role}.extra_args is only supported by the trtllm engine")
-            if spec.kv_events is not None and engine_type not in ("sglang", "vllm"):
+            if spec.kv_events is not None and engine_type not in ("sglang", "vllm", "trtllm"):
                 raise ValidationError(f"roles.{role}.kv_events is not supported by the {engine_type} engine")
 
         for role, spec in self.roles.items():
@@ -3540,8 +3564,18 @@ class SrtConfig:
         """Reject job-wide orchestration that is not yet role-aware."""
         if not self.has_role_backends:
             return
-        if self.frontend.type == "dynamo" or self.dynamo.sidecar:
-            raise ValidationError("role-specific engines do not yet support the Dynamo frontend or sidecars")
+        from srtctl.frontends import FRONTEND_NONE, get_frontend
+
+        if self.dynamo.sidecar or (
+            self.frontend.type != FRONTEND_NONE and get_frontend(self.frontend.type).runs_dynamo
+        ):
+            # Only the registered-workers ``dynamo`` type (and any sidecar job) takes the one
+            # role-engine shape below; dynamo-direct dials native gRPC engines and keeps the
+            # rejection.
+            if self.frontend.type == "dynamo" or self.dynamo.sidecar:
+                self._validate_role_engines_dynamo()
+            else:
+                raise ValidationError("role-specific engines do not yet support the Dynamo frontend or sidecars")
         if self.resources.het_jobs is True:
             raise ValidationError("role-specific engines do not yet support resources.het_jobs")
         if self.profiling.enabled or self.observability_nsys_enabled:
@@ -3563,6 +3597,58 @@ class SrtConfig:
                         f"roles.{role}: role-specific engines require whole-node multi-node workers; "
                         "multi-node TRT-LLM packing is not yet supported"
                     )
+
+    def _validate_role_engines_dynamo(self) -> None:
+        """The one role-engine shape the Dynamo frontend supports.
+
+        vLLM prefill workers register in-process through the release's Dynamo prefill entry
+        (``python3 -m tilert.pd_vllm.dynamo_prefill``, which registers the TileRT connector names
+        with Dynamo and runs ``dynamo.vllm``'s worker unchanged), and a TileRT decode worker
+        registers its own front processes (``engine.dynamo``); any other pairing, and the
+        job-wide sidecar mode, still fail here.
+        """
+        if self.dynamo.sidecar:
+            raise ValidationError("role-specific engines do not yet support Dynamo sidecars (TileRT rejects them)")
+        prefill = self.backend_for_role("prefill")
+        decode = self.backend_for_role("decode")
+        if not (isinstance(prefill, VLLMBackend) and isinstance(decode, TileRTBackend)):
+            raise ValidationError(
+                "the Dynamo frontend with role-specific engines supports a vLLM prefill engine and a "
+                f"TileRT decode engine; got prefill={prefill.type}, decode={decode.type}"
+            )
+        if self.topology.num_agg:
+            raise ValidationError("the Dynamo frontend with role-specific engines does not support aggregate workers")
+        if decode.dynamo is None:
+            raise ValidationError(
+                "roles.decode.engine.dynamo must configure the decode fronts' registration (front_procs) "
+                "under the Dynamo frontend"
+            )
+        # The prefill's TileRT connector hands every prompt to one decode worker, whose address
+        # srtctl binds into the connector when the job starts (bind_prefill_handoff).
+        if self.topology.num_decode != 1:
+            raise ValidationError(
+                "the Dynamo frontend with a TileRT decode engine supports one decode worker "
+                f"(the prefill connector hands every prompt to it); got {self.topology.num_decode}"
+            )
+        try:
+            preset = prefill_handoff_keys(prefill.kv_transfer_config("prefill") or "")
+        except ValueError as e:
+            raise ValidationError(f"roles.prefill: {e}") from e
+        if preset:
+            raise ValidationError(
+                f"roles.prefill kv-transfer-config sets {', '.join(preset)}: srtctl binds the TileRT "
+                "connector to the decode worker's first node, its allocated control port and the "
+                "Dynamo handoff switch at job start"
+            )
+
+    def _validate_tilert_dynamo_registration(self) -> None:
+        """``engine.dynamo`` registers a TileRT decode worker with a Dynamo frontend; nothing else consumes it."""
+        for role, backend in self.active_role_backends():
+            if isinstance(backend, TileRTBackend) and backend.dynamo is not None and self.frontend.type != "dynamo":
+                raise ValidationError(
+                    f"roles.{role}.engine.dynamo registers the decode fronts with the Dynamo frontend; "
+                    "it needs frontend.type: dynamo"
+                )
 
     def _validate_services_only(self) -> None:
         """Rules for ``frontend.type: none`` and for services that own nodes (pools).
@@ -3694,6 +3780,11 @@ class SrtConfig:
         ``manual`` type (no runner; the server just comes up ready). Import is
         lazy and guarded so a registry import hiccup never blocks a load.
         """
+        if not self.frontend.client_side_load_balancing:
+            for name, value in self.benchmark.env.items():
+                if value in FRONTEND_URL_ENV_REFERENCES:
+                    raise ValidationError(f"benchmark.env.{name}: {value} requires frontend.load_balancer: client")
+
         btype = self.benchmark.type
         try:
             import srtctl.benchmarks  # noqa: F401 - importing the package registers every runner
@@ -3819,13 +3910,17 @@ class SrtConfig:
         )
         if not discovery and not bootstrap:
             return
-        if self.frontend.type != "vllm-router":
-            reason = (
-                "a discovery connector (engine.connector: moriio) registers workers with the vLLM Router"
-                if discovery
-                else "the Mooncake connector needs the vLLM Router's bootstrap transfer metadata"
+        from srtctl.frontends import get_frontend
+
+        if discovery and get_frontend(self.frontend.type).moriio_routing is None:
+            raise ValidationError(
+                f"MoRI-IO requires frontend.type: vllm-router or atomesh (got {self.frontend.type!r})"
             )
-            raise ValidationError(f"{reason}; it requires frontend.type: vllm-router (got {self.frontend.type!r})")
+        if bootstrap and not get_frontend(self.frontend.type).supports_mooncake_bootstrap:
+            raise ValidationError(
+                "the Mooncake connector requires frontend.type: vllm-router or atomesh "
+                f"for bootstrap transfer metadata (got {self.frontend.type!r})"
+            )
 
     def _validate_vllm_failover(self) -> None:
         """Rules for ``backend.failover`` (vLLM shadow engine recovery).
@@ -3875,6 +3970,49 @@ class SrtConfig:
             raise ValidationError("dynamo.sidecar: true supports sglang, vllm, and trtllm backends only")
         if isinstance(self.backend, VLLMBackend) and self.backend.dp_launch_mode != "per_node":
             raise ValidationError("vLLM sidecar mode requires engine.dp_launch_mode: per_node; per_gpu is unsupported")
+
+    def _validate_trtllm_kv_events(self) -> None:
+        """Validate ``roles.<role>.kv_events`` on TRT-LLM before submission."""
+        for role, spec in self.roles.items():
+            backend = self.backend_for_role(role)
+            if not isinstance(backend, TRTLLMBackend):
+                continue
+            if self.dynamo.sidecar:
+                effective_env = {**spec.env, **self.environment}
+                legacy_kv_events = str(effective_env.get("DYN_TRTLLM_PUBLISH_KV_EVENTS", "")).strip().lower()
+                if legacy_kv_events in ("true", "1", "yes"):
+                    raise ValidationError(
+                        f"roles.{role}: DYN_TRTLLM_PUBLISH_KV_EVENTS is only read by the Python dynamo.trtllm worker "
+                        f"and is ignored in sidecar mode; remove it and set roles.{role}.kv_events: true instead"
+                    )
+            mode = cast("WorkerMode", role)
+            if backend.get_kv_events_config_for_mode(mode) is None:
+                continue
+            if not self.dynamo.sidecar:
+                raise ValidationError(
+                    f"roles.{role}.kv_events for trtllm requires Dynamo sidecar mode (sidecar: true on every role)"
+                )
+            if isinstance(spec.kv_events, Mapping) and "endpoint" in spec.kv_events:
+                raise ValidationError(
+                    f"roles.{role}.kv_events sets endpoint, which srtctl allocates per worker from KV_EVENTS_PORTS"
+                )
+            args = backend.get_config_for_mode(mode)
+            kv_cache = args.get("kv_cache_config")
+            if isinstance(kv_cache, Mapping):
+                if kv_cache.get("kv_events_config") is not None:
+                    raise ValidationError(
+                        f"roles.{role}.kv_events cannot be combined with roles.{role}.args.kv_cache_config.kv_events_config"
+                    )
+                if kv_cache.get("use_kv_cache_manager_v2") is False:
+                    raise ValidationError(
+                        f"roles.{role}.kv_events for trtllm requires KV cache manager V2 "
+                        f"(remove or enable roles.{role}.args.kv_cache_config.use_kv_cache_manager_v2)"
+                    )
+                if kv_cache.get("enable_block_reuse") is False:
+                    raise ValidationError(
+                        f"roles.{role}.kv_events for trtllm requires block reuse "
+                        f"(remove or enable roles.{role}.args.kv_cache_config.enable_block_reuse)"
+                    )
 
     def _warn_python_worker(self) -> None:
         """Steer vLLM, TRT-LLM, and SGLang jobs behind the Dynamo frontend to native sidecars.
@@ -3927,8 +4065,6 @@ class SrtConfig:
         """A Dynamo router policy config targets Dynamo, names a file, and is the only policy file."""
         if self.frontend.router_policy_config is None:
             return
-        if self.frontend.type != "dynamo":
-            raise ValidationError("frontend.router_policy_config is only supported with frontend.type: dynamo")
         if isinstance(self.frontend.router_policy_config, str) and not self.frontend.router_policy_config.strip():
             raise ValidationError("frontend.router_policy_config must be a non-empty path or a mapping")
 
@@ -3962,7 +4098,13 @@ class SrtConfig:
             ) from None
         if self.frontend.epp_config is not None and (frontend is None or not frontend.accepts_epp_config):
             raise ValidationError(f"frontend.epp_config is not supported with frontend.type: {self.frontend.type}")
+        if self.frontend.router_policy_config is not None and (frontend is None or not frontend.runs_dynamo):
+            raise ValidationError(
+                "frontend.router_policy_config requires a Dynamo frontend (frontend.type: dynamo or dynamo-direct)"
+            )
         if frontend is None:
+            if self.frontend.client_side_load_balancing:
+                raise ValidationError("frontend.load_balancer: client requires a serving frontend")
             return
         required = frontend.required_backend
         incompatible = [
@@ -3976,6 +4118,14 @@ class SrtConfig:
             frontend.validate(self)
         except ValueError as exc:
             raise ValidationError(str(exc)) from exc
+        if self.frontend.client_side_load_balancing:
+            ignored = [
+                f"frontend.{item.name}"
+                for item in dataclasses.fields(self.frontend)
+                if item.name.startswith("nginx_") and getattr(self.frontend, item.name) != _dataclass_default(item)
+            ]
+            if ignored:
+                logger.warning("frontend.load_balancer: client ignores %s", ", ".join(ignored))
 
     def _validate_het_jobs(self):
         """When ``resources.het_jobs`` is set to True, enforce supported shape.
@@ -4308,7 +4458,7 @@ class SrtConfig:
         processes = self.backend.endpoints_to_processes(
             [endpoint],
             frontend_type=self.frontend.type,
-            dynamo_sidecar=self.dynamo.sidecar,
+            dynamo_sidecar=self.engines_serve_native_grpc,
         )
         return {process.node_rank for process in processes}
 
@@ -4512,6 +4662,19 @@ class SrtConfig:
                 f"telemetry requires a non-empty list of unique positive benchmark.concurrencies{cpu_only_fix}"
             )
 
+    @property
+    def engines_serve_native_grpc(self) -> bool:
+        """Whether engines expose their native gRPC API: beside a Dynamo sidecar, or to a frontend that dials them.
+
+        Decides the worker port layout. A services-only job and a type the registry does not know
+        have no frontend to ask.
+        """
+        if self.dynamo.sidecar:
+            return True
+        from srtctl.frontends import FRONTEND_NONE, get_frontend
+
+        return self.frontend.type != FRONTEND_NONE and get_frontend(self.frontend.type).dials_native_grpc
+
     def _frontend_profiling_control_is_leader_only(self) -> bool:
         """Whether the frontend's workers expose one profiler control server per logical endpoint."""
         if self.frontend.type == "none":
@@ -4527,25 +4690,11 @@ class SrtConfig:
         if self.frontend.type == "none" or get_frontend(self.frontend.type).worker_launch != "dynamo":
             return set()
 
-        resources = self.topology
         nodes = [f"validation-worker-{index}" for index in range(self.total_nodes)]
-        endpoints = self.backend.allocate_endpoints(
-            num_prefill=resources.num_prefill,
-            num_decode=resources.num_decode,
-            num_agg=resources.num_agg,
-            gpus_per_prefill=resources.gpus_per_prefill,
-            gpus_per_decode=resources.gpus_per_decode,
-            gpus_per_agg=resources.gpus_per_agg,
-            gpus_per_node=resources.gpus_per_node,
-            available_nodes=nodes,
-            spread_workers=self.resources.spread_workers,
-            gpu_indices_by_mode=resources.gpu_indices_by_mode,
-        )
-        processes = self.backend.endpoints_to_processes(
-            endpoints,
-            frontend_type=self.frontend.type,
-            dynamo_sidecar=self.dynamo.sidecar,
-        )
+        endpoints = self.allocate_worker_endpoints(nodes)
+        # Role-specific engines expand their own endpoints (a TileRT decode engine rejects
+        # prefill ones), exactly like the runtime's worker_processes.
+        processes = self.worker_processes(endpoints)
         if self.backend.get_srun_config().launch_per_endpoint:
             processes = [process for process in processes if process.node_rank == 0]
         return {process.sys_port for process in processes}
@@ -4854,7 +5003,11 @@ def installs_dynamo(config: SrtConfig) -> bool:
     dynamo frontend) and its dry-run display: dynamo is only installed when the
     dynamo frontend is selected and install isn't disabled.
     """
-    return config.frontend.type == "dynamo" and config.dynamo.install
+    from srtctl.frontends import FRONTEND_NONE, get_frontend
+
+    if config.frontend.type == FRONTEND_NONE:
+        return False
+    return get_frontend(config.frontend.type).runs_dynamo and config.dynamo.install
 
 
 def container_creation_env(config: SrtConfig) -> dict[str, str] | None:

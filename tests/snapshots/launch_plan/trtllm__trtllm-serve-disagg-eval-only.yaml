@@ -1,0 +1,112 @@
+schema_version: 1
+srtctl: <version>
+job:
+  name: qwen3-0.6b-trtllm-serve-disagg-eval-only
+  total_nodes: 2
+processes:
+  decode/0/0:
+    command:
+    - trtllm-llmapi-launch trtllm-serve /model
+    - --config /logs/trtllm_config_decode.yaml
+    - --host 0.0.0.0
+    - --port 6100
+    - --served_model_name Qwen/Qwen3-0.6B
+    - --tensor_parallel_size 1
+    env:
+      CUDA_VISIBLE_DEVICES: '0'
+      HEAD_NODE_IP: <ip:node0>
+      MASTER_ADDR: <ip:node1>
+      MASTER_PORT: '29501'
+      PYTHONUNBUFFERED: '1'
+      TLLM_LOG_LEVEL: INFO
+      TRTLLM_EPLB_SHM_NAME: moe_shared_<random>
+    gpus:
+    - 0
+    node: node1
+    paths:
+      container: null
+      image: trtllm
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - qwen3-0.6b:/model
+    ports:
+      env:MASTER_PORT: 29501 (serves, trtllm_dist_init)
+      flag:--port: 6100 (serves, http)
+  eval/0/0:
+    command:
+    - bash /srtctl-benchmarks/lm-eval/bench.sh http://localhost:8000 /infmax-workspace
+    env:
+      EVAL_CONC: '8'
+      EVAL_ONLY: 'true'
+      MODEL_NAME: Qwen/Qwen3-0.6B
+    gpus: null
+    node: node1
+    paths:
+      container: null
+      image: trtllm
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - qwen3-0.6b:/model
+    ports: {}
+  prefill/0/0:
+    command:
+    - trtllm-llmapi-launch trtllm-serve /model
+    - --config /logs/trtllm_config_prefill.yaml
+    - --host 0.0.0.0
+    - --port 6100
+    - --served_model_name Qwen/Qwen3-0.6B
+    - --tensor_parallel_size 1
+    env:
+      CUDA_VISIBLE_DEVICES: '0'
+      HEAD_NODE_IP: <ip:node0>
+      MASTER_ADDR: <ip:node0>
+      MASTER_PORT: '29500'
+      PYTHONUNBUFFERED: '1'
+      TLLM_LOG_LEVEL: INFO
+      TRTLLM_EPLB_SHM_NAME: moe_shared_<random>
+    gpus:
+    - 0
+    node: node0
+    paths:
+      container: null
+      image: trtllm
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - qwen3-0.6b:/model
+    ports:
+      env:MASTER_PORT: 29500 (serves, trtllm_dist_init)
+      flag:--port: 6100 (serves, http)
+  trtllm_serve_orchestrator/0/0:
+    command:
+    - trtllm-serve disaggregated
+    - --config /logs/ser.yaml
+    env: {}
+    gpus: null
+    node: node1
+    paths:
+      container: null
+      image: trtllm
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - qwen3-0.6b:/model
+    ports: {}

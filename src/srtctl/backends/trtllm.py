@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 import builtins
+import copy
 import math
 import re
 import uuid
@@ -12,6 +13,8 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple
 import yaml
 from marshmallow import Schema
 from marshmallow_dataclass import dataclass
+from pydantic import TypeAdapter
+from pydantic import ValidationError as PydanticValidationError
 
 from srtctl.backends.base import (
     Backend,
@@ -21,16 +24,28 @@ from srtctl.backends.base import (
     WorkerMode,
     role_env,
     role_for_mode,
+    role_kv_events,
     role_mooncake_store_config,
 )
 from srtctl.backends.sidecar import build_sidecar_launch_command, get_dynamo_sidecar_config, sidecar_grpc_port
-from srtctl.ports import DYN_SYSTEM_PORT_BASE, MOONCAKE_MASTER_PORT, TRTLLM_DIST_INIT_PORTS
+from srtctl.ports import DWDP_MASTER_PORT, DYN_SYSTEM_PORT_BASE, MOONCAKE_MASTER_PORT, TRTLLM_DIST_INIT_PORTS
 
 if TYPE_CHECKING:
     from srtctl.backends.base import SrunConfig
     from srtctl.core.runtime import RuntimeContext
     from srtctl.core.schema import DynamoConfig, ProfilingConfig
     from srtctl.core.topology import Endpoint, NodePortAllocator, Process
+
+
+_PYDANTIC_BOOL = TypeAdapter(bool)
+
+
+def _parse_trtllm_bool(value: Any) -> bool:
+    """Parse a boolean flag using Pydantic v2 coercion, matching TensorRT-LLM's ``LlmArgs`` / ``KVEventsConfig``."""
+    try:
+        return bool(_PYDANTIC_BOOL.validate_python(value))
+    except PydanticValidationError:
+        return False
 
 
 # TRT-LLM's Mooncake Store KV connector: the preset name and the module it resolves to.
@@ -224,7 +239,6 @@ DWDP_RANK_ENV = "TRTLLM_DWDP_RANK"
 DWDP_MASTER_ADDR_ENV = "TRTLLM_DWDP_MASTER_ADDR"
 DWDP_MASTER_PORT_ENV = "TRTLLM_DWDP_MASTER_PORT"
 DWDP_RENDEZVOUS_TIMEOUT_ENV = "TRTLLM_DWDP_RENDEZVOUS_TIMEOUT_S"
-DWDP_MASTER_PORT = 29600
 DWDP_RENDEZVOUS_TIMEOUT_S = 3600
 # Container path of the job's log dir (what build_worker_command writes the engine YAML under).
 _CONTAINER_LOG_DIR = "/logs"
@@ -433,6 +447,17 @@ class TRTLLMBackend(Backend):
         """Get the configured served model name, or return default."""
         return self.served_model_name or default
 
+    def get_kv_events_config_for_mode(self, mode: WorkerMode) -> dict[str, Any] | None:
+        """``roles.<role>.kv_events`` for a worker mode over TRT-LLM's ZMQ defaults; None when it publishes none."""
+        return role_kv_events(self.roles, mode, {"enable_kv_cache_events": True, "publisher": "zmq"})
+
+    def num_kv_events_publishers(self, mode: WorkerMode) -> int:
+        """Consecutive KV-event ZMQ ports an endpoint reserves (one per attention-DP rank, else one)."""
+        config = self.get_config_for_mode(mode)
+        if not _parse_trtllm_bool(config.get("enable_attention_dp")):
+            return 1
+        return max(1, int(config.get("tensor_parallel_size") or 1))
+
     def dwdp_size(self, mode: WorkerMode) -> int:
         """``dwdp_config.dwdp_size`` of a role's engine args; 0 when the role is not a DWDP group."""
         dwdp = self.get_config_for_mode(mode).get("dwdp_config")
@@ -581,7 +606,15 @@ class TRTLLMBackend(Backend):
         from srtctl.core.topology import endpoints_to_processes, port_allocator_for
 
         allocator = port_allocator_for(port_allocator, base_sys_port)
-        processes = endpoints_to_processes(endpoints, port_allocator=allocator, sidecar_grpc=dynamo_sidecar)
+        # TensorRT-LLM attention-DP ranks bind base_port + rank (openengine/kv_events.py:data_parallel_size),
+        # so reserve one port per rank to keep co-located workers disjoint.
+        kv_events_port_sizes = {endpoint.mode: self.num_kv_events_publishers(endpoint.mode) for endpoint in endpoints}
+        processes = endpoints_to_processes(
+            endpoints,
+            port_allocator=allocator,
+            sidecar_grpc=dynamo_sidecar,
+            kv_events_port_sizes=kv_events_port_sizes,
+        )
         # MASTER_PORT for the endpoint is the leader's; every process gets one so
         # the allocation is uniform and any rank could lead.
         return [replace(p, trtllm_dist_init_port=allocator.next(TRTLLM_DIST_INIT_PORTS)) for p in processes]
@@ -626,8 +659,21 @@ class TRTLLMBackend(Backend):
         if sidecar_config is not None and frontend.worker_launch != "dynamo":
             raise ValueError("TensorRT-LLM sidecar mode requires frontend.type: dynamo")
 
+        kv_cfg = self.get_kv_events_config_for_mode(mode) if sidecar_config is not None else None
+        if kv_cfg is not None:
+            if process.kv_events_port is None:
+                raise ValueError(f"roles.{mode}.kv_events requires an allocated kv_events_port")
+            config = copy.deepcopy(config)
+            kv_cache = dict(config.get("kv_cache_config") or {})
+            kv_cache.setdefault("use_kv_cache_manager_v2", True)
+            kv_cache.setdefault("enable_block_reuse", True)
+            kv_cache["kv_events_config"] = {**kv_cfg, "endpoint": f"tcp://127.0.0.1:{process.kv_events_port}"}
+            config["kv_cache_config"] = kv_cache
+            config_filename = f"trtllm_config_{mode}_w{process.endpoint_index}.yaml"
+        else:
+            config_filename = f"trtllm_config_{mode}.yaml"
+
         # Write config to host path (log_dir)
-        config_filename = f"trtllm_config_{mode}.yaml"
         host_config_path = runtime.log_dir / config_filename
         host_config_path.write_text(yaml.safe_dump(config))
 
@@ -729,17 +775,34 @@ class TRTLLMBackend(Backend):
         return self._wrap_with_numa_cpu_bind(cmd)
 
     def runs_dynamo_sidecar(self, process: "Process", endpoint_processes: list["Process"]) -> bool:
-        """One sidecar per endpoint, on global MPI rank zero, which lands on the leader node.
+        """One serving sidecar per endpoint, on global MPI rank zero (the leader node).
 
-        The endpoint's srun lists the leader's tasks first and ``_build_sidecar_command``
-        starts the sidecar only where ``SLURM_PROCID`` is 0 (``rank_zero_only``), with the
-        leader's ``DYN_SYSTEM_PORT``.
+        Multi-node attention DP with ``kv_events`` also spawns a relay-only follower
+        sidecar on each follower node's ``SLURM_LOCALID == 0``; follower sidecars do
+        not register a ``generate`` endpoint, so this stays leader-only.
 
         The engine's own metrics are a separate listener on the same node
         (``sidecar_engine_metrics_port``); the sidecar bridges neither them nor the
         OpenEngine ``GetLoad`` RPC.
         """
         return process.is_leader
+
+    @staticmethod
+    def _has_zmq_kv_events(config: Mapping[str, Any]) -> bool:
+        """Whether effective ``kv_cache_config.kv_events_config`` starts TRT-LLM's ZMQ publisher and follower listener.
+
+        Matches TensorRT-LLM ``py_executor_creator.py`` and ``KVEventsConfig.model_post_init``:
+        streaming discovery runs only when ``enable_kv_cache_events`` is truthy and
+        ``publisher`` resolves to ``"zmq"`` (the default when ``publisher`` is unset/None).
+        """
+        kv_cache = config.get("kv_cache_config")
+        if not isinstance(kv_cache, Mapping):
+            return False
+        events = kv_cache.get("kv_events_config")
+        if not isinstance(events, Mapping) or not _parse_trtllm_bool(events.get("enable_kv_cache_events")):
+            return False
+        publisher = events.get("publisher")
+        return publisher is None or publisher == "zmq"
 
     @staticmethod
     def _collects_perf_metrics(config: dict[str, Any]) -> bool:
@@ -814,6 +877,9 @@ class TRTLLMBackend(Backend):
             if config.get(key) is not None:
                 engine.extend([flag, str(config[key])])
         metrics_port = self.sidecar_engine_metrics_port(process, endpoint_processes)
+        if metrics_port is not None or self._has_zmq_kv_events(config):
+            # Expose per-rank KV occupancy via OpenEngine GetLoad independently of enable_iter_perf_stats.
+            engine.append("--openengine-enable-load-metrics")
         if metrics_port is not None:
             # The listener defaults to --host (loopback here) and port 8001. Bind it on
             # every interface at the allocated HTTP port so Tachometer and AIPerf reach
@@ -842,11 +908,22 @@ class TRTLLMBackend(Backend):
             sidecar.extend(["--context-length", str(context_length)])
         sidecar.extend(sidecar_config.sidecar_args)
 
+        # Multi-node attention DP publishes each node's KV events locally and exposes a
+        # follower NodeMetadataServer on the same gRPC port, so every node's local rank 0
+        # runs the sidecar (leader serves; followers auto-enter headless KV relay).
+        sidecar_ranks: Literal["global_zero", "local_zero"] = (
+            "local_zero"
+            if self._has_zmq_kv_events(config)
+            and _parse_trtllm_bool(config.get("enable_attention_dp"))
+            and len(endpoint_processes) > 1
+            else "global_zero"
+        )
+
         return build_sidecar_launch_command(
             engine=engine,
             sidecar=sidecar,
             grpc_port=grpc_port,
             engine_name="TensorRT-LLM",
             startup_timeout=sidecar_config.sidecar_startup_timeout,
-            rank_zero_only=True,
+            sidecar_ranks=sidecar_ranks,
         )

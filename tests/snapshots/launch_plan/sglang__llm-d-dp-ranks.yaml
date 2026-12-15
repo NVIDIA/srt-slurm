@@ -1,0 +1,205 @@
+schema_version: 1
+srtctl: <version>
+job:
+  name: qwen3-30b-a3b-sglang-llm-d-dp-ranks
+  total_nodes: 1
+processes:
+  benchmark/0/0:
+    command:
+    - bash /srtctl-benchmarks/sa-bench/bench.sh http://localhost:8000 128 128 8x16 inf Qwen/Qwen3-30B-A3B Qwen/Qwen3-30B-A3B true 8 4 4 0.8 10 2  true random  false
+    env:
+      SRTCTL_FRONTEND_TYPE: llm-d
+      SRT_FRONTEND_HOST: <ip:node0>
+      SRT_FRONTEND_PORT: '8000'
+    gpus: null
+    node: node0
+    paths:
+      container: null
+      image: llm-d-sglang
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:SRT_FRONTEND_PORT: 8000 (frontend_public)
+  decode-llm-d-sidecar/0/0:
+    command:
+    - pd-sidecar
+    - --kv-connector sglang
+    - --model-server-port 6132
+    - --port 9600
+    - --secure-proxy false
+    env:
+      CUDA_VISIBLE_DEVICES: 4,5,6,7
+      SGLANG_BOOTSTRAP_PORT: '7200'
+    gpus:
+    - 4
+    - 5
+    - 6
+    - 7
+    node: node0
+    paths:
+      container: null
+      image: llm-d-sglang
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:SGLANG_BOOTSTRAP_PORT: 7200 (serves, bootstrap)
+      flag:--model-server-port: 6132 (serves, http)
+      flag:--port: 9600 (serves, proxy)
+  decode/0/0:
+    command:
+    - python3 -m sglang.launch_server
+    - --attn-dp-size 4
+    - --context-length 4096
+    - --disaggregation-mode decode
+    - --disaggregation-transfer-backend nixl
+    - --enable-metrics
+    - --host 0.0.0.0
+    - --mem-fraction-static 0.8
+    - --model-path Qwen/Qwen3-30B-A3B
+    - --nccl-port 17501
+    - --port 6132
+    - --served-model-name Qwen/Qwen3-30B-A3B
+    - --skip-server-warmup
+    - --tensor-parallel-size 4
+    env:
+      CUDA_VISIBLE_DEVICES: 4,5,6,7
+      HEAD_NODE_IP: <ip:node0>
+      PYTHONUNBUFFERED: '1'
+      SGLANG_CUDA_COREDUMP_BEFORE_CRASH: '0'
+      SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK: '1'
+      SGLANG_PYSPY_DUMP_BEFORE_CRASH: '0'
+    gpus:
+    - 4
+    - 5
+    - 6
+    - 7
+    node: node0
+    paths:
+      container: null
+      image: llm-d-sglang
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      flag:--nccl-port: 17501 (serves, nccl)
+      flag:--port: 6132 (serves, http)
+  llm-d-dp-rank-proxy/0/0:
+    command:
+    - python3 /srtctl-runtime/llm_d_dp_rank_proxy.py 9700=http://<ip:node0>:6100#0 9701=http://<ip:node0>:6100#1 9702=http://<ip:node0>:6100#2 9703=http://<ip:node0>:6100#3
+    env: {}
+    gpus: null
+    node: node0
+    paths:
+      container: null
+      image: llm-d-sglang
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports: {}
+  llm-d-envoy/0/0:
+    command:
+    - envoy -c /logs/llm-d-envoy.yaml
+    - --disable-hot-restart
+    env: {}
+    gpus: null
+    node: node0
+    paths:
+      container: null
+      image: llm-d-sglang
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports: {}
+  llm-d-epp/0/0:
+    command:
+    - epp
+    - --config-file /logs/llm-d-epp-config.yaml
+    - --grpc-health-port 9003
+    - --grpc-port 9002
+    - --metrics-port 9090
+    - --pool-name srtctl
+    - --pool-namespace srtctl
+    - --secure-serving false
+    env: {}
+    gpus: null
+    node: node0
+    paths:
+      container: null
+      image: llm-d-sglang
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      flag:--grpc-health-port: 9003 (serves, llm_d_epp_health)
+      flag:--grpc-port: 9002 (serves, llm_d_epp_grpc)
+      flag:--metrics-port: 9090 (serves, llm_d_epp_metrics)
+  prefill/0/0:
+    command:
+    - python3 -m sglang.launch_server
+    - --attn-dp-size 4
+    - --context-length 4096
+    - --disaggregation-bootstrap-port 7200
+    - --disaggregation-mode prefill
+    - --disaggregation-transfer-backend nixl
+    - --enable-metrics
+    - --host 0.0.0.0
+    - --mem-fraction-static 0.8
+    - --model-path Qwen/Qwen3-30B-A3B
+    - --nccl-port 17500
+    - --port 6100
+    - --served-model-name Qwen/Qwen3-30B-A3B
+    - --skip-server-warmup
+    - --tensor-parallel-size 4
+    env:
+      CUDA_VISIBLE_DEVICES: 0,1,2,3
+      HEAD_NODE_IP: <ip:node0>
+      PYTHONUNBUFFERED: '1'
+      SGLANG_CUDA_COREDUMP_BEFORE_CRASH: '0'
+      SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK: '1'
+      SGLANG_PYSPY_DUMP_BEFORE_CRASH: '0'
+    gpus:
+    - 0
+    - 1
+    - 2
+    - 3
+    node: node0
+    paths:
+      container: null
+      image: llm-d-sglang
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      flag:--disaggregation-bootstrap-port: 7200 (serves, bootstrap)
+      flag:--nccl-port: 17500 (serves, nccl)
+      flag:--port: 6100 (serves, http)

@@ -57,7 +57,15 @@ def nats_implied_reasons(config: SrtConfig) -> list[str]:
     or a ``nats`` service entry with ``options.max_payload_mb`` (a knob that only means
     anything with NATS).
     """
-    if getattr(config.frontend, "type", None) != "dynamo":
+    frontend_type = getattr(config.frontend, "type", None)
+    if not frontend_type or frontend_type == "none":
+        return []
+    from srtctl.frontends import get_frontend
+
+    try:
+        if not get_frontend(frontend_type).runs_dynamo:
+            return []
+    except ValueError:
         return []
     dynamo = getattr(config, "dynamo", None)
     reasons = [

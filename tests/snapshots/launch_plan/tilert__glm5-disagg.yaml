@@ -1,0 +1,120 @@
+schema_version: 1
+srtctl: <version>
+job:
+  name: glm5-tilert-disagg
+  total_nodes: 2
+processes:
+  decode/0/0:
+    command:
+    - python -m tilert.pd_vllm.decode_server
+    - --ctrl-port 5401
+    - --engine tilert
+    - --http-port 6100
+    - --kv-cache-dtype fp8
+    - --max-seq-len 202752
+    - --model glm5
+    - --model-weights-dir /tilert_weights/glm5.1-fp8
+    - --transport nixl
+    - --with-mtp
+    env:
+      HEAD_NODE_IP: <ip:node0>
+    gpus:
+    - 0
+    - 1
+    - 2
+    - 3
+    - 4
+    - 5
+    - 6
+    - 7
+    node: node1
+    paths:
+      container: null
+      image: tilert-decode
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      flag:--ctrl-port: 5401 (serves, nixl)
+      flag:--http-port: 6100 (serves, http)
+  prefill/0/0:
+    command:
+    - vllm serve zai-org/GLM-5.1-FP8
+    - --device-ids 0,1,2,3,4,5,6,7
+    - --enforce-eager
+    - --gpu-memory-utilization 0.75
+    - --host 0.0.0.0
+    - --kv-cache-dtype fp8_ds_mla
+    - |-
+      --kv-transfer-config {"kv_connector":"TileRTConnector","kv_connector_module_path":"tilert.pd_vllm.prefill_connector",
+       "kv_role":"kv_producer","kv_connector_extra_config":{
+         "tilert_model":"glm5","tilert_max_seq_len":202752,"tilert_transport":"nixl"}}
+    - --max-model-len 202752
+    - --port 6100
+    - --return-tokens-as-token-ids
+    - --served-model-name zai-org/GLM-5.1-FP8
+    - --speculative-config {"method":"mtp","num_speculative_tokens":1}
+    - --tensor-parallel-size 8
+    - --trust-remote-code
+    env:
+      DYN_VLLM_KV_EVENT_PORT: '3000'
+      HEAD_NODE_IP: <ip:node0>
+      VLLM_NIXL_SIDE_CHANNEL_HOST: <ip:node0>
+      VLLM_NIXL_SIDE_CHANNEL_PORT: '5400'
+      VLLM_PORT: '20000'
+    gpus:
+    - 0
+    - 1
+    - 2
+    - 3
+    - 4
+    - 5
+    - 6
+    - 7
+    node: node0
+    paths:
+      container: null
+      image: tilert-prefill
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:DYN_VLLM_KV_EVENT_PORT: 3000 (serves, kv_events)
+      env:VLLM_NIXL_SIDE_CHANNEL_PORT: 5400 (serves, nixl)
+      env:VLLM_PORT: 20000 (serves, vllm_scan)
+      flag:--port: 6100 (serves, http)
+  tilert_router/0/0:
+    command:
+    - env TILERT_ROUTER_P_URLS=http://<ip:node0>:6100 python -m tilert.pd_vllm.pd_router
+    - --decode <ip:node1>:5401:6100
+    - --host 0.0.0.0
+    - --model-path zai-org/GLM-5.1-FP8
+    - --parser none
+    - --port 8000
+    - --queue-timeout 1800
+    - --vllm-url http://<ip:node0>:6100
+    env: {}
+    gpus: null
+    node: node0
+    paths:
+      container: null
+      image: tilert-router
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      flag:--decode: <ip:node1>:5401 -> decode/0/0 flag:--ctrl-port (nixl)
+      flag:--port: 8000 (serves, frontend_public)
+      flag:--vllm-url: <ip:node0>:6100 -> prefill/0/0 flag:--port (http)

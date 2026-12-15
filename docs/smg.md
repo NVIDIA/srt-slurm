@@ -142,9 +142,11 @@ and [`examples/sglang/smg-disagg.yaml`](https://github.com/NVIDIA/srt-slurm/blob
   for a startup worker to register, and a large model can load for longer, so srtctl
   waits for every advertised worker's `/health` to answer 200 (a gRPC worker: its port to
   accept connections) before it starts SMG.
-- **Readiness.** srtctl polls SMG's `GET /workers` and counts only entries whose
-  `is_healthy` is `true`, grouped by `worker_type`, until they cover the expected
-  prefill/decode or aggregate workers. Aggregated workers count as `regular`.
+- **Readiness.** srtctl polls SMG's `GET /workers` and counts entries whose
+  `is_healthy` is `true` for each role. For TokenSpeed P/D it expects one registration
+  per attention-DP rank of each worker. Setting `prefill-dp-aware: 'false'` or
+  `decode-dp-aware: 'false'` makes that role register once per worker.
+  Aggregated workers count as `regular`. [SMG role defaults](https://github.com/smg-project/smg/blob/9069996ed667b0f1994408b6ac3d1675b8d97aca/crates/worker/src/settings.rs#L163-L189)
   SMG's `stats` includes pending registrations and cannot establish readiness
   for headless ZMQ engines before their handshakes finish
   ([route](https://github.com/smg-project/smg/blob/3be823a700fabaff3add8a390cf78f163479d686/model_gateway/src/server.rs#L993),

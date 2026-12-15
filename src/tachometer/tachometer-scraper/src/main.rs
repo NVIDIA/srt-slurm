@@ -430,8 +430,30 @@ async fn run_compact(
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// glibc gives each allocating thread its own malloc arena (up to 8 per core) and keeps freed
+/// memory there. With a tokio worker per core building and copying row buffers, the scraper's
+/// RSS then creeps up for most of a run. Two arenas keep it flat; an explicit MALLOC_ARENA_MAX
+/// in the environment still wins. glibc fixes the limit when it first needs a new arena, so
+/// this runs before the runtime starts any thread.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn limit_malloc_arenas() {
+    if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
+        // SAFETY: mallopt only sets an allocator tunable; no other thread exists yet.
+        unsafe {
+            libc::mallopt(libc::M_ARENA_MAX, 2);
+        }
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn limit_malloc_arenas() {}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    limit_malloc_arenas();
+    tokio::runtime::Runtime::new()?.block_on(run())
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Initialize logger
     env_logger::Builder::from_default_env()
         .filter_level(log::LevelFilter::Info)
@@ -608,6 +630,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         scrape_tasks.push(task);
     }
 
+    // Shutdown compaction and a periodic sync both consume out-*.parquet; never run both.
+    let compaction_lock = Arc::new(tokio::sync::Mutex::new(()));
+
     // Spawn periodic sync task if enabled
     let mut sync_task = None;
     if sync_interval_secs > 0 {
@@ -615,12 +640,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let sync_storage = storage.clone();
         let sync_remote_path = remote_path.clone();
         let sync_interval = std::time::Duration::from_secs(sync_interval_secs);
+        let sync_lock = compaction_lock.clone();
 
         sync_task = Some(tokio::spawn(async move {
             // Wait for initial interval before first sync
             tokio::time::sleep(sync_interval).await;
 
             loop {
+                let guard = sync_lock.lock().await;
                 info!("Starting periodic sync to remote storage...");
                 match periodic_compact_and_sync(
                     &sync_local_dir,
@@ -638,6 +665,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         error!("Periodic sync failed: {}", e);
                     }
                 }
+                drop(guard);
                 tokio::time::sleep(sync_interval).await;
             }
         }));
@@ -688,6 +716,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     for task in scrape_tasks {
         let _ = task.await;
+    }
+
+    // Let an in-flight periodic sync finish, then stop the sync loop.
+    let _compaction_guard = compaction_lock.lock().await;
+    if let Some(task) = sync_task {
+        task.abort();
     }
 
     // Graceful shutdown: flush remaining data to local disk

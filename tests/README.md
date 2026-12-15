@@ -157,8 +157,12 @@ def test_new_sglang_flag():
 ```python
 def test_new_allocation_mode():
     endpoints = allocate_endpoints(
-        num_prefill=2, num_decode=4, num_agg=0,
-        gpus_per_prefill=8, gpus_per_decode=4, gpus_per_agg=8,
+        num_prefill=2,
+        num_decode=4,
+        num_agg=0,
+        gpus_per_prefill=8,
+        gpus_per_decode=4,
+        gpus_per_agg=8,
         gpus_per_node=8,
         available_nodes=("n0", "n1", "n2", "n3"),
     )
@@ -170,8 +174,6 @@ def test_new_allocation_mode():
 ```python
 def test_new_backend_health():
     response = {"workers": [...], "stats": {...}}
-    result = check_new_backend_health(
-        response, expected_prefill=2, expected_decode=4
-    )
+    result = check_new_backend_health(response, expected_prefill=2, expected_decode=4)
     assert result.ready
 ```

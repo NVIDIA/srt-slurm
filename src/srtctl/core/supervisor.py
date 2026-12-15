@@ -40,6 +40,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
+from srtctl.core.log_spool import live_path, rename_log
 from srtctl.core.processes import ManagedProcess, ProcessRegistry, list_step_ids
 from srtctl.core.readiness import probe_http
 from srtctl.core.schema import RestartPolicy
@@ -586,11 +587,11 @@ class WorkerSupervisor:
     @staticmethod
     def _rotate_log(log_file: Path | None, life: int) -> Path | None:
         """Move ``<log>.out`` to ``<log>.out.<life>`` so the next life writes a fresh file."""
-        if log_file is None or not log_file.exists():
+        if log_file is None or not live_path(log_file).exists():
             return None
         target = log_file.with_name(f"{log_file.name}.{life}")
         try:
-            log_file.replace(target)
+            rename_log(log_file, target)
         except OSError as exc:
             logger.debug("Could not rotate %s: %s", log_file, exc)
             return None

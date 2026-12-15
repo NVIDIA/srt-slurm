@@ -39,7 +39,7 @@ from rich.table import Table
 from rich.text import Text
 from ruamel.yaml.error import YAMLError as RuamelYAMLError
 
-from srtctl.backends import SGLangBackend, VLLMBackend, VLLMMooncakeKVStoreConfig
+from srtctl.backends import SGLangBackend, TileRTBackend, VLLMBackend, VLLMMooncakeKVStoreConfig
 from srtctl.backends.base import WorkerMode
 from srtctl.cli.apply_report import ApplyReport
 from srtctl.contract.failures import FailureCode, InvocationError, SrtFailure, reraise_as
@@ -79,11 +79,13 @@ from srtctl.core.image_bake import (
 )
 from srtctl.core.launcher import get_launcher
 from srtctl.core.lockfile import load_lockfile_fingerprints
+from srtctl.core.log_spool import SYNC_INTERVAL_SECONDS as SPOOL_SYNC_INTERVAL_SECONDS
 from srtctl.core.runtime import Nodes, resolve_local_model_mount, resolve_model_path
 from srtctl.core.schema import SrtConfig, installs_dynamo
 from srtctl.core.status import create_job_record
 from srtctl.core.validation import preflight_config_variants
 from srtctl.frontends.dynamo import router_policy_config_path
+from srtctl.launch_plan import LAUNCH_PLAN_FILENAME, write_launch_plan
 from srtctl.ports import FRONTEND_PUBLIC_PORT, MOONCAKE_MASTER_PORT
 from srtctl.runtime_scripts.dynamo_wheels import arch_from_binary, detect_target_arch
 from srtctl.status_server.server import add_arguments as add_status_server_arguments
@@ -281,6 +283,17 @@ def show_config_details(config: SrtConfig) -> None:
     config is correct before submitting.
     """
     console.print(f"Launcher: {get_launcher().name}")
+    if config.output.spool_dir is None:
+        console.print("Step logs: written into the log directory directly", crop=False)
+    else:
+        console.print(
+            f"Step logs: written to {config.output.spool_dir}/<job_id>.<restart count>/ on the orchestrator's node "
+            f"(output.spool_dir), copied into the log directory every {SPOOL_SYNC_INTERVAL_SECONDS:.0f} s "
+            "and at teardown",
+            crop=False,
+        )
+    if config.frontend.client_side_load_balancing:
+        console.print("frontend.load_balancer: client (SRT_FRONTEND_URLS is resolved at job startup)", crop=False)
     docker_args = get_srtslurm_setting("docker_args")
     if docker_args:
         console.print(f"Extra docker run args: {' '.join(docker_args)}", crop=False)
@@ -467,13 +480,13 @@ def show_config_details(config: SrtConfig) -> None:
     has_env = bool(config.environment or dynamo_environment)
     backend = config.backend
     mode_envs: list[tuple[str, dict[str, str]]] = []
-    for mode_name, env in [
-        (mode_name, config.roles[role].env if role in config.roles else {})
-        for mode_name, role in (("prefill", "prefill"), ("decode", "decode"), ("aggregated", "agg"))
-    ]:
+    for role, role_backend in config.active_role_backends():
+        env = config.roles[role].env
+        if isinstance(role_backend, TileRTBackend):
+            env = role_backend.get_environment_for_mode(cast(WorkerMode, role))
         if env:
             has_env = True
-            mode_envs.append((mode_name, dict(env)))
+            mode_envs.append(("aggregated" if role == "agg" else role, dict(env)))
     if config.benchmark.env:
         has_env = True
         mode_envs.append(("benchmark", dict(config.benchmark.env)))
@@ -1287,6 +1300,30 @@ def render_placement(config: SrtConfig) -> dict[str, Any]:
     }
 
 
+def _write_launch_plan(
+    render_dir: Path, runtime_config_filename: str, *, heterogeneous: bool, serve_only: bool, srtctl_source: Path
+) -> None:
+    """Write ``launch_plan.yaml`` next to ``render.json``, or say why there is none.
+
+    The plan is a description for readers: the rest of the render stands without it,
+    so no failure while recording it (the mock orchestrator may even call sys.exit)
+    stops the render; it prints a warning instead.
+    """
+    plan_path = render_dir / LAUNCH_PLAN_FILENAME
+    # A plan left by an earlier render of this directory would describe another job.
+    plan_path.unlink(missing_ok=True)
+    if heterogeneous:
+        console.print(f"[dim]{LAUNCH_PLAN_FILENAME}: not written for a heterogeneous job[/]")
+        return
+    try:
+        write_launch_plan(
+            render_dir / runtime_config_filename, plan_path, srtctl_source=srtctl_source, serve_only=serve_only
+        )
+    except (Exception, SystemExit) as exc:
+        logger.debug("launch plan failed", exc_info=True)
+        console.print(f"[yellow]⚠ {LAUNCH_PLAN_FILENAME} not written:[/] {exc}")
+
+
 def _render_to_dir(
     render_dir: Path,
     script_content: str,
@@ -1295,8 +1332,10 @@ def _render_to_dir(
     source_config_path: Path,
     runtime_config_filename: str,
     runtime_config_text: str | None,
+    srtctl_source: Path,
+    serve_only: bool = False,
 ) -> str:
-    """Write the sbatch script and the recipe(s) it stages into render_dir.
+    """Write the sbatch script, the recipe(s) it stages, and its launch plan into render_dir.
 
     A rendered script is submitted by someone else, so it has to carry everything
     ``submit_with_orchestrator`` would otherwise arrange after sbatch returns: the
@@ -1318,6 +1357,13 @@ def _render_to_dir(
     script_path.chmod(0o755)
     placement = {**render_placement(config), "script": str(script_path.resolve())}
     (render_dir / "render.json").write_text(json.dumps(placement, indent=2) + "\n")
+    _write_launch_plan(
+        render_dir,
+        runtime_config_filename,
+        heterogeneous=bool(placement["heterogeneous"]),
+        serve_only=serve_only,
+        srtctl_source=srtctl_source,
+    )
     console.print(f"[bold cyan]📝 Rendered:[/] {config.name} -> {script_path}")
     _print_running_summary(config, console)
     print(str(script_path.resolve()), flush=True)
@@ -1439,6 +1485,8 @@ def submit_with_orchestrator(
             source_config_path=source_config_path or config_path,
             runtime_config_filename=runtime_config_filename,
             runtime_config_text=resolved_runtime_config_text,
+            srtctl_source=srtctl_source,
+            serve_only=serve_only,
         )
 
     # Write script to temp file

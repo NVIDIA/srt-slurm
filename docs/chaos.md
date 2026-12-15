@@ -63,7 +63,7 @@ sequenceDiagram
 | `trtllm` | `dynamo.trtllm` | `tensorrt_llm.llmapi.mgmn_worker_node` | `tensorrt_llm.llmapi.mgmn_worker_node` |
 | `mocker` | `dynamo.mocker` | `dynamo.mocker` | `dynamo.mocker` |
 
-`main` names the Dynamo worker module, so it is rejected for native workers (a frontend that launches the engine directly, or `dynamo.sidecar`); use a literal substring there. Any other string in `process:` is matched verbatim as a cmdline substring (e.g. `process: "sglang::detokenizer"`), which also works for engines without default aliases.
+`main` names the Dynamo worker module, so it is rejected for native workers (a frontend that launches the engine directly, or `dynamo.sidecar`); use a literal substring there. The one exception is the vLLM prefill of a TileRT Dynamo pairing (a TileRT decode engine with `engine.dynamo`): that prefill runs the release's Dynamo prefill entry instead, and its `main` alias resolves to `tilert.pd_vllm.dynamo_prefill`. Any other string in `process:` is matched verbatim as a cmdline substring (e.g. `process: "sglang::detokenizer"`), which also works for engines without default aliases.
 
 ### Safety Guards and Soak Schedules
 

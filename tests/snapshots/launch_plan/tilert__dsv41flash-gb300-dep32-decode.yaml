@@ -1,0 +1,602 @@
+schema_version: 1
+srtctl: <version>
+job:
+  name: dsv41flash-tilert-gb300-dep32-decode
+  total_nodes: 12
+processes:
+  decode/0/0:
+    command:
+    - env TILERT_PD_NNODES=8 TILERT_PD_NODE_RANK=0 TILERT_PD_RDZV=<ip:node4>:8300 python -m tilert.pd_vllm.decode_server
+    - --ctrl-port 5406
+    - --engine tilert
+    - --http-port 6100
+    - --max-seq-len 1048576
+    - --model dsv41
+    - --model-weights-dir /model
+    - --num-mtp 5
+    - --transport nvlink
+    - --with-mtp
+    env:
+      HEAD_NODE_IP: <ip:node0>
+      TILERT_EP_BATCH: '8'
+      TILERT_WEP_GRAPH_LANES: 1,2,4
+    gpus:
+    - 0
+    - 1
+    - 2
+    - 3
+    node: node4
+    paths:
+      container: null
+      image: tilert-decode
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      flag:--ctrl-port: 5406 (serves, nixl)
+      flag:--http-port: 6100 (serves, http)
+  decode/0/1:
+    command:
+    - env TILERT_PD_NNODES=8 TILERT_PD_NODE_RANK=1 TILERT_PD_RDZV=<ip:node4>:8300 python -m tilert.pd_vllm.decode_server
+    - --ctrl-port 5407
+    - --engine tilert
+    - --http-port 6100
+    - --max-seq-len 1048576
+    - --model dsv41
+    - --model-weights-dir /model
+    - --num-mtp 5
+    - --transport nvlink
+    - --with-mtp
+    env:
+      HEAD_NODE_IP: <ip:node0>
+      TILERT_EP_BATCH: '8'
+      TILERT_WEP_GRAPH_LANES: 1,2,4
+    gpus:
+    - 0
+    - 1
+    - 2
+    - 3
+    node: node5
+    paths:
+      container: null
+      image: tilert-decode
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      flag:--ctrl-port: 5407 (serves, nixl)
+      flag:--http-port: 6100 (serves, http)
+  decode/0/2:
+    command:
+    - env TILERT_PD_NNODES=8 TILERT_PD_NODE_RANK=2 TILERT_PD_RDZV=<ip:node4>:8300 python -m tilert.pd_vllm.decode_server
+    - --ctrl-port 5408
+    - --engine tilert
+    - --http-port 6100
+    - --max-seq-len 1048576
+    - --model dsv41
+    - --model-weights-dir /model
+    - --num-mtp 5
+    - --transport nvlink
+    - --with-mtp
+    env:
+      HEAD_NODE_IP: <ip:node0>
+      TILERT_EP_BATCH: '8'
+      TILERT_WEP_GRAPH_LANES: 1,2,4
+    gpus:
+    - 0
+    - 1
+    - 2
+    - 3
+    node: node6
+    paths:
+      container: null
+      image: tilert-decode
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      flag:--ctrl-port: 5408 (serves, nixl)
+      flag:--http-port: 6100 (serves, http)
+  decode/0/3:
+    command:
+    - env TILERT_PD_NNODES=8 TILERT_PD_NODE_RANK=3 TILERT_PD_RDZV=<ip:node4>:8300 python -m tilert.pd_vllm.decode_server
+    - --ctrl-port 5409
+    - --engine tilert
+    - --http-port 6100
+    - --max-seq-len 1048576
+    - --model dsv41
+    - --model-weights-dir /model
+    - --num-mtp 5
+    - --transport nvlink
+    - --with-mtp
+    env:
+      HEAD_NODE_IP: <ip:node0>
+      TILERT_EP_BATCH: '8'
+      TILERT_WEP_GRAPH_LANES: 1,2,4
+    gpus:
+    - 0
+    - 1
+    - 2
+    - 3
+    node: node7
+    paths:
+      container: null
+      image: tilert-decode
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      flag:--ctrl-port: 5409 (serves, nixl)
+      flag:--http-port: 6100 (serves, http)
+  decode/0/4:
+    command:
+    - env TILERT_PD_NNODES=8 TILERT_PD_NODE_RANK=4 TILERT_PD_RDZV=<ip:node4>:8300 python -m tilert.pd_vllm.decode_server
+    - --ctrl-port 5410
+    - --engine tilert
+    - --http-port 6100
+    - --max-seq-len 1048576
+    - --model dsv41
+    - --model-weights-dir /model
+    - --num-mtp 5
+    - --transport nvlink
+    - --with-mtp
+    env:
+      HEAD_NODE_IP: <ip:node0>
+      TILERT_EP_BATCH: '8'
+      TILERT_WEP_GRAPH_LANES: 1,2,4
+    gpus:
+    - 0
+    - 1
+    - 2
+    - 3
+    node: node8
+    paths:
+      container: null
+      image: tilert-decode
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      flag:--ctrl-port: 5410 (serves, nixl)
+      flag:--http-port: 6100 (serves, http)
+  decode/0/5:
+    command:
+    - env TILERT_PD_NNODES=8 TILERT_PD_NODE_RANK=5 TILERT_PD_RDZV=<ip:node4>:8300 python -m tilert.pd_vllm.decode_server
+    - --ctrl-port 5411
+    - --engine tilert
+    - --http-port 6100
+    - --max-seq-len 1048576
+    - --model dsv41
+    - --model-weights-dir /model
+    - --num-mtp 5
+    - --transport nvlink
+    - --with-mtp
+    env:
+      HEAD_NODE_IP: <ip:node0>
+      TILERT_EP_BATCH: '8'
+      TILERT_WEP_GRAPH_LANES: 1,2,4
+    gpus:
+    - 0
+    - 1
+    - 2
+    - 3
+    node: node9
+    paths:
+      container: null
+      image: tilert-decode
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      flag:--ctrl-port: 5411 (serves, nixl)
+      flag:--http-port: 6100 (serves, http)
+  decode/0/6:
+    command:
+    - env TILERT_PD_NNODES=8 TILERT_PD_NODE_RANK=6 TILERT_PD_RDZV=<ip:node4>:8300 python -m tilert.pd_vllm.decode_server
+    - --ctrl-port 5412
+    - --engine tilert
+    - --http-port 6100
+    - --max-seq-len 1048576
+    - --model dsv41
+    - --model-weights-dir /model
+    - --num-mtp 5
+    - --transport nvlink
+    - --with-mtp
+    env:
+      HEAD_NODE_IP: <ip:node0>
+      TILERT_EP_BATCH: '8'
+      TILERT_WEP_GRAPH_LANES: 1,2,4
+    gpus:
+    - 0
+    - 1
+    - 2
+    - 3
+    node: node10
+    paths:
+      container: null
+      image: tilert-decode
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      flag:--ctrl-port: 5412 (serves, nixl)
+      flag:--http-port: 6100 (serves, http)
+  decode/0/7:
+    command:
+    - env TILERT_PD_NNODES=8 TILERT_PD_NODE_RANK=7 TILERT_PD_RDZV=<ip:node4>:8300 python -m tilert.pd_vllm.decode_server
+    - --ctrl-port 5413
+    - --engine tilert
+    - --http-port 6100
+    - --max-seq-len 1048576
+    - --model dsv41
+    - --model-weights-dir /model
+    - --num-mtp 5
+    - --transport nvlink
+    - --with-mtp
+    env:
+      HEAD_NODE_IP: <ip:node0>
+      TILERT_EP_BATCH: '8'
+      TILERT_WEP_GRAPH_LANES: 1,2,4
+    gpus:
+    - 0
+    - 1
+    - 2
+    - 3
+    node: node11
+    paths:
+      container: null
+      image: tilert-decode
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      flag:--ctrl-port: 5413 (serves, nixl)
+      flag:--http-port: 6100 (serves, http)
+  prefill/0/0:
+    command:
+    - vllm serve deepseek-ai/DeepSeek-V4.1-Flash
+    - --attention-config {"indexer_kv_dtype":"mxfp4"}
+    - --data-parallel-size 2
+    - --enable-expert-parallel
+    - --gpu-memory-utilization 0.95
+    - --host 0.0.0.0
+    - --kv-cache-dtype fp8
+    - |-
+      --kv-transfer-config {"kv_connector":"TileRTOfficialConnector","kv_connector_module_path":"tilert.pd_vllm.official_connector",
+       "kv_role":"kv_producer","kv_connector_extra_config":{
+         "tilert_model":"dsv41","tilert_max_seq_len":1048576,"tilert_transport":"nvlink"}}
+    - --language-model-only
+    - --max-model-len 1048576
+    - --port 6100
+    - --served-model-name deepseek-ai/DeepSeek-V4.1-Flash
+    - --speculative-config {"method":"dspark","num_speculative_tokens":5}
+    - --tensor-parallel-size 1
+    - --tokenizer-mode deepseek_v41
+    env:
+      CUDA_VISIBLE_DEVICES: 0,1
+      DYN_VLLM_KV_EVENT_PORT: '3000'
+      HEAD_NODE_IP: <ip:node0>
+      NCCL_MNNVL_ENABLE: '1'
+      VLLM_NIXL_SIDE_CHANNEL_HOST: <ip:node1>
+      VLLM_NIXL_SIDE_CHANNEL_PORT: '5400'
+      VLLM_PORT: '20000'
+    gpus:
+    - 0
+    - 1
+    node: node1
+    paths:
+      container: null
+      image: tilert-prefill
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:DYN_VLLM_KV_EVENT_PORT: 3000 (serves, kv_events)
+      env:VLLM_NIXL_SIDE_CHANNEL_PORT: 5400 (serves, nixl)
+      env:VLLM_PORT: 20000 (serves, vllm_scan)
+      flag:--port: 6100 (serves, http)
+  prefill/1/0:
+    command:
+    - vllm serve deepseek-ai/DeepSeek-V4.1-Flash
+    - --attention-config {"indexer_kv_dtype":"mxfp4"}
+    - --data-parallel-size 2
+    - --enable-expert-parallel
+    - --gpu-memory-utilization 0.95
+    - --host 0.0.0.0
+    - --kv-cache-dtype fp8
+    - |-
+      --kv-transfer-config {"kv_connector":"TileRTOfficialConnector","kv_connector_module_path":"tilert.pd_vllm.official_connector",
+       "kv_role":"kv_producer","kv_connector_extra_config":{
+         "tilert_model":"dsv41","tilert_max_seq_len":1048576,"tilert_transport":"nvlink"}}
+    - --language-model-only
+    - --max-model-len 1048576
+    - --port 6132
+    - --served-model-name deepseek-ai/DeepSeek-V4.1-Flash
+    - --speculative-config {"method":"dspark","num_speculative_tokens":5}
+    - --tensor-parallel-size 1
+    - --tokenizer-mode deepseek_v41
+    env:
+      CUDA_VISIBLE_DEVICES: 2,3
+      DYN_VLLM_KV_EVENT_PORT: '3001'
+      HEAD_NODE_IP: <ip:node0>
+      NCCL_MNNVL_ENABLE: '1'
+      VLLM_NIXL_SIDE_CHANNEL_HOST: <ip:node1>
+      VLLM_NIXL_SIDE_CHANNEL_PORT: '5401'
+      VLLM_PORT: '20050'
+    gpus:
+    - 2
+    - 3
+    node: node1
+    paths:
+      container: null
+      image: tilert-prefill
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:DYN_VLLM_KV_EVENT_PORT: 3001 (serves, kv_events)
+      env:VLLM_NIXL_SIDE_CHANNEL_PORT: 5401 (serves, nixl)
+      env:VLLM_PORT: 20050 (serves, vllm_scan)
+      flag:--port: 6132 (serves, http)
+  prefill/2/0:
+    command:
+    - vllm serve deepseek-ai/DeepSeek-V4.1-Flash
+    - --attention-config {"indexer_kv_dtype":"mxfp4"}
+    - --data-parallel-size 2
+    - --enable-expert-parallel
+    - --gpu-memory-utilization 0.95
+    - --host 0.0.0.0
+    - --kv-cache-dtype fp8
+    - |-
+      --kv-transfer-config {"kv_connector":"TileRTOfficialConnector","kv_connector_module_path":"tilert.pd_vllm.official_connector",
+       "kv_role":"kv_producer","kv_connector_extra_config":{
+         "tilert_model":"dsv41","tilert_max_seq_len":1048576,"tilert_transport":"nvlink"}}
+    - --language-model-only
+    - --max-model-len 1048576
+    - --port 6100
+    - --served-model-name deepseek-ai/DeepSeek-V4.1-Flash
+    - --speculative-config {"method":"dspark","num_speculative_tokens":5}
+    - --tensor-parallel-size 1
+    - --tokenizer-mode deepseek_v41
+    env:
+      CUDA_VISIBLE_DEVICES: 0,1
+      DYN_VLLM_KV_EVENT_PORT: '3002'
+      HEAD_NODE_IP: <ip:node0>
+      NCCL_MNNVL_ENABLE: '1'
+      VLLM_NIXL_SIDE_CHANNEL_HOST: <ip:node2>
+      VLLM_NIXL_SIDE_CHANNEL_PORT: '5402'
+      VLLM_PORT: '20100'
+    gpus:
+    - 0
+    - 1
+    node: node2
+    paths:
+      container: null
+      image: tilert-prefill
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:DYN_VLLM_KV_EVENT_PORT: 3002 (serves, kv_events)
+      env:VLLM_NIXL_SIDE_CHANNEL_PORT: 5402 (serves, nixl)
+      env:VLLM_PORT: 20100 (serves, vllm_scan)
+      flag:--port: 6100 (serves, http)
+  prefill/3/0:
+    command:
+    - vllm serve deepseek-ai/DeepSeek-V4.1-Flash
+    - --attention-config {"indexer_kv_dtype":"mxfp4"}
+    - --data-parallel-size 2
+    - --enable-expert-parallel
+    - --gpu-memory-utilization 0.95
+    - --host 0.0.0.0
+    - --kv-cache-dtype fp8
+    - |-
+      --kv-transfer-config {"kv_connector":"TileRTOfficialConnector","kv_connector_module_path":"tilert.pd_vllm.official_connector",
+       "kv_role":"kv_producer","kv_connector_extra_config":{
+         "tilert_model":"dsv41","tilert_max_seq_len":1048576,"tilert_transport":"nvlink"}}
+    - --language-model-only
+    - --max-model-len 1048576
+    - --port 6132
+    - --served-model-name deepseek-ai/DeepSeek-V4.1-Flash
+    - --speculative-config {"method":"dspark","num_speculative_tokens":5}
+    - --tensor-parallel-size 1
+    - --tokenizer-mode deepseek_v41
+    env:
+      CUDA_VISIBLE_DEVICES: 2,3
+      DYN_VLLM_KV_EVENT_PORT: '3003'
+      HEAD_NODE_IP: <ip:node0>
+      NCCL_MNNVL_ENABLE: '1'
+      VLLM_NIXL_SIDE_CHANNEL_HOST: <ip:node2>
+      VLLM_NIXL_SIDE_CHANNEL_PORT: '5403'
+      VLLM_PORT: '20150'
+    gpus:
+    - 2
+    - 3
+    node: node2
+    paths:
+      container: null
+      image: tilert-prefill
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:DYN_VLLM_KV_EVENT_PORT: 3003 (serves, kv_events)
+      env:VLLM_NIXL_SIDE_CHANNEL_PORT: 5403 (serves, nixl)
+      env:VLLM_PORT: 20150 (serves, vllm_scan)
+      flag:--port: 6132 (serves, http)
+  prefill/4/0:
+    command:
+    - vllm serve deepseek-ai/DeepSeek-V4.1-Flash
+    - --attention-config {"indexer_kv_dtype":"mxfp4"}
+    - --data-parallel-size 2
+    - --enable-expert-parallel
+    - --gpu-memory-utilization 0.95
+    - --host 0.0.0.0
+    - --kv-cache-dtype fp8
+    - |-
+      --kv-transfer-config {"kv_connector":"TileRTOfficialConnector","kv_connector_module_path":"tilert.pd_vllm.official_connector",
+       "kv_role":"kv_producer","kv_connector_extra_config":{
+         "tilert_model":"dsv41","tilert_max_seq_len":1048576,"tilert_transport":"nvlink"}}
+    - --language-model-only
+    - --max-model-len 1048576
+    - --port 6100
+    - --served-model-name deepseek-ai/DeepSeek-V4.1-Flash
+    - --speculative-config {"method":"dspark","num_speculative_tokens":5}
+    - --tensor-parallel-size 1
+    - --tokenizer-mode deepseek_v41
+    env:
+      CUDA_VISIBLE_DEVICES: 0,1
+      DYN_VLLM_KV_EVENT_PORT: '3004'
+      HEAD_NODE_IP: <ip:node0>
+      NCCL_MNNVL_ENABLE: '1'
+      VLLM_NIXL_SIDE_CHANNEL_HOST: <ip:node3>
+      VLLM_NIXL_SIDE_CHANNEL_PORT: '5404'
+      VLLM_PORT: '20200'
+    gpus:
+    - 0
+    - 1
+    node: node3
+    paths:
+      container: null
+      image: tilert-prefill
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:DYN_VLLM_KV_EVENT_PORT: 3004 (serves, kv_events)
+      env:VLLM_NIXL_SIDE_CHANNEL_PORT: 5404 (serves, nixl)
+      env:VLLM_PORT: 20200 (serves, vllm_scan)
+      flag:--port: 6100 (serves, http)
+  prefill/5/0:
+    command:
+    - vllm serve deepseek-ai/DeepSeek-V4.1-Flash
+    - --attention-config {"indexer_kv_dtype":"mxfp4"}
+    - --data-parallel-size 2
+    - --enable-expert-parallel
+    - --gpu-memory-utilization 0.95
+    - --host 0.0.0.0
+    - --kv-cache-dtype fp8
+    - |-
+      --kv-transfer-config {"kv_connector":"TileRTOfficialConnector","kv_connector_module_path":"tilert.pd_vllm.official_connector",
+       "kv_role":"kv_producer","kv_connector_extra_config":{
+         "tilert_model":"dsv41","tilert_max_seq_len":1048576,"tilert_transport":"nvlink"}}
+    - --language-model-only
+    - --max-model-len 1048576
+    - --port 6132
+    - --served-model-name deepseek-ai/DeepSeek-V4.1-Flash
+    - --speculative-config {"method":"dspark","num_speculative_tokens":5}
+    - --tensor-parallel-size 1
+    - --tokenizer-mode deepseek_v41
+    env:
+      CUDA_VISIBLE_DEVICES: 2,3
+      DYN_VLLM_KV_EVENT_PORT: '3005'
+      HEAD_NODE_IP: <ip:node0>
+      NCCL_MNNVL_ENABLE: '1'
+      VLLM_NIXL_SIDE_CHANNEL_HOST: <ip:node3>
+      VLLM_NIXL_SIDE_CHANNEL_PORT: '5405'
+      VLLM_PORT: '20250'
+    gpus:
+    - 2
+    - 3
+    node: node3
+    paths:
+      container: null
+      image: tilert-prefill
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:DYN_VLLM_KV_EVENT_PORT: 3005 (serves, kv_events)
+      env:VLLM_NIXL_SIDE_CHANNEL_PORT: 5405 (serves, nixl)
+      env:VLLM_PORT: 20250 (serves, vllm_scan)
+      flag:--port: 6132 (serves, http)
+  tilert_router/0/0:
+    command:
+    - env TILERT_ROUTER_P_URLS=http://<ip:node1>:6100,http://<ip:node1>:6132,http://<ip:node2>:6100,http://<ip:node2>:6132,http://<ip:node3>:6100,http://<ip:node3>:6132 python -m tilert.pd_vllm.rs_front_sup python -m tilert.pd_vllm.pd_router
+    - --decode <ip:node4>:5406:6100
+    - --decode-capacity 256
+    - --host 0.0.0.0
+    - --model dsv41
+    - --model-path /model
+    - --parser deepseek_v41
+    - --port 8000
+    - --queue-timeout 1800
+    - --vllm-url http://<ip:node1>:6100,http://<ip:node1>:6132,http://<ip:node2>:6100,http://<ip:node2>:6132,http://<ip:node3>:6100,http://<ip:node3>:6132
+    env: {}
+    gpus: null
+    node: node0
+    paths:
+      container: null
+      image: tilert-router
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      flag:--decode: <ip:node4>:5406 -> decode/0/0 flag:--ctrl-port (nixl)
+      flag:--port: 8000 (serves, frontend_public)
+      flag:--vllm-url[0]: <ip:node1>:6100 -> prefill/0/0 flag:--port (http)
+      flag:--vllm-url[1]: <ip:node1>:6132 -> prefill/1/0 flag:--port (http)
+      flag:--vllm-url[2]: <ip:node2>:6100 -> prefill/2/0 flag:--port (http)
+      flag:--vllm-url[3]: <ip:node2>:6132 -> prefill/3/0 flag:--port (http)
+      flag:--vllm-url[4]: <ip:node3>:6100 -> prefill/4/0 flag:--port (http)
+      flag:--vllm-url[5]: <ip:node3>:6132 -> prefill/5/0 flag:--port (http)

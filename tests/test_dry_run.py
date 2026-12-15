@@ -81,6 +81,63 @@ def test_cluster_gpu_visibility_is_visible(tmp_path, monkeypatch, capsys):
     assert "GPU subset visibility variable: ROCR_VISIBLE_DEVICES" in capsys.readouterr().out
 
 
+def test_tilert_dynamo_registration_environment_is_visible(capsys):
+    recipe = Path("examples/tilert/dsv41flash-gb300-dynamo.yaml")
+    show_config_details(SrtConfig.from_yaml(recipe))
+    output = capsys.readouterr().out
+    assert "TILERT_EP_DYN_MODEL_PATH" in output
+    assert "DYN_DISCOVERY_BACKEND" in output
+    assert "/model" in output
+
+
+def test_client_frontend_load_balancing_is_visible(capsys):
+    config = _make_config(
+        {
+            "frontend": {"load_balancer": "client"},
+            "benchmark": {
+                "type": "custom",
+                "command": '/benchmarks/run-benchmark.sh "$AIPERF_SERVER_URL"',
+                "env": {"AIPERF_SERVER_URL": "$SRT_FRONTEND_URLS"},
+            },
+        }
+    )
+    show_config_details(config)
+    output = capsys.readouterr().out
+    assert "frontend.load_balancer: client" in output
+    assert "SRT_FRONTEND_URLS is resolved at job startup" in output
+    assert "AIPERF_SERVER_URL" in output
+
+
+@pytest.mark.parametrize("reference", ["$SRT_FRONTEND_URLS", "${SRT_FRONTEND_URLS}"])
+def test_frontend_url_alias_requires_client_load_balancing(reference):
+    from marshmallow import ValidationError
+
+    with pytest.raises(ValidationError, match=r"benchmark\.env\.AIPERF_SERVER_URL.*frontend\.load_balancer: client"):
+        _make_config(
+            {
+                "benchmark": {
+                    "type": "custom",
+                    "command": "echo benchmark",
+                    "env": {"AIPERF_SERVER_URL": reference},
+                }
+            }
+        )
+
+
+def test_client_frontend_load_balancing_warns_about_nginx_settings(caplog):
+    nginx_options = {
+        "nginx_session_affinity": True,
+        "nginx_session_affinity_header": "X-Correlation-ID",
+        "nginx_raise_ulimit": True,
+        "nginx_container": "custom-nginx:1.0",
+        "nginx_keepalive_timeout": "30s",
+    }
+    _make_config({"frontend": {"load_balancer": "client", **nginx_options}})
+
+    warning = next(message for message in caplog.messages if message.startswith("frontend.load_balancer: client"))
+    assert all(f"frontend.{option}" in warning for option in nginx_options)
+
+
 # "release ... post-process" on one logical line, or the srtslurm.yaml key itself.
 _NODE_RELEASE_LINE = re.compile(r"releas\w*[^\n]{0,160}post-?process|release_nodes_before_postprocess")
 
@@ -1722,3 +1779,28 @@ class TestChaosDryRun:
         config = _make_config()
         show_config_details(config)
         assert "Chaos Fault Injection" not in capsys.readouterr().out
+
+
+class TestOutputSpoolDir:
+    def test_default_writes_step_logs_into_the_log_dir(self, capsys) -> None:
+        show_config_details(_make_config())
+        output = " ".join(capsys.readouterr().out.split())
+        assert "Step logs: written into the log directory directly" in output
+
+    def test_spool_dir_and_copy_interval_are_shown(self, capsys) -> None:
+        show_config_details(_make_config({"output": {"spool_dir": "/tmp/srtctl-logs"}}))
+        output = " ".join(capsys.readouterr().out.split())
+        assert (
+            "Step logs: written to /tmp/srtctl-logs/<job_id>.<restart count>/ on the orchestrator's node "
+            "(output.spool_dir), copied into the log directory every 30 s and at teardown"
+        ) in output
+
+    @pytest.mark.parametrize(
+        ("spool_dir", "message"),
+        [("tmp/srtctl-logs", "must be an absolute local path"), ("/tmp/logs-%N", "must not contain '%'")],
+    )
+    def test_rejected_values(self, spool_dir: str, message: str) -> None:
+        from marshmallow import ValidationError
+
+        with pytest.raises(ValidationError, match=message):
+            _make_config({"output": {"spool_dir": spool_dir}})

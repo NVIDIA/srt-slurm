@@ -39,7 +39,7 @@ env_to_set:
     MOONCAKE_TE_META_DATA_SERVER: http://127.0.0.1:8701/metadata
     PYTHONUNBUFFERED: 1
     TLLM_LOG_LEVEL: INFO
-    TRTLLM_EPLB_SHM_NAME: <random>
+    TRTLLM_EPLB_SHM_NAME: moe_shared_<random>
 srun_options:
     kill-on-bad-exit: 1
     ntasks-per-node: 1
@@ -76,7 +76,7 @@ env_to_set:
     MOONCAKE_TE_META_DATA_SERVER: http://127.0.0.1:8701/metadata
     PYTHONUNBUFFERED: 1
     TLLM_LOG_LEVEL: INFO
-    TRTLLM_EPLB_SHM_NAME: <random>
+    TRTLLM_EPLB_SHM_NAME: moe_shared_<random>
 srun_options:
     kill-on-bad-exit: 1
     ntasks-per-node: 1

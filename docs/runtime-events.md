@@ -81,8 +81,8 @@ Frontends differ in which stage waits for the model to load, by `frontend.type`.
 
 | `frontend.type` | `workers` | `frontend` | `readiness` |
 | --- | --- | --- | --- |
-| `dynamo`, `vllm`, `sglang`, `infera` | seconds | seconds | model load |
-| `sglang-router`, `smg`, `atomesh`, `tilert-router`, `llm-d` | seconds | model load (the frontend waits for every worker's `/health`) | seconds |
+| `dynamo`, `dynamo-direct`, `vllm`, `sglang`, `infera` | seconds | seconds | model load |
+| `sglang-router`, `sgl-router`, `smg`, `atomesh`, `tilert-router`, `llm-d` | seconds | model load (the frontend waits for every worker's `/health`) | seconds |
 | `trtllm_serve` | seconds | model load when disaggregated (waits for every worker's `/health`); seconds when aggregate | seconds when disaggregated; model load when aggregate |
 | `vllm-router` | seconds | seconds, or model load when it reads prefill bootstrap answers (Mooncake) | model load, or seconds when `frontend` waited |
 

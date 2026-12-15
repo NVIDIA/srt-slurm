@@ -1,0 +1,183 @@
+schema_version: 1
+srtctl: <version>
+job:
+  name: pools-toy
+  total_nodes: 4
+processes:
+  agg/0/0:
+    command:
+    - python3 -m sglang.launch_server
+    - --enable-metrics
+    - --host 0.0.0.0
+    - --model-path Qwen/Qwen3-0.6B
+    - --nccl-port 17500
+    - --port 8000
+    - --served-model-name Qwen3-0.6B
+    env:
+      HEAD_NODE_IP: <ip:node0>
+      SGLANG_CUDA_COREDUMP_BEFORE_CRASH: '0'
+      SGLANG_PYSPY_DUMP_BEFORE_CRASH: '0'
+    gpus:
+    - 0
+    - 1
+    - 2
+    - 3
+    - 4
+    - 5
+    - 6
+    - 7
+    node: node0
+    paths:
+      container: null
+      image: nvcr.io/nvidia/sglang:latest
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      flag:--nccl-port: 17500 (serves, nccl)
+      flag:--port: 8000 (serves, frontend_public)
+  benchmark/0/0:
+    command:
+    - 'bash -lc echo train pool: $SRT_SERVICE_TRAIN_NODES'
+    env:
+      AIPERF_SERVER_METRICS_URLS: http://<ip:node0>:8000/metrics
+      SRTCTL_FRONTEND_TYPE: sglang
+      SRT_AGG_ENDPOINTS: <ip:node0>:8000
+      SRT_AGG_IPS: <ip:node0>
+      SRT_FRONTEND_HOST: <ip:node0>
+      SRT_FRONTEND_PORT: '8000'
+      SRT_GPUS_PER_NODE: '8'
+      SRT_SERVICE_DCGM_EXPORTER_IPS: <ip:node0>,<ip:node1>,<ip:node2>,<ip:node3>
+      SRT_SERVICE_DCGM_EXPORTER_NODES: node0,node1,node2,node3
+      SRT_SERVICE_DCGM_EXPORTER_NODE_COUNT: '4'
+      SRT_SERVICE_NAPPER_IPS: <ip:node3>
+      SRT_SERVICE_NAPPER_NODES: node3
+      SRT_SERVICE_NAPPER_NODE_COUNT: '1'
+      SRT_SERVICE_NODE_EXPORTER_IPS: <ip:node0>,<ip:node1>,<ip:node2>,<ip:node3>
+      SRT_SERVICE_NODE_EXPORTER_NODES: node0,node1,node2,node3
+      SRT_SERVICE_NODE_EXPORTER_NODE_COUNT: '4'
+      SRT_SERVICE_PROCESS_EXPORTER_IPS: <ip:node0>,<ip:node1>,<ip:node2>,<ip:node3>
+      SRT_SERVICE_PROCESS_EXPORTER_NODES: node0,node1,node2,node3
+      SRT_SERVICE_PROCESS_EXPORTER_NODE_COUNT: '4'
+      SRT_SERVICE_TRAIN_IPS: <ip:node1>,<ip:node2>
+      SRT_SERVICE_TRAIN_NODES: node1,node2
+      SRT_SERVICE_TRAIN_NODE_COUNT: '2'
+      SRT_SERVICE_WATCHER_IPS: <ip:node1>,<ip:node2>
+      SRT_SERVICE_WATCHER_NODES: node1,node2
+      SRT_SERVICE_WATCHER_NODE_COUNT: '2'
+      SRT_WORKER_NODES: node0
+    gpus: null
+    node: node0
+    paths:
+      container: null
+      image: nvcr.io/nvidia/sglang:latest
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:AIPERF_SERVER_METRICS_URLS: <ip:node0>:8000 -> agg/0/0 flag:--port (frontend_public)
+      env:SRT_AGG_ENDPOINTS: <ip:node0>:8000 -> agg/0/0 flag:--port (frontend_public)
+      env:SRT_FRONTEND_PORT: 8000 (frontend_public)
+  napper/0/0:
+    command:
+    - sleep infinity
+    env:
+      ETCD_ENDPOINTS: http://<ip:node0>:2379
+    gpus: null
+    node: node3
+    paths:
+      container: null
+      image: ubuntu:24.04
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:ETCD_ENDPOINTS: <ip:node0>:2379 (etcd_client)
+  train/0/0:
+    command:
+    - sleep infinity
+    env:
+      ETCD_ENDPOINTS: http://<ip:node0>:2379
+    gpus: null
+    node: node1
+    paths:
+      container: null
+      image: ubuntu:24.04
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:ETCD_ENDPOINTS: <ip:node0>:2379 (etcd_client)
+  train/0/1:
+    command:
+    - sleep infinity
+    env:
+      ETCD_ENDPOINTS: http://<ip:node0>:2379
+    gpus: null
+    node: node2
+    paths:
+      container: null
+      image: ubuntu:24.04
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:ETCD_ENDPOINTS: <ip:node0>:2379 (etcd_client)
+  watcher/0/0:
+    command:
+    - sleep infinity
+    env:
+      ETCD_ENDPOINTS: http://<ip:node0>:2379
+    gpus: null
+    node: node1
+    paths:
+      container: null
+      image: nvcr.io/nvidia/sglang:latest
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:ETCD_ENDPOINTS: <ip:node0>:2379 (etcd_client)
+  watcher/0/1:
+    command:
+    - sleep infinity
+    env:
+      ETCD_ENDPOINTS: http://<ip:node0>:2379
+    gpus: null
+    node: node2
+    paths:
+      container: null
+      image: nvcr.io/nvidia/sglang:latest
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:ETCD_ENDPOINTS: <ip:node0>:2379 (etcd_client)
