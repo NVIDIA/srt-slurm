@@ -521,6 +521,7 @@ def run_mock_sweep(
     """
     from srtctl.cli.do_sweep import SweepOrchestrator
     from srtctl.core.config import load_config
+    from srtctl.core.event_log import EventLog
     from srtctl.core.failure_log import FailureLog
     from srtctl.core.runtime import RuntimeContext
 
@@ -545,8 +546,10 @@ def run_mock_sweep(
                 )
             failures = FailureLog(log_dir, slurm_job_id=job_id, restart_count=0)
             failures.configure(config.reporting)
+            events = EventLog(failures)
+            events.configure(config.reporting)
             orchestrator = SweepOrchestrator(
-                config=config, runtime=runtime, serve_only=opts.serve_only, failures=failures
+                config=config, runtime=runtime, serve_only=opts.serve_only, failures=failures, events=events
             )
             if opts.on_orchestrator is not None:
                 opts.on_orchestrator(orchestrator)

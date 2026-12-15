@@ -55,6 +55,7 @@ if TYPE_CHECKING:
     from srtctl.core.schema import SrtConfig
     from srtctl.core.topology import Endpoint, Process
     from srtctl.services.config import ServiceConfig
+    from srtctl.services.implicit import EffectiveService
 
 logger = logging.getLogger(__name__)
 
@@ -471,6 +472,14 @@ class ServiceStageMixin:
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
 
+    def _services_for_phase(self, start: str) -> list[EffectiveService]:
+        """The effective services, minus external ones, whose ``start`` phase matches."""
+        return [
+            entry
+            for entry in effective_services(self.config)
+            if not entry.service.external and entry.service.effective_start == start
+        ]
+
     def start_services(self, start: str, registry: ProcessRegistry | None = None) -> list[ManagedProcess]:
         """Launch every effective service whose ``start`` phase matches: implicit ones first, then declared.
 
@@ -484,7 +493,7 @@ class ServiceStageMixin:
         ``external`` set launches nothing; its address is injected instead.
         """
         effective = [entry for entry in effective_services(self.config) if not entry.service.external]
-        phase = [entry for entry in effective if entry.service.effective_start == start]
+        phase = self._services_for_phase(start)
         if not phase:
             return []
         self._check_port_collisions([entry.service for entry in effective])

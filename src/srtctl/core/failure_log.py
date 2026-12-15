@@ -3,13 +3,14 @@
 
 """Coordinator-side failure records: ``logs/failures.jsonl``, the sweep-log human line and the optional stdout copy."""
 
-import json
 import logging
 import os
+import re
 import threading
 from pathlib import Path
 
-from srtctl.contract.failures import Cause, SrtFailure
+from srtctl.contract.failures import Cause, SrtFailure, as_failure
+from srtctl.core.jsonl_log import JsonlLog
 from srtctl.core.launcher import get_launcher
 from srtctl.core.processes import ProcessRegistry
 from srtctl.core.schema import ReportingConfig, ReportingFailuresConfig
@@ -17,6 +18,19 @@ from srtctl.core.schema import ReportingConfig, ReportingFailuresConfig
 logger = logging.getLogger(__name__)
 
 FAILURES_FILE = "failures.jsonl"
+CAUSE_TAIL_LINES = 20
+CAUSE_MAX_CHARS = 4000
+_ANSI_RE = re.compile(r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
+
+
+def _cause_message(detail: str) -> str | None:
+    """A process's log excerpt as a record field: terminal escapes removed, the end kept within the cap."""
+    text = _ANSI_RE.sub("", detail).strip()
+    if len(text) > CAUSE_MAX_CHARS:
+        tail = text[-CAUSE_MAX_CHARS:]
+        # Start at a whole line, unless the last line alone exceeds the cap.
+        text = tail.partition("\n")[2] or tail
+    return text or None
 
 
 class FailureLog:
@@ -25,13 +39,14 @@ class FailureLog:
     def __init__(
         self, log_dir: Path, *, slurm_job_id: str, restart_count: int, file: bool = True, stdout: bool = False
     ) -> None:
-        self._path = log_dir / FAILURES_FILE
-        self._identity = {"slurm_job_id": slurm_job_id, "restart_count": restart_count}
-        self._file = file
-        self._stdout = stdout
+        self.log_dir = log_dir
+        self._sink = JsonlLog(log_dir / FAILURES_FILE, prefix="SRT_FAILURE", file=file, stdout=stdout)
+        self.identity = {"slurm_job_id": slurm_job_id, "restart_count": restart_count}
         self._written_processes: set[str] = set()
+        self._recorded: list[BaseException] = []
         self._enabled = True
         self.written = False
+        self.primary: SrtFailure | None = None
         self.registry: ProcessRegistry | None = None
         self.stop_event: threading.Event | None = None
 
@@ -55,37 +70,22 @@ class FailureLog:
     def configure(self, reporting: ReportingConfig | None) -> None:
         """Apply the recipe's ``reporting.failures`` toggles; defaults when unset."""
         toggles = (reporting.failures if reporting else None) or ReportingFailuresConfig()
-        self._file, self._stdout = toggles.file, toggles.stdout
+        self._sink.file, self._sink.stdout = toggles.file, toggles.stdout
 
     def rotate(self) -> None:
         """Move a previous attempt's file to the next free ``failures.<N>.jsonl``."""
-        if not self._enabled or not self._path.exists():
-            return
-        n = 1
-        while (rotated := self._path.with_name(f"failures.{n}.jsonl")).exists():
-            n += 1
-        try:
-            self._path.rename(rotated)
-        except OSError as e:
-            logger.warning("Could not rotate %s: %s", self._path, e)
+        if self._enabled:
+            self._sink.rotate()
 
     def write(self, failure: SrtFailure) -> None:
         """Log the human line and append the record; never raises."""
         if not self._enabled:
             return
-        failure.identity = dict(self._identity)
+        failure.identity = dict(self.identity)
         logger.error(failure.human_line())
         self.written = True
-        line = json.dumps(failure.record())
-        if self._file:
-            try:
-                self._path.parent.mkdir(parents=True, exist_ok=True)
-                with self._path.open("a") as f:
-                    f.write(line + "\n")
-            except OSError as e:
-                logger.warning("Could not write failure record to %s: %s", self._path, e)
-        if self._stdout:
-            print(f"SRT_FAILURE {line}", flush=True)
+        self.primary = self.primary or failure
+        self._sink.append(failure.record())
 
     def flush_process_failures(self) -> bool:
         """Write a record per newly failed process; return whether any process failed."""
@@ -95,9 +95,10 @@ class FailureLog:
         if self.registry.received_signal is None and not stopping:
             # A process can die between monitor ticks; once shutdown starts, exits are cleanup's.
             self.registry.check_failures()
-        for name, code, exit_code, detail in self.registry.failures(skip=self._written_processes):
+        failed = self.registry.failures(tail_lines=CAUSE_TAIL_LINES, skip=self._written_processes)
+        for name, code, exit_code, detail in failed:
             self._written_processes.add(name)
-            cause = Cause(producer=name, return_code=exit_code, message=detail or None)
+            cause = Cause(producer=name, return_code=exit_code, message=_cause_message(detail))
             self.write(SrtFailure(code, f"Process {name} failed", cause=cause))
         return bool(self._written_processes)
 
@@ -105,3 +106,9 @@ class FailureLog:
         """Write ``failure`` only when no process failure explains it."""
         if not self.flush_process_failures():
             self.write(failure)
+
+    def record_exception(self, exc: BaseException) -> None:
+        """Record a raised exception once, however many handlers see it."""
+        if not any(exc is seen for seen in self._recorded):
+            self._recorded.append(exc)
+            self.write_unless_process_failed(as_failure(exc))
