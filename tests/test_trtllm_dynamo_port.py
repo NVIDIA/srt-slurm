@@ -1,18 +1,21 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Tests for check_port.py. Run: uv run pytest .agents/skills/trtllm-serve-to-dynamo/scripts"""
+"""Tests for the TRT-LLM to Dynamo migration skill's port checker."""
 
 from __future__ import annotations
 
 import copy
-import sys
+import importlib.util
 from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).parent))
-
-from check_port import check
+SCRIPT = Path(__file__).resolve().parents[1] / ".agents/skills/trtllm-serve-to-dynamo/scripts/check_port.py"
+SPEC = importlib.util.spec_from_file_location("check_port", SCRIPT)
+assert SPEC is not None and SPEC.loader is not None
+CHECK_PORT = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(CHECK_PORT)
+check = CHECK_PORT.check
 
 SOURCE = {
     "model": {"path": "m", "container": "img"},
@@ -155,11 +158,13 @@ def test_frontend_preset_does_not_replace_python_worker_advertisement(worker_mod
     assert ("ERROR", "routing") in findings(dst, src)
 
 
-def test_worker_preset_without_advertised_mode_uses_frontend_routing():
+def test_worker_preset_without_advertised_mode_inherits_decode_routing():
     src, dst = token_weighted_pair()
     dst["roles"]["prefill"]["env"].pop("DYN_ROUTER_MODE")
     assert ("ERROR", "routing") in findings(dst, src)
     dst["frontend"]["env"] = {"DYN_ROUTER_LOAD_AWARE": "1"}
+    assert any("prefill:" in m and "target mode is 'least-loaded'" in m for m in messages(dst, src))
+    dst["roles"]["decode"]["env"].pop("DYN_ROUTER_MODE")
     assert ("ERROR", "routing") not in findings(dst, src)
 
 
@@ -183,6 +188,7 @@ def test_token_weighted_routing_accepts_job_environment_preset():
 def test_token_weighted_routing_flags_policy_tracking_override():
     src, dst = token_weighted_pair()
     dst["roles"]["prefill"]["env"].pop("DYN_ROUTER_MODE")
+    dst["roles"]["decode"]["env"].pop("DYN_ROUTER_MODE")
     dst["frontend"]["env"] = {"DYN_ROUTER_LOAD_AWARE": "1"}
     dst["frontend"]["router_policy_config"] = {"router": {"router_track_prefill_tokens": False}}
     assert ("ERROR", "routing") in findings(dst, src)
@@ -196,16 +202,27 @@ def test_frontend_tracking_scalar_does_not_override_worker_advertisement():
     assert not any("keep router_track_prefill_tokens enabled" in m for m in messages(dst, src))
 
 
-def test_mixed_sidecar_routing_needs_explicit_request_count_selector():
+@pytest.mark.parametrize("selector", [None, "round-robin", "least-loaded"])
+def test_mixed_sidecar_routing_needs_request_count_selector(selector):
     src, dst = token_weighted_pair()
     for role in dst["roles"].values():
         role["sidecar"] = True
         role["env"] = {k: v for k, v in role["env"].items() if not k.startswith("DYN_ROUTER_")}
     dst["frontend"]["args"]["load-aware"] = True
-    assert any("frontend-wide load-aware preset" in m for m in messages(dst, src))
-    dst["frontend"]["router_policy_config"] = {"worker_selection": {"decode": "least-loaded"}}
-    assert not any("frontend-wide load-aware preset" in m for m in messages(dst, src))
+    if selector is not None:
+        dst["frontend"]["router_policy_config"] = {"worker_selection": {"decode": selector}}
+    assert any("decode: source uses request-count load_balancing" in m for m in messages(dst, src)) == (
+        selector != "least-loaded"
+    )
     assert ("ERROR", "routing") not in findings(dst, src)
+
+
+def test_mixed_python_routing_needs_request_count_decode():
+    src, dst = token_weighted_pair()
+    dst["frontend"]["args"]["load-aware"] = True
+    assert not any("decode: source uses request-count load_balancing" in m for m in messages(dst, src))
+    dst["roles"]["decode"]["env"].pop("DYN_ROUTER_MODE")
+    assert any("decode: source uses request-count load_balancing" in m for m in messages(dst, src))
 
 
 def test_token_weighted_routing_explains_legacy_tracking_flag_precedence():
@@ -219,6 +236,20 @@ def test_token_weighted_routing_flags_request_count_policy_override():
     src, dst = token_weighted_pair()
     dst["frontend"]["router_policy_config"] = {"worker_selection": {"prefill": "least-loaded"}}
     assert ("ERROR", "routing") in findings(dst, src)
+
+
+def test_sidecar_selector_override_precedence():
+    src, dst = token_weighted_pair()
+    for role in dst["roles"].values():
+        role["sidecar"] = True
+    dst["frontend"]["args"]["load-aware"] = True
+    dst["frontend"]["router_policy_config"] = {"worker_selection": {"prefill": "default", "decode": "least-loaded"}}
+    dst["frontend"]["env"] = {"DYN_ROUTER_WORKER_SELECTION_POLICY": "round-robin"}
+    assert any("prefill: router policy 'round-robin' overrides" in m for m in messages(dst, src))
+    dst["frontend"]["env"]["DYN_ROUTER_PREFILL_POLICY"] = "random"
+    assert any("prefill: router policy 'random' overrides" in m for m in messages(dst, src))
+    dst["frontend"]["args"]["router-prefill-policy"] = "default"
+    assert ("ERROR", "routing") not in findings(dst, src)
 
 
 def test_explicit_load_policy_requires_review_without_legacy_preset():
@@ -248,6 +279,13 @@ def test_request_count_balancing_does_not_require_load_aware():
     src["frontend"]["ctx_router"]["use_tokens"] = False
     dst["roles"]["prefill"]["env"] = {"DYN_ROUTER_MODE": "least-loaded"}
     assert ("ERROR", "routing") not in findings(dst, src)
+
+
+@pytest.mark.parametrize("block", ["ctx_router", "gen_router"])
+def test_use_tokens_without_a_mapping_is_reported(block):
+    src, dst = token_weighted_pair()
+    src["frontend"][block] = {"type": "kv_cache_aware", "use_tokens": True}
+    assert any(f"frontend.{block}.use_tokens=True has no Dynamo equivalent" in m for m in messages(dst, src))
 
 
 def test_token_weighted_generation_checks_decode_role_too():

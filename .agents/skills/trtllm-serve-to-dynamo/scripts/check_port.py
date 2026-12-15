@@ -47,8 +47,6 @@ ALLOWED_ARG_CHANGES = (
 CHECKED_ORCH_KEYS = {
     "ctx_router.type",
     "gen_router.type",
-    "ctx_router.use_tokens",
-    "gen_router.use_tokens",
     "ctx_router.max_sessions",
     "gen_router.max_sessions",
 }
@@ -287,8 +285,15 @@ def check(src: dict, dst: dict, trtllm_src: Path | None, dynamo_src: Path | None
 
     # Orchestrator settings with no Dynamo equivalent.
     for block in ("ctx_router", "gen_router", "server_config_extra"):
-        for k, v in flat(get(src, f"frontend.{block}") or {}).items():
+        options = get(src, f"frontend.{block}") or {}
+        for k, v in flat(options).items():
             if not k or f"{block}.{k}" in CHECKED_ORCH_KEYS:
+                continue
+            if (
+                block != "server_config_extra"
+                and k == "use_tokens"
+                and str(options.get("type")).lower() == "load_balancing"
+            ):
                 continue
             if f"{block}.{k}" in MAPPED_ORCH_NOTES:
                 rep.add("INFO", "orchestrator", f"frontend.{block}.{k}: {MAPPED_ORCH_NOTES[f'{block}.{k}']}")
@@ -313,27 +318,52 @@ def check(src: dict, dst: dict, trtllm_src: Path | None, dynamo_src: Path | None
     fenv = {**(dst.get("environment") or {}), **(get(dst, "frontend.env") or {})}
     router_mode = fargs.get("router-mode") or fenv.get("DYN_ROUTER_MODE") or "round-robin"
     types = {str(get(src, f"frontend.{b}.type") or "round_robin").lower() for b in ("ctx_router", "gen_router")}
-    token_weighted_roles = {
-        role
+    load_balancing_roles = {
+        role: truthy(get(src, f"frontend.{block}.use_tokens"))
         for role, block in (("prefill", "ctx_router"), ("decode", "gen_router"))
         if str(get(src, f"frontend.{block}.type") or "").lower() == "load_balancing"
-        and truthy(get(src, f"frontend.{block}.use_tokens"))
     }
-    for role in sorted(token_weighted_roles):
-        env = role_env(dst, role)
-        worker_router = not sidecar and env.get("DYN_ROUTER_MODE") is not None
-        # A Python worker advertises a complete router config only with an explicit mode.
-        # Sidecars and Python workers without an advertisement inherit the frontend config.
-        args, env = ({}, env) if worker_router else (fargs, fenv)
+    token_weighted_roles = {role for role, use_tokens in load_balancing_roles.items() if use_tokens}
+    frontend_args = {k: v for k, v in fargs.items() if v is not False and v is not None}
+    frontend_policy = (
+        get(dst, "frontend.router_policy_config")
+        or frontend_args.get("router-policy-config")
+        or fenv.get("DYN_ROUTER_POLICY_CONFIG")
+    )
+    selections = (frontend_policy.get("worker_selection") or {}) if isinstance(frontend_policy, dict) else {}
+    advertisements = {
+        role: env
+        for role in ("prefill", "decode")
+        if not sidecar and (env := role_env(dst, role)).get("DYN_ROUTER_MODE") is not None
+    }
+    for role in sorted(load_balancing_roles if token_weighted_roles else ()):
+        # A prefill worker without an advertisement inherits the decode router.
+        worker_env = advertisements.get(role, advertisements.get("decode"))
+        args, env = ({}, worker_env) if worker_env is not None else (frontend_args, fenv)
         load_aware = truthy(args.get("load-aware", env.get("DYN_ROUTER_LOAD_AWARE")))
-        target_mode = str(args.get("router-mode") or env.get("DYN_ROUTER_MODE") or router_mode).lower()
-        if not worker_router and load_aware:
-            target_mode = "kv"  # Dynamo frontend validation applies this implication.
-        policy = (
-            get(dst, "frontend.router_policy_config")
-            or args.get("router-policy-config")
-            or env.get("DYN_ROUTER_POLICY_CONFIG")
+        target_mode = str(args.get("router-mode") or env.get("DYN_ROUTER_MODE") or "round-robin").lower()
+        if worker_env is None and load_aware:
+            target_mode = "kv"
+        override = next(
+            (
+                name.strip()
+                for name in (
+                    frontend_args.get(f"router-{role}-policy", fenv.get(f"DYN_ROUTER_{role.upper()}_POLICY")),
+                    fenv.get("DYN_ROUTER_WORKER_SELECTION_POLICY"),
+                )
+                if isinstance(name, str) and name.strip()
+            ),
+            None,
         )
+        selection = policy_type({**selections, role: override} if override else selections, role)
+        if role not in token_weighted_roles:
+            if target_mode != "least-loaded" and (target_mode != "kv" or selection != "least-loaded"):
+                rep.add(
+                    "WARN",
+                    "routing",
+                    f"{role}: source uses request-count load_balancing; use least-loaded for this role (got router-mode {target_mode!r}, selector {selection!r})",
+                )
+            continue
         if target_mode != "kv":
             rep.add(
                 "ERROR",
@@ -342,21 +372,19 @@ def check(src: dict, dst: dict, trtllm_src: Path | None, dynamo_src: Path | None
             )
         if not load_aware:
             rep.add(
-                "WARN" if policy else "ERROR",
+                "WARN" if frontend_policy or env.get("DYN_ROUTER_POLICY_CONFIG") or override else "ERROR",
                 "routing",
                 f"{role}: source load_balancing with use_tokens: true needs DYN_ROUTER_LOAD_AWARE=1 (or --load-aware) on the effective router; verify an equivalent load-only policy when using router_policy_config",
             )
-        if isinstance(policy, dict):
-            selection = policy_type(policy.get("worker_selection") or {}, role)
-            if selection in {"least-loaded", "round-robin", "random"}:
-                rep.add(
-                    "ERROR",
-                    "routing",
-                    f"{role}: router policy {selection!r} overrides token-weighted load-aware selection with request-count or non-load routing",
-                )
+        if selection in {"least-loaded", "round-robin", "random"}:
+            rep.add(
+                "ERROR",
+                "routing",
+                f"{role}: router policy {selection!r} overrides token-weighted load-aware selection with request-count or non-load routing",
+            )
         # Frontend selectors overlay worker advertisements, but frontend scalar router
         # settings do not: tracking belongs to the effective router's own policy.
-        scalar_policy = env.get("DYN_ROUTER_POLICY_CONFIG") if worker_router else policy
+        scalar_policy = env.get("DYN_ROUTER_POLICY_CONFIG") if worker_env is not None else frontend_policy
         tracking = get(scalar_policy, "router.router_track_prefill_tokens")
         if tracking is not None and not truthy(tracking):
             rep.add(
@@ -380,20 +408,6 @@ def check(src: dict, dst: dict, trtllm_src: Path | None, dynamo_src: Path | None
                 "routing",
                 f"{role}: source uses token-weighted load_balancing; a session-affinity TTL can bypass load-aware selection, so do not add stickiness unless the source requires it",
             )
-    if sidecar and token_weighted_roles and truthy(fargs.get("load-aware", fenv.get("DYN_ROUTER_LOAD_AWARE"))):
-        policy = get(dst, "frontend.router_policy_config")
-        selections = policy.get("worker_selection") or {} if isinstance(policy, dict) else {}
-        for role, block in (("prefill", "ctx_router"), ("decode", "gen_router")):
-            if (
-                role not in token_weighted_roles
-                and str(get(src, f"frontend.{block}.type") or "").lower() == "load_balancing"
-                and policy_type(selections, role) is None
-            ):
-                rep.add(
-                    "WARN",
-                    "routing",
-                    f"{role}: a frontend-wide load-aware preset also applies to this sidecar role, but the source uses request-count load_balancing; set an explicit per-role selector such as least-loaded in frontend.router_policy_config",
-                )
     one_ctx = get(src, "roles.prefill.workers") == 1
     gen_type = str(get(src, "frontend.gen_router.type") or "round_robin").lower()
     has_ttl = fargs.get("router-session-affinity-ttl-secs") or fenv.get("DYN_ROUTER_SESSION_AFFINITY_TTL_SECS")
