@@ -232,6 +232,59 @@ def test_token_weighted_routing_explains_legacy_tracking_flag_precedence():
     assert any("preset overrides legacy flags" in m for m in messages(dst, src))
 
 
+@pytest.mark.parametrize("tracking", [None, True])
+def test_native_prefill_policy_resolves_legacy_tracking_flag(tracking):
+    src, dst = token_weighted_pair()
+    for role in dst["roles"].values():
+        role["sidecar"] = True
+    dst["frontend"]["args"]["no-router-track-prefill-tokens"] = True
+    policy = {"worker_selection": {"prefill": "default", "decode": "least-loaded"}}
+    if tracking is not None:
+        policy["router"] = {"router_track_prefill_tokens": tracking}
+    dst["frontend"]["router_policy_config"] = policy
+    assert (("ERROR", "routing") in findings(dst, src)) == (tracking is None)
+    assert any("enable prefill-token tracking on the effective router" in m for m in messages(dst, src)) == (
+        tracking is None
+    )
+
+
+@pytest.mark.parametrize("named", [False, True])
+def test_load_aware_prefill_rejects_explicit_overlap_credit(named):
+    src, dst = token_weighted_pair()
+    policy = {"type": "dynamo-default-cost-fn", "parameters": {"overlap_score_credit": 1}}
+    selections = {"prefill": policy}
+    if named:
+        selections = {"prefill": "custom-prefill", "instances": [{"name": "custom-prefill", **policy}]}
+    dst["frontend"]["router_policy_config"] = {"worker_selection": selections}
+    assert ("ERROR", "routing") in findings(dst, src)
+    assert any("overlap_score_credit=1" in m for m in messages(dst, src))
+    dst["frontend"]["args"]["router-prefill-policy"] = "default"
+    assert ("ERROR", "routing") not in findings(dst, src)
+
+
+def test_load_aware_prefill_warns_when_policy_overrides_preset():
+    src, dst = token_weighted_pair()
+    for role in dst["roles"].values():
+        role["sidecar"] = True
+    dst["frontend"]["args"]["load-aware"] = True
+    dst["frontend"]["router_policy_config"] = {
+        "worker_selection": {"prefill": "dynamo-two-tier-cost-fn", "decode": "least-loaded"},
+        "router": {"use_kv_events": True, "router_assume_kv_reuse": True},
+    }
+    msgs = messages(dst, src)
+    assert any("overrides the load-aware selector" in m for m in msgs)
+    assert any("enables use_kv_events, overriding" in m for m in msgs)
+    assert any("enables router_assume_kv_reuse, overriding" in m for m in msgs)
+
+
+def test_load_aware_prefill_warns_about_external_policy():
+    src, dst = token_weighted_pair()
+    dst["frontend"]["router_policy_config"] = "/configs/policy.yaml"
+    assert any(
+        "verify load-only selection and token tracking in the external router policy" in m for m in messages(dst, src)
+    )
+
+
 def test_token_weighted_routing_flags_request_count_policy_override():
     src, dst = token_weighted_pair()
     dst["frontend"]["router_policy_config"] = {"worker_selection": {"prefill": "least-loaded"}}
@@ -288,12 +341,16 @@ def test_use_tokens_without_a_mapping_is_reported(block):
     assert any(f"frontend.{block}.use_tokens=True has no Dynamo equivalent" in m for m in messages(dst, src))
 
 
-def test_token_weighted_generation_checks_decode_role_too():
+def test_token_weighted_generation_has_no_verified_equivalent():
     src, dst = token_weighted_pair()
     src["frontend"]["gen_router"]["use_tokens"] = True
     assert ("ERROR", "routing") in findings(dst, src)
     dst["roles"]["decode"]["env"].update(DYN_ROUTER_MODE="kv", DYN_ROUTER_LOAD_AWARE="1")
-    assert ("ERROR", "routing") not in findings(dst, src)
+    assert ("ERROR", "routing") in findings(dst, src)
+    assert any(
+        "decode: source load_balancing with use_tokens: true has no verified Dynamo equivalent" in m
+        for m in messages(dst, src)
+    )
 
 
 def test_parser_mismatch_and_extra_parser():

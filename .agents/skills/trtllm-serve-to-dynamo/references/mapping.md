@@ -61,11 +61,16 @@ does all routing.
 | --- | --- |
 | `round_robin` (default) | `frontend.args.router-mode: round-robin` |
 | `load_balancing` with `use_tokens: false` or omitted | `router-mode: least-loaded` for request-count balancing. In disaggregated mode it skips the prefill bootstrap optimization and uses the synchronous prefill path |
-| `load_balancing` with `use_tokens: true` | `router-mode: kv` with load-aware selection and prefill-token tracking enabled; no session affinity unless the source also requires it. See the per-role mapping below |
+| `load_balancing` with `use_tokens: true` | Prefill: `router-mode: kv` with load-aware selection and prefill-token tracking enabled; no session affinity unless the source also requires it. Decode: no verified equivalent; see below |
 | `kv_cache_aware` | `router-mode: kv`, with KV events from the workers: `kv_events: true` on sidecar roles, or `DYN_TRTLLM_PUBLISH_KV_EVENTS: "true"` on Python-worker roles |
 | `conversation` (sticky by `conversation_id`, with prefix matching for new turns) | `router-mode: kv`, `router-session-affinity-ttl-secs: "14400"` (or `DYN_ROUTER_SESSION_AFFINITY_TTL_SECS`). Add `no-kv-events: true` when workers publish no events. The client must send `X-Dynamo-Session-ID` |
 | `conversation_affinity_header_for_subagents`, `subagent_affinity_scope` (and the subagent auth key) | Places a subagent's first turn on its parent's worker and DP rank. The Dynamo frontend reads `X-Dynamo-Parent-Session-ID` and binds the child's prefill to the parent's worker. **Sidecar:** set `TRTLLM_SUBAGENT_AFFINITY_AUTH_KEY` on the prefill role to the same value as the engine's `internal_request_auth_key` (keep that key in the engine args); the sidecar then sends a signed parent hint and TRT-LLM picks the parent's rank. **Python worker:** `DYN_ENGINE_CONV_AFFINITY_DP_RANK_SOURCE=dynamo` let the KV router place first turns and matched trtllm-serve's subagent first-turn cache hit (0.42) on DSv4.1. Check the client sends the parent header |
 | `max_sessions` (conversation router, default 100000) | `router-session-affinity-max-entries` (`DYN_ROUTER_SESSION_AFFINITY_MAX_ENTRIES`, default 65536). Set it to at least the source's value. trtllm-serve evicts the oldest session when full; Dynamo rejects new sessions instead, so a long high-concurrency run with a 4-hour TTL can fill it |
+
+TRT-LLM's [unified cache](https://github.com/NVIDIA/TensorRT-LLM/blob/v1.4.0rc5/tensorrt_llm/_bootstrap.py#L61-L98)
+(`TRTLLM_CACHE_DIR`) stores compiled artifacts; it is not a KV cache or a
+router setting. Choose Dynamo routing from the source router's policy, not
+from whether this cache is enabled.
 
 **Token-weighted load balancing.** Read the source's `use_tokens` setting
 (plural; sometimes described as `use_token` in discussion). For a Python-worker
@@ -89,7 +94,9 @@ roles:
 The Python workers advertise each role's routing configuration to the frontend.
 Keep `router_track_prefill_tokens: true`: do not add
 `no-router-track-prefill-tokens` or `DYN_ROUTER_TRACK_PREFILL_TOKENS=false` to
-this mapping. Token-weighted load balancing does not imply conversation
+this mapping. With a native policy, verify that its router settings and
+worker selector keep selection load-only; explicit policy YAML can override
+the load-aware preset. Token-weighted load balancing does not imply conversation
 stickiness, so do not add a session-affinity TTL solely for it.
 
 This preset works in Dynamo `1.8.0.dev20261119`
@@ -99,6 +106,11 @@ preset and native policy configuration again when changing the Dynamo pin.
 The mapping is approximate: TRT-LLM can count prompt characters where Dynamo
 counts tokens. It does not reproduce `max_inflight_per_server`, router holds,
 or generation-side KV-balance / KV-fit placement.
+For token-weighted decode, the pinned Dynamo
+[disaggregated decode path](https://github.com/ai-dynamo/dynamo/blob/ec06c09e7232e24f6faeec4069acdc61e4379916/lib/llm/src/kv_router/prefill_router/mod.rs#L739-L753)
+[disables prompt-token accounting](https://github.com/ai-dynamo/dynamo/blob/ec06c09e7232e24f6faeec4069acdc61e4379916/lib/llm/src/kv_router/prefill_router/mod.rs#L881-L897)
+even with the preset. Treat any decode policy you choose as a change from
+the source, not an equivalent.
 
 **Sidecar ports.** Put routing and affinity settings on the frontend: sidecars
 ignore `DYN_ROUTER_*` variables on worker roles. A mixed token-weighted-prefill

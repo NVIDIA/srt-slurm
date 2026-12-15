@@ -170,16 +170,19 @@ def split_role_routing(recipe: dict) -> bool:
     return ttl in p and (ttl not in d or load_decode)
 
 
-def policy_type(ws: dict, role: str) -> str | None:
+def policy_selection(ws: dict, role: str) -> str | dict | None:
     sel = ws.get(role)
-    if sel is None:
-        return None
-    if isinstance(sel, dict):
-        return str(sel.get("type"))
+    if sel is None or isinstance(sel, dict):
+        return sel
     for inst in ws.get("instances") or []:
         if isinstance(inst, dict) and inst.get("name") == sel:
-            return str(inst.get("type"))
+            return inst
     return str(sel)
+
+
+def policy_type(ws: dict, role: str) -> str | None:
+    selection = policy_selection(ws, role)
+    return str(selection.get("type")) if isinstance(selection, dict) else selection
 
 
 def truthy(v: Any) -> bool:
@@ -337,6 +340,14 @@ def check(src: dict, dst: dict, trtllm_src: Path | None, dynamo_src: Path | None
         if not sidecar and (env := role_env(dst, role)).get("DYN_ROUTER_MODE") is not None
     }
     for role in sorted(load_balancing_roles if token_weighted_roles else ()):
+        if role == "decode" and role in token_weighted_roles:
+            rep.add(
+                "ERROR",
+                "routing",
+                "decode: source load_balancing with use_tokens: true has no verified Dynamo equivalent; "
+                "disaggregated decode disables prompt-token accounting even with load-aware enabled",
+            )
+            continue
         # A prefill worker without an advertisement inherits the decode router.
         worker_env = advertisements.get(role, advertisements.get("decode"))
         args, env = ({}, worker_env) if worker_env is not None else (frontend_args, fenv)
@@ -355,7 +366,8 @@ def check(src: dict, dst: dict, trtllm_src: Path | None, dynamo_src: Path | None
             ),
             None,
         )
-        selection = policy_type({**selections, role: override} if override else selections, role)
+        effective_selections = {**selections, role: override} if override else selections
+        selection = policy_type(effective_selections, role)
         if role not in token_weighted_roles:
             if target_mode != "least-loaded" and (target_mode != "kv" or selection != "least-loaded"):
                 rep.add(
@@ -382,20 +394,56 @@ def check(src: dict, dst: dict, trtllm_src: Path | None, dynamo_src: Path | None
                 "routing",
                 f"{role}: router policy {selection!r} overrides token-weighted load-aware selection with request-count or non-load routing",
             )
-        # Frontend selectors overlay worker advertisements, but frontend scalar router
-        # settings do not: tracking belongs to the effective router's own policy.
+        elif selection not in {None, "default"}:
+            entry = policy_selection(effective_selections, role)
+            overlap = get(entry, "parameters.overlap_score_credit")
+            if selection == "dynamo-default-cost-fn" and isinstance(overlap, int | float) and overlap > 0:
+                rep.add(
+                    "ERROR",
+                    "routing",
+                    f"{role}: router policy {selection!r} enables cache-based selection with overlap_score_credit={overlap}; "
+                    "token-weighted load_balancing needs load-only selection",
+                )
+            elif load_aware:
+                rep.add(
+                    "WARN",
+                    "routing",
+                    f"{role}: router policy {selection!r} overrides the load-aware selector; verify an equivalent load-only policy",
+                )
+        # Frontend selectors overlay worker advertisements, but scalar settings
+        # belong to the effective router's own policy.
         scalar_policy = env.get("DYN_ROUTER_POLICY_CONFIG") if worker_env is not None else frontend_policy
+        if load_aware:
+            if isinstance(frontend_policy, str) or isinstance(scalar_policy, str):
+                rep.add(
+                    "WARN",
+                    "routing",
+                    f"{role}: verify load-only selection and token tracking in the external router policy",
+                )
+            for key in ("use_kv_events", "router_assume_kv_reuse"):
+                if truthy(get(scalar_policy, f"router.{key}")):
+                    rep.add(
+                        "WARN",
+                        "routing",
+                        f"{role}: router_policy_config enables {key}, overriding the load-aware preset; verify load-only routing",
+                    )
         tracking = get(scalar_policy, "router.router_track_prefill_tokens")
+        disabled_tracking = truthy(args.get("no-router-track-prefill-tokens")) or not truthy(
+            args.get("router-track-prefill-tokens", env.get("DYN_ROUTER_TRACK_PREFILL_TOKENS", True))
+        )
         if tracking is not None and not truthy(tracking):
             rep.add(
                 "ERROR",
                 "routing",
                 f"{role}: source uses token-weighted load_balancing; keep router_track_prefill_tokens enabled in router_policy_config",
             )
-        disabled_tracking = truthy(args.get("no-router-track-prefill-tokens")) or not truthy(
-            args.get("router-track-prefill-tokens", env.get("DYN_ROUTER_TRACK_PREFILL_TOKENS", True))
-        )
-        if load_aware and disabled_tracking:
+        elif tracking is None and not load_aware and disabled_tracking:
+            rep.add(
+                "ERROR",
+                "routing",
+                f"{role}: source uses token-weighted load_balancing; enable prefill-token tracking on the effective router",
+            )
+        elif load_aware and disabled_tracking:
             rep.add(
                 "WARN",
                 "routing",
