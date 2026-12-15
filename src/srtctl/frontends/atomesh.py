@@ -69,9 +69,7 @@ class AtomeshFrontend(StaticRouterFrontend):
         else:
             if any(backend.bootstrap_connector(mode) is None for mode in ("prefill", "decode")):
                 raise ValueError("ATOMesh vLLM requires Mooncake on both prefill and decode")
-            validate_mooncake_workers(config, rank_server_prefill_dp=True)
-            if backend.is_external_lb("decode"):
-                raise ValueError("ATOMesh Mooncake requires decode internal load balancing")
+            validate_mooncake_workers(config)
         if config.frontend.enable_multiple_frontends:
             raise ValueError("ATOMesh vLLM requires frontend.enable_multiple_frontends: false")
         if MANAGED_ARGS & {str(key).replace("_", "-") for key in (config.frontend.args or {})}:
