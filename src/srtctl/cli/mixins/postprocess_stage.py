@@ -387,12 +387,17 @@ class PostProcessStageMixin:
         # rewrites; the upload and AI analysis below run on the retained node.
         self.release_idle_nodes(received_signal)
 
+        interrupted: SystemExit | None = None
         if self.config.profiling.is_nsys:
             if received_signal:
                 logger.warning("Skipping Nsight extraction during shutdown on %s", received_signal)
             else:
                 try:
                     self._dump_nsys_extract()
+                except SystemExit as exc:
+                    # The Slurm signal handler exits after cleanup. Give the upload its usual chance first.
+                    interrupted = exc
+                    logger.warning("Nsight extraction interrupted; attempting artifact upload")
                 except Exception as exc:
                     logger.warning("Nsight extraction failed: %s", exc, exc_info=True)
 
@@ -407,6 +412,8 @@ class PostProcessStageMixin:
         # Stash so the final StatusReporter.report_completed PUT (in do_sweep)
         # reasserts logs_url idempotently across every configured endpoint.
         self._last_logs_url = s3_url
+        if interrupted is not None:
+            raise interrupted
 
         # AI analysis only on failures
         if exit_code != 0:
@@ -487,7 +494,7 @@ class PostProcessStageMixin:
             )
             try:
                 exit_code = proc.wait(timeout=max(0, deadline - time.monotonic()))
-            except subprocess.TimeoutExpired:
+            except (subprocess.TimeoutExpired, SystemExit):
                 terminate_and_reap(proc, step_name=step_name)
                 raise
             if exit_code:

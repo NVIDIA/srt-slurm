@@ -6,7 +6,9 @@
 import json
 import logging
 import os
+import signal
 from pathlib import Path
+from threading import Event
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -228,6 +230,43 @@ class TestPostProcessStageMixin:
         assert mixin._dump_nsys_extract.call_count == (0 if signal else 1)
         assert ("Skipping Nsight extraction" if signal else "unreadable report") in caplog.text
         mixin._run_postprocess_container.assert_called_once()
+
+    def test_sigterm_during_nsys_wait_stops_export_and_uploads(self, tmp_path):
+        from srtctl.core.processes import setup_signal_handlers
+        from srtctl.core.schema import ProfilingConfig
+
+        stage = self._create_mixin_with_mocks(tmp_path)
+        stage.config.profiling = ProfilingConfig(type="nsys")
+        stage.config.roles = {"agg": object()}
+        stage.config.frontend.type = "sglang"
+        stage.runtime.container_log_dir = Path("/logs")
+        stage.runtime.container_prepare_timeout_seconds = 1800
+        profiles = stage.runtime.log_dir / "profiles/agg"
+        profiles.mkdir(parents=True)
+        for stem in ("first", "second"):
+            (profiles / f"{stem}.nsys-rep").touch()
+        registry = MagicMock(received_signal=None)
+        proc = MagicMock()
+        proc.wait.side_effect = lambda **kwargs: signal.raise_signal(signal.SIGTERM)
+        handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+        module = "srtctl.cli.mixins.postprocess_stage"
+        try:
+            setup_signal_handlers(Event(), registry)
+            with (
+                patch.object(stage, "_postprocess_node", return_value=("node", None)),
+                patch(f"{module}.start_srun_process", return_value=proc) as launch,
+                patch(f"{module}.terminate_and_reap") as stop,
+                pytest.raises(SystemExit) as interrupted,
+            ):
+                stage.run_postprocess(0)
+        finally:
+            for sig, handler in handlers.items():
+                signal.signal(sig, handler)
+        assert interrupted.value.code == 1
+        assert registry.received_signal == "SIGTERM"
+        launch.assert_called_once()
+        stop.assert_called_once_with(proc, step_name="nsys-export-agg")
+        stage._run_postprocess_container.assert_called_once()
 
     def test_run_postprocess_eagerly_pushes_logs_url_to_reporter(self):
         """When a reporter is passed and S3 sync produces a URL, push eagerly."""
