@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from srtctl.backends.tilert import DYNAMO_PREFILL_MODULE, is_dynamo_tilert_pairing
+from srtctl.core.log_spool import live_path
 from srtctl.core.processes import list_step_ids, signal_step
 from srtctl.core.schema import CHAOS_PROCESS_ALIASES
 from srtctl.core.slurm import start_srun_process
@@ -189,6 +190,7 @@ def run_node_python(
         proc.wait()
         raise RuntimeError(f"Chaos node helper timed out after {timeout:.0f}s on {node}") from None
 
+    out_file = live_path(out_file)
     text = out_file.read_text(errors="replace") if out_file.exists() else ""
     for line in reversed(text.splitlines()):
         if line.startswith(_RESULT_PREFIX):

@@ -462,6 +462,8 @@ class RuntimeContext:
     release_nodes_before_postprocess: bool = False
     # srtslurm.yaml port_bases: first port per port kind, merged into the job's NodePortAllocator bases.
     port_bases: dict[str, int] = field(default_factory=dict)
+    # output.spool_dir: this attempt's directory on the orchestrator's node that srun writes step logs to.
+    log_spool_dir: Path | None = None
 
     @property
     def benchmark_host(self) -> str:
@@ -674,6 +676,12 @@ class RuntimeContext:
             container_path = container_template.get_path(temp_context, make_absolute=False, ensure_exists=False)
             container_mounts[host_path] = container_path
 
+        log_spool_dir: Path | None = None
+        if config.output.spool_dir is not None:
+            # A requeued job keeps its job ID, so the attempt number keeps a previous attempt's leftovers apart.
+            attempt = os.environ.get("SLURM_RESTART_COUNT", "0")
+            log_spool_dir = Path(config.output.spool_dir) / f"{job_id}.{attempt}"
+
         return cls(
             job_id=job_id,
             run_name=run_name,
@@ -701,6 +709,7 @@ class RuntimeContext:
             dynamo=config.dynamo,
             release_nodes_before_postprocess=release_nodes_before_postprocess,
             port_bases=port_bases,
+            log_spool_dir=log_spool_dir,
         )
 
     @property

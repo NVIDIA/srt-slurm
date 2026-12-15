@@ -265,6 +265,7 @@ Output configuration with formattable paths.
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `log_dir` | [FormattablePath](#formattablepath) | `<lambda>()` | Directory for job logs and results; a FormattablePath, so `{job_id}` and `$VARS` expand. |
+| `spool_dir` | str \| None | `None` | Absolute directory on the orchestrator's node (e.g. `/tmp/srtctl-logs`) that srun writes step logs to during the run, under `<job_id>.<restart count>/`; srtctl copies them into the log directory under their usual names every 30 s and at teardown. Unset: srun writes them into the log directory directly. |
 
 ### HealthCheckConfig
 

@@ -650,7 +650,8 @@ def start_srun_process(
         ntasks: Number of tasks (default: 1)
         cpus_per_task: CPUs per task (optional)
         nodelist: Specific nodes to run on (optional)
-        output: Output file path (optional)
+        output: Output file path (optional). With ``output.spool_dir`` set, a literal path in the
+            log directory is written to its counterpart there instead (``core/log_spool.py``).
         container_image: Container image path (optional)
         container_mounts: Dict of host_path -> container_path mounts
         reuse_container: Reuse one named Pyxis rootfs per job/image/remap mode (default: False).
@@ -689,6 +690,7 @@ def start_srun_process(
         )
     """
     from .launcher import LaunchSpec, get_launcher
+    from .log_spool import redirect_output
 
     return get_launcher().launch(
         LaunchSpec(
@@ -697,7 +699,7 @@ def start_srun_process(
             ntasks=ntasks,
             cpus_per_task=cpus_per_task,
             nodelist=nodelist,
-            output=output,
+            output=redirect_output(output),
             container_image=container_image,
             container_mounts=container_mounts,
             reuse_container=reuse_container,

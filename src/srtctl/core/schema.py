@@ -3150,8 +3150,21 @@ class OutputConfig:
     log_dir: Annotated[FormattablePath, FormattablePathField()] = field(
         default_factory=lambda: FormattablePath(template="./outputs/{job_id}/logs")
     )
+    # Absolute directory on the orchestrator's node (e.g. `/tmp/srtctl-logs`) that srun writes step logs to during
+    # the run, under `<job_id>.<restart count>/`; srtctl copies them into the log directory under their usual names
+    # every 30 s and at teardown. Unset: srun writes them into the log directory directly.
+    spool_dir: str | None = None
 
     Schema: ClassVar[type[Schema]] = Schema
+
+    def __post_init__(self) -> None:
+        if self.spool_dir is None:
+            return
+        if not self.spool_dir.startswith("/"):
+            raise ValidationError(f"output.spool_dir must be an absolute local path, got {self.spool_dir!r}")
+        if "%" in self.spool_dir:
+            # srun reads % in --output as a filename pattern.
+            raise ValidationError(f"output.spool_dir must not contain '%', got {self.spool_dir!r}")
 
 
 @dataclass(frozen=True)

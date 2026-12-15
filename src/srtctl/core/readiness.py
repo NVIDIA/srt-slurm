@@ -29,6 +29,8 @@ from typing import TYPE_CHECKING
 
 import requests
 
+from srtctl.core.log_spool import live_path
+
 if TYPE_CHECKING:
     from srtctl.services.config import FileProbe, HttpProbe, LogProbe, TcpProbe
 
@@ -55,10 +57,10 @@ def probe_http(host: str, port: int, path: str, status: int, *, request_timeout:
 
 
 def probe_log(log_file: Path | None, pattern: str) -> bool:
-    if log_file is None or not log_file.exists():
+    if log_file is None or not live_path(log_file).exists():
         return False
     try:
-        text = log_file.read_text(errors="replace")
+        text = live_path(log_file).read_text(errors="replace")
     except OSError:
         return False
     return re.search(pattern, text, flags=re.MULTILINE) is not None

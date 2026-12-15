@@ -190,7 +190,7 @@ def render_launch_plan(recipe: Path, cluster_config: dict[str, Any] | None = Non
     ``cluster_config`` stands in for a loaded srtslurm.yaml; snapshots use none.
     """
     from srtctl.core.config import load_config
-    from srtctl.mock import MockOptions, run_mock_sweep
+    from srtctl.mock import MOCK_NODE_LOCAL, MockOptions, run_mock_sweep
 
     calls: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="srt-launch-") as tmp:
@@ -231,6 +231,8 @@ def render_launch_plan(recipe: Path, cluster_config: dict[str, Any] | None = Non
             {
                 str(model_dir): "<model>",
                 str(container_file): "<container>",
+                # output.spool_dir: the mock's stand-in for the orchestrator node's root, printed as the real path.
+                str(output_dir / MOCK_NODE_LOCAL): "",
                 str(output_dir): "<output>",
                 str(tmp_path): "<tmp>",
                 str(REPO_ROOT): "<repo>",

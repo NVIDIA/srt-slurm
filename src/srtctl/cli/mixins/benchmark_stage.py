@@ -25,6 +25,7 @@ from srtctl.core.fingerprint import format_identity_verification, verify_identit
 from srtctl.core.health import wait_for_model
 from srtctl.core.ip_utils import url_host
 from srtctl.core.lockfile import collect_worker_fingerprints
+from srtctl.core.log_spool import live_path
 from srtctl.core.log_stream import LogOutputStreamer
 from srtctl.core.observability_nsys import benchmark_nsys_env
 from srtctl.core.power.contract import (
@@ -651,7 +652,7 @@ class BenchmarkStageMixin:
         # how the local srun client stopped before telemetry finalizes.
         self.benchmark_child_reaped = False
         self.benchmark_child_allows_window_mutation = False
-        output_stream = LogOutputStreamer(log_file) if self.config.benchmark.stream_output is True else None
+        output_stream = LogOutputStreamer(live_path(log_file)) if self.config.benchmark.stream_output is True else None
         try:
             if output_stream is not None:
                 logger.info("Starting benchmark output streaming to stdout")

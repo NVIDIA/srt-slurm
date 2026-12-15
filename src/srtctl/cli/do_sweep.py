@@ -41,6 +41,7 @@ from srtctl.core.failure_log import FailureLog
 from srtctl.core.health import wait_for_port
 from srtctl.core.launcher import get_launcher
 from srtctl.core.lockfile import write_lockfile
+from srtctl.core.log_spool import LogSpool, live_path
 from srtctl.core.processes import (
     ProcessRegistry,
     setup_signal_handlers,
@@ -447,7 +448,7 @@ class SweepOrchestrator(
     def _clock_sync_evidence(log: Path) -> str:
         """First line the probe printed (which daemon vouched), formatted for the OK log line."""
         try:
-            first = log.read_text().splitlines()[0].strip()
+            first = live_path(log).read_text().splitlines()[0].strip()
         except (OSError, IndexError):
             return ""
         # The probe prefixes with "<hostname>: "; the log line already names the node.
@@ -850,6 +851,9 @@ class SweepOrchestrator(
         start_process_monitor(stop_event, registry, reconcile=supervisor.reconcile)
 
         exit_code = 1
+        log_spool = (
+            None if self.runtime.log_spool_dir is None else LogSpool(self.runtime.log_dir, self.runtime.log_spool_dir)
+        )
 
         # Live log/metric streaming to the status API (reporting.status.logging-stream-interval)
         outbox_dir = tachometer_outbox(self.runtime.log_dir) if self.config.observability.tachometer_enabled else None
@@ -858,6 +862,10 @@ class SweepOrchestrator(
             log_streamer.start()
 
         try:
+            # output.spool_dir: before the first launch, so every step log goes to the local directory.
+            if log_spool is not None:
+                log_spool.start()
+
             # Stage 0: Bare-host node setup (GPU clocks, kernel modules). Runs
             # before anything containerized so workers see the prepared node.
             self._run_host_setup()
@@ -997,6 +1005,15 @@ class SweepOrchestrator(
             registry.cleanup()
             # After cleanup so the GPUs are idle before node state is reverted.
             self._run_host_teardown()
+            # Every step writing a spooled log has stopped. Failure details, post-processing and its own
+            # srun steps use the log directory, so the last copy happens here.
+            if log_spool is not None:
+                try:
+                    log_spool.close()
+                except Exception:
+                    logger.exception(
+                        "output.spool_dir: final copy failed; step logs may remain in %s", log_spool.local_dir
+                    )
             if exit_code != 0:
                 registry.print_failure_details()
             if restart_summary := supervisor.summary_line():

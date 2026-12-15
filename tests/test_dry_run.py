@@ -1779,3 +1779,28 @@ class TestChaosDryRun:
         config = _make_config()
         show_config_details(config)
         assert "Chaos Fault Injection" not in capsys.readouterr().out
+
+
+class TestOutputSpoolDir:
+    def test_default_writes_step_logs_into_the_log_dir(self, capsys) -> None:
+        show_config_details(_make_config())
+        output = " ".join(capsys.readouterr().out.split())
+        assert "Step logs: written into the log directory directly" in output
+
+    def test_spool_dir_and_copy_interval_are_shown(self, capsys) -> None:
+        show_config_details(_make_config({"output": {"spool_dir": "/tmp/srtctl-logs"}}))
+        output = " ".join(capsys.readouterr().out.split())
+        assert (
+            "Step logs: written to /tmp/srtctl-logs/<job_id>.<restart count>/ on the orchestrator's node "
+            "(output.spool_dir), copied into the log directory every 30 s and at teardown"
+        ) in output
+
+    @pytest.mark.parametrize(
+        ("spool_dir", "message"),
+        [("tmp/srtctl-logs", "must be an absolute local path"), ("/tmp/logs-%N", "must not contain '%'")],
+    )
+    def test_rejected_values(self, spool_dir: str, message: str) -> None:
+        from marshmallow import ValidationError
+
+        with pytest.raises(ValidationError, match=message):
+            _make_config({"output": {"spool_dir": spool_dir}})

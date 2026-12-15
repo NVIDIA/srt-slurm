@@ -79,6 +79,7 @@ from srtctl.core.image_bake import (
 )
 from srtctl.core.launcher import get_launcher
 from srtctl.core.lockfile import load_lockfile_fingerprints
+from srtctl.core.log_spool import SYNC_INTERVAL_SECONDS as SPOOL_SYNC_INTERVAL_SECONDS
 from srtctl.core.runtime import Nodes, resolve_local_model_mount, resolve_model_path
 from srtctl.core.schema import SrtConfig, installs_dynamo
 from srtctl.core.status import create_job_record
@@ -282,6 +283,15 @@ def show_config_details(config: SrtConfig) -> None:
     config is correct before submitting.
     """
     console.print(f"Launcher: {get_launcher().name}")
+    if config.output.spool_dir is None:
+        console.print("Step logs: written into the log directory directly", crop=False)
+    else:
+        console.print(
+            f"Step logs: written to {config.output.spool_dir}/<job_id>.<restart count>/ on the orchestrator's node "
+            f"(output.spool_dir), copied into the log directory every {SPOOL_SYNC_INTERVAL_SECONDS:.0f} s "
+            "and at teardown",
+            crop=False,
+        )
     if config.frontend.client_side_load_balancing:
         console.print("frontend.load_balancer: client (SRT_FRONTEND_URLS is resolved at job startup)", crop=False)
     docker_args = get_srtslurm_setting("docker_args")
