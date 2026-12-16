@@ -87,18 +87,28 @@ class StaticRouterFrontend(Frontend):
         return "allocated"
 
     def worker_metrics_port(self, process: Process, runtime: RuntimeContext) -> int | None:
-        """A native server's leader rank binds the HTTP server that carries /metrics; followers serve nothing.
+        """A native server binds the HTTP server that carries /metrics; followers serve nothing.
 
-        A gRPC-mode leader with an HTTP sidecar serves it there instead.
+        The server is the endpoint's leader rank, or every DP rank that runs its own API
+        server (vLLM ``data-parallel-external-lb``). A gRPC-mode leader with an HTTP
+        sidecar serves it there instead.
         """
         if process.grpc_http_port is not None:
             return process.grpc_http_port
-        if process.is_leader and process.http_port > 0:
-            return process.http_port
-        return None
+        return self._own_server_port(process)
 
     def worker_endpoint_port(self, process: Process, config: Any, runtime: RuntimeContext) -> int | None:
-        if process.is_leader and process.http_port > 0:
+        return self._own_server_port(process)
+
+    @staticmethod
+    def _own_server_port(process: Process) -> int | None:
+        """The HTTP port of a process that is a server of its own, or ``None`` for a follower.
+
+        A DP rank with an allocated HTTP port (one server per rank behind the router) is one,
+        though its ``node_rank`` carries the DP rank; a follower node of a multi-node leader is not,
+        even when it binds an HTTP port of its own.
+        """
+        if process.http_port > 0 and (process.is_leader or process.dp_rank is not None):
             return process.http_port
         return None
 
