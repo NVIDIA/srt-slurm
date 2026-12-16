@@ -14,6 +14,7 @@ import yaml
 from marshmallow import ValidationError
 
 from srtctl.cli.do_sweep import SweepOrchestrator
+from srtctl.contract.failures import Cause, FailureCode, SrtFailure
 from srtctl.core.runtime import Nodes, RuntimeContext
 from srtctl.core.schema import SrtConfig
 from srtctl.services import ServiceConfig, ServiceLaunchContext, get_service_kind
@@ -221,12 +222,16 @@ def test_fleet_gate_fails_fast_when_a_raylet_step_dies(tmp_path: Path) -> None:
     procs[2].is_running = False
     procs[2].exit_code = 1
     procs[2].log_file = Path("/logs/service_train_node3.out")
+    procs[2].name = "service_train_node3"
+    procs[2].failure_code = FailureCode.INFRA_SERVICE_FAILED
     with (
         patch(KIND_HOST_IP, side_effect=lambda host, iface=None: IPS[host]),
         patch.object(RayService, "alive_nodes", return_value=2),
-        pytest.raises(RuntimeError, match="node3 exited"),
+        pytest.raises(SrtFailure, match="node3 exited") as raised,
     ):
         get_service_kind("ray").wait_fleet_ready(_service(), _runtime(tmp_path), procs)
+    assert raised.value.code is FailureCode.INFRA_SERVICE_FAILED
+    assert raised.value.cause == Cause(producer="service_train_node3", return_code=1)
 
 
 def test_fleet_gate_times_out(tmp_path: Path) -> None:
@@ -236,9 +241,10 @@ def test_fleet_gate_times_out(tmp_path: Path) -> None:
         patch.object(RayService, "alive_nodes", return_value=1),
         patch("srtctl.services.ray.time.monotonic", side_effect=lambda: next(clock)),
         patch("srtctl.services.ray.time.sleep"),
-        pytest.raises(RuntimeError, match="only 1/3 Ray nodes alive"),
+        pytest.raises(SrtFailure, match="only 1/3 Ray nodes alive") as raised,
     ):
         get_service_kind("ray").wait_fleet_ready(_service(), _runtime(tmp_path), _procs(3))
+    assert raised.value.code is FailureCode.HEALTH_CHECK_TIMEOUT
 
 
 # --- stage ------------------------------------------------------------------------
@@ -255,9 +261,14 @@ def test_stage_launches_head_then_workers_with_per_instance_probes(tmp_path: Pat
         patch(KIND_HOST_IP, side_effect=lambda host, iface=None: IPS[host]),
         patch.object(RayService, "wait_fleet_ready") as fleet,
     ):
+        order = MagicMock()
+        order.attach_mock(srun, "srun")
+        order.attach_mock(wait, "wait")
         procs = orchestrator.start_services("before_workers")
 
     assert len(procs) == 3
+    # leader_first: the head is ready before the workers launch together.
+    assert [call[0] for call in order.mock_calls][:4] == ["srun", "wait", "srun", "srun"]
     calls = srun.call_args_list
     assert calls[0].kwargs["nodelist"] == ["node1"]
     assert calls[0].kwargs["command"][:3] == ["ray", "start", "--head"]

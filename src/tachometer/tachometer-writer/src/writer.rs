@@ -609,6 +609,7 @@ mod tests {
         .unwrap();
 
         assert!(local.path().join("out-2.parquet").exists());
+        // Only the new part is compacted; the first chunk is not re-read.
         assert_eq!(
             runtime
                 .block_on(periodic_compact_and_sync(
@@ -617,7 +618,7 @@ mod tests {
                     "run"
                 ))
                 .unwrap(),
-            2
+            1
         );
         assert_eq!(
             runtime
@@ -629,21 +630,23 @@ mod tests {
             .unwrap()
             .map(|entry| entry.unwrap().path())
             .collect();
-        assert_eq!(files.len(), 1);
-        let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(&files[0]).unwrap())
-            .unwrap()
-            .build()
-            .unwrap();
+        assert_eq!(files.len(), 2);
         let mut values = Vec::new();
-        for batch in reader {
-            let batch = batch.unwrap();
-            let column = batch
-                .column_by_name("metric_value")
+        for file in &files {
+            let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(file).unwrap())
                 .unwrap()
-                .as_any()
-                .downcast_ref::<Float64Array>()
+                .build()
                 .unwrap();
-            values.extend_from_slice(column.values());
+            for batch in reader {
+                let batch = batch.unwrap();
+                let column = batch
+                    .column_by_name("metric_value")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .unwrap();
+                values.extend_from_slice(column.values());
+            }
         }
         values.sort_by(f64::total_cmp);
         assert_eq!(values, vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0]);

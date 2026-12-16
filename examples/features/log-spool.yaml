@@ -1,0 +1,56 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Step logs on the orchestrator node's local disk (`output.spool_dir`), on a
+# Dynamo mocker cluster.
+#
+# srun writes every worker, frontend and service log to
+# /tmp/srtctl-logs/<job_id>.<restart count>/ on the batch host instead of the
+# shared log directory, so a stalled shared-filesystem write cannot block the
+# frontend or a worker. srtctl copies the files into logs/ under their usual
+# names every 30 s and at teardown. See docs/config-reference.md, "Step logs on
+# local disk". Pick a directory on real local disk, not tmpfs.
+#
+# Aliases (`qwen3-0.6b`, `sglang`) resolve through srtslurm.yaml; see examples/README.md.
+
+schema: 2
+name: "qwen3-0.6b-mocker-log-spool"
+
+slurm:
+  time_limit: "00:15:00"
+
+model:
+  path: "qwen3-0.6b"
+  container: "sglang"
+  precision: "bf16"
+
+resources:
+  gpu_type: "h100"
+  gpus_per_node: 8
+
+output:
+  spool_dir: /tmp/srtctl-logs
+
+dynamo:
+  source:
+    pypi: "1.4.2"
+
+frontend:
+  type: dynamo
+  enable_multiple_frontends: false
+
+engine:
+  type: mocker
+  engine_type: vllm
+  speedup_ratio: 100
+
+roles:
+  agg:
+    nodes: 1
+    workers: 2
+
+benchmark:
+  type: "sa-bench"
+  isl: 128
+  osl: 128
+  concurrencies: "4"

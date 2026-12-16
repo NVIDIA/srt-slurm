@@ -58,6 +58,12 @@ class Frontend(ABC):
     #: ``SrtConfig._validate_frontend`` enforces it at config load.
     required_backend: ClassVar[str | None] = None
 
+    #: How native vLLM MoRI-IO peers are routed; None means unsupported.
+    moriio_routing: ClassVar[Literal["discovery", "static"] | None] = None
+
+    #: Router supplies vLLM's Mooncake bootstrap metadata to decode requests.
+    supports_mooncake_bootstrap: ClassVar[bool] = False
+
     #: Whether ``frontend.epp_config`` configures this frontend; ``_validate_frontend`` rejects it otherwise.
     accepts_epp_config: ClassVar[bool] = False
 
@@ -75,6 +81,24 @@ class Frontend(ABC):
     #: ranks (vLLM Router). The vLLM backend launches one hybrid-LB API per node
     #: for such a frontend and refuses the deprecated per_gpu layout.
     expands_node_local_dp: ClassVar[bool] = False
+
+    #: The frontend process is ``dynamo.frontend``: the job installs Dynamo for it
+    #: (``dynamo.install``) and it accepts ``frontend.router_policy_config``.
+    runs_dynamo: ClassVar[bool] = False
+
+    #: The frontend dials each engine's native gRPC API itself (Dynamo ``--direct``).
+    #: A backend with such a server starts the engine exactly as it does beside a
+    #: Dynamo sidecar, without the sidecar, and advertises the gRPC listener.
+    dials_native_grpc: ClassVar[bool] = False
+
+    #: Path prefix of the profiler control routes on ``profiling_control_port``:
+    #: ``<prefix>/start_profile`` and ``<prefix>/stop_profile``. Empty for an
+    #: engine's own server; Dynamo workers serve them under ``/engine/control``.
+    profiling_control_prefix: ClassVar[str] = ""
+
+    def worker_scheme(self, backend: Any, mode: "WorkerMode") -> str | None:
+        """Static worker URL transport, or None when workers are not registered by URL."""
+        return None
 
     @property
     @abstractmethod
@@ -150,10 +174,9 @@ class Frontend(ABC):
         """Expected ``(prefill, decode)`` counts in the units this frontend's readiness reports, plus a description.
 
         Aggregate workers count as decode. Dynamo counts registered generate
-        instances (one per vLLM DP rank or node-local process), vLLM Router
-        counts the ranks it expands each advertised URL into, every other
-        frontend counts logical workers. ``processes`` is ``None`` before the
-        topology is known; implementations fall back to logical counts then.
+        instances (one per vLLM DP rank or node-local process). Rank-aware
+        routers count the registrations each logical worker produces.
+        ``processes`` is ``None`` before process allocation.
         """
         return logical_health_expectations(config)
 
@@ -190,6 +213,25 @@ class Frontend(ABC):
         worker of these modes; the frontend must imply the service that binds it.
         """
         return frozenset()
+
+    def worker_module(self, backend_type: str) -> str | None:
+        """Python module that starts a worker in place of the engine's server module, or ``None``.
+
+        The module runs the engine's own OpenAI server on the allocated port and
+        registers it with this frontend's discovery plane (Infera's
+        ``infera.engine.sglang``). The backend still builds ``python3 -m <module>``,
+        then ``worker_launcher_args``, then the engine flags it would pass to its
+        own server module, unchanged.
+        """
+        return None
+
+    def worker_launcher_args(self, backend: Any, process: "Process", runtime: "RuntimeContext") -> list[str]:
+        """Arguments of ``worker_module`` for ``process``, ahead of the engine flags; empty without one."""
+        return []
+
+    def worker_environment(self, process: "Process", runtime: "RuntimeContext") -> dict[str, str]:
+        """Per-process environment this frontend's workers need, beneath the recipe's own environment."""
+        return {}
 
     def kv_events_subscriber(
         self, process: "Process", runtime: "RuntimeContext", model_name: str
@@ -238,6 +280,11 @@ class Frontend(ABC):
             List of ManagedProcess instances for started frontends
         """
         raise NotImplementedError
+
+
+def frontend_arg_names(args: dict[str, Any] | None) -> set[str]:
+    """The flag names ``frontend.args`` sets, with ``_`` spelled as ``-``."""
+    return {str(key).replace("_", "-") for key in args or {}}
 
 
 def frontend_args_to_cli(args: dict[str, Any] | None) -> list[str]:

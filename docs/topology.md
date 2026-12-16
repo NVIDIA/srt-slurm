@@ -31,15 +31,17 @@ Role names are `prefill`, `decode`, and `agg`. A recipe is disaggregated (prefil
 
 For mixed-engine recipes, declare both engines explicitly and omit the top-level `engine`. Missing role engines fail preflight; options on one role never become another role's defaults. `model.container` remains the shared image for non-worker tasks; each worker can select its own image.
 
-Per-role engines do not support Dynamo, sidecars, Slurm heterogeneous jobs,
+Per-role engines support the Dynamo frontend only for
+[vLLM prefill with TileRT decode](tilert.md#dynamo-frontend). They do not
+support Dynamo Direct, sidecars, Slurm heterogeneous jobs,
 profiling, failover, implicit Mooncake stores, vLLM discovery connectors, or SGLang
 gRPC workers. Shared-engine SGLang gRPC recipes are unchanged.
 Multi-node workers must occupy whole nodes; multi-node TRT-LLM is unsupported.
 TileRT's point-to-point Mooncake transfer is supported; see [TileRT](tilert.md).
 
 These restrictions are checked when `SrtConfig` loads, before Slurm submission,
-including dry-run and preflight. `_validate_role_backends()` rejects per-role
-engines with Dynamo or sidecars. `_validate_frontend()` checks every active role
+including dry-run and preflight. `_validate_role_backends()` checks the Dynamo
+pairing and rejects sidecars. `_validate_frontend()` checks every active role
 against the frontend's `required_backend`, then calls its `validate(config)` hook.
 For example, vLLM prefill plus SGLang decode is rejected with Dynamo, SGLang Router,
 or vLLM Router. A frontend that permits mixed engines must define its own pairing
@@ -80,6 +82,8 @@ The lists do not overlap, each has `gpus` entries, and `nodes` is `workers` divi
 
 `decode.nodes: colocate` reserves no nodes for decode and places the decode workers on whatever GPUs the prefill workers leave free on the prefill nodes. `gpus` must be given on both roles (the per-node formula cannot derive a split), and loading fails if the split does not fit, using the engine's real packing, so an oversubscribed layout is caught by `srtctl dry-run` instead of by the job.
 
+With `resources.spread_workers: true` (one prefill worker per node), the colocated decode workers are spread like the prefill workers: one per prefill node in turn, each on that node's highest free GPUs. A TP1 or TP2 decode beside a TP1 prefill on GPU 0 of a 4-GPU node therefore takes the node's top GPUs, the other socket where GPUs are numbered socket by socket. Each node must fit its own workers: a layout that fits the total GPU count but not one node's free GPUs fails at load.
+
 ```yaml
 resources:
   gpu_type: "h100"
@@ -103,7 +107,7 @@ roles:
 
 ### kv_events
 
-KV events are a Dynamo frontend feature for kv-aware routing (`frontend.args.router-mode: kv`): workers publish cache/scheduling information over ZMQ and the Dynamo router uses it to place requests. Setting `kv_events` on a role passes `--kv-events-config` to that role's workers with auto-allocated ZMQ ports.
+KV events are a Dynamo frontend feature for kv-aware routing (`frontend.args.router-mode: kv`): workers publish cache/scheduling information over ZMQ and the Dynamo router uses it to place requests. Setting `kv_events` on a role passes `--kv-events-config` to vLLM and SGLang workers with auto-allocated ZMQ ports, or writes `kv_cache_config.kv_events_config` into a per-worker engine YAML for TRT-LLM sidecar workers (`sidecar: true`, enabling `use_kv_cache_manager_v2` and `enable_block_reuse` by default and binding `tcp://127.0.0.1:<port>`).
 
 ```yaml
 roles:

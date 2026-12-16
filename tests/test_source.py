@@ -78,6 +78,23 @@ def test_resolve_rev_prefers_peeled_tag_and_handles_pr_refs() -> None:
         assert resolve_rev(UPSTREAM, "refs/pull/14000/head") == commit
 
 
+def test_resolve_rev_preserves_ssh_and_home_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    commit = "3" * 40
+    monkeypatch.setenv("HOME", "/home/tester")
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/tmp/ssh-agent.sock")
+    monkeypatch.setenv("UNRELATED_SECRET", "do-not-pass")
+    with patch(
+        "srtctl.core.source.subprocess.run",
+        return_value=_ls_remote(f"{commit}\trefs/tags/v1.0.0\n"),
+    ) as run:
+        assert resolve_rev("git@github.com:org/repo.git", "v1.0.0") == commit
+    env = run.call_args.kwargs["env"]
+    assert env["GIT_TERMINAL_PROMPT"] == "0"
+    assert env["HOME"] == "/home/tester"
+    assert env["SSH_AUTH_SOCK"] == "/tmp/ssh-agent.sock"
+    assert "UNRELATED_SECRET" not in env
+
+
 def test_resolve_rev_failures_raise() -> None:
     with (
         patch("srtctl.core.source.subprocess.run", return_value=_ls_remote("", returncode=128)),
@@ -187,6 +204,44 @@ def test_dynamo_source_pinned_sha_and_fork_and_patches() -> None:
     assert f"git checkout {SHA}" in cmd
     assert f"/configs/dynamo-wheels/{SHA}-patch-" in cmd
     assert patch_line in cmd
+
+
+def test_dynamo_source_router_plugin_crate_is_linked_and_keys_the_cache() -> None:
+    plain = DynamoConfig(source=DynamoSourceConfig(rev=SHA))
+    assert plain.router_plugin_crate is None
+    assert "DYN_PLUGIN" not in plain.get_install_commands()
+
+    config = DynamoConfig(source=DynamoSourceConfig(rev=SHA, router_plugin_crate="router-plugins/least-active"))
+    # A relative path is under srtctl's configs/ directory, mounted at /configs.
+    assert config.router_plugin_crate == "/configs/router-plugins/least-active"
+    cmd = config.get_install_commands()
+    assert "DYN_PLUGIN_SRC=/configs/router-plugins/least-active" in cmd
+    # The cache key carries a digest of the crate computed on the node, so an edit rebuilds.
+    assert f"/configs/dynamo-wheels/{SHA}-plugin-${{DYN_PLUGIN_DIGEST}}/.complete" in cmd
+    assert f"/configs/dynamo-wheels/{SHA}/.complete" not in cmd
+    # Dynamo's documented link step: the crate fills the bindings' catalog slot.
+    assert (
+        "cargo add --quiet --manifest-path lib/bindings/python/Cargo.toml --optional "
+        "--rename dynamo-worker-selection-policy-catalog --path lib/router-plugins/srtctl-plugin"
+    ) in cmd
+    # The plugin builds against the kv-router of the checkout being built.
+    assert 'dynamo-kv-router = { path = "../../router/kv-router" }' in cmd
+    assert (
+        cmd.index("DYN_PLUGIN_DIGEST=$(")
+        < cmd.index(f"git checkout {SHA}")
+        < cmd.index("cargo add --quiet")
+        < cmd.index("maturin build")
+    )
+
+    absolute = DynamoConfig(source=DynamoSourceConfig(rev=SHA, router_plugin_crate="/work/my-policy"))
+    assert absolute.router_plugin_crate == "/work/my-policy"
+
+
+def test_dynamo_source_router_plugin_crate_requires_a_git_source() -> None:
+    with pytest.raises(ValidationError, match="router_plugin_crate only apply to a git source"):
+        DynamoSourceConfig(pypi="1.4.2", router_plugin_crate="router-plugins/least-active")
+    with pytest.raises(ValidationError, match="non-empty path"):
+        DynamoSourceConfig(rev=SHA, router_plugin_crate=" ")
 
 
 def test_dynamo_source_pypi_and_wheel() -> None:

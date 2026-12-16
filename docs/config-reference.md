@@ -15,6 +15,7 @@ Field-level facts (every key, type, default, and allowed value) are generated fr
 | Metrics and power | [Observability and Telemetry](observability.md) | `observability`, `telemetry` |
 | Container paths and env | [Paths, Mounts, and Environment](runtime-env.md) | `container_mounts`, `extra_mount`, `environment`, `setup_script`, `host_setup` |
 | Sidecars and infrastructure | [Services](services.md) | `services` |
+| Chaos fault injection | [Chaos Fault Injection](chaos.md) | `chaos` |
 | Many jobs from one file | [Parameter Sweeps](sweeps.md), [Config Overrides](overrides.md) | `sweep`, `base` / `override_*` |
 
 This page covers the remaining top-level keys (`schema`, `name`, `model`, `output`, `health_check`, `enable_config_dump`) and complete examples.
@@ -63,6 +64,25 @@ output:
 ```
 
 The `log_dir` supports FormattablePath templating. See [FormattablePath Template System](runtime-env.md#formattablepath-template-system).
+
+### Step logs on local disk (`spool_dir`)
+
+```yaml
+output:
+  spool_dir: /tmp/srtctl-logs
+```
+
+srun opens a step's `--output` file on the node that runs `srun`, which is the orchestrator's node, unless the file name contains `%t`, `%n` or `%N` ([srun I/O redirection](https://slurm.schedmd.com/srun.html#SECTION_IO-REDIRECTION)). So every worker, frontend and service log srtctl launches is written by an `srun` process on that one node into the log directory. When the log directory is on a shared filesystem and a write there stalls, the step's output backs up and the process writing it blocks; a frontend stops serving requests until the filesystem recovers.
+
+With `spool_dir` set, srun writes each step log that would go to `<log_dir>/<name>` to `<spool_dir>/<job_id>.<restart count>/<name>` on the orchestrator's node instead. A background thread in the orchestrator appends what each file gained to `<log_dir>/<name>` every 30 seconds. At teardown, after every step has stopped and before the failure details and post-processing, a final pass copies the rest and removes the local files. The log directory ends up with the same files under the same names. A requeued job (same job ID, next restart count) appends to the same files in the log directory, as srun does without `spool_dir`. Fatal-log detection, readiness log probes and the failure details read the local files during the run, so they see each line without the copy delay.
+
+What else to expect:
+
+- `srtctl monitor`, `job_logs`, `tail -f` on the log directory and the status log stream see step logs up to 30 s late. The live files are on the orchestrator's node under `<spool_dir>/<job_id>.<restart count>/`.
+- The stage banners benchmark scripts append to worker logs in the log directory can appear ahead of up to 30 s of worker output printed before them. The time inside each banner is exact.
+- Unchanged: files that processes write into the log directory themselves (benchmark results, traces, profiles), step logs whose name holds a `%` pattern (the per-node CPU power exporters), the sbatch output, and the orchestrator's own log.
+- Every step log stays on the orchestrator's node until teardown, so pick a directory on local disk with room for all of them, not a tmpfs; an INFO-level worker or frontend log over a long run can be several GB.
+- If the orchestrator is killed before teardown, the output written since the last pass is not copied and stays in the local directory. A file the final pass cannot copy is logged and left there too.
 
 ## health_check
 

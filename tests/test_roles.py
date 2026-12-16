@@ -210,6 +210,19 @@ def test_colocated_decode_that_fits_loads() -> None:
     assert cfg.topology.decode_nodes == 0
 
 
+def test_spread_colocated_decode_loads_and_a_misfit_is_rejected() -> None:
+    # 2 nodes x 8 GPUs, spread: one TP2 prefill per node, two TP2 decode workers beside them.
+    config = _colocated(2, 2, 2, 2, 2)
+    config["resources"]["spread_workers"] = True
+    cfg = SrtConfig.Schema().load(config)
+    assert cfg.topology.total_nodes == 2
+    # 2 x 2 + 3 x 4 = 16 GPUs fit the total, but the third TP4 decode finds 2 free GPUs on node0.
+    config = _colocated(2, 2, 2, 3, 4)
+    config["resources"]["spread_workers"] = True
+    with pytest.raises(ValidationError, match="cannot be packed onto the prefill nodes.*Not enough free GPUs"):
+        SrtConfig.Schema().load(config)
+
+
 def test_colocated_decode_that_oversubscribes_is_rejected_at_load() -> None:
     # 1 node x 8 GPUs: 1 prefill x 6 + 1 decode x 4 = 10 > 8
     with pytest.raises(ValidationError, match="do not fit on the prefill nodes.*10 GPU"):
@@ -338,8 +351,10 @@ def test_per_role_kv_events_and_sidecar() -> None:
                 frontend={"type": "dynamo"},
             )
         )
-    with pytest.raises(ValidationError, match="roles.agg.kv_events is not supported by the trtllm engine"):
-        SrtConfig.Schema().load(_minimal(engine="trtllm", roles={"agg": {"nodes": 1, "workers": 1, "kv_events": True}}))
+    with pytest.raises(ValidationError, match="roles.agg.kv_events is not supported by the tokenspeed engine"):
+        SrtConfig.Schema().load(
+            _minimal(engine="tokenspeed", roles={"agg": {"nodes": 1, "workers": 1, "kv_events": True}})
+        )
     # The engine's roles are bound from the recipe; an engine constructed with roles of its own is refused.
     with pytest.raises(ValidationError, match="engine.roles is bound from the recipe's roles block"):
         SrtConfig(
@@ -349,6 +364,26 @@ def test_per_role_kv_events_and_sidecar() -> None:
             engine=SGLangBackend(roles={"agg": RoleConfig(kv_events=True)}),
             roles={"agg": RoleConfig(nodes=1, workers=1)},
         )
+
+
+@pytest.mark.parametrize(
+    ("engine", "frontend", "sidecar", "warns"),
+    [
+        ("vllm", "dynamo", None, True),
+        ("trtllm", "dynamo", None, True),
+        ("sglang", "dynamo", None, True),
+        ("tokenspeed", "dynamo", None, False),
+        ("vllm", "dynamo", True, False),
+        ("trtllm", "dynamo", True, False),
+        ("vllm", "vllm", None, False),
+    ],
+)
+def test_python_worker_warns_to_use_a_sidecar(caplog, engine, frontend, sidecar, warns) -> None:
+    role = {"nodes": 1, "workers": 1} if sidecar is None else {"nodes": 1, "workers": 1, "sidecar": sidecar}
+    frontend_config = {"type": frontend, "enable_multiple_frontends": False}
+    with caplog.at_level("WARNING", logger="srtctl.core.schema"):
+        SrtConfig.Schema().load(_minimal(engine=engine, roles={"agg": role}, frontend=frontend_config))
+    assert ("Sidecar mode will become the default soon" in caplog.text) is warns
 
 
 def test_per_role_critical_feeds_the_worker_flag() -> None:

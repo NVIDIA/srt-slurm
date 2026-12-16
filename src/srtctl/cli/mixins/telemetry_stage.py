@@ -18,13 +18,14 @@ from typing import TYPE_CHECKING, Any
 from srtctl.core.cpu_power_session import CpuPowerSessionSettings as CpuPowerHostSessionSettings
 from srtctl.core.cpu_power_session import CpuPowerTelemetrySession
 from srtctl.core.git_state import head_commit
+from srtctl.core.log_spool import live_path
 from srtctl.core.power.contract import Reason
 from srtctl.core.power.cpu_session import CpuPowerCollector, CpuPowerSessionSettings
 from srtctl.core.power.identity import WORKER_PROBE_SCRIPTS, WorkerGpuIdentity, WorkerIdentityProof, parse_node_probe
 from srtctl.core.power.manifest import ExpectedWindow
 from srtctl.core.power.mapping import DCGM_EXPORTER_COMMAND_TEMPLATE, TACHOMETER_SCRAPE
 from srtctl.core.power.session import PowerSessionSettings, PowerTelemetrySession
-from srtctl.core.power.topology import DeviceAssignment, build_expected_devices
+from srtctl.core.power.topology import DeviceAssignment, build_expected_devices, build_pool_expected_devices
 from srtctl.core.processes import ManagedProcess, ProcessRegistry, list_step_ids
 from srtctl.core.schema import TelemetryExporterConfig
 from srtctl.core.slurm import start_srun_process
@@ -219,7 +220,10 @@ class TelemetryStageMixin:
                 producer_git_commit=read_producer_commit(),
                 mapping=mapping,
             ),
-            expected_devices=build_expected_devices(self.backend_processes),
+            expected_devices=[
+                *build_expected_devices(self.backend_processes),
+                *build_pool_expected_devices(self.runtime.nodes.pools, self.runtime.gpus_per_node),
+            ],
             expected_windows=[
                 ExpectedWindow(benchmark_type=self.config.benchmark.type, concurrency=concurrency)
                 for concurrency in self.config.benchmark.get_concurrency_list()
@@ -270,6 +274,11 @@ class TelemetryStageMixin:
         if session is None:
             return
         captured_at = time.time()
+        if not self.backend_processes:
+            session.record_worker_identity(
+                WorkerIdentityProof(captured_at_unix=captured_at, error="no engine workers to probe")
+            )
+            return
         exporter = self.config.telemetry.dcgm_exporter
         kind = None if exporter is None else exporter.kind
         script = None if kind is None else WORKER_PROBE_SCRIPTS.get(kind)
@@ -336,7 +345,7 @@ class TelemetryStageMixin:
                 raise ValueError(f"worker GPU probe timed out on {hostname}") from None
             if exit_code != 0:
                 raise ValueError(f"worker GPU probe exited {exit_code} on {hostname}")
-            held = parse_node_probe(log_path.read_text())
+            held = parse_node_probe(live_path(log_path).read_text())
             for managed, process in by_host[hostname]:
                 step_id = steps[managed.step_name or ""]
                 identities.append(

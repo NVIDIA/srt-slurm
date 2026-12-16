@@ -430,6 +430,62 @@ def test_load_gpu_roles_and_per_role_aggregation(tmp_path: Path) -> None:
     assert list(prefill_watts) == [100.0, 110.0]  # only gpu0, which is solely "prefill"
 
 
+def test_energy_report_includes_pool_gpus_and_breaks_out_pool_role(tmp_path: Path) -> None:
+    """Planned pool GPUs count in gpu_total_joules and get their own per-role row; idle GPUs stay out."""
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "expected_devices": [
+                    {"hostname": "node-a", "gpu_index": 0, "assignments": [{"worker_role": "decode"}]},
+                    {
+                        "hostname": "node-b",
+                        "gpu_index": 0,
+                        "assignments": [{"worker_role": "trainer", "kind": "pool"}],
+                    },
+                ]
+            }
+        )
+    )
+    roles = load_gpu_roles(manifest_path)
+    assert roles == {("node-a", 0): {"decode"}, ("node-b", 0): {"trainer"}}
+
+    gpu_csv = tmp_path / "samples.csv"
+    with gpu_csv.open("w", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(
+            ["schema_version", "timestamp_unix", "scrape_seq", "hostname", "gpu_index", "gpu_uuid", "power_w"]
+        )
+        # node-a gpu 0 (decode): 100 W; node-a gpu 1 (unplanned idle): 30 W; node-b gpu 0 (pool trainer): 200 W.
+        for seq, ts in enumerate((10.0, 12.0)):
+            writer.writerow([1, ts, seq, "node-a", 0, "GPU-a0", 100.0])
+            writer.writerow([1, ts, seq, "node-a", 1, "GPU-a1", 30.0])
+            writer.writerow([1, ts, seq, "node-b", 0, "GPU-b0", 200.0])
+
+    samples = load_gpu_samples(gpu_csv, roles)
+    window = ConcurrencyWindow(
+        benchmark_type="sa-bench",
+        concurrency=1,
+        start_unix=10.0,
+        end_unix=12.0,
+        output_tokens=20.0,
+        input_tokens=10.0,
+        source=tmp_path / "result.json",
+    )
+    report = build_concurrency_report(window, cpu_samples=None, gpu_samples=samples)
+
+    # 2s * (100 W + 200 W) = 600 J; the 30 W idle GPU on node-a is excluded from totals.
+    assert report.gpu_total_joules == pytest.approx(600.0)
+    assert {b.label: b.joules for b in report.gpu_per_node} == {
+        "gpu/node-a": pytest.approx(200.0),
+        "gpu/node-b": pytest.approx(400.0),
+    }
+    assert {b.label: b.joules for b in report.gpu_per_role} == {
+        "gpu/node-a/decode": pytest.approx(200.0),
+        "gpu/node-b/trainer": pytest.approx(400.0),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Discovery + end-to-end
 # ---------------------------------------------------------------------------
@@ -1017,6 +1073,23 @@ def test_dcgm_sourced_cpu_power_is_flagged_as_rail_only(tmp_path: Path) -> None:
     assert report.cpu_total_joules == pytest.approx(500.0)  # 50 W x 10 s
 
 
+def test_rapl_sourced_cpu_power_is_flagged_as_package_only(tmp_path: Path) -> None:
+    from srtctl.analysis.power_energy_report import RAPL_PACKAGE_WARNING, load_cpu_samples
+
+    path = tmp_path / "cpu" / "samples.csv"
+    _write_cpu_csv(
+        path,
+        [
+            (2, 100.0, "node-a", "rapl", "CPU0:packagePowerUsageW", 0, 150.0, 150.0),
+            (2, 110.0, "node-a", "rapl", "CPU0:packagePowerUsageW", 0, 150.0, 150.0),
+        ],
+    )
+
+    report = build_concurrency_report(_window(), load_cpu_samples(path), None)
+
+    assert RAPL_PACKAGE_WARNING in report.warnings
+
+
 def test_acpi_sourced_cpu_power_is_not_flagged(tmp_path: Path) -> None:
     from srtctl.analysis.power_energy_report import load_cpu_samples
 
@@ -1033,7 +1106,7 @@ def test_acpi_sourced_cpu_power_is_not_flagged(tmp_path: Path) -> None:
 
     report = build_concurrency_report(_window(), acpi, None)
 
-    assert not any("CPU rail only" in w for w in report.warnings)
+    assert not any("CPU rail only" in w or "RAPL" in w for w in report.warnings)
 
 
 def test_render_and_json_carry_timing_and_perf_per_watt() -> None:

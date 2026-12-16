@@ -37,6 +37,7 @@ from typing import TYPE_CHECKING
 import requests
 from marshmallow import ValidationError
 
+from srtctl.contract.failures import Cause, FailureCode, SrtFailure
 from srtctl.core.slurm import get_hostname_ip
 from srtctl.ports import RAY_DASHBOARD_PORT, RAY_GCS_PORT
 from srtctl.services.config import HttpProbe, LogProbe, ServiceReadinessConfig
@@ -71,6 +72,8 @@ class RayService(ServiceKind):
     default_critical = True
     default_placement = "workers"
     default_readiness_timeout = RAY_READINESS_TIMEOUT
+    # Workers join the head's GCS, so the head must answer before they launch.
+    leader_first = True
     option_keys = ("port", "dashboard_port", "num_gpus")
 
     # -- helpers ---------------------------------------------------------------------
@@ -151,8 +154,8 @@ class RayService(ServiceKind):
                 f"--dashboard-port={self.dashboard_port(service)}",
                 *common,
             ]
-        # The stage launches the head first and waits for its dashboard before any
-        # worker starts, so the GCS is up here; the tcp wait only covers the window
+        # leader_first: the stage launches the head and waits for its dashboard before
+        # any worker starts, so the GCS is up here; the tcp wait only covers the window
         # between "dashboard answers" and "GCS accepts registrations". exec makes the
         # raylet the step's process, so SIGTERM on teardown reaches it directly.
         head = f"{self.head_ip(service, ctx.runtime)}:{port}"
@@ -199,14 +202,17 @@ class RayService(ServiceKind):
                 return
             dead = [proc for proc in procs if not proc.is_running]
             if dead:
-                raise RuntimeError(
+                raise SrtFailure(
+                    dead[0].failure_code,
                     f"services[{service.name}]: ray step on {dead[0].node} exited (code {dead[0].exit_code}) before "
-                    f"the cluster formed ({alive}/{expected} alive); see {dead[0].log_file}"
+                    f"the cluster formed ({alive}/{expected} alive); see {dead[0].log_file}",
+                    cause=Cause(producer=dead[0].name, return_code=dead[0].exit_code),
                 )
             if time.monotonic() >= deadline:
-                raise RuntimeError(
+                raise SrtFailure(
+                    FailureCode.HEALTH_CHECK_TIMEOUT,
                     f"services[{service.name}]: only {alive}/{expected} Ray nodes alive after "
-                    f"{self.default_readiness_timeout}s; see the service_{service.name}_*.out logs"
+                    f"{self.default_readiness_timeout}s; see the service_{service.name}_*.out logs",
                 )
             time.sleep(5)
 

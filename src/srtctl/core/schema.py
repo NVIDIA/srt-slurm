@@ -19,6 +19,7 @@ import logging
 import math
 import os
 import shlex
+import signal
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import field
 from enum import Enum
@@ -50,11 +51,13 @@ from srtctl.backends import (
     VLLMMooncakeKVStoreConfig,
 )
 from srtctl.backends.base import RoleSettings, WorkerMode
+from srtctl.backends.tilert import prefill_handoff_keys
 from srtctl.backends.trtllm import (
     trtllm_mooncake_block_only_key_problem,
     trtllm_mooncake_role_key_problem,
     trtllm_mooncake_store_config_problem,
 )
+from srtctl.backends.vllm import vllm_mooncake_role_key_problem
 from srtctl.core.formatting import (
     FormattablePath,
     FormattablePathField,
@@ -79,6 +82,8 @@ if TYPE_CHECKING:
     from srtctl.core.topology import Endpoint, NodePortAllocator, Process
 
 logger = logging.getLogger(__name__)
+
+FRONTEND_URL_ENV_REFERENCES = ("$SRT_FRONTEND_URLS", "${SRT_FRONTEND_URLS}")
 
 
 def _dataclass_default(item: dataclasses.Field) -> Any:
@@ -146,6 +151,30 @@ class ReportingStatusConfig:
 
 
 @dataclass(frozen=True)
+class ReportingFailuresConfig:
+    """Where the coordinator writes structured failure records."""
+
+    # Append failure records to `<job output dir>/logs/failures.jsonl` (created on the first failure).
+    file: bool = True
+    # Also print each record to the sweep log as a line starting with `SRT_FAILURE `.
+    stdout: bool = False
+
+    Schema: ClassVar[type[Schema]] = Schema
+
+
+@dataclass(frozen=True)
+class ReportingEventsConfig:
+    """Where the coordinator writes runtime events."""
+
+    # Append runtime events to `<job output dir>/logs/events.jsonl`.
+    file: bool = True
+    # Also print each event to the sweep log as a line starting with `SRT_EVENT `.
+    stdout: bool = False
+
+    Schema: ClassVar[type[Schema]] = Schema
+
+
+@dataclass(frozen=True)
 class ReportingConfig:
     """Reporting configuration for status updates, AI analysis, and log exports."""
 
@@ -155,6 +184,10 @@ class ReportingConfig:
     ai_analysis: "AIAnalysisConfig | None" = None
     # Upload of the log directory to S3-compatible storage after the run. Unset disables it.
     s3: "S3Config | None" = None
+    # Structured failure records written by the in-job coordinator. Unset uses the defaults.
+    failures: ReportingFailuresConfig | None = None
+    # Runtime events written by the in-job coordinator. Unset uses the defaults.
+    events: ReportingEventsConfig | None = None
 
     Schema: ClassVar[type[Schema]] = Schema
 
@@ -315,10 +348,12 @@ class PostEvalConfig:
             the placeholders ``{endpoint}`` (the frontend URL) and
             ``{infmax_workspace}`` (the InferenceMAX workspace mount). Not
             shell-interpreted; wrap in ``bash -lc`` yourself if you need a shell.
+        container_image: Image the eval process runs in; unset uses ``model.container``.
     """
 
     passthrough_env: list[str] = field(default_factory=list)
     command: list[str] | None = None
+    container_image: str | None = None
 
     Schema: ClassVar[type[Schema]] = Schema
 
@@ -375,6 +410,313 @@ class HostSetupConfig:
         return bool(self.commands or self.teardown)
 
 
+ChaosEventType = Literal["kill", "freeze", "rolling_restart"]
+CHAOS_PROCESS_ALIASES: frozenset[str] = frozenset({"main", "engine", "rank"})
+
+
+def parse_chaos_workers(
+    raw: int | list[int] | str,
+) -> tuple[Literal["index", "random", "hottest", "all"], tuple[int, ...], int]:
+    """Parse ``ChaosEventConfig.workers`` into ``(mode, indices, count)``.
+
+    Accepted forms:
+      - ``int`` (e.g. ``0``) or non-empty ``list[int]`` (e.g. ``[0, 1]``) -> ``("index", (...), 0)``
+      - ``"all"`` -> ``("all", (), 0)``
+      - ``"hottest"`` / ``"hottest:<N>"`` -> ``("hottest", (), N)``
+      - ``"random"`` / ``"random:<N>"`` -> ``("random", (), N)``
+    """
+    if isinstance(raw, bool):
+        raise ValidationError(
+            f"chaos event workers must be an index, index list, 'all', 'hottest[:N]', or 'random[:N]', got {raw!r}"
+        )
+    if isinstance(raw, int):
+        if raw < 0:
+            raise ValidationError(f"chaos event workers index must be >= 0, got {raw}")
+        return ("index", (raw,), 0)
+    if isinstance(raw, list):
+        if not raw:
+            raise ValidationError("chaos event workers list must be non-empty")
+        indices: list[int] = []
+        for idx in raw:
+            if isinstance(idx, bool) or not isinstance(idx, int) or idx < 0:
+                raise ValidationError(f"chaos event workers indices must be non-negative integers, got {idx!r}")
+            indices.append(idx)
+        return ("index", tuple(indices), 0)
+    if isinstance(raw, str):
+        val = raw.strip()
+        if val == "all":
+            return ("all", (), 0)
+        for prefix in ("hottest", "random"):
+            if val == prefix:
+                return (prefix, (), 1)
+            if val.startswith(f"{prefix}:"):
+                count_str = val.split(":", 1)[1]
+                try:
+                    count = int(count_str)
+                except ValueError:
+                    raise ValidationError(
+                        f"chaos event workers={raw!r} must have a positive integer count after ':'"
+                    ) from None
+                if count < 1:
+                    raise ValidationError(f"chaos event workers={raw!r} count must be >= 1")
+                return (prefix, (), count)
+    raise ValidationError(
+        f"chaos event workers={raw!r} is invalid; expected an index, list of indices, 'all', "
+        "'hottest[:N]', or 'random[:N]'"
+    )
+
+
+@dataclass(frozen=True)
+class ChaosEventConfig:
+    """One scheduled fault injection event executed alongside the benchmark.
+
+    Attributes:
+        type: Fault action to run: ``kill`` (signal the worker step, or a
+            matched subprocess when ``process`` is set), ``freeze`` (SIGSTOP,
+            verify ``/proc/<pid>/stat`` state ``T``, hold, then SIGCONT), or
+            ``rolling_restart`` (restart every worker of ``role`` in sliding
+            ``max_unavailable`` waves).
+        after_seconds: Delay in seconds after the previous event (or benchmark
+            start for the first event) before running this event.
+        role: Worker role to target (``prefill``, ``decode``, or ``agg``).
+        workers: Which worker endpoint(s) of ``role`` to target on ``kill`` or
+            ``freeze``: a zero-based index (``0``), list of indices (``[0, 1]``),
+            ``all``, ``hottest`` / ``hottest:<N>``, or ``random`` / ``random:<N>``.
+        process: Optional process selector on the worker node. Omit on ``kill``
+            to signal the whole worker step. Set to a semantic alias (``main``,
+            ``engine``, or ``rank`` — resolved from the role backend's
+            ``fault_process_targets``) or any literal cmdline substring to
+            target subprocesses inside the worker. On ``freeze``, defaults to
+            ``engine``.
+        rank: Which matched subprocess (sorted by PID) to signal inside each
+            targeted worker when ``process`` is active: a zero-based integer
+            index, ``random``, or ``all``.
+        signal: Signal sent by ``kill`` (e.g. ``KILL``, ``TERM``, ``SIGKILL``).
+        duration_seconds: Hold duration in seconds for ``freeze`` before
+            sending ``SIGCONT``. Omit to hold until the benchmark finishes and
+            teardown resumes the process.
+        respawn: When true on ``kill``, hand the targeted endpoint to the
+            worker supervisor so it relaunches in place even when
+            ``roles.<role>.restart`` is ``never``.
+        wait_ready: When true on ``kill``, wait up to ``timeout_seconds`` for
+            the worker supervisor's ``/health`` probe on the relaunched
+            worker(s) before advancing to the next event. Requires ``respawn:
+            true`` or ``roles.<role>.restart`` enabled.
+        max_unavailable: Maximum number of worker endpoints taken down at once
+            during ``rolling_restart``.
+        graceful: When true on ``rolling_restart``, stop workers with
+            ``SIGTERM`` instead of ``SIGKILL``.
+        timeout_seconds: Maximum time in seconds for ``rolling_restart`` or
+            ``kill`` with ``wait_ready: true``.
+        name: Optional label recorded in ``chaos_events.json``.
+    """
+
+    type: ChaosEventType
+    after_seconds: float = 0.0
+    role: WorkerMode = "agg"
+    workers: int | list[int] | str = 0
+    process: str | None = None
+    rank: int | Literal["random", "all"] = 0
+    signal: str = "KILL"
+    duration_seconds: float | None = None
+    respawn: bool = False
+    wait_ready: bool = False
+    max_unavailable: int = 1
+    graceful: bool = True
+    timeout_seconds: float = 600.0
+    name: str | None = None
+
+    Schema: ClassVar[type[Schema]] = Schema
+
+    @property
+    def normalized_signal(self) -> str:
+        """Signal name without a leading ``SIG`` prefix (uppercase)."""
+        raw = self.signal.strip().upper()
+        return raw.removeprefix("SIG")
+
+    @property
+    def effective_process(self) -> str | None:
+        """Process target for this event: ``process`` (defaulting to ``'engine'`` on ``freeze``)."""
+        if self.process is not None:
+            return self.process
+        return "engine" if self.type == "freeze" else None
+
+    def parse_workers(self) -> tuple[Literal["index", "random", "hottest", "all"], tuple[int, ...], int]:
+        """Return ``(mode, indices, count)`` for ``self.workers``."""
+        return parse_chaos_workers(self.workers)
+
+    def __post_init__(self) -> None:
+        if isinstance(self.after_seconds, bool) or not math.isfinite(self.after_seconds) or self.after_seconds < 0:
+            raise ValidationError(f"chaos event after_seconds must be finite and >= 0, got {self.after_seconds!r}")
+        parse_chaos_workers(self.workers)
+        if isinstance(self.rank, bool) or (isinstance(self.rank, int) and self.rank < 0):
+            raise ValidationError(f"chaos event rank must be >= 0, 'random', or 'all', got {self.rank!r}")
+        if self.process is not None and not self.process.strip():
+            raise ValidationError("chaos event process must be non-empty when set")
+        sig = self.normalized_signal
+        if not sig or not hasattr(signal, f"SIG{sig}"):
+            raise ValidationError(f"chaos event signal {self.signal!r} is not a recognized POSIX signal")
+        if self.duration_seconds is not None and not _is_finite_positive(self.duration_seconds):
+            raise ValidationError(
+                f"chaos event duration_seconds must be finite and > 0 when set, got {self.duration_seconds!r}"
+            )
+        if self.max_unavailable < 1:
+            raise ValidationError(f"chaos event max_unavailable must be >= 1, got {self.max_unavailable}")
+        if not _is_finite_positive(self.timeout_seconds):
+            raise ValidationError(f"chaos event timeout_seconds must be finite and > 0, got {self.timeout_seconds!r}")
+
+
+@dataclass(frozen=True)
+class ChaosScheduleConfig:
+    """Stochastic soak schedule (MTBF ``mean_interval_seconds`` with minimum gap ``min_interval_seconds``).
+
+    Fires faults repeatedly until the benchmark exits (or ``max_events`` is
+    reached). Inter-event waits are drawn as ``min_interval_seconds +
+    Exp(1 / (mean_interval_seconds - min_interval_seconds))`` so the average
+    interval matches ``mean_interval_seconds`` while guaranteeing at least
+    ``min_interval_seconds`` between faults.
+
+    Attributes:
+        mean_interval_seconds: Mean time between faults in seconds (must be > 0).
+        min_interval_seconds: Minimum enforced delay in seconds between
+            consecutive faults (must satisfy ``0 <= min_interval_seconds <=
+            mean_interval_seconds``).
+        initial_delay_seconds: Warmup delay in seconds after benchmark start
+            before the first scheduled fault.
+        max_events: Optional cap on total scheduled faults. Omit to run for the
+            entire benchmark duration.
+        type: Fault action fired each tick (``kill`` or ``freeze``).
+        role: Worker role to target (``prefill``, ``decode``, or ``agg``).
+        workers: Worker selector within ``role`` (default ``random``).
+        process: Optional process selector (``main``, ``engine``, ``rank``, or
+            literal cmdline substring). On ``freeze``, defaults to ``engine``.
+        rank: Which matched subprocess rank to signal inside the targeted worker.
+        signal: Signal sent when ``type`` is ``kill``.
+        duration_seconds: Hold duration in seconds when ``type`` is ``freeze``.
+        respawn: Hand killed endpoints to the worker supervisor for in-place
+            relaunch (default true for soak schedules).
+        wait_ready: Wait for the relaunched worker's readiness probe before
+            drawing the next interval.
+        timeout_seconds: Maximum wait in seconds when ``wait_ready`` is true.
+    """
+
+    mean_interval_seconds: float
+    min_interval_seconds: float = 0.0
+    initial_delay_seconds: float = 0.0
+    max_events: int | None = None
+    type: Literal["kill", "freeze"] = "kill"
+    role: WorkerMode = "agg"
+    workers: int | list[int] | str = "random"
+    process: str | None = None
+    rank: int | Literal["random", "all"] = 0
+    signal: str = "KILL"
+    duration_seconds: float | None = None
+    respawn: bool = True
+    wait_ready: bool = False
+    timeout_seconds: float = 600.0
+
+    Schema: ClassVar[builtins.type[Schema]] = Schema
+
+    def to_event(self, *, name: str | None = None, after_seconds: float = 0.0) -> ChaosEventConfig:
+        """Materialize one ``ChaosEventConfig`` from this schedule template."""
+        return ChaosEventConfig(
+            type=self.type,
+            after_seconds=after_seconds,
+            role=self.role,
+            workers=self.workers,
+            process=self.process,
+            rank=self.rank,
+            signal=self.signal,
+            duration_seconds=self.duration_seconds,
+            respawn=self.respawn,
+            wait_ready=self.wait_ready,
+            timeout_seconds=self.timeout_seconds,
+            name=name,
+        )
+
+    def __post_init__(self) -> None:
+        if not _is_finite_positive(self.mean_interval_seconds):
+            raise ValidationError(
+                f"chaos.schedule.mean_interval_seconds must be finite and > 0, got {self.mean_interval_seconds!r}"
+            )
+        if (
+            isinstance(self.min_interval_seconds, bool)
+            or not math.isfinite(self.min_interval_seconds)
+            or self.min_interval_seconds < 0
+        ):
+            raise ValidationError(
+                f"chaos.schedule.min_interval_seconds must be finite and >= 0, got {self.min_interval_seconds!r}"
+            )
+        if self.min_interval_seconds > self.mean_interval_seconds:
+            raise ValidationError(
+                f"chaos.schedule.min_interval_seconds ({self.min_interval_seconds}) cannot exceed "
+                f"mean_interval_seconds ({self.mean_interval_seconds})"
+            )
+        if (
+            isinstance(self.initial_delay_seconds, bool)
+            or not math.isfinite(self.initial_delay_seconds)
+            or self.initial_delay_seconds < 0
+        ):
+            raise ValidationError(
+                f"chaos.schedule.initial_delay_seconds must be finite and >= 0, got {self.initial_delay_seconds!r}"
+            )
+        if self.max_events is not None and (isinstance(self.max_events, bool) or self.max_events < 1):
+            raise ValidationError(f"chaos.schedule.max_events must be >= 1 when set, got {self.max_events!r}")
+        # Validate action/targeting fields through the same event validator.
+        self.to_event()
+
+
+@dataclass(frozen=True)
+class ChaosConfig:
+    """Concurrent fault injection timeline executed while the benchmark runs.
+
+    Events (and an optional stochastic soak ``schedule``) run on a background
+    thread once the deployment is healthy and the benchmark starts. Each event
+    is recorded with UTC timestamps and target details in ``chaos_events.json``
+    inside the run's log directory.
+
+    Attributes:
+        events: Ordered list of fault events to execute during the benchmark.
+        schedule: Optional stochastic soak schedule (MTBF + minimum gap) that
+            repeatedly injects faults until the benchmark finishes or
+            ``max_events`` is reached.
+        leashed: Dry-run mode on a live cluster. Runs target selection,
+            ``min_healthy`` checks, and on-node process discovery, logging what
+            would be signalled into ``chaos_events.json`` with status
+            ``leashed`` without sending any signals.
+        min_healthy: Blast-radius guard: minimum number of workers in the
+            targeted role that must remain healthy and running after a fault.
+            Events that would drop healthy capacity below ``min_healthy`` are
+            skipped (or, for ``rolling_restart``, deferred until enough workers
+            are ready). ``0`` disables the guard.
+        seed: Optional RNG seed for deterministic ``workers: random``,
+            ``rank: random``, and stochastic schedule draws.
+        hot_metric: Primary Prometheus metric scraped from candidate workers
+            when resolving ``workers: hottest``. Falls back to engine
+            running-request gauges, then worker index order.
+    """
+
+    events: list[ChaosEventConfig] = field(default_factory=list)
+    schedule: ChaosScheduleConfig | None = None
+    leashed: bool = False
+    min_healthy: int = 0
+    seed: int | None = None
+    hot_metric: str = "dynamo_component_inflight_requests"
+
+    Schema: ClassVar[type[Schema]] = Schema
+
+    def __post_init__(self) -> None:
+        if isinstance(self.min_healthy, bool) or self.min_healthy < 0:
+            raise ValidationError(f"chaos.min_healthy must be >= 0, got {self.min_healthy!r}")
+        if not self.hot_metric.strip():
+            raise ValidationError("chaos.hot_metric must be non-empty")
+
+    @property
+    def enabled(self) -> bool:
+        """True when at least one chaos event or a stochastic schedule is configured."""
+        return bool(self.events or self.schedule is not None)
+
+
 @dataclass
 class ClusterConfig:
     """Cluster configuration from srtslurm.yaml."""
@@ -391,10 +733,14 @@ class ClusterConfig:
     # Default for ``ResourceConfig.gpu_type`` when the recipe omits it. Lets one
     # recipe move between clusters of different GPU types without an edit.
     default_gpu_type: str | None = None
-    # Interface whose IP address frontends use to reach workers (e.g. `ib0`). Unset resolves the hostname.
+    # Interface whose IP address frontends use to reach workers (e.g. `ib0`). Unset resolves the hostname; set it if
+    # hostnames resolve to a different network than the nodes route through.
     network_interface: str | None = None
     # GPU-subset mask passed to workers; ROCm clusters use ROCR_VISIBLE_DEVICES.
     visible_devices_env: str = "CUDA_VISIBLE_DEVICES"
+    # First port of a per-process port block, by port kind, for clusters whose nodes already run a
+    # service on the default (e.g. `{kv_events: 3100}`). Kinds and rules: docs/cluster-config.md.
+    port_bases: dict[str, int] | None = None
     # Recipe exporter settings win. Explicit null disables the GPU default only.
     default_gpu_exporter: "TelemetryExporterConfig | None" = field(default_factory=lambda: DEFAULT_DCGM_EXPORTER)
     # Emit `#SBATCH --gpus-per-node`. Set false on clusters that reject or ignore it.
@@ -457,6 +803,15 @@ class ClusterConfig:
     # other nodes return to the scheduler before the S3 upload and AI analysis, which then run
     # on the batch host. Needs job shrinking enabled (no `disable_job_shrink`); skipped for het jobs.
     release_nodes_before_postprocess: bool = False
+    # Where processes run: `slurm` (srun steps inside an sbatch allocation) or `local`
+    # (one job on this machine, containers under `docker run`). See docs/cluster-config.md#launcher.
+    launcher: Literal["slurm", "docker"] = "slurm"
+    # Extra `docker run` arguments for every container under `launcher: docker`, e.g. `["--user", "1000:1000"]`.
+    docker_args: list[str] | None = None
+    # The `--gpus` value for every container under `launcher: docker` (default `all`), e.g. `"device=2,3,4,5"`
+    # on a shared or partly faulty machine. Docker renumbers the listed devices from 0, so the per-worker
+    # `CUDA_VISIBLE_DEVICES` masks the orchestrator computes stay valid.
+    docker_gpus: str | None = None
 
     Schema: ClassVar[type[Schema]] = Schema
 
@@ -872,8 +1227,9 @@ class RoleConfig(RoleSettings):
     container: str | None = None
     # `true` for the default ZMQ publisher, or a mapping with `publisher` / `topic`.
     kv_events: bool | dict[str, Any] | None = None
-    # TRT-LLM only: Mooncake client config keys for this role's workers (`role`, `global_segment_size`,
-    # ...), layered over the `mooncake-master` service's `options.store_config`. Pool-wide keys stay there.
+    # TRT-LLM and vLLM: Mooncake store config keys for this role's workers (`global_segment_size`,
+    # `local_buffer_size`, TRT-LLM's `role`, ...), layered over the `mooncake-master` service's
+    # `options.store_config`, so prefill and decode can differ. Pool-wide keys stay there.
     mooncake_store_config: dict[str, Any] = field(default_factory=dict)
     # Run the native engine with a Dynamo sidecar (turns on `dynamo.sidecar`); every role must agree.
     sidecar: bool | None = field(
@@ -946,6 +1302,8 @@ class ResourceConfig:
     # If True, place each partial-node worker on its own node instead of
     # packing multiple onto the same node. Caller must reserve enough nodes
     # (e.g. give roles.decode as many nodes as workers when its gpus < gpus_per_node).
+    # With roles.decode.nodes: colocate, the decode workers go one per prefill
+    # node in turn, each on that node's highest free GPUs.
     spread_workers: bool = False
 
     # SLURM heterogeneous-job opt-in. Tri-state: None defers to the cluster
@@ -1278,8 +1636,13 @@ class BenchmarkConfig:
     command: str | None = None
     # Image the benchmark client runs in (custom, agentperf); unset uses `model.container`.
     container_image: str | None = None
-    # Extra environment variables for the benchmark client (custom, agentperf).
+    # Extra environment variables for the benchmark client (custom, agentperf). A value of $SRT_FRONTEND_URLS
+    # or ${SRT_FRONTEND_URLS} resolves to the discovered endpoint list and requires frontend.load_balancer: client.
     env: dict[str, str] = field(default_factory=dict)
+    # Name of a services[] entry the benchmark client sends requests to instead of the frontend (targets instance 0).
+    target_service: str | None = None
+    # Port on target_service to send benchmark requests to; defaults to that service's tcp/http readiness port.
+    target_port: int | None = None
     # aiperf pip install spec (e.g., "aiperf>=0.7.0", "aiperf @ git+https://...@commit")
     # If set, runs pip install <spec> before benchmarking. Upgrades if already installed.
     aiperf_package: str | None = None
@@ -2018,6 +2381,9 @@ class CpuPowerConfig:
     Schema: ClassVar[type[Schema]] = Schema
 
 
+CpuPowerExporterSource = Literal["auto", "acpi", "dcgm", "rapl"]
+
+
 @dataclass(frozen=True)
 class CpuPowerExporterConfig:
     """Best-effort CPU power collection via the cpu-power-exporter binary.
@@ -2031,7 +2397,8 @@ class CpuPowerExporterConfig:
     Attributes:
         port: TCP port the per-node exporter listens on for ``/metrics``.
         source: Power reading back-end passed through to the bundled Rust
-            binary's own ``--source`` flag (``auto`` | ``acpi`` | ``dcgm``).
+            binary's own ``--source`` flag (``auto`` | ``acpi`` | ``dcgm`` |
+            ``rapl``).
             ``auto`` tries ACPI first (the only source with the socket
             envelope) and falls back to DCGM when no ACPI power_meter hwmon
             sensors exist or no socket-total sensor reads positive on two
@@ -2039,14 +2406,16 @@ class CpuPowerExporterConfig:
             if this libdcgm refuses the pair, and is accepted only if some
             socket reads a positive 1130. DCGM mode reports field 1130 = the
             CPU rail (plus 1132 = SysIO), about half the ACPI envelope, and
-            the energy report flags such runs as "CPU rail only". Has no
-            effect when the Python stdlib fallback exporter is used instead of
+            the energy report flags such runs as "CPU rail only". ``rapl``
+            reads the x86 RAPL package energy counters (AMD EPYC, Intel Xeon),
+            whose ``energy_uj`` files are root-only unless a cluster admin
+            grants read access; ``auto`` never selects it. Has no effect when the Python stdlib fallback exporter is used instead of
             the binary -- that fallback is ACPI-only.
     """
 
     # Port the exporter listens on and the head-node collector scrapes.
     port: int = 9405
-    source: Literal["auto", "acpi", "dcgm"] = "auto"
+    source: CpuPowerExporterSource = "auto"
 
     Schema: ClassVar[type[Schema]] = Schema
 
@@ -2057,8 +2426,8 @@ class TelemetryConfig:
 
     # Collect GPU power over each benchmark concurrency window.
     enabled: bool = False
-    # GPU power exporter image, port, command, labels and metrics. When `enabled` with
-    # no exporter and no CPU leg, the cluster `default_gpu_exporter` is used.
+    # GPU power exporter image, port, command, labels and metrics. When `enabled` and this
+    # key is unset, the cluster `default_gpu_exporter` is used, with or without a CPU leg.
     dcgm_exporter: TelemetryExporterConfig | None = None
     # Milliseconds between collector cycles. Replaces the retired
     # ``default_frequency``, which despite its name was a period in seconds
@@ -2230,6 +2599,54 @@ def dynamo_cargo_patch_commands(cargo_patches: list[str] | None = None) -> tuple
     return tuple(commands)
 
 
+# Where a `dynamo.source.router_plugin_crate` is copied inside the Dynamo checkout, and the
+# dependency alias the Python bindings link their replaceable plugin catalog under
+# (ai-dynamo/dynamo#12536, 88012c18fb; `dynamo_worker_selection_policy_catalog::register`).
+_ROUTER_PLUGIN_CHECKOUT_DIR = "lib/router-plugins/srtctl-plugin"
+_ROUTER_PLUGIN_CATALOG_ALIAS = "dynamo-worker-selection-policy-catalog"
+_BINDINGS_MANIFEST = "lib/bindings/python/Cargo.toml"
+
+
+def _router_plugin_digest_command(plugin_crate: str) -> str:
+    """Bash that checks the plugin crate exists and sets DYN_PLUGIN_SRC and DYN_PLUGIN_DIGEST.
+
+    The digest covers every file's path and content except ``target/`` and ``.git/``. It is
+    computed on the node at install time, so the cache key follows the crate as it is edited.
+    """
+    return (
+        f"DYN_PLUGIN_SRC={shlex.quote(plugin_crate)} && "
+        'if [ ! -f "$DYN_PLUGIN_SRC/Cargo.toml" ]; then '
+        'echo "ERROR: dynamo.source.router_plugin_crate: no Cargo.toml in $DYN_PLUGIN_SRC '
+        '(a path under configs/, or an absolute path mounted in the container)" >&2; exit 1; fi && '
+        'DYN_PLUGIN_DIGEST=$(cd "$DYN_PLUGIN_SRC" && '
+        "find . -type f -not -path './target/*' -not -path './.git/*' -print0 | LC_ALL=C sort -z | "
+        "xargs -0 sha1sum | sha1sum | cut -c1-12) && "
+    )
+
+
+def _router_plugin_link_command() -> str:
+    """Bash, run at the Dynamo checkout root, that links $DYN_PLUGIN_SRC into the Python bindings.
+
+    Follows Dynamo's "Run With the Python Frontend" steps (examples/router/custom-policy-example):
+    the crate fills the bindings' catalog slot, so its policies are added beside the shipped ones.
+    The crate's own ``dynamo-kv-router`` line (a git rev or a local checkout path, whatever lets it
+    compile on its own) is pointed at this checkout: a plugin must build against the same Dynamo
+    as the frontend that links it.
+    """
+    dest = _ROUTER_PLUGIN_CHECKOUT_DIR
+    kv_router = 's|^dynamo-kv-router[[:space:]]*=.*|dynamo-kv-router = { path = "../../router/kv-router" }|'
+    return (
+        f"if ! grep -q '^{_ROUTER_PLUGIN_CATALOG_ALIAS}[[:space:]]*=' {_BINDINGS_MANIFEST}; then "
+        "echo 'ERROR: dynamo.source.router_plugin_crate needs a Dynamo with the plugin catalog slot "
+        "(ai-dynamo/dynamo#12536 or newer)' >&2; exit 1; fi && "
+        f"mkdir -p {dest} && "
+        f'tar -C "$DYN_PLUGIN_SRC" --exclude=./target --exclude=./.git -cf - . | tar -C {dest} -xf - && '
+        f"sed -i -E {shlex.quote(kv_router)} {dest}/Cargo.toml && "
+        f"cargo add --quiet --manifest-path {_BINDINGS_MANIFEST} --optional "
+        f"--rename {_ROUTER_PLUGIN_CATALOG_ALIAS} --path {dest} && "
+    )
+
+
 def _git_clone_cmd() -> str:
     """Shell-quoted ``git`` invocation for install-script bash strings; see
     ``srtctl.core.config.git_clone_command_prefix`` for why this exists."""
@@ -2242,6 +2659,7 @@ def _hash_cached_source_install(
     dynamo_hash: str,
     cargo_patches: list[str] | None = None,
     repo_url: str = DynamoSourceConfig.DEFAULT_GIT,
+    router_plugin_crate: str | None = None,
 ) -> str:
     """Bash for hash-pinned source install with a /configs/dynamo-wheels cache.
 
@@ -2262,10 +2680,19 @@ def _hash_cached_source_install(
     like ``dynamo-tokenizers`` at a git branch). When set, the cache key is suffixed with
     a digest of the overrides so patched and unpatched builds of the same hash never collide.
 
+    ``router_plugin_crate`` (optional) is the container path of a router plugin crate to
+    link into the Python bindings (see ``_router_plugin_link_command``). The cache key
+    then also carries a digest of the crate's contents, computed on the node, so each
+    edit of the crate builds once and an unchanged crate reuses its wheel.
+
     Uses FD 201 (not 200) so it nests cleanly inside the node-local
     ``flock -x 200`` from ``_serialize_node_install``.
     """
     cache_key = dynamo_source_cache_key(dynamo_hash, cargo_patches)
+    plugin_digest_cmd = ""
+    if router_plugin_crate is not None:
+        plugin_digest_cmd = _router_plugin_digest_command(router_plugin_crate)
+        cache_key += "-plugin-${DYN_PLUGIN_DIGEST}"
     # Replace each crate's dependency declaration tree-wide. Source replacement
     # (rather than [patch.crates-io]) forces Cargo to resolve the requested source
     # even when its version would not satisfy Dynamo's exact existing pin.
@@ -2273,6 +2700,8 @@ def _hash_cached_source_install(
     override_cmd = " && ".join(patch_commands)
     if override_cmd:
         override_cmd += " && "
+    if router_plugin_crate is not None:
+        override_cmd += _router_plugin_link_command()
     cache = f"{_DYNAMO_CACHE_ROOT}/{cache_key}"
     lock = f"{_DYNAMO_CACHE_ROOT}/.{cache_key}.lock"
     checkout_cmd = (
@@ -2283,6 +2712,7 @@ def _hash_cached_source_install(
     return (
         f"echo 'Installing dynamo from source ({dynamo_hash}, /configs cache)...' && "
         f"mkdir -p {_DYNAMO_CACHE_ROOT} && "
+        f"{plugin_digest_cmd}"
         # Subshell + flock-FD pattern: only the first frontend in a cold-cache
         # job builds; later frontends block on the lock then read .complete.
         f"( "
@@ -2453,7 +2883,7 @@ class DynamoConfig:
     """
 
     # PyPI release installed when a recipe names no source and does not ask for top_of_tree.
-    DEFAULT_PYPI_VERSION: ClassVar[str] = "0.8.0"
+    DEFAULT_PYPI_VERSION: ClassVar[str] = "1.7.0"
     _VALID_REQUEST_PLANES: ClassVar[tuple[str, ...]] = get_args(RequestPlane)
     _VALID_EVENT_PLANES: ClassVar[tuple[str, ...]] = get_args(EventPlane)
 
@@ -2534,6 +2964,19 @@ class DynamoConfig:
         return list(source.patches) if source is not None and source.git is not None and source.patches else None
 
     @property
+    def router_plugin_crate(self) -> str | None:
+        """Container path of the router plugin crate linked into a git source build.
+
+        A relative ``source.router_plugin_crate`` is under ``/configs`` (srtctl's
+        ``configs/`` directory, mounted in every container); an absolute one is used as is.
+        """
+        source = self.effective_source
+        if source is None or source.git is None or source.router_plugin_crate is None:
+            return None
+        crate = source.router_plugin_crate.strip()
+        return crate if crate.startswith("/") else f"/configs/{crate}"
+
+    @property
     def needs_source_install(self) -> bool:
         """Whether this config requires a source install (git clone + maturin)."""
         return self.top_of_tree or self.git_rev is not None
@@ -2606,7 +3049,12 @@ class DynamoConfig:
         git_rev = self.git_rev
         if git_rev is not None:
             assert self.source is not None and self.source.git is not None
-            return _hash_cached_source_install(git_rev, self.cargo_patches, repo_url=self.source.git)
+            return _hash_cached_source_install(
+                git_rev,
+                self.cargo_patches,
+                repo_url=self.source.git,
+                router_plugin_crate=self.router_plugin_crate,
+            )
 
         return _live_source_install_for_top_of_tree()
 
@@ -2618,8 +3066,11 @@ class FrontendConfig:
     """Frontend/router configuration.
 
     Attributes:
-        type: Frontend type - "dynamo" (default); "sglang-router" (SGLang Model
-            Gateway), "vllm-router", "smg" (Shepherd Model Gateway, any backend), "llm-d"
+        type: Frontend type - "dynamo" (default), "dynamo-direct" (the Dynamo
+            frontend dialing native SGLang gRPC engines itself, no etcd) and
+            "infera" (Infera router, SGLang workers register in etcd);
+            "sglang-router" (SGLang Model Gateway), "sgl-router" (SGLang's Rust
+            router), "vllm-router", "smg" (Shepherd Model Gateway, any backend), "llm-d"
             (llm-d Endpoint Picker behind Envoy, vLLM), "atomesh", and
             "tilert-router" (static routers); "sglang", "vllm", and
             "trtllm_serve" (direct: the single aggregate worker binds the public
@@ -2627,14 +3078,12 @@ class FrontendConfig:
             OpenAI endpoint, no worker-count health gate; requires no engine
             roles). Pre-2.0 recipes spelled the router "sglang"; ``srtctl migrate``
             rewrites that to "sglang-router".
-        enable_multiple_frontends: Scale with nginx + multiple routers.
-            When ``True`` (default), srtctl stands up nginx and fans out
-            to ``num_additional_frontends + 1`` router replicas. When
-            ``False``, there is NO nginx proxy — the benchmark must
-            target the single master router (or a worker) directly at
-            ``http://localhost:<port>``. ``benchmark.command`` has no
-            placeholder substitution, so write the URL out literally.
-        num_additional_frontends: Additional routers beyond master (default: 9)
+        enable_multiple_frontends: Launch router replicas across worker nodes when
+            the job has multiple worker nodes. Set to ``False`` for one router.
+        num_additional_frontends: Maximum number of router replicas beyond the first (default: 9).
+        load_balancer: ``nginx`` (default) proxies traffic to router replicas.
+            ``client`` exposes the routers directly and sets ``SRT_FRONTEND_URLS``
+            to comma-separated HTTP base URLs in the benchmark step.
         nginx_container: Custom nginx container image (default: nginx:1.27.4)
         nginx_raise_ulimit: Raise nofile before nginx and set ``worker_rlimit_nofile``
             in generated nginx.conf. Off by default; enable on clusters that allow it.
@@ -2650,10 +3099,14 @@ class FrontendConfig:
         nginx_session_affinity_header: Header hashed when affinity is on (default
             ``X-Dynamo-Session-ID``). Set ``X-Correlation-ID`` for clients (e.g. aiperf) that
             carry the session id in that header instead.
-        worker_selection: Inline Dynamo worker-selection policy configuration. srtctl
-            writes this mapping under the top-level ``worker_selection`` key in a
-            generated router policy YAML and passes it to the Dynamo frontend via
-            ``--router-policy-config``.
+        router_policy_config: Dynamo's ``--router-policy-config`` document, as a path or
+            inline. A string is a path to the YAML file: relative to srtctl's
+            ``configs/`` directory (mounted at ``/configs``), or an absolute path
+            inside the container. A mapping is the document itself
+            (``worker_selection``, ``request_classifier``, ``policy_classes`` /
+            ``default_policy_class``, ``models``, ``router``); srtctl writes it
+            unchanged to ``/logs/router_policy_config.yaml``. Either way the Dynamo
+            frontend is started with ``--router-policy-config`` and validates the file.
         epp_config: llm-d Endpoint Picker configuration (``EndpointPickerConfig``:
             ``plugins``, ``schedulingProfiles``, ...) for ``frontend.type: llm-d``.
             srtctl writes it to a file with the ``file-discovery`` plugin and
@@ -2679,7 +3132,7 @@ class FrontendConfig:
     nginx_session_affinity: bool = False
     nginx_session_affinity_header: str = "X-Dynamo-Session-ID"
     nginx_keepalive_timeout: str = "600s"
-    worker_selection: dict[str, Any] | None = None
+    router_policy_config: dict[str, Any] | str | None = None
     epp_config: dict[str, Any] | None = None
     args: dict[str, Any] | None = None
     env: dict[str, str] | None = None
@@ -2694,6 +3147,11 @@ class FrontendConfig:
     # (the first decode/GEN worker-leader node), or "dedicated" (a node reserved for
     # the frontend: needs at least 2 nodes, not supported with resources.het_jobs: true).
     placement: PlacementConfig = field(default_factory=PlacementConfig)
+    load_balancer: Literal["nginx", "client"] = "nginx"
+
+    @property
+    def client_side_load_balancing(self) -> bool:
+        return self.load_balancer == "client"
 
     Schema: ClassVar[builtins.type[Schema]] = Schema
 
@@ -2706,8 +3164,21 @@ class OutputConfig:
     log_dir: Annotated[FormattablePath, FormattablePathField()] = field(
         default_factory=lambda: FormattablePath(template="./outputs/{job_id}/logs")
     )
+    # Absolute directory on the orchestrator's node (e.g. `/tmp/srtctl-logs`) that srun writes step logs to during
+    # the run, under `<job_id>.<restart count>/`; srtctl copies them into the log directory under their usual names
+    # every 30 s and at teardown. Unset: srun writes them into the log directory directly.
+    spool_dir: str | None = None
 
     Schema: ClassVar[type[Schema]] = Schema
+
+    def __post_init__(self) -> None:
+        if self.spool_dir is None:
+            return
+        if not self.spool_dir.startswith("/"):
+            raise ValidationError(f"output.spool_dir must be an absolute local path, got {self.spool_dir!r}")
+        if "%" in self.spool_dir:
+            # srun reads % in --output as a filename pattern.
+            raise ValidationError(f"output.spool_dir must not contain '%', got {self.spool_dir!r}")
 
 
 @dataclass(frozen=True)
@@ -2845,6 +3316,10 @@ class SrtConfig:
     # default_host_setup; a recipe that sets this block replaces that default.
     host_setup: HostSetupConfig = field(default_factory=HostSetupConfig)
 
+    # Concurrent fault injection timeline (kill/freeze/rolling_restart) run
+    # alongside the benchmark; recorded in `chaos_events.json`. See docs/chaos.md.
+    chaos: ChaosConfig = field(default_factory=ChaosConfig)
+
     # Long-running processes launched next to the job: generic sidecars (an
     # experimental router built from a PR) and typed ones (a standalone Mooncake
     # store per worker node). See docs/services.md.
@@ -2885,22 +3360,26 @@ class SrtConfig:
         self._validate_roles()
         _ = self.backend  # bind the roles onto the engine now, so a bad role setting fails at load
         self._validate_role_backends()
-        self._validate_frontend_worker_selection()
+        self._validate_tilert_dynamo_registration()
+        self._validate_frontend_router_policy()
         self._validate_profiling()
         self._validate_observability()
         self._validate_telemetry()
         self._validate_mooncake_kv_store()
         self._validate_het_jobs()
         self._validate_colocated_decode()
+        self._validate_vllm_router_connector()
         self._validate_frontend()
         self._validate_dynamo_sidecar()
+        self._validate_trtllm_kv_events()
         self._validate_vllm_failover()
-        self._validate_vllm_discovery_connector()
         self._validate_host_setup()
+        self._validate_chaos()
         self._validate_benchmark_type()
         self._validate_services_only()
         self._validate_services()
         self._warn_dp_launch_mode()
+        self._warn_python_worker()
 
     @cached_property
     def topology(self) -> Topology:
@@ -3003,7 +3482,7 @@ class SrtConfig:
             engine_type = engine.type if engine is not None else "sglang"
             if spec.extra_args and engine_type != "trtllm":
                 raise ValidationError(f"roles.{role}.extra_args is only supported by the trtllm engine")
-            if spec.kv_events is not None and engine_type not in ("sglang", "vllm"):
+            if spec.kv_events is not None and engine_type not in ("sglang", "vllm", "trtllm"):
                 raise ValidationError(f"roles.{role}.kv_events is not supported by the {engine_type} engine")
 
         for role, spec in self.roles.items():
@@ -3085,8 +3564,18 @@ class SrtConfig:
         """Reject job-wide orchestration that is not yet role-aware."""
         if not self.has_role_backends:
             return
-        if self.frontend.type == "dynamo" or self.dynamo.sidecar:
-            raise ValidationError("role-specific engines do not yet support the Dynamo frontend or sidecars")
+        from srtctl.frontends import FRONTEND_NONE, get_frontend
+
+        if self.dynamo.sidecar or (
+            self.frontend.type != FRONTEND_NONE and get_frontend(self.frontend.type).runs_dynamo
+        ):
+            # Only the registered-workers ``dynamo`` type (and any sidecar job) takes the one
+            # role-engine shape below; dynamo-direct dials native gRPC engines and keeps the
+            # rejection.
+            if self.frontend.type == "dynamo" or self.dynamo.sidecar:
+                self._validate_role_engines_dynamo()
+            else:
+                raise ValidationError("role-specific engines do not yet support the Dynamo frontend or sidecars")
         if self.resources.het_jobs is True:
             raise ValidationError("role-specific engines do not yet support resources.het_jobs")
         if self.profiling.enabled or self.observability_nsys_enabled:
@@ -3108,6 +3597,58 @@ class SrtConfig:
                         f"roles.{role}: role-specific engines require whole-node multi-node workers; "
                         "multi-node TRT-LLM packing is not yet supported"
                     )
+
+    def _validate_role_engines_dynamo(self) -> None:
+        """The one role-engine shape the Dynamo frontend supports.
+
+        vLLM prefill workers register in-process through the release's Dynamo prefill entry
+        (``python3 -m tilert.pd_vllm.dynamo_prefill``, which registers the TileRT connector names
+        with Dynamo and runs ``dynamo.vllm``'s worker unchanged), and a TileRT decode worker
+        registers its own front processes (``engine.dynamo``); any other pairing, and the
+        job-wide sidecar mode, still fail here.
+        """
+        if self.dynamo.sidecar:
+            raise ValidationError("role-specific engines do not yet support Dynamo sidecars (TileRT rejects them)")
+        prefill = self.backend_for_role("prefill")
+        decode = self.backend_for_role("decode")
+        if not (isinstance(prefill, VLLMBackend) and isinstance(decode, TileRTBackend)):
+            raise ValidationError(
+                "the Dynamo frontend with role-specific engines supports a vLLM prefill engine and a "
+                f"TileRT decode engine; got prefill={prefill.type}, decode={decode.type}"
+            )
+        if self.topology.num_agg:
+            raise ValidationError("the Dynamo frontend with role-specific engines does not support aggregate workers")
+        if decode.dynamo is None:
+            raise ValidationError(
+                "roles.decode.engine.dynamo must configure the decode fronts' registration (front_procs) "
+                "under the Dynamo frontend"
+            )
+        # The prefill's TileRT connector hands every prompt to one decode worker, whose address
+        # srtctl binds into the connector when the job starts (bind_prefill_handoff).
+        if self.topology.num_decode != 1:
+            raise ValidationError(
+                "the Dynamo frontend with a TileRT decode engine supports one decode worker "
+                f"(the prefill connector hands every prompt to it); got {self.topology.num_decode}"
+            )
+        try:
+            preset = prefill_handoff_keys(prefill.kv_transfer_config("prefill") or "")
+        except ValueError as e:
+            raise ValidationError(f"roles.prefill: {e}") from e
+        if preset:
+            raise ValidationError(
+                f"roles.prefill kv-transfer-config sets {', '.join(preset)}: srtctl binds the TileRT "
+                "connector to the decode worker's first node, its allocated control port and the "
+                "Dynamo handoff switch at job start"
+            )
+
+    def _validate_tilert_dynamo_registration(self) -> None:
+        """``engine.dynamo`` registers a TileRT decode worker with a Dynamo frontend; nothing else consumes it."""
+        for role, backend in self.active_role_backends():
+            if isinstance(backend, TileRTBackend) and backend.dynamo is not None and self.frontend.type != "dynamo":
+                raise ValidationError(
+                    f"roles.{role}.engine.dynamo registers the decode fronts with the Dynamo frontend; "
+                    "it needs frontend.type: dynamo"
+                )
 
     def _validate_services_only(self) -> None:
         """Rules for ``frontend.type: none`` and for services that own nodes (pools).
@@ -3183,6 +3724,52 @@ class SrtConfig:
                 raise ValidationError(
                     f"services[{svc.name}].terminal needs a process to wait for; an external service launches nothing"
                 )
+        self._validate_benchmark_target_service()
+
+    def resolve_benchmark_target_service(self) -> tuple[ServiceConfig, int] | None:
+        """Return ``(service, port)`` when ``benchmark.target_service`` is set, else None."""
+        target_name = self.benchmark.target_service
+        if target_name is None:
+            return None
+        from srtctl.services.implicit import effective_services
+
+        for entry in effective_services(self):
+            if entry.service.name == target_name and not entry.service.external:
+                if entry.service.effective_per == "worker":
+                    raise ValidationError(
+                        f"benchmark.target_service {target_name!r} uses placement.per: worker and has no single "
+                        "node endpoint"
+                    )
+                port = (
+                    self.benchmark.target_port
+                    if self.benchmark.target_port is not None
+                    else entry.service.effective_port
+                )
+                if port is None:
+                    raise ValidationError(
+                        f"benchmark.target_service {target_name!r} has no tcp/http readiness port "
+                        "(e.g. it uses a log/file readiness probe or none); set benchmark.target_port"
+                    )
+                return entry.service, port
+        available = [entry.service.name for entry in effective_services(self) if not entry.service.external]
+        raise ValidationError(
+            f"benchmark.target_service {target_name!r} names no launched service "
+            f"(available: {', '.join(available) or 'none'})"
+        )
+
+    def _validate_benchmark_target_service(self) -> None:
+        b = self.benchmark
+        if b.target_port is not None:
+            if not 1 <= b.target_port <= 65535:
+                raise ValidationError(f"benchmark.target_port must be between 1 and 65535; got {b.target_port}")
+            if b.target_service is None:
+                raise ValidationError("benchmark.target_port requires benchmark.target_service")
+        if b.target_service is not None:
+            if not b.target_service.strip():
+                raise ValidationError("benchmark.target_service must be a non-empty service name")
+            if b.type == "manual":
+                raise ValidationError("benchmark.target_service is only valid when benchmark.type is not 'manual'")
+            self.resolve_benchmark_target_service()
 
     def _validate_benchmark_type(self) -> None:
         """Reject a benchmark.type that no runner is registered for.
@@ -3193,6 +3780,11 @@ class SrtConfig:
         ``manual`` type (no runner; the server just comes up ready). Import is
         lazy and guarded so a registry import hiccup never blocks a load.
         """
+        if not self.frontend.client_side_load_balancing:
+            for name, value in self.benchmark.env.items():
+                if value in FRONTEND_URL_ENV_REFERENCES:
+                    raise ValidationError(f"benchmark.env.{name}: {value} requires frontend.load_balancer: client")
+
         btype = self.benchmark.type
         try:
             import srtctl.benchmarks  # noqa: F401 - importing the package registers every runner
@@ -3239,20 +3831,95 @@ class SrtConfig:
                 "if something outside this recipe set the node state"
             )
 
-    def _validate_vllm_discovery_connector(self) -> None:
-        """A discovery connector (vLLM MoRI-IO) needs the router that runs its registration endpoint.
-
-        Workers learn each other's transfer addresses from the vLLM Router's ZMQ
-        discovery listener, which no other frontend runs. The Router's own rules
-        (both roles on the connector, one router on the head node, a P/D
-        topology) live in ``VLLMRouterFrontend.validate``.
-        """
-        if not isinstance(self.backend, VLLMBackend) or not self.backend.discovers_workers():
+    def _validate_chaos(self) -> None:
+        """Validate chaos fault-injection events and schedule against active roles and backends."""
+        if not self.chaos.enabled:
             return
-        if self.frontend.type != "vllm-router":
+        if not self.roles:
+            raise ValidationError("chaos requires at least one worker role in roles:")
+        if self.observability_nsys_enabled or self.profiling.is_nsys:
+            # Killed, frozen, or relaunched workers break nsys captures (unfinalized reports, missed
+            # capture-boundary acks, reused report paths), so chaos and nsys never run together.
             raise ValidationError(
-                "a discovery connector (engine.connector: moriio) registers workers with the vLLM Router; "
-                f"it requires frontend.type: vllm-router (got {self.frontend.type!r})"
+                "chaos cannot run with nsys profiling; set observability.nsys.enabled: false "
+                "and do not use profiling.type: nsys/nsys-time"
+            )
+        worker_counts: dict[str, int] = {
+            "prefill": self.topology.num_prefill,
+            "decode": self.topology.num_decode,
+            "agg": self.topology.num_agg,
+        }
+        items: list[tuple[str, ChaosEventConfig]] = [
+            (f"chaos.events[{i}]", ev) for i, ev in enumerate(self.chaos.events)
+        ]
+        if self.chaos.schedule is not None:
+            items.append(("chaos.schedule", self.chaos.schedule.to_event()))
+        from srtctl.frontends import get_frontend
+
+        worker_launch = None if self.frontend.type == "none" else get_frontend(self.frontend.type).worker_launch
+        for prefix, event in items:
+            num_workers = worker_counts.get(event.role, 0)
+            if event.role not in self.roles or num_workers < 1:
+                active = ", ".join(sorted(r for r, c in worker_counts.items() if c > 0)) or "none"
+                raise ValidationError(
+                    f"{prefix}.role={event.role!r} has no workers in this recipe (active roles: {active})"
+                )
+            if self.chaos.min_healthy >= num_workers:
+                raise ValidationError(
+                    f"chaos.min_healthy={self.chaos.min_healthy} must be less than the {num_workers} worker(s) "
+                    f"in role {event.role!r} (referenced by {prefix})"
+                )
+            mode, indices, _ = event.parse_workers()
+            if event.type != "rolling_restart" and mode == "index":
+                bad = [idx for idx in indices if idx >= num_workers]
+                if bad:
+                    raise ValidationError(
+                        f"{prefix}.workers={bad} out of range for role {event.role!r} "
+                        f"with {num_workers} worker(s) (valid: 0..{num_workers - 1})"
+                    )
+            if event.wait_ready and event.type == "kill":
+                role_restarts = self.topology.worker_restart(event.role).enabled
+                if not event.respawn and not role_restarts:
+                    raise ValidationError(
+                        f"{prefix}.wait_ready=true requires respawn=true or roles.{event.role}.restart enabled"
+                    )
+            proc = event.effective_process
+            if proc == "main" and (worker_launch != "dynamo" or self.dynamo.sidecar):
+                raise ValidationError(
+                    f"{prefix}.process='main' names the Dynamo worker module, but this recipe runs the native engine "
+                    f"(frontend.type={self.frontend.type!r}, dynamo.sidecar={bool(self.dynamo.sidecar)}); "
+                    f"set {prefix}.process to an explicit cmdline substring"
+                )
+            if proc is not None and proc in CHAOS_PROCESS_ALIASES:
+                role_backend = self.backend_for_role(event.role)
+                if not role_backend.fault_process_target(proc):
+                    raise ValidationError(
+                        f"{prefix}.process={proc!r} has no default process pattern for engine "
+                        f"{role_backend.type!r}; set {prefix}.process to an explicit cmdline substring"
+                    )
+
+    def _validate_vllm_router_connector(self) -> None:
+        """Discovery and bootstrap connectors need the vLLM Router's transfer metadata."""
+        if not isinstance(self.backend, VLLMBackend):
+            return
+        discovery = self.backend.discovers_workers()
+        bootstrap = any(
+            self.backend.bootstrap_connector(mode) is not None
+            for mode in ("prefill", "decode", "agg")
+            if mode in self.roles
+        )
+        if not discovery and not bootstrap:
+            return
+        from srtctl.frontends import get_frontend
+
+        if discovery and get_frontend(self.frontend.type).moriio_routing is None:
+            raise ValidationError(
+                f"MoRI-IO requires frontend.type: vllm-router or atomesh (got {self.frontend.type!r})"
+            )
+        if bootstrap and not get_frontend(self.frontend.type).supports_mooncake_bootstrap:
+            raise ValidationError(
+                "the Mooncake connector requires frontend.type: vllm-router or atomesh "
+                f"for bootstrap transfer metadata (got {self.frontend.type!r})"
             )
 
     def _validate_vllm_failover(self) -> None:
@@ -3304,6 +3971,74 @@ class SrtConfig:
         if isinstance(self.backend, VLLMBackend) and self.backend.dp_launch_mode != "per_node":
             raise ValidationError("vLLM sidecar mode requires engine.dp_launch_mode: per_node; per_gpu is unsupported")
 
+    def _validate_trtllm_kv_events(self) -> None:
+        """Validate ``roles.<role>.kv_events`` on TRT-LLM before submission."""
+        for role, spec in self.roles.items():
+            backend = self.backend_for_role(role)
+            if not isinstance(backend, TRTLLMBackend):
+                continue
+            if self.dynamo.sidecar:
+                effective_env = {**spec.env, **self.environment}
+                legacy_kv_events = str(effective_env.get("DYN_TRTLLM_PUBLISH_KV_EVENTS", "")).strip().lower()
+                if legacy_kv_events in ("true", "1", "yes"):
+                    raise ValidationError(
+                        f"roles.{role}: DYN_TRTLLM_PUBLISH_KV_EVENTS is only read by the Python dynamo.trtllm worker "
+                        f"and is ignored in sidecar mode; remove it and set roles.{role}.kv_events: true instead"
+                    )
+            mode = cast("WorkerMode", role)
+            if backend.get_kv_events_config_for_mode(mode) is None:
+                continue
+            if not self.dynamo.sidecar:
+                raise ValidationError(
+                    f"roles.{role}.kv_events for trtllm requires Dynamo sidecar mode (sidecar: true on every role)"
+                )
+            if isinstance(spec.kv_events, Mapping) and "endpoint" in spec.kv_events:
+                raise ValidationError(
+                    f"roles.{role}.kv_events sets endpoint, which srtctl allocates per worker from KV_EVENTS_PORTS"
+                )
+            args = backend.get_config_for_mode(mode)
+            kv_cache = args.get("kv_cache_config")
+            if isinstance(kv_cache, Mapping):
+                if kv_cache.get("kv_events_config") is not None:
+                    raise ValidationError(
+                        f"roles.{role}.kv_events cannot be combined with roles.{role}.args.kv_cache_config.kv_events_config"
+                    )
+                if kv_cache.get("use_kv_cache_manager_v2") is False:
+                    raise ValidationError(
+                        f"roles.{role}.kv_events for trtllm requires KV cache manager V2 "
+                        f"(remove or enable roles.{role}.args.kv_cache_config.use_kv_cache_manager_v2)"
+                    )
+                if kv_cache.get("enable_block_reuse") is False:
+                    raise ValidationError(
+                        f"roles.{role}.kv_events for trtllm requires block reuse "
+                        f"(remove or enable roles.{role}.args.kv_cache_config.enable_block_reuse)"
+                    )
+
+    def _warn_python_worker(self) -> None:
+        """Steer vLLM, TRT-LLM, and SGLang jobs behind the Dynamo frontend to native sidecars.
+
+        Skipped for engine.failover, which needs the Python worker (see _validate_vllm_failover).
+        """
+        if self.dynamo.sidecar or self.frontend.type != "dynamo" or self.backend.failover is not None:
+            return
+        warning_targets = {
+            VLLMBackend: ("vLLM", "Julien Darve"),
+            TRTLLMBackend: ("TRT-LLM", "Tanmay Verma"),
+            SGLangBackend: ("SGLang", "Ria Jain"),
+        }
+        target = warning_targets.get(type(self.backend))
+        if target is None:
+            return
+        display_name, contact = target
+        logger.warning(
+            "%s workers run the Python dynamo.%s worker. Sidecar mode is recommended: set `sidecar: true` on every "
+            "role to run the native engine beside a Dynamo sidecar (docs/sidecars.md). Sidecar mode will become "
+            "the default soon. Reach out to %s with any sidecar issues.",
+            display_name,
+            self.backend.type,
+            contact,
+        )
+
     def _warn_dp_launch_mode(self):
         """Warn when a vLLM DP recipe selects the deprecated per-GPU layout.
 
@@ -3326,12 +4061,12 @@ class SrtConfig:
             ", ".join(mode_name for mode_name, _ in dp_modes),
         )
 
-    def _validate_frontend_worker_selection(self):
-        """Validate srtctl's inline Dynamo worker-selection shorthand."""
-        if self.frontend.worker_selection is None:
+    def _validate_frontend_router_policy(self):
+        """A Dynamo router policy config targets Dynamo, names a file, and is the only policy file."""
+        if self.frontend.router_policy_config is None:
             return
-        if self.frontend.type != "dynamo":
-            raise ValidationError("frontend.worker_selection is only supported with frontend.type: dynamo")
+        if isinstance(self.frontend.router_policy_config, str) and not self.frontend.router_policy_config.strip():
+            raise ValidationError("frontend.router_policy_config must be a non-empty path or a mapping")
 
         args = self.frontend.args or {}
         env = self.frontend.env or {}
@@ -3341,7 +4076,7 @@ class SrtConfig:
             or "DYN_ROUTER_POLICY_CONFIG" in self.environment
         ):
             raise ValidationError(
-                "frontend.worker_selection cannot be combined with frontend.args.router-policy-config "
+                "frontend.router_policy_config cannot be combined with frontend.args.router-policy-config "
                 "or DYN_ROUTER_POLICY_CONFIG in frontend.env/environment"
             )
 
@@ -3363,7 +4098,13 @@ class SrtConfig:
             ) from None
         if self.frontend.epp_config is not None and (frontend is None or not frontend.accepts_epp_config):
             raise ValidationError(f"frontend.epp_config is not supported with frontend.type: {self.frontend.type}")
+        if self.frontend.router_policy_config is not None and (frontend is None or not frontend.runs_dynamo):
+            raise ValidationError(
+                "frontend.router_policy_config requires a Dynamo frontend (frontend.type: dynamo or dynamo-direct)"
+            )
         if frontend is None:
+            if self.frontend.client_side_load_balancing:
+                raise ValidationError("frontend.load_balancer: client requires a serving frontend")
             return
         required = frontend.required_backend
         incompatible = [
@@ -3377,6 +4118,14 @@ class SrtConfig:
             frontend.validate(self)
         except ValueError as exc:
             raise ValidationError(str(exc)) from exc
+        if self.frontend.client_side_load_balancing:
+            ignored = [
+                f"frontend.{item.name}"
+                for item in dataclasses.fields(self.frontend)
+                if item.name.startswith("nginx_") and getattr(self.frontend, item.name) != _dataclass_default(item)
+            ]
+            if ignored:
+                logger.warning("frontend.load_balancer: client ignores %s", ", ".join(ignored))
 
     def _validate_het_jobs(self):
         """When ``resources.het_jobs`` is set to True, enforce supported shape.
@@ -3454,6 +4203,8 @@ class SrtConfig:
         if isinstance(self.backend, TRTLLMBackend):
             self._validate_trtllm_mooncake_store(self.backend)
             return
+        if isinstance(self.backend, VLLMBackend):
+            self._validate_vllm_role_mooncake_store(self.backend)
         mooncake_cfg = self.backend.mooncake_kv_store
         if mooncake_cfg is None:
             return
@@ -3462,6 +4213,22 @@ class SrtConfig:
                 mooncake_cfg.validate_device_mapping(self.resources.gpus_per_node)
             except ValueError as exc:
                 raise ValidationError(str(exc)) from exc
+        if mooncake_cfg.store_config and not self.backend.mooncake_store_configs("<infra_ip>", "<model>"):
+            raise ValidationError(
+                f"the mooncake-master service sets options.store_config, but no {self.backend.type} worker reads "
+                "it: srtslurm renders it for SGLang roles with 'hicache-storage-backend: mooncake' and for vLLM "
+                "and TRT-LLM roles that run the Mooncake Store connector. Drop it, or set the role flag."
+            )
+        if (
+            isinstance(self.backend, SGLangBackend)
+            and self.backend.mooncake_store_configs("<infra_ip>", "<model>")
+            and any(s.enabled and s.type == "mooncake-master" and s.external for s in self.services)
+        ):
+            raise ValidationError(
+                "an external mooncake-master is not supported with options.store_config for SGLang: srtslurm renders "
+                "the HiCache client config's master_server_address from the job's infra node, where no master runs. "
+                "Omit store_config and point SGLANG_HICACHE_MOONCAKE_CONFIG_PATH in the role env at your own config."
+            )
         if not self.topology.is_disaggregated:
             return
 
@@ -3517,14 +4284,49 @@ class SrtConfig:
                 )
 
     def _validate_role_mooncake_store_config(self) -> None:
-        """``roles.<role>.mooncake_store_config`` is read by a TRT-LLM role's engine only."""
+        """``roles.<role>.mooncake_store_config`` is read by a TRT-LLM or vLLM role's engine only."""
         for role, spec in self.roles.items():
-            if spec.mooncake_store_config and not isinstance(self.role_backends.get(role, self.backend), TRTLLMBackend):
+            backend = self.role_backends.get(role, self.backend)
+            if spec.mooncake_store_config and not isinstance(backend, TRTLLMBackend | VLLMBackend):
                 raise ValidationError(
-                    f"roles.{role}.mooncake_store_config is read by TRT-LLM only. For SGLang, set per-role Mooncake "
-                    "settings as MOONCAKE_* variables in roles.<role>.env; for vLLM, in the mooncake-master "
-                    "service's options.store_config."
+                    f"roles.{role}.mooncake_store_config is read by TRT-LLM and vLLM only. For SGLang, set "
+                    "per-role Mooncake settings as MOONCAKE_* variables in roles.<role>.env, or the HiCache "
+                    "client config in the mooncake-master service's options.store_config."
                 )
+
+    def _validate_vllm_role_mooncake_store(self, backend: VLLMBackend) -> None:
+        """A vLLM role's ``mooncake_store_config`` against the master srtslurm launches.
+
+        srtslurm renders the role's keys over the service's ``options.store_config`` into
+        ``/logs/mooncake_store_config_<role>.json`` and points that role's
+        ``MOONCAKE_CONFIG_PATH`` at it. Without a master there is no file to layer onto,
+        and a role without the store connector never reads one.
+        """
+        modes = backend.mooncake_store_role_modes()
+        if not modes:
+            return
+        store = backend.mooncake_kv_store
+        if store is None:
+            raise ValidationError(
+                f"roles.{modes[0]}.mooncake_store_config needs a mooncake-master service: srtslurm writes "
+                "it into the store config it renders for the master's pool"
+            )
+        for mode in modes:
+            if not backend.uses_mooncake_store(mode):
+                raise ValidationError(
+                    f"roles.{mode}.mooncake_store_config is set, but roles.{mode}.args has no kv-transfer-config "
+                    "with MooncakeStoreConnector (standalone or inside a MultiConnector), so its workers never "
+                    "read a Mooncake store config"
+                )
+            keys = self.roles[mode].mooncake_store_config
+            problem = vllm_mooncake_role_key_problem(keys)
+            if problem is None and "device_name" in keys and store.device_names_by_gpu:
+                problem = (
+                    "device_name conflicts with the mooncake-master service's device_names_by_gpu, which "
+                    "picks each process's devices"
+                )
+            if problem is not None:
+                raise ValidationError(f"roles.{mode}.mooncake_store_config: {problem}")
 
     def _validate_trtllm_mooncake_store(self, backend: TRTLLMBackend) -> None:
         """TRT-LLM's Mooncake Store connector against the master srtslurm launches.
@@ -3656,7 +4458,7 @@ class SrtConfig:
         processes = self.backend.endpoints_to_processes(
             [endpoint],
             frontend_type=self.frontend.type,
-            dynamo_sidecar=self.dynamo.sidecar,
+            dynamo_sidecar=self.engines_serve_native_grpc,
         )
         return {process.node_rank for process in processes}
 
@@ -3809,8 +4611,17 @@ class SrtConfig:
         exporter = telemetry.dcgm_exporter
         if exporter is None:
             raise ValidationError("telemetry.dcgm_exporter is required when telemetry is enabled")
+        # A recipe with a CPU leg inherits the cluster GPU exporter too, so a CPU-only
+        # recipe can reach the GPU-only checks below without naming a GPU exporter.
+        cpu_only_fix = ""
+        if telemetry.cpu_power_exporter is not None or telemetry.cpu_power.enabled:
+            cpu_only_fix = (
+                "; this check is for GPU power telemetry, which telemetry.dcgm_exporter enables (a recipe "
+                "that omits it inherits the cluster default_gpu_exporter). To collect CPU power only, set "
+                "telemetry.dcgm_exporter: null"
+            )
         if not exporter.container_image:
-            raise ValidationError("telemetry.dcgm_exporter.container_image must be non-empty")
+            raise ValidationError(f"telemetry.dcgm_exporter.container_image must be non-empty{cpu_only_fix}")
         if not 1 <= exporter.port <= 65535:
             raise ValidationError("telemetry.dcgm_exporter.port must be in 1..65535")
 
@@ -3835,19 +4646,34 @@ class SrtConfig:
         supported_benchmarks = {_BENCHMARK_TYPE_SA_BENCH, "agentic", "agentx", "custom", "manual"}
         if self.benchmark.type not in supported_benchmarks:
             supported = ", ".join(sorted(supported_benchmarks))
-            raise ValidationError(f"telemetry requires benchmark.type to be one of: {supported}")
+            raise ValidationError(f"telemetry requires benchmark.type to be one of: {supported}{cpu_only_fix}")
 
         # NOTE: a dedicated infra node moves nodes.head off the batch host the collector runs on.
         if self.infra_dedicated_node:
             raise ValidationError(
                 "telemetry requires the discovery plane on the infra node (no etcd or nats service with "
                 "placement.node: dedicated), because a dedicated infra node moves nodes.head off the batch host "
-                "and power samples would no longer share the benchmark's clock"
+                f"and power samples would no longer share the benchmark's clock{cpu_only_fix}"
             )
 
         concurrencies = self.benchmark.get_concurrency_list()
         if not concurrencies or len(set(concurrencies)) != len(concurrencies) or any(c <= 0 for c in concurrencies):
-            raise ValidationError("telemetry requires a non-empty list of unique positive benchmark.concurrencies")
+            raise ValidationError(
+                f"telemetry requires a non-empty list of unique positive benchmark.concurrencies{cpu_only_fix}"
+            )
+
+    @property
+    def engines_serve_native_grpc(self) -> bool:
+        """Whether engines expose their native gRPC API: beside a Dynamo sidecar, or to a frontend that dials them.
+
+        Decides the worker port layout. A services-only job and a type the registry does not know
+        have no frontend to ask.
+        """
+        if self.dynamo.sidecar:
+            return True
+        from srtctl.frontends import FRONTEND_NONE, get_frontend
+
+        return self.frontend.type != FRONTEND_NONE and get_frontend(self.frontend.type).dials_native_grpc
 
     def _frontend_profiling_control_is_leader_only(self) -> bool:
         """Whether the frontend's workers expose one profiler control server per logical endpoint."""
@@ -3864,25 +4690,11 @@ class SrtConfig:
         if self.frontend.type == "none" or get_frontend(self.frontend.type).worker_launch != "dynamo":
             return set()
 
-        resources = self.topology
         nodes = [f"validation-worker-{index}" for index in range(self.total_nodes)]
-        endpoints = self.backend.allocate_endpoints(
-            num_prefill=resources.num_prefill,
-            num_decode=resources.num_decode,
-            num_agg=resources.num_agg,
-            gpus_per_prefill=resources.gpus_per_prefill,
-            gpus_per_decode=resources.gpus_per_decode,
-            gpus_per_agg=resources.gpus_per_agg,
-            gpus_per_node=resources.gpus_per_node,
-            available_nodes=nodes,
-            spread_workers=self.resources.spread_workers,
-            gpu_indices_by_mode=resources.gpu_indices_by_mode,
-        )
-        processes = self.backend.endpoints_to_processes(
-            endpoints,
-            frontend_type=self.frontend.type,
-            dynamo_sidecar=self.dynamo.sidecar,
-        )
+        endpoints = self.allocate_worker_endpoints(nodes)
+        # Role-specific engines expand their own endpoints (a TileRT decode engine rejects
+        # prefill ones), exactly like the runtime's worker_processes.
+        processes = self.worker_processes(endpoints)
         if self.backend.get_srun_config().launch_per_endpoint:
             processes = [process for process in processes if process.node_rank == 0]
         return {process.sys_port for process in processes}
@@ -3918,8 +4730,9 @@ class SrtConfig:
             return
         if not 1 <= exporter.port <= 65535:
             raise ValidationError("telemetry.cpu_power_exporter.port must be in 1..65535")
-        if exporter.source not in ("auto", "acpi", "dcgm"):
-            raise ValidationError('telemetry.cpu_power_exporter.source must be one of: "auto", "acpi", "dcgm"')
+        sources = get_args(CpuPowerExporterSource)
+        if exporter.source not in sources:
+            raise ValidationError(f"telemetry.cpu_power_exporter.source must be one of: {', '.join(sources)}")
 
         neighbours = [("telemetry.dcgm_exporter", self.telemetry.dcgm_exporter)]
         if self.observability.tachometer_enabled:
@@ -4190,7 +5003,11 @@ def installs_dynamo(config: SrtConfig) -> bool:
     dynamo frontend) and its dry-run display: dynamo is only installed when the
     dynamo frontend is selected and install isn't disabled.
     """
-    return config.frontend.type == "dynamo" and config.dynamo.install
+    from srtctl.frontends import FRONTEND_NONE, get_frontend
+
+    if config.frontend.type == FRONTEND_NONE:
+        return False
+    return get_frontend(config.frontend.type).runs_dynamo and config.dynamo.install
 
 
 def container_creation_env(config: SrtConfig) -> dict[str, str] | None:

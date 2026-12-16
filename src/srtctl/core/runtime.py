@@ -18,7 +18,8 @@ from typing import TYPE_CHECKING
 from srtctl.core.power.contract import CONTAINER_LOG_DIR
 from srtctl.ports import FRONTEND_PUBLIC_PORT
 
-from .config import get_srtslurm_setting
+from .config import cluster_port_bases, get_srtslurm_setting
+from .launcher import get_launcher
 from .slurm import (
     DEFAULT_CONTAINER_PREPARE_TIMEOUT_SECONDS,
     get_hostname_ip,
@@ -134,16 +135,6 @@ class Nodes:
             pools: ``(service name, node count)`` pairs for services that own
                    nodes, carved after the engine worker nodes in this order.
         """
-        dedicated_roles = [
-            role
-            for role, wanted in (
-                ("infra", etcd_nats_dedicated_node),
-                ("frontend", frontend_dedicated_node),
-                ("client", client_dedicated_node),
-            )
-            if wanted
-        ]
-
         het_lists = get_slurm_het_nodelists()
         if het_lists is not None:
             if frontend_dedicated_node or client_dedicated_node:
@@ -157,6 +148,37 @@ class Nodes:
         nodelist = get_slurm_nodelist()
         if not nodelist:
             raise RuntimeError("SLURM_NODELIST not set - are we running in SLURM?")
+        return cls.from_nodelist(
+            nodelist,
+            frontend_dedicated_node=frontend_dedicated_node,
+            client_dedicated_node=client_dedicated_node,
+            etcd_nats_dedicated_node=etcd_nats_dedicated_node,
+            colocate_dedicated_nodes=colocate_dedicated_nodes,
+            engine_nodes=engine_nodes,
+            pools=pools,
+        )
+
+    @classmethod
+    def from_nodelist(
+        cls,
+        nodelist: Sequence[str],
+        frontend_dedicated_node: bool = False,
+        client_dedicated_node: bool = False,
+        etcd_nats_dedicated_node: bool = False,
+        colocate_dedicated_nodes: bool = True,
+        engine_nodes: int | None = None,
+        pools: Sequence[tuple[str, int]] = (),
+    ) -> "Nodes":
+        """Carve an expanded, non-heterogeneous nodelist into roles; arguments as for ``from_slurm``."""
+        dedicated_roles = [
+            role
+            for role, wanted in (
+                ("infra", etcd_nats_dedicated_node),
+                ("frontend", frontend_dedicated_node),
+                ("client", client_dedicated_node),
+            )
+            if wanted
+        ]
 
         if not dedicated_roles:
             head = bench = infra = nodelist[0]
@@ -422,6 +444,11 @@ class RuntimeContext:
 
     # Frontend port (for benchmark endpoint)
     frontend_port: int = FRONTEND_PUBLIC_PORT
+    # Listener node from the frontend topology, supplied to worker command builders.
+    frontend_node: str | None = None
+    # Resolved endpoint override for a target service or the primary frontend in client mode.
+    benchmark_target_host: str | None = None
+    benchmark_target_port: int | None = None
 
     # Optional lustre->node-local model staging (see model.stage_dir)
     stage_dir: str | None = None
@@ -433,6 +460,27 @@ class RuntimeContext:
     dynamo: "DynamoConfig | None" = None
     # srtslurm.yaml release_nodes_before_postprocess: shrink the job to the batch host before post-processing.
     release_nodes_before_postprocess: bool = False
+    # srtslurm.yaml port_bases: first port per port kind, merged into the job's NodePortAllocator bases.
+    port_bases: dict[str, int] = field(default_factory=dict)
+    # output.spool_dir: this attempt's directory on the orchestrator's node that srun writes step logs to.
+    log_spool_dir: Path | None = None
+
+    @property
+    def benchmark_host(self) -> str:
+        """Resolved benchmark target host, with a ``localhost`` fallback."""
+        return self.benchmark_target_host or "localhost"
+
+    @property
+    def benchmark_port(self) -> int:
+        """Resolved benchmark target port, defaulting to ``frontend_port``."""
+        return self.benchmark_target_port if self.benchmark_target_port is not None else self.frontend_port
+
+    @property
+    def benchmark_endpoint(self) -> str:
+        """Base HTTP URL for benchmark runners (``http://<host>:<port>``)."""
+        from srtctl.core.ip_utils import url_host
+
+        return f"http://{url_host(self.benchmark_host)}:{self.benchmark_port}"
 
     @property
     def container_log_dir(self) -> Path:
@@ -463,9 +511,9 @@ class RuntimeContext:
             job_id: SLURM job ID
             log_dir_base: Base directory for logs (default: ./outputs)
         """
-        # Get nodes from SLURM
+        # Get nodes from the launcher (the Slurm allocation, or this machine)
         pools = [(svc.name, svc.nodes) for svc in config.pool_services if svc.nodes is not None]
-        nodes = Nodes.from_slurm(
+        nodes = get_launcher().nodes(
             frontend_dedicated_node=config.frontend.placement.dedicated,
             client_dedicated_node=config.benchmark.placement.dedicated,
             etcd_nats_dedicated_node=config.infra_dedicated_node,
@@ -594,6 +642,7 @@ class RuntimeContext:
             config.health_check.max_attempts * config.health_check.interval_seconds
         )
         release_nodes_before_postprocess = bool(get_srtslurm_setting("release_nodes_before_postprocess", False))
+        port_bases = cluster_port_bases()
         temp_context = cls(
             job_id=job_id,
             run_name=run_name,
@@ -618,6 +667,7 @@ class RuntimeContext:
             request_plane=config.dynamo.request_plane,
             dynamo=config.dynamo,
             release_nodes_before_postprocess=release_nodes_before_postprocess,
+            port_bases=port_bases,
         )
 
         # Expand FormattablePath mounts
@@ -625,6 +675,12 @@ class RuntimeContext:
             host_path = host_template.get_path(temp_context, ensure_exists=False)
             container_path = container_template.get_path(temp_context, make_absolute=False, ensure_exists=False)
             container_mounts[host_path] = container_path
+
+        log_spool_dir: Path | None = None
+        if config.output.spool_dir is not None:
+            # A requeued job keeps its job ID, so the attempt number keeps a previous attempt's leftovers apart.
+            attempt = os.environ.get("SLURM_RESTART_COUNT", "0")
+            log_spool_dir = Path(config.output.spool_dir) / f"{job_id}.{attempt}"
 
         return cls(
             job_id=job_id,
@@ -652,17 +708,23 @@ class RuntimeContext:
             request_plane=config.dynamo.request_plane,
             dynamo=config.dynamo,
             release_nodes_before_postprocess=release_nodes_before_postprocess,
+            port_bases=port_bases,
+            log_spool_dir=log_spool_dir,
         )
 
     @property
-    def worker_model_arg(self) -> str:
-        """Model path passed to the serving worker: the staged node-local path
-        when model staging is enabled, else the "/model" mount (or the HF id)."""
+    def shared_model_arg(self) -> str:
+        """Shared container model path or HF ID, also available to gateway tokenizers."""
         if self.is_hf_model:
             return self.hf_snapshot_path or str(self.model_path)
-        if self.staged_model_path is not None:
-            return str(self.staged_model_path)
         return str(self.container_model_path or "/model")
+
+    @property
+    def worker_model_arg(self) -> str:
+        """Worker model path, using node-local staging when enabled for a local model."""
+        if not self.is_hf_model and self.staged_model_path is not None:
+            return str(self.staged_model_path)
+        return self.shared_model_arg
 
     def format_string(self, template: str, **extra_kwargs) -> str:
         """Format a template string with runtime values.

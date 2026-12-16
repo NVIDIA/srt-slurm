@@ -394,11 +394,13 @@ class TestCustomBenchmarkRunner:
         dynamo_sidecar=False,
         trtllm_config=None,
         engine_args=None,
+        backend=None,
     ):
         from types import SimpleNamespace
 
         from srtctl.backends import TRTLLMBackend
         from srtctl.cli.mixins.benchmark_stage import BenchmarkStageMixin
+        from srtctl.core.schema import FrontendConfig
 
         class Stage(BenchmarkStageMixin):
             @property
@@ -417,7 +419,9 @@ class TestCustomBenchmarkRunner:
         def get_environment_for_mode(mode):
             return dict(mode_environments.get(mode, {}))
 
-        if backend_type == "trtllm":
+        if backend is not None:
+            backend_type = backend.type
+        elif backend_type == "trtllm":
             from srtctl.core.schema import RoleConfig
 
             backend = TRTLLMBackend(
@@ -445,15 +449,18 @@ class TestCustomBenchmarkRunner:
                 aggregated_environment=aggregated_environment or {},
                 get_config_for_mode=get_config_for_mode,
                 get_environment_for_mode=get_environment_for_mode,
+                owns_dp_ranks=lambda process: False,
             )
 
         stage = Stage()
         stage.config = SimpleNamespace(
-            benchmark=SimpleNamespace(type=benchmark_type, aiperf_package=None, placement=PlacementConfig()),
+            benchmark=SimpleNamespace(
+                type=benchmark_type, aiperf_package=None, placement=PlacementConfig(), target_service=None
+            ),
             backend=backend,
             backend_type=backend_type,
             dynamo=SimpleNamespace(sidecar=dynamo_sidecar),
-            frontend=SimpleNamespace(type=frontend_type, placement=PlacementConfig()),
+            frontend=FrontendConfig(type=frontend_type),
             profiling=SimpleNamespace(enabled=False),
             topology=SimpleNamespace(num_agg=sum(p.endpoint_mode == "agg" and p.is_leader for p in processes)),
             telemetry=SimpleNamespace(enabled=False),
@@ -461,6 +468,8 @@ class TestCustomBenchmarkRunner:
         stage.runtime = SimpleNamespace(
             environment=environment or {},
             frontend_port=8000,
+            head_node_ip="ip-head-node",
+            benchmark_target_host=None,
             network_interface="ibp1s0",
             nodes=SimpleNamespace(head="head-node"),
         )
@@ -563,6 +572,75 @@ class TestCustomBenchmarkRunner:
         env = self._custom_env({"prefill": {"tp-size": 8}, "decode": {"tp-size": 8}})
 
         assert env["AIPERF_SERVER_METRICS_URLS"] == "http://ip-node-p0:7500/metrics,http://ip-node-d0:7504/metrics"
+
+    @pytest.mark.parametrize(
+        "dp_launch_mode,decode,nodes,owners",
+        [
+            # DEP8 on two 4-GPU nodes: each node's worker serves and counts DP ranks 0-3 or 4-7.
+            ("per_node", {"data-parallel-size": 8}, 2, [0, 1]),
+            ("per_gpu", {"data-parallel-size": 8}, 2, list(range(8))),
+            # A TP4 replica exactly fills a node.
+            ("per_node", {"tensor-parallel-size": 4, "data-parallel-size": 2}, 2, [0, 1]),
+            # Replicas spanning nodes, by TP, PP or PCP: the follower nodes run headless.
+            ("per_node", {"tensor-parallel-size": 8, "data-parallel-size": 2}, 4, [0]),
+            ("per_node", {"tensor-parallel-size": 2, "pipeline-parallel-size": 4, "data-parallel-size": 2}, 4, [0]),
+            (
+                "per_node",
+                {"tensor-parallel-size": 4, "prefill-context-parallel-size": 2, "data-parallel-size": 2},
+                4,
+                [0],
+            ),
+            # No data parallelism: one TP8 engine.
+            ("per_node", {"tensor-parallel-size": 8}, 2, [0]),
+            ("per_gpu", {"tensor-parallel-size": 8}, 2, [0]),
+        ],
+        ids=["dep8-per-node", "dep8-per-gpu", "tp4-dp2", "tp8-dp2", "pp4-dp2", "pcp2-dp2", "tp8", "tp8-per-gpu"],
+    )
+    def test_vllm_custom_metrics_scrape_followers_that_own_dp_ranks(self, dp_launch_mode, decode, nodes, owners):
+        from unittest.mock import patch
+
+        from srtctl.backends import VLLMBackend
+        from srtctl.benchmarks.custom import CustomBenchmarkRunner
+        from srtctl.core.schema import RoleConfig
+        from srtctl.core.topology import Endpoint
+
+        backend = VLLMBackend(
+            dp_launch_mode=dp_launch_mode,
+            roles={"prefill": RoleConfig(args={"tensor-parallel-size": 4}), "decode": RoleConfig(args=decode)},
+        )
+        endpoints = [
+            Endpoint("prefill", 0, ("node-p0",), frozenset(range(4))),
+            Endpoint("decode", 0, tuple(f"node-d{i}" for i in range(nodes)), frozenset(range(4))),
+        ]
+        processes = backend.endpoints_to_processes(endpoints, frontend_type="dynamo")
+        stage = self._benchmark_stage("dynamo", processes, backend=backend)
+        with patch(
+            "srtctl.cli.mixins.benchmark_stage.get_hostname_ip",
+            side_effect=lambda node, interface: f"ip-{node}",
+        ):
+            env = stage._get_benchmark_env(CustomBenchmarkRunner())
+
+        decode_processes = [p for p in processes if p.endpoint_mode == "decode"]
+        # Routing still targets logical leaders; only metrics include follower ranks.
+        assert env["SRT_DECODE_ENDPOINTS"] == f"ip-node-d0:{decode_processes[0].sys_port}"
+        assert env["AIPERF_SERVER_METRICS_URLS"].split(",") == [
+            f"http://ip-{p.node}:{p.sys_port}/metrics" for p in [processes[0], *(decode_processes[i] for i in owners)]
+        ]
+
+    @pytest.mark.parametrize("dp_launch_mode", ["per_node", "per_gpu"])
+    def test_vllm_engine_without_data_parallelism_owns_no_dp_ranks(self, dp_launch_mode):
+        from srtctl.backends import VLLMBackend
+        from srtctl.core.schema import RoleConfig
+        from srtctl.core.topology import Endpoint
+
+        backend = VLLMBackend(
+            dp_launch_mode=dp_launch_mode, roles={"agg": RoleConfig(args={"tensor-parallel-size": 4})}
+        )
+        [process] = backend.endpoints_to_processes(
+            [Endpoint("agg", 0, ("node0",), frozenset(range(4)))], frontend_type="dynamo"
+        )
+
+        assert not backend.owns_dp_ranks(process)
 
     def test_disaggregated_worker_endpoints_use_logical_leaders(self):
         from unittest.mock import patch
@@ -1158,6 +1236,7 @@ class TestSGLangBenchRunner:
         runner = SGLangBenchRunner()
         runtime = MagicMock()
         runtime.frontend_port = 8000
+        runtime.benchmark_endpoint = "http://localhost:8000"
 
         config = SrtConfig(
             name="test",
@@ -1285,6 +1364,7 @@ class TestTraceReplayRunner:
         runner = TraceReplayRunner()
         runtime = MagicMock()
         runtime.frontend_port = 8000
+        runtime.benchmark_endpoint = "http://localhost:8000"
         runtime.is_hf_model = False
         runtime.worker_model_arg = "/model"
 
@@ -1542,6 +1622,7 @@ class TestAgentPerfRunner:
         runner = get_runner("agentperf")
         runtime = MagicMock()
         runtime.frontend_port = 8000
+        runtime.benchmark_endpoint = "http://localhost:8000"
         config = self._config(
             agentperf_client_dir="/agentperf-client",
             agentperf_config="/workload/agentperf.yaml",
@@ -1565,6 +1646,7 @@ class TestAgentPerfRunner:
         runner = get_runner("agentperf")
         runtime = MagicMock()
         runtime.frontend_port = 8000
+        runtime.benchmark_endpoint = "http://localhost:8000"
         config = self._config(
             agentperf_client_dir="/agentperf-client",
             agentperf_config="/workload/agentperf.yaml",
@@ -1638,6 +1720,7 @@ class TestLMEvalRunner:
         runner = LMEvalRunner()
         runtime = MagicMock()
         runtime.frontend_port = 8000
+        runtime.benchmark_endpoint = "http://localhost:8000"
 
         config = MagicMock()
         cmd = runner.build_command(config, runtime)
@@ -1688,6 +1771,7 @@ class TestGSM8KRunner:
         runner = get_runner("gsm8k")
         runtime = MagicMock()
         runtime.frontend_port = 8000
+        runtime.benchmark_endpoint = "http://localhost:8000"
 
         cmd = runner.build_command(self._sglang_config(), runtime)
         assert cmd == [
@@ -1710,6 +1794,8 @@ class TestGSM8KRunner:
         runner = get_runner("gsm8k")
         runtime = MagicMock()
         runtime.frontend_port = 8000
+        runtime.benchmark_host = "localhost"
+        runtime.benchmark_port = 8000
 
         cmd = runner.build_command(self._vllm_config(), runtime)
         assert cmd == [
@@ -1732,6 +1818,8 @@ class TestGSM8KRunner:
         runner = get_runner("gsm8k")
         runtime = MagicMock()
         runtime.frontend_port = 9001
+        runtime.benchmark_host = "localhost"
+        runtime.benchmark_port = 9001
 
         cmd = runner.build_command(
             self._vllm_config(num_examples=100, max_tokens=2048, num_shots=8, temperature=0.6, repeat=5),
@@ -2057,17 +2145,14 @@ class TestRunPostEval:
         assert result == 1
 
     def test_eval_only_health_check_fails(self):
-        """Returns 1 when health check fails in eval-only mode."""
-        import os
+        """Returns False when health check fails in eval-only mode."""
         import threading
         from unittest.mock import patch
 
         orch = self._make_orchestrator()
         stop = threading.Event()
-        with patch.dict(os.environ, {"EVAL_ONLY": "true"}, clear=False):
-            with patch.object(orch, "_wait_for_service_ready", return_value=False):
-                result = orch._run_post_eval(stop)
-        assert result == 1
+        with patch.object(orch, "_wait_for_service_ready", return_value=False):
+            assert orch._wait_for_eval_ready(stop) is False
 
     def test_runner_not_available(self):
         """Returns 1 when lm-eval runner is not registered."""
@@ -2140,6 +2225,8 @@ class TestRunPostEval:
             patch("srtctl.cli.do_sweep.wait_for_port", return_value=True) as port_ready,
             patch("srtctl.cli.do_sweep.start_srun_process", return_value=proc) as launch,
         ):
+            if eval_only:
+                assert orch._wait_for_eval_ready(threading.Event())
             assert orch._run_post_eval(threading.Event()) == 0
         return model_ready, port_ready, launch.call_args.kwargs
 
@@ -2184,6 +2271,20 @@ class TestRunPostEval:
         assert launch["step_name"] == "eval"
         assert launch["command"][2] == f"http://localhost:{topology.public_port}"
         assert launch["command"][1] == ("/eval.sh" if custom_command else "/srtctl-benchmarks/lm-eval/bench.sh")
+
+    @pytest.mark.parametrize("image", [None, "/images/eval.sqsh"], ids=["model-container", "post-eval-image"])
+    def test_eval_runs_in_the_post_eval_image(self, image):
+        """post_eval.container_image replaces model.container for the eval step only."""
+        from dataclasses import replace
+
+        from srtctl.core.schema import PostEvalConfig
+
+        orch = self._make_orchestrator()
+        orch.config = replace(orch.config, post_eval=PostEvalConfig(container_image=image))
+
+        _, _, launch = self._run_eval_with_endpoint_probes(orch, eval_only=True)
+
+        assert launch["container_image"] == (image or str(orch.runtime.container_image))
 
     def test_eval_uses_the_frontend_heterogeneous_component(self):
         """A frontend on the decode side launches eval in the decode Slurm component."""
@@ -2372,7 +2473,10 @@ class TestSweepRunEvalIntegration:
                 mock_head.return_value = MagicMock()
                 with patch.object(orch, "start_all_workers", return_value={}):
                     with patch.object(orch, "start_frontend", return_value=[]):
-                        with patch.object(orch, "_run_post_eval", return_value=0) as mock_eval:
+                        with (
+                            patch.object(orch, "_wait_for_eval_ready", return_value=True),
+                            patch.object(orch, "_run_post_eval", return_value=0) as mock_eval,
+                        ):
                             with patch.object(orch, "run_benchmark") as mock_bench:
                                 with patch.object(orch, "run_postprocess"):
                                     with patch("srtctl.cli.do_sweep.StatusReporter") as mock_reporter_cls:
@@ -2418,7 +2522,10 @@ class TestSweepRunEvalIntegration:
                 mock_head.return_value = MagicMock()
                 with patch.object(orch, "start_all_workers", return_value={}):
                     with patch.object(orch, "start_frontend", return_value=[]):
-                        with patch.object(orch, "_run_post_eval", return_value=1):
+                        with (
+                            patch.object(orch, "_wait_for_eval_ready", return_value=True),
+                            patch.object(orch, "_run_post_eval", return_value=1),
+                        ):
                             with patch.object(orch, "run_postprocess"):
                                 with patch("srtctl.cli.do_sweep.StatusReporter") as mock_reporter_cls:
                                     mock_reporter_cls.from_config.return_value = MagicMock()

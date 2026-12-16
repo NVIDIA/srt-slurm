@@ -17,7 +17,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from srtctl.backends.trtllm import TRTLLMMooncakeKVStoreConfig
 from srtctl.backends.vllm import VLLMBackend, VLLMMooncakeKVStoreConfig
 from srtctl.ports import ETCD_CLIENT_PORT, NATS_PORT
 from srtctl.services.config import ServiceConfig, ServicePlacementConfig
@@ -58,7 +57,15 @@ def nats_implied_reasons(config: SrtConfig) -> list[str]:
     or a ``nats`` service entry with ``options.max_payload_mb`` (a knob that only means
     anything with NATS).
     """
-    if getattr(config.frontend, "type", None) != "dynamo":
+    frontend_type = getattr(config.frontend, "type", None)
+    if not frontend_type or frontend_type == "none":
+        return []
+    from srtctl.frontends import get_frontend
+
+    try:
+        if not get_frontend(frontend_type).runs_dynamo:
+            return []
+    except ValueError:
         return []
     dynamo = getattr(config, "dynamo", None)
     reasons = [
@@ -141,14 +148,10 @@ def implied_services(config: SrtConfig) -> list[EffectiveService]:
     mooncake_cfg = config.backend.mooncake_kv_store
     if mooncake_cfg is not None:
         options = {}
-        if isinstance(mooncake_cfg, VLLMMooncakeKVStoreConfig):
-            if mooncake_cfg.store_config:
-                options["store_config"] = dict(mooncake_cfg.store_config)
-            if mooncake_cfg.device_names_by_gpu:
-                options["device_names_by_gpu"] = list(mooncake_cfg.device_names_by_gpu)
-        elif isinstance(mooncake_cfg, TRTLLMMooncakeKVStoreConfig):
-            if mooncake_cfg.store_config:
-                options["store_config"] = dict(mooncake_cfg.store_config)
+        if mooncake_cfg.store_config:
+            options["store_config"] = dict(mooncake_cfg.store_config)
+        if isinstance(mooncake_cfg, VLLMMooncakeKVStoreConfig) and mooncake_cfg.device_names_by_gpu:
+            options["device_names_by_gpu"] = list(mooncake_cfg.device_names_by_gpu)
         implied.append(
             EffectiveService(
                 ServiceConfig(

@@ -141,7 +141,7 @@ use_bash_wrapper: False
 command: |
     tachometer-scraper --config <output>/logs/tachometer_config.toml --local-dir <output>/logs/tachometer/local --sync-interval 120
 
-## <unnamed>
+## benchmark
 nodelist: node-01
 output: <output>/logs/benchmark.out
 container_image: sglang
@@ -163,6 +163,7 @@ env_to_set:
     PROFILE_WORKER_PORT: 6100
     SGLANG_TORCH_PROFILER_DIR: /logs/profiles
     SRTCTL_FRONTEND_TYPE: sglang-router
+    SRTCTL_PROFILE_CONTROL_PREFIX:
     SRT_FRONTEND_HOST: 127.0.0.1
     SRT_FRONTEND_PORT: 8000
 command: |

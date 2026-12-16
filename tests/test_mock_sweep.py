@@ -82,6 +82,91 @@ def _write_config(tmp_path: Path) -> Path:
     return cfg
 
 
+@pytest.mark.parametrize(
+    ("load_balancer", "worker_count", "last_replica_ready"),
+    [("client", 4, True), ("client", 4, False), ("client", 1, True), ("nginx", 4, True)],
+)
+def test_frontend_load_balancing_and_benchmark_targets(
+    tmp_path: Path, load_balancer: str, worker_count: int, last_replica_ready: bool
+) -> None:
+    config = deepcopy(MINIMAL_CONFIG)
+    config["roles"]["agg"] = {"nodes": worker_count, "workers": worker_count}
+    config["frontend"] = {"load_balancer": load_balancer, "num_additional_frontends": 1}
+    config["health_check"] = {"max_attempts": 3, "interval_seconds": 2}
+    if load_balancer == "client":
+        config["benchmark"]["env"] = {
+            "AIPERF_SERVER_URL": "$SRT_FRONTEND_URLS",
+            "BRACED_ALIAS": "${SRT_FRONTEND_URLS}",
+            "LITERAL": "$OTHER_VARIABLE",
+        }
+    config_path = tmp_path / "recipe.yaml"
+    config_path.write_text(yaml.safe_dump(config))
+
+    launches = []
+    probes = []
+    wait_for_service_ready = SweepOrchestrator._wait_for_service_ready
+
+    def probe(*, host, port, timeout, **kwargs):
+        probes.append((host, port, timeout))
+        return host != "node2" or last_replica_ready
+
+    def check_readiness(orchestrator, stop_event):
+        with (
+            patch("srtctl.cli.mixins.benchmark_stage.wait_for_model", side_effect=probe),
+            patch("srtctl.cli.mixins.benchmark_stage.time") as clock,
+        ):
+            # The first readiness probe uses up the shared time budget.
+            clock.monotonic.side_effect = [0.0, 6.01, 6.02]
+            return wait_for_service_ready(orchestrator, stop_event)
+
+    nodes = tuple(f"node{i}" for i in range(worker_count))
+    ips = {node: f"10.0.0.{i + 1}" for i, node in enumerate(nodes)}
+    output_dir = tmp_path / "output"
+    with patch.object(SweepOrchestrator, "_wait_for_service_ready", check_readiness):
+        exit_code = run_mock_sweep(
+            config_path=config_path,
+            output_dir=output_dir,
+            job_id="42042",
+            options=MockOptions(
+                child_duration_s=0,
+                phase_pause_s=0,
+                nodelist=nodes,
+                hostname_ips=ips,
+                on_srun=launches.append,
+            ),
+        )
+
+    use_nginx = load_balancer == "nginx"
+    router_nodes = ["node1", "node2"] if worker_count > 1 else ["node0"]
+    api_nodes = ["node0"] if use_nginx else router_nodes
+    frontend_port = 8180 if use_nginx else 8000
+    frontend_calls = [call for call in launches if call.get("step_name", "").startswith("frontend_")]
+    assert [call["nodelist"][0] for call in frontend_calls] == router_nodes
+    assert all(f"--http-port={frontend_port}" in call["command"] for call in frontend_calls)
+    assert any(call.get("step_name") == "nginx" for call in launches) is use_nginx
+    assert (output_dir / "logs" / "nginx.conf").exists() is use_nginx
+    assert probes == [(node, 8000, 6.0 if i == 0 else 2.0) for i, node in enumerate(api_nodes)]
+
+    benchmark_calls = [call for call in launches if call.get("step_name") == "benchmark"]
+    if not last_replica_ready:
+        assert exit_code == 1
+        assert not benchmark_calls
+        assert not (output_dir / "logs" / "server_ready.json").exists()
+        return
+
+    assert exit_code == 0
+    (benchmark_call,) = benchmark_calls
+    env = benchmark_call["env_to_set"]
+    assert env["SRT_FRONTEND_HOST"] == ips[api_nodes[0]]
+    assert env["SRT_FRONTEND_PORT"] == "8000"
+    if use_nginx:
+        assert "SRT_FRONTEND_URLS" not in env
+    else:
+        urls = ",".join(f"http://{ips[node]}:8000" for node in api_nodes)
+        assert env["SRT_FRONTEND_URLS"] == env["AIPERF_SERVER_URL"] == env["BRACED_ALIAS"] == urls
+        assert env["LITERAL"] == "$OTHER_VARIABLE"
+
+
 @pytest.mark.parametrize("reuse", [False, True])
 @pytest.mark.parametrize(
     ("cluster_budget", "recipe_budget", "expected"),
@@ -208,7 +293,7 @@ def test_mock_worker_restart_preserves_role_launch_settings_and_records_exhausti
     output_dir = tmp_path / "outputs" / "42042"
     launches = []
 
-    def kill_and_reconcile(self, registry, stop_event, reporter):
+    def kill_and_reconcile(self, registry, stop_event, reporter, supervisor=None):
         reconcile = monitor.call_args.kwargs["reconcile"]
         original = registry.get_process("agg_0_mock-node-01")
         assert original is not None and original.supervised
@@ -279,7 +364,7 @@ def test_mock_failed_relaunch_after_a_clean_exit_tracks_and_stops_partial_worker
     config_path.write_text(yaml.safe_dump(config))
     output_dir = tmp_path / "outputs" / "42042"
 
-    def fail_and_reconcile(self, registry, stop_event, reporter):
+    def fail_and_reconcile(self, registry, stop_event, reporter, supervisor=None):
         reconcile = monitor.call_args.kwargs["reconcile"]
         for node in ("mock-node-01", "mock-node-02"):
             original = registry.get_process(f"agg_0_{node}")
@@ -333,7 +418,7 @@ def test_mock_direct_replacement_becomes_ready_on_its_public_port(tmp_path: Path
     config_path.write_text(yaml.safe_dump(config))
     output_dir = tmp_path / "outputs" / "42042"
 
-    def restart_and_probe(self, registry, stop_event, reporter):
+    def restart_and_probe(self, registry, stop_event, reporter, supervisor=None):
         reconcile = monitor.call_args.kwargs["reconcile"]
         reconcile.__self__.probe_interval = 0
         original = registry.get_process("agg_0_mock-node-01")
@@ -374,7 +459,7 @@ def test_mock_weight_cache_daemons_survive_an_engine_relaunch(tmp_path: Path) ->
     output_dir = tmp_path / "outputs" / "42042"
     launches = []
 
-    def restart_engine(self, registry, stop_event, reporter):
+    def restart_engine(self, registry, stop_event, reporter, supervisor=None):
         reconcile = monitor.call_args.kwargs["reconcile"]
         supervisor = reconcile.__self__
         clock = [0.0]
@@ -482,6 +567,23 @@ def test_mock_sweep_postprocesses_and_propagates_exit_code(tmp_path: Path, bench
     assert (output_dir / "recipe.lock.yaml").is_file(), "post-processing still runs"
     # Guard against reintroducing dashboard artifacts into automatic post-processing.
     assert not list((output_dir / "logs").glob("perf_dashboard*"))
+
+
+def test_mock_sweep_writes_failure_file_on_benchmark_failure(tmp_path: Path) -> None:
+    cfg = _write_config(tmp_path)
+    output_dir = tmp_path / "outputs" / "42047"
+
+    with patch.object(SweepOrchestrator, "_run_benchmark_script", return_value=7):
+        exit_code = run_mock_sweep(
+            config_path=cfg,
+            output_dir=output_dir,
+            job_id="42047",
+            options=MockOptions(child_duration_s=0.05, phase_pause_s=0.01),
+        )
+
+    assert exit_code == 7
+    first = json.loads((output_dir / "logs" / "failures.jsonl").read_text().splitlines()[0])
+    assert first["code"] == "benchmark_failed"
 
 
 def test_run_mock_sweep_drives_full_status_timeline(tmp_path: Path) -> None:

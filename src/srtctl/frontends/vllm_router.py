@@ -5,14 +5,16 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from srtctl.core.health import WorkerHealthResult, probe_http_ok
-from srtctl.frontends.base import logical_health_expectations, register_frontend
+from srtctl.frontends.base import frontend_arg_names, logical_health_expectations, register_frontend
 from srtctl.frontends.static_router import RouterWorker, StaticRouterFrontend, setup_script_preamble
+from srtctl.frontends.vllm_common import validate_mooncake_workers
 from srtctl.ports import VLLM_DISCOVERY_PORT
 
 if TYPE_CHECKING:
+    from srtctl.core.runtime import RuntimeContext
     from srtctl.core.topology import Process
 
 
@@ -39,6 +41,18 @@ def routed_process_dp_size(backend: Any, process: Process) -> int:
     return local_gpu_count // replica_size
 
 
+def _connector_pairs_dp_ranks(config: Any) -> bool:
+    """Whether prefill and decode both run only a connector that returns its DP rank's transfer target.
+
+    For NIXL pull mode, each prefill rank returns its own engine ID, host, and
+    side-channel port in ``kv_transfer_params`` (vllm-project/vllm 1bafc737
+    ``pull_scheduler.py``), and Router forwards them unchanged
+    (vllm-project/router 305549cf2f ``vllm_pd_router.rs``), so pools with
+    different DP sizes need no Router expansion.
+    """
+    return all(config.backend_for_role(mode).pairs_dp_ranks_in_transfer_params(mode) for mode in ("prefill", "decode"))
+
+
 def node_local_data_parallel_size(config: Any, backend_processes: list[Process]) -> int:
     """Return Router's single DP expansion factor for all advertised URLs."""
     routable = [process for process in backend_processes if process.http_port > 0]
@@ -55,6 +69,8 @@ def node_local_data_parallel_size(config: Any, backend_processes: list[Process])
     routed_sizes = {
         routed_process_dp_size(config.backend_for_role(process.endpoint_mode), process) for process in routable
     }
+    if len(routed_sizes) > 1 and _connector_pairs_dp_ranks(config):
+        return 1
     if len(routed_sizes) > 1:
         sizes = ", ".join(str(size) for size in sorted(routed_sizes))
         raise ValueError(f"vLLM Router requires one uniform node-local DP expansion factor; derived {sizes}")
@@ -67,6 +83,8 @@ class VLLMRouterFrontend(StaticRouterFrontend):
 
     type: ClassVar[str] = "vllm-router"
     required_backend: ClassVar[str | None] = "vllm"
+    moriio_routing: ClassVar[Literal["discovery", "static"] | None] = "discovery"
+    supports_mooncake_bootstrap: ClassVar[bool] = True
     # Router expands each node-local hybrid-LB pool into its DP ranks itself.
     expands_node_local_dp: ClassVar[bool] = True
     executable: ClassVar[tuple[str, ...]] = ("vllm-router",)
@@ -78,7 +96,9 @@ class VLLMRouterFrontend(StaticRouterFrontend):
 
         Every routable worker must be an independently addressable ``vllm serve``
         (``per_node`` DP), its GPU count must equal DP*TP*PP*PCP, and every pool
-        must derive the same ``--intra-node-data-parallel-size``.
+        must derive the same ``--intra-node-data-parallel-size``, unless both
+        roles run a connector whose prefill returns its DP rank's transfer
+        target, in which case differing pools route with no expansion.
         """
         resources = config.topology
         endpoint_gpu_counts: dict[str, int] = {
@@ -131,6 +151,8 @@ class VLLMRouterFrontend(StaticRouterFrontend):
         # A single global Router expansion cannot express later pools' DP-rank offsets.
         # Match node_local_data_parallel_size: any multi-node pool disables expansion.
         expansions = {1} if has_multinode_pools else set(expansion_by_mode.values())
+        if len(expansions) > 1 and _connector_pairs_dp_ranks(config):
+            expansions = {1}
         if len(expansions) > 1:
             detail = ", ".join(f"{mode}={size}" for mode, size in expansion_by_mode.items())
             raise ValueError(
@@ -157,6 +179,27 @@ class VLLMRouterFrontend(StaticRouterFrontend):
 
         if config.backend.discovers_workers():
             self._validate_discovery(config)
+        elif any(
+            config.backend.bootstrap_port_env(mode) is not None for mode, count in endpoint_gpu_counts.items() if count
+        ):
+            self._validate_bootstrap(config)
+
+    def _validate_bootstrap(self, config: Any) -> None:
+        """Rules for a connector whose prefill bootstrap server the Router queries (Mooncake).
+
+        The Router hands each decode request the prefill's engine ID, so both roles
+        run the connector, and it runs one ``--kv-connector`` for every pair.
+        """
+        validate_mooncake_workers(config)
+        backend = config.backend
+        frontend_args = {str(key).replace("_", "-"): value for key, value in (config.frontend.args or {}).items()}
+        configured = frontend_args.get("kv-connector")
+        derived = backend.bootstrap_connector("prefill")
+        if configured is not None and str(configured) != derived:
+            raise ValueError(
+                f"frontend.args.kv-connector conflicts with the workers' connector: configured {configured}, "
+                f"derived {derived}"
+            )
 
     def _validate_discovery(self, config: Any) -> None:
         """Rules for a discovery connector (MoRI-IO): both roles on it, one router on the head node, a P/D topology.
@@ -172,6 +215,17 @@ class VLLMRouterFrontend(StaticRouterFrontend):
             raise ValueError(
                 "a discovery connector must be set on both prefill and decode so the roles find each other "
                 f"through the Router; got {names}"
+            )
+        try:
+            read_modes = {mode: backend.discovery_read_mode(mode) for mode in rows}
+        except TypeError as exc:
+            raise ValueError(str(exc)) from exc
+        # The Router keeps the first registered transfer_mode and drops workers that disagree,
+        # so the other role never registers.
+        if read_modes["prefill"] != read_modes["decode"]:
+            raise ValueError(
+                "MoRI-IO prefill and decode must set the same read_mode; "
+                f"got prefill={read_modes['prefill']}, decode={read_modes['decode']}"
             )
         if config.topology.num_agg:
             raise ValueError(
@@ -256,10 +310,11 @@ class VLLMRouterFrontend(StaticRouterFrontend):
         config: Any,
         backend: Any,
         backend_processes: list[Process],
+        runtime: RuntimeContext | None = None,
     ) -> list[str]:
         """Derive topology- and health-related Router arguments."""
         frontend_args = config.frontend.args or {}
-        normalized_frontend_args = {str(key).replace("_", "-") for key in frontend_args}
+        normalized_frontend_args = frontend_arg_names(frontend_args)
         managed_args: list[str] = []
 
         local_dp_size = node_local_data_parallel_size(config, backend_processes)
@@ -279,16 +334,39 @@ class VLLMRouterFrontend(StaticRouterFrontend):
             health_check = config.health_check
             timeout_seconds = health_check.max_attempts * health_check.interval_seconds
             managed_args.extend(["--worker-startup-timeout-secs", str(timeout_seconds)])
+        if self.queries_prefill_bootstrap(backend) and "kv-connector" not in normalized_frontend_args:
+            managed_args.extend(["--kv-connector", backend.bootstrap_connector("prefill")])
         return managed_args
+
+    def waits_for_workers_before_start(self, backend: Any) -> bool:
+        """Wait for KV registration before the Router caches the prefill bootstrap answer.
+
+        The Router reads each prefill's bootstrap ``/query`` once, while it starts, and
+        keeps the answer (vllm-project/router db02f358, ``VllmPDRouter::new``). It exits
+        when the server does not answer within 30 retries (about 4.5 minutes), and an
+        answer from before the prefill's workers registered (in ``register_kv_caches``,
+        vllm-project/vllm 96710245) holds no engine IDs, so decode requests then carry no
+        ``kv_transfer_params`` and decode recomputes every prompt.
+        """
+        return self.queries_prefill_bootstrap(backend)
 
     def discovers_workers(self, backend: Any) -> bool:
         """Discovery mode when the P/D connector registers workers with the Router instead of being listed."""
         return backend.discovers_workers()
 
+    def queries_prefill_bootstrap(self, backend: Any) -> bool:
+        """Whether the Router reads each prefill's engine IDs from its bootstrap server (Mooncake)."""
+        return backend.bootstrap_port_env("prefill") is not None
+
     def worker_bootstrap_port(self, backend: Any, process: Process) -> int | None:
-        """Advertise vLLM's NIXL side-channel port for static P/D routing; discovered workers bring their own."""
+        """Advertise vLLM's NIXL side-channel port for static P/D routing; discovered workers bring their own.
+
+        A Mooncake prefill uses its engine's separately allocated bootstrap port.
+        """
         if self.discovers_workers(backend):
             return None
+        if self.queries_prefill_bootstrap(backend):
+            return process.bootstrap_port
         return process.nixl_port
 
     def health_expectations(self, config: Any, processes: list[Process] | None) -> tuple[int, int, str]:

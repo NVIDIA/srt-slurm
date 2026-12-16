@@ -28,6 +28,10 @@ if TYPE_CHECKING:
 
 WorkerMode: TypeAlias = Literal["prefill", "decode", "agg"]
 
+# The Mooncake client config srtslurm renders from the mooncake-master service's
+# options.store_config into log_dir at job start; log_dir is /logs in every worker.
+MOONCAKE_STORE_CONFIG_FILENAME = "mooncake_store_config.json"
+
 
 class BackendType(str, Enum):
     """Supported backend types."""
@@ -168,6 +172,14 @@ class Backend(ABC):
     #: Environment that turns on the engine's own NVTX ranges; the automatic nsys
     #: preset (``observability.nsys``) sets it on every worker it wraps.
     nvtx_environment: ClassVar[Mapping[str, str]] = {}
+    #: Semantic process target name (``main``, ``engine``, ``rank``) -> cmdline
+    #: substring matched on the worker node by ``kill`` (with ``process:``) and
+    #: ``freeze`` chaos events.
+    fault_process_targets: ClassVar[Mapping[str, str]] = {}
+
+    def fault_process_target(self, target: str) -> str | None:
+        """Resolve a semantic process target (``main``, ``engine``, or ``rank``) to a cmdline substring."""
+        return self.fault_process_targets.get(target)
 
     @property
     @abstractmethod
@@ -294,6 +306,14 @@ class Backend(ABC):
         """
         return {}
 
+    def get_kv_events_config_for_mode(self, mode: WorkerMode) -> dict[str, Any] | None:
+        """``roles.<role>.kv_events`` for a worker mode over the engine's defaults; None when it publishes none.
+
+        A worker gets an allocated KV-events port whether or not its role
+        publishes, so this, not ``Process.kv_events_port``, says whether it does.
+        """
+        return None
+
     def get_mooncake_worker_env(
         self, infra_node_ip: str, local_hostname: str, mode: WorkerMode | None = None
     ) -> dict[str, str]:
@@ -326,8 +346,9 @@ class Backend(ABC):
         """Mooncake client configs to write into log_dir before workers start, by file name.
 
         log_dir is mounted at /logs in every worker, where get_mooncake_worker_env
-        points MOONCAKE_CONFIG_PATH. Empty for an engine that reads its Mooncake
-        settings from the MOONCAKE_* environment instead (SGLang).
+        points the engine's config path variable (MOONCAKE_CONFIG_PATH; SGLang's
+        HiCache client: SGLANG_HICACHE_MOONCAKE_CONFIG_PATH). Empty for an engine
+        that reads its Mooncake settings from the MOONCAKE_* environment instead.
         ``served_model_name`` is the name the workers serve, for engines that key the
         pool by the model.
         """
@@ -355,6 +376,28 @@ class Backend(ABC):
 
         A static router reads it to advertise ``grpc://`` worker URLs. Defaults
         to ``False``; override for an engine with a gRPC server.
+        """
+        return False
+
+    def direct_worker_scheme(self, mode: WorkerMode) -> str:
+        """URL transport of the engine's native workers behind a static router."""
+        return "grpc" if self.is_grpc_mode(mode) else "http"
+
+    def router_worker_address(self, process: "Process", frontend_node: str | None = None) -> tuple[str, int] | None:
+        """Listener node and port advertised to a router, or None for an unrouted rank.
+
+        Native HTTP/gRPC listeners belong to the worker node. Engines whose
+        connections terminate at the gateway override this without changing
+        the physical worker's node or HTTP port.
+        """
+        return (process.node, process.http_port) if process.http_port > 0 else None
+
+    def owns_dp_ranks(self, process: "Process") -> bool:
+        """Whether this worker process runs data-parallel ranks of its own and exports their metrics.
+
+        A custom benchmark gets one metrics URL per logical worker leader, plus
+        every follower for which this is true. Defaults to ``False``: a
+        follower rank reports through its leader.
         """
         return False
 

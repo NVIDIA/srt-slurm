@@ -67,7 +67,7 @@ env_to_set:
     TRANSFORMERS_OFFLINE: 1
     TRTLLM_DSA_INDEXER_BF16: 1
     TRTLLM_ENABLE_PDL: 1
-    TRTLLM_EPLB_SHM_NAME: <random>
+    TRTLLM_EPLB_SHM_NAME: moe_shared_<random>
     TRTLLM_FUSED_DSA_METADATA: 1
     TRTLLM_KVCACHE_RECV_BUFFER_COUNT: 1
     TRTLLM_KVCACHE_SEND_BUFFER_COUNT: 1
@@ -201,7 +201,7 @@ env_to_set:
     TRANSFORMERS_OFFLINE: 1
     TRTLLM_DSA_INDEXER_BF16: 1
     TRTLLM_ENABLE_PDL: 1
-    TRTLLM_EPLB_SHM_NAME: <random>
+    TRTLLM_EPLB_SHM_NAME: moe_shared_<random>
     TRTLLM_FUSED_DSA_METADATA: 1
     TRTLLM_KVCACHE_RECV_BUFFER_COUNT: 1
     TRTLLM_KVCACHE_SEND_BUFFER_COUNT: 1
@@ -480,7 +480,7 @@ use_bash_wrapper: False
 command: |
     tachometer-scraper --config <output>/logs/tachometer_config.toml --local-dir <output>/logs/tachometer/local --sync-interval 120
 
-## <unnamed>
+## benchmark
 nodelist: node-01
 output: <output>/logs/benchmark.out
 container_image: nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc0.dev202610120007

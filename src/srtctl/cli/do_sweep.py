@@ -17,13 +17,12 @@ import functools
 import json
 import logging
 import os
-import shlex
 import subprocess
 import sys
 import textwrap
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from srtctl.backends.base import WorkerMode
@@ -36,9 +35,15 @@ from srtctl.cli.mixins import (
     TelemetryStageMixin,
     WorkerStageMixin,
 )
+from srtctl.contract.events import EventStage
+from srtctl.contract.failures import Cause, FailureCode, SrtFailure, as_failure, reraise_as
 from srtctl.core.config import load_config
+from srtctl.core.event_log import EventLog
+from srtctl.core.failure_log import FailureLog
 from srtctl.core.health import wait_for_port
+from srtctl.core.launcher import get_launcher
 from srtctl.core.lockfile import write_lockfile
+from srtctl.core.log_spool import LogSpool, live_path
 from srtctl.core.processes import (
     ProcessRegistry,
     setup_signal_handlers,
@@ -47,7 +52,7 @@ from srtctl.core.processes import (
 from srtctl.core.resource_snapshot import record_resource_snapshot
 from srtctl.core.runtime import RuntimeContext
 from srtctl.core.schema import SrtConfig, container_creation_env
-from srtctl.core.slurm import get_slurm_job_id, resolve_container_name, start_srun_process
+from srtctl.core.slurm import resolve_container_name, start_srun_process
 from srtctl.core.status import JobStage, JobStatus, LogStreamer, StatusReporter, tachometer_outbox
 from srtctl.core.supervisor import WORKER_RESTARTS_FILENAME
 from srtctl.core.topology import Endpoint, NodePortAllocator, Process, allocate_endpoints_het
@@ -109,6 +114,8 @@ class SweepOrchestrator(
     config: SrtConfig
     runtime: RuntimeContext
     serve_only: bool = False
+    failures: FailureLog = field(default_factory=FailureLog.disabled)
+    events: EventLog = field(default_factory=EventLog.disabled)
 
     @property
     def backend(self):
@@ -146,10 +153,21 @@ class SweepOrchestrator(
         """Compute physical process topology from endpoints (cached).
 
         Port defaults come from ``srtctl.ports`` and are allocated
-        deterministically within a job.
+        deterministically within a job; srtslurm.yaml ``port_bases`` moves a
+        kind's first port.
         """
-        allocator = NodePortAllocator(bases={SIDECAR_GRPC_PORTS.name: self.config.dynamo.sidecar_port})
+        if self.runtime.port_bases:
+            logger.info("Port bases from srtslurm.yaml port_bases: %s", self.runtime.port_bases)
+        allocator = NodePortAllocator(
+            bases={**self.runtime.port_bases, SIDECAR_GRPC_PORTS.name: self.config.dynamo.sidecar_port}
+        )
         return self.config.worker_processes(self.endpoints, port_allocator=allocator)
+
+    @functools.cached_property
+    def worker_runtime(self) -> RuntimeContext:
+        """Give engines the listener node selected by the frontend's topology resolver."""
+        topology = self._compute_frontend_topology()
+        return replace(self.runtime, frontend_node=topology.frontend_nodes[0])
 
     def start_head_infrastructure(self, registry: ProcessRegistry) -> None:
         """Start the discovery plane (etcd, NATS) as services.
@@ -161,7 +179,10 @@ class SweepOrchestrator(
         self.start_services("infra", registry)
 
     def _write_mooncake_store_config(self) -> None:
-        """vLLM's and TRT-LLM's Mooncake connectors read their config from a JSON file, not env.
+        """Write the Mooncake client configs the engines read from a JSON file, not env.
+
+        vLLM's and TRT-LLM's store connectors read ``MOONCAKE_CONFIG_PATH``; SGLang's
+        HiCache Mooncake client reads ``SGLANG_HICACHE_MOONCAKE_CONFIG_PATH``.
 
         Written into log_dir (mounted at /logs in every worker) before workers
         start, pointing at the Mooncake master on the infra node.
@@ -193,6 +214,7 @@ class SweepOrchestrator(
 
     def _print_connection_info(self) -> None:
         """Print connections using the same image, role options and root mode as launches."""
+        launcher = get_launcher()
         logger.info("")
         logger.info("=" * 60)
         logger.info("Connection Commands")
@@ -217,20 +239,9 @@ class SweepOrchestrator(
             if key in seen:
                 continue
             seen.add(key)
-            args = [f"--container-image={image}"]
-            if resolved.name:
-                args.append(f"--container-name={resolved.name}")
-            if self.runtime.container_mounts:
-                mounts = ",".join(f"{src}:{dst}" for src, dst in self.runtime.container_mounts.items())
-                args.append(f"--container-mounts={mounts}")
             logger.info("")
             logger.info("To connect to %s (%s):", f"{mode} worker" if mode else "head node", node)
-            logger.info(
-                "  srun %s --jobid %s -w %s --overlap --pty bash",
-                shlex.join(args),
-                self.runtime.job_id,
-                node,
-            )
+            logger.info("  %s", launcher.shell_command(self.runtime, node, image=image, container_name=resolved.name))
         logger.info("=" * 60)
         logger.info("")
 
@@ -343,6 +354,10 @@ class SweepOrchestrator(
                 failures.append(node)
         return failures
 
+    def _host_setup_has_work(self) -> bool:
+        setup = self.config.host_setup
+        return setup.enabled and bool(setup.commands)
+
     def _run_host_setup(self) -> None:
         """Prepare each node's bare host before any worker starts."""
         setup = self.config.host_setup
@@ -351,7 +366,7 @@ class SweepOrchestrator(
         # Marks that the job reached this stage, which is what arms teardown --
         # including for a teardown-only block, where there is nothing to run here.
         self._host_setup_ran = True
-        if not setup.commands:
+        if not self._host_setup_has_work():
             return
         failures = self._run_host_commands(setup.commands, phase="setup")
         if not failures:
@@ -360,7 +375,8 @@ class SweepOrchestrator(
         if setup.ignore_failure:
             logger.warning("host_setup failed on %s (ignore_failure: true, continuing)", ", ".join(failures))
             return
-        raise RuntimeError(f"host_setup failed on: {', '.join(failures)}")
+        message = f"host_setup failed on: {', '.join(failures)}"
+        raise SrtFailure(FailureCode.INFRA_SERVICE_FAILED, message, cause=Cause(producer="host_setup"))
 
     # One probe per branch; the first that proves synchronisation prints its
     # evidence and wins, so clock_sync_<node>.out records *which* source
@@ -439,7 +455,7 @@ class SweepOrchestrator(
     def _clock_sync_evidence(log: Path) -> str:
         """First line the probe printed (which daemon vouched), formatted for the OK log line."""
         try:
-            first = log.read_text().splitlines()[0].strip()
+            first = live_path(log).read_text().splitlines()[0].strip()
         except (OSError, IndexError):
             return ""
         # The probe prefixes with "<hostname>: "; the log line already names the node.
@@ -454,6 +470,13 @@ class SweepOrchestrator(
             *self.runtime.nodes.compute,
         ]
         return list(dict.fromkeys(nodes))
+
+    def _clock_sync_enabled(self) -> bool:
+        """Whether ``_check_clock_sync`` probes the nodes."""
+        telemetry = self.config.telemetry
+        if not (telemetry.enabled and telemetry.dcgm_exporter is not None and telemetry.clock_sync_check):
+            return False
+        return os.environ.get("EVAL_ONLY", "false").lower() != "true"
 
     def _check_clock_sync(self) -> None:
         """Refuse to start servers for a power run on nodes whose clocks are not NTP-synchronised.
@@ -473,9 +496,7 @@ class SweepOrchestrator(
         """
         self._clock_sync_failures: list[str] = []
         telemetry = self.config.telemetry
-        if not (telemetry.enabled and telemetry.dcgm_exporter is not None and telemetry.clock_sync_check):
-            return
-        if os.environ.get("EVAL_ONLY", "false").lower() == "true":
+        if not self._clock_sync_enabled():
             return
 
         nodes = self._clock_sync_nodes()
@@ -516,7 +537,7 @@ class SweepOrchestrator(
             "power sample and measurement-window timestamps would not be comparable"
         )
         if telemetry.required:
-            raise RuntimeError(message)
+            raise SrtFailure(FailureCode.TELEMETRY_REQUIRED_FAILED, message, cause=Cause(producer="clock_sync_check"))
         self._clock_sync_failures = failures
         logger.warning("%s (telemetry.required is false; continuing, artifacts will be marked unpublishable)", message)
 
@@ -572,7 +593,8 @@ class SweepOrchestrator(
             if proc.wait() != 0:
                 failures.append((node, log))
         if failures:
-            raise RuntimeError("Model staging failed on: " + ", ".join(f"{n} (see {log})" for n, log in failures))
+            message = "Model staging failed on: " + ", ".join(f"{n} (see {log})" for n, log in failures)
+            raise SrtFailure(FailureCode.INFRA_SERVICE_FAILED, message, cause=Cause(producer="stage_model"))
         logger.info("Model staging complete on %d node(s)", len(worker_nodes))
 
     def _ensure_model_cached(self) -> None:
@@ -700,6 +722,16 @@ class SweepOrchestrator(
         except Exception:
             logger.warning("Model pre-download failed (workers will retry at startup)", exc_info=True)
 
+    def _wait_for_eval_ready(self, stop_event: threading.Event) -> bool:
+        """Eval-only runs skip the benchmark health check, so do the full model-ready wait."""
+        logger.info("EVAL_ONLY: Waiting for server health before eval...")
+        if not self._wait_for_service_ready(stop_event):
+            message = "Server did not become healthy for eval"
+            logger.error(message)
+            self.failures.write_unless_process_failed(SrtFailure(FailureCode.HEALTH_CHECK_TIMEOUT, message))
+            return False
+        return True
+
     def _run_post_eval(self, stop_event: threading.Event) -> int:
         """Run lm-eval after the main benchmark completes (or directly in eval-only mode)."""
         from srtctl.benchmarks import get_runner
@@ -707,17 +739,15 @@ class SweepOrchestrator(
         # The eval harness uses a local HTTP endpoint, so run it beside the
         # resolved public endpoint (router, nginx or direct worker).
         eval_node = self._public_api_node()
+        bench_runtime = self.benchmark_runtime
 
-        # In eval-only mode the benchmark health check was skipped, so do the
-        # full model-ready wait here.  In post-benchmark mode a quick port
-        # check is sufficient since the server already served traffic.
-        if os.environ.get("EVAL_ONLY", "false").lower() == "true":
-            logger.info("EVAL_ONLY: Waiting for server health before eval...")
-            if not self._wait_for_service_ready(stop_event):
-                logger.error("Server did not become healthy for eval")
-                return 1
-        else:
-            if not wait_for_port(eval_node, FRONTEND_PUBLIC_PORT, timeout=30):
+        # In post-benchmark mode a quick port check is sufficient since the
+        # server already served traffic; eval-only runs waited in _wait_for_eval_ready.
+        eval_only = os.environ.get("EVAL_ONLY", "false").lower() == "true"
+        if not eval_only:
+            probe_host = bench_runtime.benchmark_target_host or eval_node
+            probe_port = bench_runtime.benchmark_port
+            if not wait_for_port(probe_host, probe_port, timeout=30):
                 logger.error("Server health check failed before eval - skipping")
                 return 1
 
@@ -726,7 +756,7 @@ class SweepOrchestrator(
             # Recipe-provided dispatch (post_eval.command), with the same placeholders
             # the lm-eval runner fills in itself.
             placeholders = {
-                "{endpoint}": f"http://localhost:{self.runtime.frontend_port}",
+                "{endpoint}": bench_runtime.benchmark_endpoint,
                 "{infmax_workspace}": "/infmax-workspace",
             }
             cmd = list(self.config.post_eval.command)
@@ -738,7 +768,7 @@ class SweepOrchestrator(
             except ValueError as e:
                 logger.error("lm-eval runner not available: %s", e)
                 return 1
-            cmd = runner.build_command(self.config, self.runtime)
+            cmd = runner.build_command(self.config, bench_runtime)
 
         logger.info("Eval node: %s", eval_node)
         logger.info("Eval command: %s", " ".join(cmd))
@@ -779,7 +809,7 @@ class SweepOrchestrator(
             step_name="eval",
             nodelist=[eval_node],
             output=str(eval_log),
-            container_image=str(self.runtime.container_image),
+            container_image=str(self.config.post_eval.container_image or self.runtime.container_image),
             container_mounts=self.runtime.container_mounts,
             reuse_container=self.runtime.reuse_container,
             container_prepare_timeout_seconds=self.runtime.container_prepare_timeout_seconds,
@@ -796,6 +826,11 @@ class SweepOrchestrator(
             time.sleep(1)
 
         return proc.returncode or 0
+
+    def _record_signal(self, sig: str) -> None:
+        """Record the shutdown signal after any process failure that preceded it."""
+        self.failures.flush_process_failures()
+        self.failures.write(SrtFailure(FailureCode.TERMINATED, f"Received {sig}", subcode=sig))
 
     def run(self) -> int:
         """Run the complete sweep."""
@@ -822,13 +857,18 @@ class SweepOrchestrator(
 
         registry = ProcessRegistry(job_id=self.runtime.job_id)
         stop_event = threading.Event()
-        setup_signal_handlers(stop_event, registry)
+        self.failures.registry = registry
+        self.failures.stop_event = stop_event
+        setup_signal_handlers(stop_event, registry, on_signal=self._record_signal)
         # The supervisor relaunches workers whose role has a restart policy; it
         # runs inside the monitor tick, ahead of the critical-failure check.
         supervisor = self.build_worker_supervisor(registry, stop_event)
         start_process_monitor(stop_event, registry, reconcile=supervisor.reconcile)
 
         exit_code = 1
+        log_spool = (
+            None if self.runtime.log_spool_dir is None else LogSpool(self.runtime.log_dir, self.runtime.log_spool_dir)
+        )
 
         # Live log/metric streaming to the status API (reporting.status.logging-stream-interval)
         outbox_dir = tachometer_outbox(self.runtime.log_dir) if self.config.observability.tachometer_enabled else None
@@ -837,19 +877,28 @@ class SweepOrchestrator(
             log_streamer.start()
 
         try:
+            # output.spool_dir: before the first launch, so every step log goes to the local directory.
+            if log_spool is not None:
+                log_spool.start()
+
             # Stage 0: Bare-host node setup (GPU clocks, kernel modules). Runs
             # before anything containerized so workers see the prepared node.
-            self._run_host_setup()
+            with self.events.stage(
+                EventStage.PREFLIGHT,
+                when=self._host_setup_has_work() or self._clock_sync_enabled(),
+            ):
+                self._run_host_setup()
 
-            # Stage 0b: power runs compare clocks across nodes; refuse to spend
-            # GPU time if any node is not NTP-synchronised.
-            self._check_clock_sync()
+                # Stage 0b: power runs compare clocks across nodes; refuse to spend
+                # GPU time if any node is not NTP-synchronised.
+                self._check_clock_sync()
 
             # Stage 1: the discovery plane (etcd, NATS) as services. Implied by the
             # dynamo frontend; static/direct frontends imply nothing here.
             if uses_discovery_plane(self.config):
-                reporter.report(JobStatus.STARTING, JobStage.HEAD_INFRASTRUCTURE, "Starting head infrastructure")
-                self.start_head_infrastructure(registry)
+                with self.events.stage(EventStage.HEAD_INFRASTRUCTURE):
+                    reporter.report(JobStatus.STARTING, JobStage.HEAD_INFRASTRUCTURE, "Starting head infrastructure")
+                    self.start_head_infrastructure(registry)
             else:
                 logger.info("No discovery plane for frontend.type=%s", self.config.frontend.type)
 
@@ -858,35 +907,43 @@ class SweepOrchestrator(
             # start: before_workers. The stage registers each process as it
             # launches. See docs/services.md.
             self._write_mooncake_store_config()
-            self.start_services("before_workers", registry)
+            with self.events.stage(EventStage.SERVICES, when=bool(self._services_for_phase("before_workers"))):
+                self.start_services("before_workers", registry)
 
             # Pre-worker: Ensure HF model is cached before starting workers.
             # 1. Clean stale lock files from previous crashed downloads
             # 2. Download model on a single node (blocks until complete)
             # This prevents lock contention when multiple workers start.
-            if self.runtime.is_hf_model:
-                self._clean_stale_hf_locks()
-                self._ensure_model_cached()
+            with self.events.stage(
+                EventStage.MODEL, when=self.runtime.is_hf_model or self.runtime.staged_model_path is not None
+            ):
+                if self.runtime.is_hf_model:
+                    self._clean_stale_hf_locks()
+                    self._ensure_model_cached()
 
-            # Pre-worker: stage the model to node-local storage (if configured).
-            if self.runtime.staged_model_path is not None:
-                self._stage_model()
+                # Pre-worker: stage the model to node-local storage (if configured).
+                if self.runtime.staged_model_path is not None:
+                    self._stage_model()
 
             # Stage 2: Workers
-            reporter.report(JobStatus.WORKERS, JobStage.WORKERS, "Starting workers")
-            worker_procs = self.start_all_workers()
-            registry.add_processes(worker_procs)
-            self.track_workers(supervisor, worker_procs)
+            with self.events.stage(EventStage.WORKERS):
+                reporter.report(JobStatus.WORKERS, JobStage.WORKERS, "Starting workers")
+                worker_procs = self.start_all_workers()
+                registry.add_processes(worker_procs)
+                self.track_workers(supervisor, worker_procs)
 
             # Stage 3: Frontend
-            reporter.report(JobStatus.FRONTEND, JobStage.FRONTEND, "Starting frontend")
-            frontend_procs = self.start_frontend(registry, stop_event)
-            for proc in frontend_procs:
-                registry.add_process(proc)
+            with self.events.stage(EventStage.FRONTEND):
+                reporter.report(JobStatus.FRONTEND, JobStage.FRONTEND, "Starting frontend")
+                frontend_procs = self.start_frontend(registry, stop_event)
+                for proc in frontend_procs:
+                    registry.add_process(proc)
 
             # Stage 3b: sidecar services (start: after_frontend, the default),
-            # once workers and the frontend are healthy and before telemetry.
-            self.start_services("after_frontend", registry)
+            # launched right after the frontend process starts (overlapping model
+            # load before the worker-count health gate and telemetry).
+            with self.events.stage(EventStage.SERVICES, when=bool(self._services_for_phase("after_frontend"))):
+                self.start_services("after_frontend", registry)
 
             if self.config.telemetry.enabled:
                 if os.environ.get("EVAL_ONLY", "false").lower() == "true":
@@ -915,28 +972,45 @@ class SweepOrchestrator(
             self._print_connection_info()
 
             if self.serve_only:
-                exit_code = self.run_benchmark(registry, stop_event, reporter)
+                exit_code = self.run_benchmark(registry, stop_event, reporter, supervisor=supervisor)
             elif os.environ.get("EVAL_ONLY", "false").lower() == "true":
                 reporter.report(JobStatus.BENCHMARK, JobStage.BENCHMARK, "Running eval-only evaluation")
                 logger.info("EVAL_ONLY=true: Skipping benchmark stage and running lm-eval evaluation...")
-                exit_code = self._run_post_eval(stop_event)
-                if exit_code != 0:
-                    logger.error("Eval-only evaluation failed with exit code %d", exit_code)
+                with self.events.stage(EventStage.READINESS) as readiness:
+                    readiness.failed = not self._wait_for_eval_ready(stop_event)
+                if readiness.failed:
+                    exit_code = 1
                 else:
-                    logger.info("Eval-only evaluation completed successfully")
+                    with self.events.stage(EventStage.EVAL) as evaluation:
+                        exit_code = self._run_post_eval(stop_event)
+                        if exit_code != 0:
+                            message = f"Eval-only evaluation failed with exit code {exit_code}"
+                            logger.error(message)
+                            if not self.failures.written:
+                                cause = Cause(producer="eval", return_code=exit_code)
+                                self.failures.write_unless_process_failed(
+                                    SrtFailure(FailureCode.BENCHMARK_FAILED, message, cause=cause)
+                                )
+                        else:
+                            logger.info("Eval-only evaluation completed successfully")
+                        evaluation.failed = exit_code != 0
             elif self.power_telemetry_blocks_benchmark():
-                logger.error("Required power telemetry failed startup - skipping the formal benchmark")
-                reporter.report(JobStatus.FAILED, JobStage.BENCHMARK, "Required power telemetry failed startup")
+                message = "Required power telemetry failed startup"
+                logger.error("%s - skipping the formal benchmark", message)
+                reporter.report(JobStatus.FAILED, JobStage.BENCHMARK, message)
+                self.failures.write(SrtFailure(FailureCode.TELEMETRY_REQUIRED_FAILED, message))
                 exit_code = 1
             else:
                 # Stage 4: Benchmark (status reported AFTER health check passes)
-                exit_code = self.run_benchmark(registry, stop_event, reporter)
+                exit_code = self.run_benchmark(registry, stop_event, reporter, supervisor=supervisor)
 
                 # Stage 5: Post-benchmark eval (optional, non-fatal)
                 if os.environ.get("RUN_EVAL", "false").lower() == "true" and exit_code == 0:
                     reporter.report(JobStatus.BENCHMARK, JobStage.BENCHMARK, "Running post-benchmark evaluation")
                     logger.info("RUN_EVAL=true: Running post-benchmark lm-eval evaluation...")
-                    eval_exit = self._run_post_eval(stop_event)
+                    with self.events.stage(EventStage.EVAL) as evaluation:
+                        eval_exit = self._run_post_eval(stop_event)
+                        evaluation.failed = eval_exit != 0
                     if eval_exit != 0:
                         logger.warning("Eval failed with exit code %d (benchmark result is still valid)", eval_exit)
                     else:
@@ -945,36 +1019,61 @@ class SweepOrchestrator(
         except Exception as e:
             logger.exception("Error during sweep")
             reporter.report(JobStatus.FAILED, JobStage.CLEANUP, str(e))
+            self.failures.record_exception(e)
             exit_code = 1
 
         finally:
             logger.info("Cleanup")
             # NOTE: finalize before registry.cleanup() so samples and manifest are durable.
+            run_exit_code = exit_code
             exit_code = self.finalize_power_telemetry(exit_code, interrupted=stop_event.is_set())
             exit_code = self.finalize_cpu_power_telemetry(exit_code, interrupted=stop_event.is_set())
             exit_code = self.finalize_cpu_power_host_telemetry(exit_code, interrupted=stop_event.is_set())
-            stop_event.set()
-            registry.cleanup()
-            # After cleanup so the GPUs are idle before node state is reverted.
-            self._run_host_teardown()
-            if exit_code != 0:
-                registry.print_failure_details()
-            if restart_summary := supervisor.summary_line():
-                logger.warning("%s; details in %s", restart_summary, self.runtime.log_dir / WORKER_RESTARTS_FILENAME)
-            # Deliberately AFTER _run_host_teardown(): the final pass plus its
-            # thread-join can take up to DEFAULT_JOIN_TIMEOUT_SECONDS, and on
-            # the SLURM walltime-kill path this feature exists to survive
-            # there's a fixed grace clock running -- node-state reversion must
-            # not wait behind it. Its own ordering requirement (run after
-            # finalize_power_telemetry / finalize_cpu_power_telemetry so it
-            # reads closed, durable CSVs) is still satisfied since both of
-            # those already ran above. Never rebinds exit_code: incremental
-            # power emission is best-effort.
-            self.finalize_incremental_power_report()
-            # Post-process first: generate rollup, upload logs to S3, eagerly
-            # push logs_url to the status API. Runs before report_completed so
-            # the final PUT can reassert the artifact pointer.
-            self.run_postprocess(exit_code, reporter=reporter, received_signal=registry.received_signal)
+            if run_exit_code == 0 and exit_code != 0 and not self.failures.written:
+                self.failures.write(
+                    SrtFailure(FailureCode.TELEMETRY_REQUIRED_FAILED, "Required telemetry failed after the run")
+                )
+            if exit_code != 0 and not self.failures.written:
+                self.failures.write_unless_process_failed(
+                    SrtFailure(FailureCode.UNKNOWN, f"Sweep failed with exit code {exit_code}")
+                )
+            with self.events.stage(EventStage.CLEANUP, record_failures=False) as cleanup:
+                # A signal or an exception during teardown ends the coordinator with 1.
+                cleanup.exit_code = 1
+                stop_event.set()
+                registry.cleanup()
+                # After cleanup so the GPUs are idle before node state is reverted.
+                self._run_host_teardown()
+                # Every step writing a spooled log has stopped. Failure details, post-processing and its own
+                # srun steps use the log directory, so the last copy happens here.
+                if log_spool is not None:
+                    try:
+                        log_spool.close()
+                    except Exception:
+                        logger.exception(
+                            "output.spool_dir: final copy failed; step logs may remain in %s", log_spool.local_dir
+                        )
+                if exit_code != 0:
+                    registry.print_failure_details()
+                if restart_summary := supervisor.summary_line():
+                    logger.warning(
+                        "%s; details in %s", restart_summary, self.runtime.log_dir / WORKER_RESTARTS_FILENAME
+                    )
+                # Deliberately AFTER _run_host_teardown(): the final pass plus its
+                # thread-join can take up to DEFAULT_JOIN_TIMEOUT_SECONDS, and on
+                # the SLURM walltime-kill path this feature exists to survive
+                # there's a fixed grace clock running -- node-state reversion must
+                # not wait behind it. Its own ordering requirement (run after
+                # finalize_power_telemetry / finalize_cpu_power_telemetry so it
+                # reads closed, durable CSVs) is still satisfied since both of
+                # those already ran above. Never rebinds exit_code: incremental
+                # power emission is best-effort.
+                self.finalize_incremental_power_report()
+                # Post-process first: generate rollup, upload logs to S3, eagerly
+                # push logs_url to the status API. Runs before report_completed so
+                # the final PUT can reassert the artifact pointer.
+                self.run_postprocess(exit_code, reporter=reporter, received_signal=registry.received_signal)
+                cleanup.exit_code = 1 if registry.received_signal else exit_code
             if log_streamer is not None:
                 log_streamer.stop()
             reporter.report_completed(
@@ -1000,13 +1099,24 @@ def main():
 
     setup_logging()
 
+    failures = FailureLog.disabled()
     try:
         config_path = Path(args.config)
+        job_failures = FailureLog.from_env(config_path)
+        failures = job_failures or failures
+        events = EventLog(job_failures) if job_failures else EventLog.disabled()
+        failures.rotate()
+        events.rotate()
         if not config_path.exists():
-            logger.error("Config file not found: %s", config_path)
+            message = f"Config file not found: {config_path}"
+            logger.error(message)
+            failures.write(SrtFailure(FailureCode.JOB_PREPARATION_FAILED, message))
             sys.exit(1)
 
-        config = load_config(config_path)
+        with reraise_as(FailureCode.RECIPE_INVALID, Exception):
+            config = load_config(config_path)
+        failures.configure(config.reporting)
+        events.configure(config.reporting)
 
         # Check for setup_script override from CLI (passed via env var)
         setup_script_override = os.environ.get("SRTCTL_SETUP_SCRIPT")
@@ -1014,21 +1124,25 @@ def main():
             logger.info("Setup script override: %s", setup_script_override)
             config = replace(config, setup_script=setup_script_override)
 
-        job_id = get_slurm_job_id()
+        job_id = get_launcher().job_id()
         if not job_id:
-            logger.error("Not running in SLURM (SLURM_JOB_ID not set)")
+            logger.error("Not running inside a job (SLURM_JOB_ID, or SRTCTL_JOB_ID under launcher: docker, not set)")
             sys.exit(1)
 
         # Type narrowing: job_id is str after the check above
         assert job_id is not None
         runtime = RuntimeContext.from_config(config, job_id)
-        orchestrator = SweepOrchestrator(config=config, runtime=runtime, serve_only=args.serve_only)
+        orchestrator = SweepOrchestrator(
+            config=config, runtime=runtime, serve_only=args.serve_only, failures=failures, events=events
+        )
         exit_code = orchestrator.run()
 
         sys.exit(exit_code)
 
-    except Exception:
+    except Exception as e:
         logger.exception("Fatal error")
+        if not failures.written:
+            failures.write(as_failure(e))
         sys.exit(1)
 
 

@@ -1,0 +1,475 @@
+schema_version: 1
+srtctl: <version>
+job:
+  name: glm5.2-nvfp4-trtllm-dynamo-sidecar-disagg
+  total_nodes: 3
+processes:
+  benchmark/0/0:
+    command:
+    - bash /srtctl-benchmarks/sa-bench/bench.sh http://localhost:8000 128 32 1 inf /hf/hub/models--nvidia--GLM-5.2-NVFP4/snapshots/53e0691e21895a3863a606dfd12910c69eba94ab nvidia/GLM-5.2-NVFP4 true 12 4 8 0.8 2 0 glm_moe_dsa true random  false
+    env:
+      DYNAMO_VERSION: 1.6.0.dev20261010
+      DYNAMO_WHEEL_NAME: ai_dynamo-1.6.0.dev20261010-py3-none-any.whl
+      HF_HUB_CACHE: /hf/hub
+      HF_HUB_OFFLINE: '1'
+      SRTCTL_FRONTEND_TYPE: dynamo
+      SRT_FRONTEND_HOST: <ip:node0>
+      SRT_FRONTEND_PORT: '8000'
+    gpus: null
+    node: node0
+    paths:
+      container: null
+      image: nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc0.dev202610120007
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:SRT_FRONTEND_PORT: 8000 (frontend_public)
+  decode-sidecar/0/0:
+    command:
+    - python3 -m dynamo.trtllm.sidecar
+    - --context-length 1048576
+    - --disaggregation-mode decode
+    - --grpc-endpoint 127.0.0.1:19001
+    - --model-path nvidia/GLM-5.2-NVFP4
+    env:
+      DYNAMO_VERSION: 1.6.0.dev20261010
+      DYNAMO_WHEEL_NAME: ai_dynamo-1.6.0.dev20261010-py3-none-any.whl
+      DYN_ENGINE_CONV_AFFINITY: '1'
+      DYN_LIFECYCLE_TRACE_ENABLED: '1'
+      DYN_LOG: info,dynamo_runtime::pipeline::network::ingress::push_handler=warn
+      DYN_PUBLISH_KV_EVENTS: '0'
+      DYN_REQUEST_PLANE: tcp
+      DYN_SKIP_SGLANG_LOG_FORMATTING: '1'
+      DYN_SYSTEM_PORT: '7501'
+      DYN_TOKENIZER: fastokens
+      DYN_TRTLLM_ENABLE_ATTENTION_DP: '1'
+      ENROOT_REMAP_ROOT: 'yes'
+      ETCD_ENDPOINTS: http://<ip:node0>:2379
+      HEAD_NODE_IP: <ip:node0>
+      HF_HUB_CACHE: /hf/hub
+      HF_HUB_DISABLE_PROGRESS_BARS: '1'
+      HF_HUB_OFFLINE: '1'
+      MASTER_ADDR: <ip:node1>
+      MASTER_PORT: '29501'
+      MIMALLOC_PURGE_DELAY: '0'
+      NCCL_GRAPH_MIXING_SUPPORT: '0'
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://<ip:node0>:4317
+      OTEL_EXPORT_ENABLED: '1'
+      OTEL_SERVICE_NAME: dynamo-decode
+      PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+      TLLM_ADP_ROUTER_MATCH_RATE_THRESHOLD: '0.10'
+      TLLM_LOG_LEVEL: INFO
+      TLLM_NUMA_AWARE_WORKER_AFFINITY: '0'
+      TQDM_DISABLE: '1'
+      TRANSFORMERS_OFFLINE: '1'
+      TRTLLM_DSA_INDEXER_BF16: '1'
+      TRTLLM_ENABLE_PDL: '1'
+      TRTLLM_EPLB_SHM_NAME: moe_shared_<random>
+      TRTLLM_FUSED_DSA_METADATA: '1'
+      TRTLLM_KVCACHE_RECV_BUFFER_COUNT: '1'
+      TRTLLM_KVCACHE_SEND_BUFFER_COUNT: '1'
+      TRTLLM_KV_CACHE_TRANSFER_TIMEOUT_SEC: '600'
+      TRTLLM_SERVER_DISABLE_GC: '1'
+      TRTLLM_SERVE_ENABLE_MSGSPEC: '1'
+      TRTLLM_WORKER_DISABLE_GC: '1'
+      UCX_CUDA_IPC_ENABLE_MNNVL: y
+      UCX_RNDV_SCHEME: put_zcopy
+    gpus:
+    - 0
+    - 1
+    - 2
+    - 3
+    node: node1
+    paths:
+      container: null
+      image: nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc0.dev202610120007
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:DYN_SYSTEM_PORT: 7501 (serves, sys)
+      env:ETCD_ENDPOINTS: <ip:node0>:2379 -> etcd/0/0 flag:--listen-client-urls (etcd_client)
+      env:MASTER_PORT: 29501 (serves, trtllm_dist_init)
+      env:OTEL_EXPORTER_OTLP_ENDPOINT: <ip:node0>:4317 (otel_grpc)
+      flag:--grpc-endpoint: 127.0.0.1:19001 -> decode/0/0 flag:--port (sidecar_grpc)
+  decode/0/0:
+    command:
+    - bash /configs/numa_cpu_bind.sh numactl -m 0,1 trtllm-llmapi-launch python3 -m tensorrt_llm.commands.serve /hf/hub/models--nvidia--GLM-5.2-NVFP4/snapshots/53e0691e21895a3863a606dfd12910c69eba94ab
+    - --extra_llm_api_options /logs/trtllm_config_decode.yaml
+    - --grpc
+    - --grpc-protocol openengine
+    - --host 127.0.0.1
+    - --moe_expert_parallel_size 1
+    - --pipeline_parallel_size 1
+    - --port 19001
+    - --served_model_name nvidia/GLM-5.2-NVFP4
+    - --tensor_parallel_size 8
+    env:
+      DYNAMO_VERSION: 1.6.0.dev20261010
+      DYNAMO_WHEEL_NAME: ai_dynamo-1.6.0.dev20261010-py3-none-any.whl
+      DYN_ENGINE_CONV_AFFINITY: '1'
+      DYN_LIFECYCLE_TRACE_ENABLED: '1'
+      DYN_LOG: info,dynamo_runtime::pipeline::network::ingress::push_handler=warn
+      DYN_PUBLISH_KV_EVENTS: '0'
+      DYN_REQUEST_PLANE: tcp
+      DYN_SKIP_SGLANG_LOG_FORMATTING: '1'
+      DYN_SYSTEM_PORT: '7501'
+      DYN_TOKENIZER: fastokens
+      DYN_TRTLLM_ENABLE_ATTENTION_DP: '1'
+      ENROOT_REMAP_ROOT: 'yes'
+      ETCD_ENDPOINTS: http://<ip:node0>:2379
+      HEAD_NODE_IP: <ip:node0>
+      HF_HUB_CACHE: /hf/hub
+      HF_HUB_DISABLE_PROGRESS_BARS: '1'
+      HF_HUB_OFFLINE: '1'
+      MASTER_ADDR: <ip:node1>
+      MASTER_PORT: '29501'
+      MIMALLOC_PURGE_DELAY: '0'
+      NCCL_GRAPH_MIXING_SUPPORT: '0'
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://<ip:node0>:4317
+      OTEL_EXPORT_ENABLED: '1'
+      OTEL_SERVICE_NAME: dynamo-decode
+      PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+      TLLM_ADP_ROUTER_MATCH_RATE_THRESHOLD: '0.10'
+      TLLM_LOG_LEVEL: INFO
+      TLLM_NUMA_AWARE_WORKER_AFFINITY: '0'
+      TQDM_DISABLE: '1'
+      TRANSFORMERS_OFFLINE: '1'
+      TRTLLM_DSA_INDEXER_BF16: '1'
+      TRTLLM_ENABLE_PDL: '1'
+      TRTLLM_EPLB_SHM_NAME: moe_shared_<random>
+      TRTLLM_FUSED_DSA_METADATA: '1'
+      TRTLLM_KVCACHE_RECV_BUFFER_COUNT: '1'
+      TRTLLM_KVCACHE_SEND_BUFFER_COUNT: '1'
+      TRTLLM_KV_CACHE_TRANSFER_TIMEOUT_SEC: '600'
+      TRTLLM_SERVER_DISABLE_GC: '1'
+      TRTLLM_SERVE_ENABLE_MSGSPEC: '1'
+      TRTLLM_WORKER_DISABLE_GC: '1'
+      UCX_CUDA_IPC_ENABLE_MNNVL: y
+      UCX_RNDV_SCHEME: put_zcopy
+    gpus:
+    - 0
+    - 1
+    - 2
+    - 3
+    node: node1
+    paths:
+      container: null
+      image: nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc0.dev202610120007
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:DYN_SYSTEM_PORT: 7501 (serves, sys)
+      env:ETCD_ENDPOINTS: <ip:node0>:2379 -> etcd/0/0 flag:--listen-client-urls (etcd_client)
+      env:MASTER_PORT: 29501 (serves, trtllm_dist_init)
+      env:OTEL_EXPORTER_OTLP_ENDPOINT: <ip:node0>:4317 (otel_grpc)
+      flag:--port: 19001 (serves, sidecar_grpc)
+  decode/0/1:
+    command:
+    - bash /configs/numa_cpu_bind.sh numactl -m 0,1 trtllm-llmapi-launch python3 -m tensorrt_llm.commands.serve /hf/hub/models--nvidia--GLM-5.2-NVFP4/snapshots/53e0691e21895a3863a606dfd12910c69eba94ab
+    - --extra_llm_api_options /logs/trtllm_config_decode.yaml
+    - --grpc
+    - --grpc-protocol openengine
+    - --host 127.0.0.1
+    - --moe_expert_parallel_size 1
+    - --pipeline_parallel_size 1
+    - --port 19001
+    - --served_model_name nvidia/GLM-5.2-NVFP4
+    - --tensor_parallel_size 8
+    env:
+      DYNAMO_VERSION: 1.6.0.dev20261010
+      DYNAMO_WHEEL_NAME: ai_dynamo-1.6.0.dev20261010-py3-none-any.whl
+      DYN_ENGINE_CONV_AFFINITY: '1'
+      DYN_LIFECYCLE_TRACE_ENABLED: '1'
+      DYN_LOG: info,dynamo_runtime::pipeline::network::ingress::push_handler=warn
+      DYN_PUBLISH_KV_EVENTS: '0'
+      DYN_REQUEST_PLANE: tcp
+      DYN_SKIP_SGLANG_LOG_FORMATTING: '1'
+      DYN_SYSTEM_PORT: '7501'
+      DYN_TOKENIZER: fastokens
+      DYN_TRTLLM_ENABLE_ATTENTION_DP: '1'
+      ENROOT_REMAP_ROOT: 'yes'
+      ETCD_ENDPOINTS: http://<ip:node0>:2379
+      HEAD_NODE_IP: <ip:node0>
+      HF_HUB_CACHE: /hf/hub
+      HF_HUB_DISABLE_PROGRESS_BARS: '1'
+      HF_HUB_OFFLINE: '1'
+      MASTER_ADDR: <ip:node1>
+      MASTER_PORT: '29501'
+      MIMALLOC_PURGE_DELAY: '0'
+      NCCL_GRAPH_MIXING_SUPPORT: '0'
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://<ip:node0>:4317
+      OTEL_EXPORT_ENABLED: '1'
+      OTEL_SERVICE_NAME: dynamo-decode
+      PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+      TLLM_ADP_ROUTER_MATCH_RATE_THRESHOLD: '0.10'
+      TLLM_LOG_LEVEL: INFO
+      TLLM_NUMA_AWARE_WORKER_AFFINITY: '0'
+      TQDM_DISABLE: '1'
+      TRANSFORMERS_OFFLINE: '1'
+      TRTLLM_DSA_INDEXER_BF16: '1'
+      TRTLLM_ENABLE_PDL: '1'
+      TRTLLM_EPLB_SHM_NAME: moe_shared_<random>
+      TRTLLM_FUSED_DSA_METADATA: '1'
+      TRTLLM_KVCACHE_RECV_BUFFER_COUNT: '1'
+      TRTLLM_KVCACHE_SEND_BUFFER_COUNT: '1'
+      TRTLLM_KV_CACHE_TRANSFER_TIMEOUT_SEC: '600'
+      TRTLLM_SERVER_DISABLE_GC: '1'
+      TRTLLM_SERVE_ENABLE_MSGSPEC: '1'
+      TRTLLM_WORKER_DISABLE_GC: '1'
+      UCX_CUDA_IPC_ENABLE_MNNVL: y
+      UCX_RNDV_SCHEME: put_zcopy
+    gpus:
+    - 0
+    - 1
+    - 2
+    - 3
+    node: node2
+    paths:
+      container: null
+      image: nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc0.dev202610120007
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:DYN_SYSTEM_PORT: 7501 (serves, sys)
+      env:ETCD_ENDPOINTS: <ip:node0>:2379 -> etcd/0/0 flag:--listen-client-urls (etcd_client)
+      env:MASTER_PORT: 29501 (serves, trtllm_dist_init)
+      env:OTEL_EXPORTER_OTLP_ENDPOINT: <ip:node0>:4317 (otel_grpc)
+      flag:--port: 19001 (serves, sidecar_grpc)
+  etcd/0/0:
+    command:
+    - /configs/etcd
+    - --advertise-client-urls http://<ip:node0>:2379
+    - --data-dir /tmp/etcd
+    - --listen-client-urls http://0.0.0.0:2379
+    env: {}
+    gpus: null
+    node: node0
+    paths:
+      container: null
+      image: nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc0.dev202610120007
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      flag:--advertise-client-urls: <ip:node0>:2379 (etcd_client)
+      flag:--listen-client-urls: 2379 (serves, etcd_client)
+  frontend/0/0:
+    command:
+    - python3 -m dynamo.frontend
+    - --active-decode-blocks-threshold None
+    - --active-prefill-tokens-threshold None
+    - --active-prefill-tokens-threshold-frac None
+    - --http-port 8000
+    - --no-kv-events
+    - --router-mode kv
+    env:
+      DYNAMO_VERSION: 1.6.0.dev20261010
+      DYNAMO_WHEEL_NAME: ai_dynamo-1.6.0.dev20261010-py3-none-any.whl
+      DYN_LIFECYCLE_TRACE_ENABLED: '1'
+      DYN_LOG: warn
+      DYN_REQUEST_PLANE: tcp
+      DYN_ROUTER_QUEUE_THRESHOLD: None
+      DYN_ROUTER_SESSION_AFFINITY_TTL_SECS: '14400'
+      DYN_ROUTER_TEMPERATURE: '0'
+      DYN_SKIP_SGLANG_LOG_FORMATTING: '1'
+      DYN_TCP_REQUEST_TIMEOUT: '30'
+      DYN_TOKENIZER: fastokens
+      DYN_TOKENIZER_CACHE: '1'
+      DYN_TOKENIZER_CACHE_BYTES: '8000000000'
+      ENROOT_REMAP_ROOT: 'yes'
+      ETCD_ENDPOINTS: http://<ip:node0>:2379
+      ETCD_LEASE_TTL: '120'
+      HF_HUB_CACHE: /hf/hub
+      HF_HUB_OFFLINE: '1'
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://<ip:node0>:4317
+      OTEL_EXPORT_ENABLED: '1'
+      OTEL_SERVICE_NAME: dynamo-frontend
+    gpus: null
+    node: node0
+    paths:
+      container: null
+      image: nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc0.dev202610120007
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:ETCD_ENDPOINTS: <ip:node0>:2379 -> etcd/0/0 flag:--listen-client-urls (etcd_client)
+      env:OTEL_EXPORTER_OTLP_ENDPOINT: <ip:node0>:4317 (otel_grpc)
+      flag:--http-port: 8000 (serves, frontend_public)
+  prefill-sidecar/0/0:
+    command:
+    - python3 -m dynamo.trtllm.sidecar
+    - --context-length 1048576
+    - --disaggregation-mode prefill
+    - --grpc-endpoint 127.0.0.1:19000
+    - --model-path nvidia/GLM-5.2-NVFP4
+    env:
+      DYNAMO_VERSION: 1.6.0.dev20261010
+      DYNAMO_WHEEL_NAME: ai_dynamo-1.6.0.dev20261010-py3-none-any.whl
+      DYN_ENGINE_CONV_AFFINITY: '1'
+      DYN_LIFECYCLE_TRACE_ENABLED: '1'
+      DYN_LOG: info,dynamo_runtime::pipeline::network::ingress::push_handler=warn
+      DYN_PUBLISH_KV_EVENTS: '0'
+      DYN_REQUEST_PLANE: tcp
+      DYN_SKIP_SGLANG_LOG_FORMATTING: '1'
+      DYN_SYSTEM_PORT: '7500'
+      DYN_TOKENIZER: fastokens
+      DYN_TRTLLM_ENABLE_ATTENTION_DP: '1'
+      ENROOT_REMAP_ROOT: 'yes'
+      ETCD_ENDPOINTS: http://<ip:node0>:2379
+      HEAD_NODE_IP: <ip:node0>
+      HF_HUB_CACHE: /hf/hub
+      HF_HUB_DISABLE_PROGRESS_BARS: '1'
+      HF_HUB_OFFLINE: '1'
+      MASTER_ADDR: <ip:node0>
+      MASTER_PORT: '29500'
+      MIMALLOC_PURGE_DELAY: '0'
+      NCCL_GRAPH_MIXING_SUPPORT: '0'
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://<ip:node0>:4317
+      OTEL_EXPORT_ENABLED: '1'
+      OTEL_SERVICE_NAME: dynamo-prefill
+      PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+      TLLM_ADP_ROUTER_MATCH_RATE_THRESHOLD: '0.10'
+      TLLM_LOG_LEVEL: INFO
+      TLLM_NUMA_AWARE_WORKER_AFFINITY: '0'
+      TQDM_DISABLE: '1'
+      TRANSFORMERS_OFFLINE: '1'
+      TRTLLM_DSA_INDEXER_BF16: '1'
+      TRTLLM_ENABLE_PDL: '1'
+      TRTLLM_EPLB_SHM_NAME: moe_shared_<random>
+      TRTLLM_FUSED_DSA_METADATA: '1'
+      TRTLLM_KVCACHE_RECV_BUFFER_COUNT: '1'
+      TRTLLM_KVCACHE_SEND_BUFFER_COUNT: '1'
+      TRTLLM_KV_CACHE_TRANSFER_TIMEOUT_SEC: '600'
+      TRTLLM_SERVER_DISABLE_GC: '1'
+      TRTLLM_SERVE_ENABLE_MSGSPEC: '1'
+      TRTLLM_WORKER_DISABLE_GC: '1'
+      UCX_CUDA_IPC_ENABLE_MNNVL: y
+      UCX_RNDV_SCHEME: put_zcopy
+    gpus:
+    - 0
+    - 1
+    - 2
+    - 3
+    node: node0
+    paths:
+      container: null
+      image: nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc0.dev202610120007
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:DYN_SYSTEM_PORT: 7500 (serves, sys)
+      env:ETCD_ENDPOINTS: <ip:node0>:2379 -> etcd/0/0 flag:--listen-client-urls (etcd_client)
+      env:MASTER_PORT: 29500 (serves, trtllm_dist_init)
+      env:OTEL_EXPORTER_OTLP_ENDPOINT: <ip:node0>:4317 (otel_grpc)
+      flag:--grpc-endpoint: 127.0.0.1:19000 -> prefill/0/0 flag:--port (sidecar_grpc)
+  prefill/0/0:
+    command:
+    - bash /configs/numa_cpu_bind.sh numactl -m 0,1 trtllm-llmapi-launch python3 -m tensorrt_llm.commands.serve /hf/hub/models--nvidia--GLM-5.2-NVFP4/snapshots/53e0691e21895a3863a606dfd12910c69eba94ab
+    - --extra_llm_api_options /logs/trtllm_config_prefill.yaml
+    - --grpc
+    - --grpc-protocol openengine
+    - --host 127.0.0.1
+    - --moe_expert_parallel_size 4
+    - --pipeline_parallel_size 1
+    - --port 19000
+    - --served_model_name nvidia/GLM-5.2-NVFP4
+    - --tensor_parallel_size 4
+    env:
+      DYNAMO_VERSION: 1.6.0.dev20261010
+      DYNAMO_WHEEL_NAME: ai_dynamo-1.6.0.dev20261010-py3-none-any.whl
+      DYN_ENGINE_CONV_AFFINITY: '1'
+      DYN_LIFECYCLE_TRACE_ENABLED: '1'
+      DYN_LOG: info,dynamo_runtime::pipeline::network::ingress::push_handler=warn
+      DYN_PUBLISH_KV_EVENTS: '0'
+      DYN_REQUEST_PLANE: tcp
+      DYN_SKIP_SGLANG_LOG_FORMATTING: '1'
+      DYN_SYSTEM_PORT: '7500'
+      DYN_TOKENIZER: fastokens
+      DYN_TRTLLM_ENABLE_ATTENTION_DP: '1'
+      ENROOT_REMAP_ROOT: 'yes'
+      ETCD_ENDPOINTS: http://<ip:node0>:2379
+      HEAD_NODE_IP: <ip:node0>
+      HF_HUB_CACHE: /hf/hub
+      HF_HUB_DISABLE_PROGRESS_BARS: '1'
+      HF_HUB_OFFLINE: '1'
+      MASTER_ADDR: <ip:node0>
+      MASTER_PORT: '29500'
+      MIMALLOC_PURGE_DELAY: '0'
+      NCCL_GRAPH_MIXING_SUPPORT: '0'
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://<ip:node0>:4317
+      OTEL_EXPORT_ENABLED: '1'
+      OTEL_SERVICE_NAME: dynamo-prefill
+      PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+      TLLM_ADP_ROUTER_MATCH_RATE_THRESHOLD: '0.10'
+      TLLM_LOG_LEVEL: INFO
+      TLLM_NUMA_AWARE_WORKER_AFFINITY: '0'
+      TQDM_DISABLE: '1'
+      TRANSFORMERS_OFFLINE: '1'
+      TRTLLM_DSA_INDEXER_BF16: '1'
+      TRTLLM_ENABLE_PDL: '1'
+      TRTLLM_EPLB_SHM_NAME: moe_shared_<random>
+      TRTLLM_FUSED_DSA_METADATA: '1'
+      TRTLLM_KVCACHE_RECV_BUFFER_COUNT: '1'
+      TRTLLM_KVCACHE_SEND_BUFFER_COUNT: '1'
+      TRTLLM_KV_CACHE_TRANSFER_TIMEOUT_SEC: '600'
+      TRTLLM_SERVER_DISABLE_GC: '1'
+      TRTLLM_SERVE_ENABLE_MSGSPEC: '1'
+      TRTLLM_WORKER_DISABLE_GC: '1'
+      UCX_CUDA_IPC_ENABLE_MNNVL: y
+      UCX_RNDV_SCHEME: put_zcopy
+    gpus:
+    - 0
+    - 1
+    - 2
+    - 3
+    node: node0
+    paths:
+      container: null
+      image: nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc0.dev202610120007
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+    ports:
+      env:DYN_SYSTEM_PORT: 7500 (serves, sys)
+      env:ETCD_ENDPOINTS: <ip:node0>:2379 -> etcd/0/0 flag:--listen-client-urls (etcd_client)
+      env:MASTER_PORT: 29500 (serves, trtllm_dist_init)
+      env:OTEL_EXPORTER_OTLP_ENDPOINT: <ip:node0>:4317 (otel_grpc)
+      flag:--port: 19000 (serves, sidecar_grpc)

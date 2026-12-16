@@ -16,7 +16,9 @@ reach the log, so clients must flush their output (for Python clients, set
 `PYTHONUNBUFFERED: "1"` in their environment). Manual/serve-only jobs have no
 benchmark client to stream, and separate post-eval logs are not included.
 
-**Per-type fields.** Every type accepts the shared fields (`placement`, `colocate_with_frontend`, `stream_output`, `aiperf_package`, `aiperf_args`, and `concurrencies`, which power telemetry reads for its measurement windows whatever the type) plus the fields its runner reads. [Benchmark types](schema-reference.md#benchmark-types), generated from the runner registry, lists them per type.
+**Per-type fields.** Every type accepts the shared fields (`placement`, `colocate_with_frontend`, `stream_output`, `aiperf_package`, `aiperf_args`, `target_service`, `target_port`, and `concurrencies`, which power telemetry reads for its measurement windows whatever the type) plus the fields its runner reads. [Benchmark types](schema-reference.md#benchmark-types), generated from the runner registry, lists them per type.
+
+**Targeting a service (`target_service`).** By default, benchmarks target the job's frontend (`http://localhost:<frontend_port>` and `SRT_FRONTEND_HOST`/`SRT_FRONTEND_PORT`). When a `services:` entry sits in front of the frontend (for example, a gateway proxying inference requests alongside a sandbox service), set `benchmark.target_service: <service-name>` (and optionally `benchmark.target_port`, which defaults to that service's TCP/HTTP `readiness` port). Built-in runners, `post_eval`, and `SRT_FRONTEND_HOST`/`SRT_FRONTEND_PORT` all point at instance 0 (the first node) of `<service-name>` on that port. Services with `placement.per: worker` cannot be targeted. See [examples/features/gateway-and-sandbox.yaml](https://github.com/NVIDIA/srt-slurm/blob/main/examples/features/gateway-and-sandbox.yaml).
 
 A `schema: 2` recipe that sets a field its type does not use is rejected at load with the list of accepted fields. Before this, such a field was a silent no-op (`isl` on `gsm8k`, `num_shots` on `sa-bench`). Each runner declares its fields as `config_fields`; adding a field to a runner means adding it there.
 
@@ -54,29 +56,57 @@ Every custom benchmark command receives frontend metadata plus mode-specific met
 
 | Variable                        | Format                         | Description |
 | ------------------------------- | ------------------------------ | ----------- |
-| `SRT_FRONTEND_HOST`             | IP                             | Frontend/orchestrator IP |
+| `SRT_FRONTEND_HOST`             | IP                             | Primary frontend IP or target service IP |
 | `SRT_FRONTEND_PORT`             | port                           | Frontend public port |
+| `SRT_FRONTEND_URLS`            | comma-separated HTTP base URLs | Benchmark targets with `frontend.load_balancer: client` |
 | `SRT_PREFILL_IPS`               | comma-separated IPs            | Prefill worker leader IPs |
 | `SRT_PREFILL_ENDPOINTS`         | comma-separated `IP:port`      | Prefill worker endpoints |
 | `SRT_DECODE_IPS`                | comma-separated IPs            | Decode worker leader IPs |
 | `SRT_DECODE_ENDPOINTS`          | comma-separated `IP:port`      | Decode worker endpoints |
 | `SRT_AGG_IPS`                   | comma-separated IPs            | Aggregated worker leader IPs |
 | `SRT_AGG_ENDPOINTS`             | comma-separated `IP:port`      | Aggregated worker endpoints |
-| `AIPERF_SERVER_METRICS_URLS`    | comma-separated HTTP URLs      | AIPerf-compatible `/metrics` URLs for all logical workers (plus SGLang attention-DP followers) |
+| `AIPERF_SERVER_METRICS_URLS`    | comma-separated HTTP URLs      | AIPerf-compatible `/metrics` URLs for all logical workers (plus SGLang attention-DP and vLLM data-parallel followers) |
 | `SRT_SERVICE_<NAME>_NODES`      | comma-separated hostnames      | Nodes each launched service runs on, in placement order; `<NAME>` is the service name upper-cased with non-alphanumerics as `_` |
 | `SRT_SERVICE_<NAME>_IPS`        | comma-separated IPs            | The same nodes' fabric IPs (the first is the head of a `ray` service) |
 | `SRT_SERVICE_<NAME>_NODE_COUNT` | int                            | How many nodes the service spans |
+| `SRT_SERVICE_<NAME>_PORT`       | port                           | First declared or kind-default TCP/HTTP readiness port of the service (when present) |
 | `SRT_GPUS_PER_NODE`             | int                            | `resources.gpus_per_node` |
 | `SRT_WORKER_NODES`              | comma-separated hostnames      | Every engine worker node (empty when the job has no engine roles) |
 
-Only variables for roles present in the recipe are emitted. Entries follow logical topology order (prefill index, decode index, or aggregated index). Multi-node follower ranks are excluded because they do not own separate engines; co-located logical workers retain repeated IPs and distinct ports so list positions remain aligned. One exception applies to `AIPERF_SERVER_METRICS_URLS`: an SGLang role with more than one DP rank (`attn-dp-size`, or `dp-size` / `data-parallel-size`, greater than 1) also lists each follower's URL right after its leader, because every node of an attention-DP worker schedules its own DP ranks and exports their metrics. For such a role the metrics list no longer aligns position by position with `SRT_*_ENDPOINTS`. With a Dynamo frontend, endpoint and metrics URLs use each leader's `DYN_SYSTEM_PORT`; other frontends use the worker HTTP port. Dynamo sidecar workers keep logical leaders only, also for SGLang attention DP: `SRT_*_ENDPOINTS` names each leader's native engine HTTP port, and `AIPERF_SERVER_METRICS_URLS` names, at the same position, that leader's native engine `/metrics` on the same port, or, where the engine serves none (TRT-LLM's OpenEngine gRPC server), the sidecar's runtime `/metrics` on its `DYN_SYSTEM_PORT`. Built-in AIPerf runners instead receive every target Tachometer scrapes (see [Native sidecars](sidecars.md#metrics)). If KVBM metrics are configured, their URLs are appended to `AIPERF_SERVER_METRICS_URLS` after the logical worker URLs.
+Only variables for roles present in the recipe are emitted. Entries follow logical topology order (prefill index, decode index, or aggregated index). Multi-node follower ranks are excluded because they do not own separate engines; co-located logical workers retain repeated IPs and distinct ports so list positions remain aligned. One exception applies to `AIPERF_SERVER_METRICS_URLS`: an SGLang role with more than one DP rank (`attn-dp-size`, or `dp-size` / `data-parallel-size`, greater than 1) also lists each follower's URL right after its leader, because every node of an attention-DP worker schedules its own DP ranks and exports their metrics. The same applies to a vLLM role with `data-parallel-size` greater than 1: each per-GPU rank (`dp_launch_mode: per_gpu`), and each node holding whole TP x PP x PCP replicas under `dp_launch_mode: per_node`, serves the requests routed to its own ranks and exports their request, token and speculative-decoding counters; the headless nodes of a replica that spans nodes still report through its leader. For such a role the metrics list no longer aligns position by position with `SRT_*_ENDPOINTS`. With a Dynamo frontend, endpoint and metrics URLs use each leader's `DYN_SYSTEM_PORT`; other frontends use the worker HTTP port. Dynamo sidecar workers keep logical leaders only, also for SGLang attention DP: `SRT_*_ENDPOINTS` names each leader's native engine HTTP port, and `AIPERF_SERVER_METRICS_URLS` names, at the same position, that leader's native engine metrics on the same port (`/metrics`, or `/prometheus/metrics` for a TRT-LLM role that opts into performance metrics), or, where the engine serves none (TRT-LLM's OpenEngine gRPC server without that opt-in), the sidecar's runtime `/metrics` on its `DYN_SYSTEM_PORT`. Built-in AIPerf runners instead receive every target Tachometer scrapes (see [Native sidecars](sidecars.md#metrics)). If KVBM metrics are configured, their URLs are appended to `AIPERF_SERVER_METRICS_URLS` after the logical worker URLs.
 
 Two caveats for `AIPERF_SERVER_METRICS_URLS`:
 
-- **Dynamo TRT-LLM worker URLs are advertised when engine metrics are enabled.** This is the default via `engine.publish_metrics: true` (`--publish-metrics`) when the combined setting is omitted; `engine.publish_events_and_metrics: true` also enables them. False or unset uses `engine.publish_metrics` to decide whether to publish metrics and advertise worker URLs. URLs are omitted when metrics-only is false and the legacy combined flag is false or unset, including with observability enabled. This applies to built-in AIPerf and custom benchmarks, excluding custom benchmarks with sidecars, which always receive one URL per logical worker. TRT-LLM sidecars do not receive `--publish-metrics`, so for built-in AIPerf only `engine.publish_events_and_metrics: true` advertises their sidecar runtime URLs; OpenEngine gRPC serves no engine metrics endpoint. Runtime-only metrics may still exist but do not constitute an engine-metrics capture. With `frontend.type: trtllm_serve` the gate is the worker's own engine config instead: its `/prometheus/metrics` URL is advertised when that role's `args.return_perf_metrics` is true (the srtctl default for trtllm_serve recipes; an explicit `false` drops the URL). KVBM URLs are unaffected; KVBM serves its own endpoint regardless of the flag.
+- **Dynamo TRT-LLM worker URLs are advertised when engine metrics are enabled.** This is the default via `engine.publish_metrics: true` (`--publish-metrics`) when the combined setting is omitted; `engine.publish_events_and_metrics: true` also enables them. False or unset uses `engine.publish_metrics` to decide whether to publish metrics and advertise worker URLs. URLs are omitted when metrics-only is false and the legacy combined flag is false or unset, including with observability enabled. This applies to built-in AIPerf and custom benchmarks, excluding custom benchmarks with sidecars, which always receive one URL per logical worker. TRT-LLM sidecar roles default `args.return_perf_metrics: true`, so built-in AIPerf advertises their runtime and OpenEngine `/prometheus/metrics` URLs whenever a worker enables performance metrics (`return_perf_metrics: true` or `perf_metrics_output_dir`) or `engine.publish_events_and_metrics: true` (see [Native sidecars](sidecars.md#metrics)); opting out with `return_perf_metrics: false` omits built-in AIPerf worker URLs. With `frontend.type: trtllm_serve` the gate is the worker's own engine config instead: its `/prometheus/metrics` URL is advertised when that role's `args.return_perf_metrics` is true (the srtctl default for trtllm_serve recipes; an explicit `false` drops the URL). KVBM URLs are unaffected; KVBM serves its own endpoint regardless of the flag.
 - **An explicit `AIPERF_SERVER_METRICS_URLS` in the recipe `environment:` wins.** Injection is skipped when the variable is already set, so a curated endpoint list is never clobbered.
 
 Values in `benchmark.env` are applied last and can explicitly override any automatically injected variable.
+
+#### Using multiple frontend URLs
+
+With [`frontend.load_balancer: client`](frontends.md#client-side-load-balancing),
+srtctl provides the ordered URL list in `SRT_FRONTEND_URLS`, for example
+`http://10.0.0.2:8000,http://10.0.0.3:8000`. `benchmark.target_service` takes
+precedence and yields a single URL for the selected service.
+
+In `benchmark.env`, assign `$SRT_FRONTEND_URLS` or `${SRT_FRONTEND_URLS}` as the
+entire value to resolve the list at job runtime. These aliases require
+`frontend.load_balancer: client`. AIPerf can distribute requests among those URLs
+with its `--url` option. [Runnable AIPerf recipe](https://github.com/NVIDIA/srt-slurm/blob/main/examples/mocker/dynamo-client-load-balancing.yaml)
+
+```yaml
+benchmark:
+  type: custom
+  command: >-
+    aiperf profile --url "$AIPERF_SERVER_URL" --model "$MODEL" --streaming
+  env:
+    AIPERF_SERVER_URL: $SRT_FRONTEND_URLS
+    MODEL: Qwen3-0.6B
+```
+
+`/benchmarks/agentx.sh` uses `SRT_FRONTEND_URLS` automatically in client mode.
+Set `benchmark.env.AIPERF_SERVER_URL` to override the replay targets. The built-in
+single-endpoint benchmark runners use the first frontend.
 
 #### AgentX with a custom benchmark
 
@@ -364,6 +394,7 @@ post_eval:
     - bash
     - /infmax-workspace/benchmarks/evals/run.sh
     - "{endpoint}"
+  container_image: eval-image  # optional; the eval's image (alias or URI), default model.container
 ```
 
 Fields: [PostEvalConfig](schema-reference.md#postevalconfig). `command` may use `{endpoint}` (the frontend URL) and `{infmax_workspace}`; it is not shell-interpreted.

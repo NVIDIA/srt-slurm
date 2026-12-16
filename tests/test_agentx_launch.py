@@ -70,7 +70,11 @@ def inferencex(tmp_path: Path) -> InferenceX:
     repo = tmp_path / "InferenceX"
     entrypoint = repo / "inferencex-e2e" / "benchmarks" / "srt_agentic.sh"
     entrypoint.parent.mkdir(parents=True)
-    entrypoint.write_text('echo "entrypoint ran in $INFMAX_CONTAINER_WORKSPACE"\n')
+    entrypoint.write_text(
+        'echo "entrypoint ran in $INFMAX_CONTAINER_WORKSPACE"\n'
+        'echo "frontend host: ${SRT_FRONTEND_HOST:-unset}"\n'
+        'echo "AIPerf URLs: ${AIPERF_SERVER_URL:-unset}"\n'
+    )
     _git(repo, env, "init", "-q", "-b", "main")
     _git(repo, env, "config", "uploadpack.allowAnySHA1InWant", "true")
     _git(repo, env, "submodule", "add", "-q", aiperf.as_uri(), "inferencex-e2e/utils/aiperf")
@@ -111,3 +115,25 @@ def test_submodule_era_ref_still_fetches_aiperf(tmp_path: Path, inferencex: Infe
     assert f"Running InferenceX AgentX at {submodule_era}" in result.stdout
     assert re.search(r"Using AIPerf at [0-9a-f]{40}", result.stdout)
     assert "entrypoint ran in" in result.stdout
+
+
+@pytest.mark.parametrize("client_mode", [False, True])
+@pytest.mark.parametrize("override", [None, "http://10.0.1.2:8000"])
+def test_inferencex_receives_client_mode_frontend_urls_or_explicit_override(
+    tmp_path: Path, inferencex: InferenceX, client_mode: bool, override: str | None
+) -> None:
+    url, _, env = inferencex
+    urls = "http://10.0.0.2:8000,http://10.0.0.3:8000"
+    env["SRT_FRONTEND_HOST"] = "10.0.0.2"
+    if override is not None:
+        env["AIPERF_SERVER_URL"] = override
+    if client_mode:
+        env["SRT_FRONTEND_URLS"] = urls
+
+    result = _run(tmp_path, url, env)
+
+    assert result.returncode == 0, result.stderr
+    expected_urls = override or (urls if client_mode else "unset")
+    assert f"AIPerf URLs: {expected_urls}" in result.stdout
+    host = "unset" if client_mode else "10.0.0.2"
+    assert f"frontend host: {host}" in result.stdout

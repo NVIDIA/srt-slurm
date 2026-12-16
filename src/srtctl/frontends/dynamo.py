@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 import requests
 import yaml
 
+from srtctl.backends.tilert import TileRTBackend
 from srtctl.backends.vllm import VLLMBackend
 from srtctl.core.health import WorkerHealthResult, check_dynamo_health
 from srtctl.core.observability_nsys import wrap_observability_nsys
@@ -47,14 +48,32 @@ ROUTER_POLICY_CONFIG_CONTAINER_PATH = f"/logs/{ROUTER_POLICY_CONFIG_FILENAME}"
 HEALTH_INSTANCES_ENDPOINT = "/health?instances=true"
 
 
+def router_policy_config_path(router_policy_config: dict[str, Any] | str | None) -> str | None:
+    """Container path passed as ``--router-policy-config`` for ``frontend.router_policy_config``.
+
+    An inline mapping is the file srtctl writes into the log directory. A string is the
+    user's own file: relative to ``/configs`` (srtctl's ``configs/`` directory), or absolute.
+    """
+    if router_policy_config is None:
+        return None
+    if isinstance(router_policy_config, dict):
+        return ROUTER_POLICY_CONFIG_CONTAINER_PATH
+    path = router_policy_config.strip()
+    return path if path.startswith("/") else f"/configs/{path}"
+
+
 def _vllm_mode_config(backend: VLLMBackend, mode: str) -> dict[str, Any]:
     """The recipe's vLLM args (``roles.<role>.args``) for a health mode name (prefill, decode, aggregated)."""
     return backend.get_config_for_mode(cast("WorkerMode", "agg" if mode == "aggregated" else mode))
 
 
-def vllm_data_parallel_size(config: Any, mode: str) -> int:
-    """Return vLLM data parallel size for a mode, defaulting to one."""
-    backend = config.backend
+def vllm_data_parallel_size(config: Any, mode: str, backend: VLLMBackend | None = None) -> int:
+    """Return vLLM data parallel size for a mode, defaulting to one.
+
+    ``backend`` overrides ``config.backend``, so a role-specific prefill engine counts
+    with its own role's arguments.
+    """
+    backend = backend if backend is not None else config.backend
     if not isinstance(backend, VLLMBackend):
         return 1
     mode_config = _vllm_mode_config(backend, mode)
@@ -66,17 +85,18 @@ def vllm_health_entries(
     mode: str,
     logical_workers: int,
     backend_processes: list["Process"] | None,
+    backend: VLLMBackend | None = None,
 ) -> int:
     """Return expected Dynamo generate registrations for a vLLM worker mode.
 
     Per-GPU DP launch registers one entry per DP rank; per-node launch registers
     one entry per node-local process, or one per logical worker when a replica
-    spans nodes.
+    spans nodes. ``backend`` overrides ``config.backend`` for role-specific engines.
     """
-    backend = config.backend
+    backend = backend if backend is not None else config.backend
     if not isinstance(backend, VLLMBackend):
         return logical_workers
-    dp_size = vllm_data_parallel_size(config, mode)
+    dp_size = vllm_data_parallel_size(config, mode, backend)
     if dp_size > 1 and backend.dp_launch_mode == "per_node":
         if backend_processes is None:
             raise ValueError("backend_processes are required for per-node DP health expectations")
@@ -97,19 +117,50 @@ def vllm_health_entries(
     return logical_workers * dp_size
 
 
+def dynamo_sidecar_health_entries(config: Any, processes: list["Process"]) -> tuple[int, int]:
+    """Return expected Dynamo generate registrations, as (prefill, decode), in sidecar mode.
+
+    Each sidecar registers its own generate instance, so a worker counts once for
+    every process its backend runs a sidecar on: every node that hosts SGLang Rust
+    listeners, or a TensorRT-LLM worker's leader. Aggregate workers count as decode.
+    """
+    endpoints: dict[tuple[str, int], list[Process]] = {}
+    for process in processes:
+        endpoints.setdefault((process.endpoint_mode, process.endpoint_index), []).append(process)
+    n_prefill = n_decode = 0
+    for (mode, _index), endpoint_processes in endpoints.items():
+        backend = config.backend_for_role(mode)
+        sidecars = sum(backend.runs_dynamo_sidecar(process, endpoint_processes) for process in endpoint_processes)
+        if mode == "prefill":
+            n_prefill += sidecars
+        else:
+            n_decode += sidecars
+    return n_prefill, n_decode
+
+
 @register_frontend("dynamo")
 class DynamoFrontend(DynamicFrontend):
     """Dynamo frontend implementation.
 
     Uses dynamo.frontend module with NATS/etcd for worker discovery.
     Health checks via /health endpoint. The dynamo.* recipe rules (sidecar,
-    failover, worker_selection) are dynamo-config validations and stay in the
+    failover, router_policy_config) are dynamo-config validations and stay in the
     schema.
     """
 
     type: ClassVar[str] = "dynamo"
     # dynamo.<engine> workers register over the request plane; they bind no OpenAI port.
     worker_launch: ClassVar[Literal["dynamo", "direct"]] = "dynamo"
+    runs_dynamo: ClassVar[bool] = True
+    profiling_control_prefix: ClassVar[str] = "/engine/control"
+    # Workers register over etcd (and NATS when a plane rides on it). ``--direct`` keeps discovery in-process.
+    uses_discovery_plane: ClassVar[bool] = True
+
+    def get_managed_frontend_args(
+        self, config: Any, backend: Any, backend_processes: list["Process"], runtime: "RuntimeContext"
+    ) -> list[str]:
+        """Frontend flags derived from the allocated topology, ahead of ``frontend.args``; none with discovery."""
+        return []
 
     def worker_metrics_port(self, process: "Process", runtime: "RuntimeContext") -> int | None:
         """Every rank runs the Dynamo system status server (health, metrics) on its system port.
@@ -120,10 +171,10 @@ class DynamoFrontend(DynamicFrontend):
         return process.sys_port if process.sys_port > 0 else None
 
     def worker_endpoint_port(self, process: "Process", config: Any, runtime: "RuntimeContext") -> int | None:
-        """One endpoint per logical worker: the leader's system port, or the native engine's port behind a sidecar."""
+        """One endpoint per logical worker: the leader's system port, or the native engine's port when it serves gRPC."""
         if not process.is_leader:
             return None
-        port = process.http_port if config.dynamo.sidecar else process.sys_port
+        port = process.http_port if config.dynamo.sidecar or self.dials_native_grpc else process.sys_port
         return port if port > 0 else None
 
     def profiling_control_port(self, process: "Process", config: Any, runtime: "RuntimeContext") -> int | None:
@@ -146,19 +197,22 @@ class DynamoFrontend(DynamicFrontend):
         ``nats`` service to force one anyway. The collector is independent of
         the discovery planes and the observability preset.
         """
+        collector = EffectiveService(
+            ServiceConfig(name=OTEL_SERVICE_NAME, type="otel-collector"),
+            implicit=True,
+            reason="Dynamo lifecycle tracing (independent of observability.enabled)",
+        )
         placement = infra_placement(config)
-        implied = [
-            EffectiveService(
-                ServiceConfig(name=ETCD_SERVICE_NAME, type="etcd", placement=placement),
-                implicit=True,
-                reason="frontend.type dynamo",
-            ),
-            EffectiveService(
-                ServiceConfig(name=OTEL_SERVICE_NAME, type="otel-collector"),
-                implicit=True,
-                reason="Dynamo lifecycle tracing (independent of observability.enabled)",
-            ),
-        ]
+        implied: list[EffectiveService] = []
+        if self.uses_discovery_plane:
+            implied.append(
+                EffectiveService(
+                    ServiceConfig(name=ETCD_SERVICE_NAME, type="etcd", placement=placement),
+                    implicit=True,
+                    reason="frontend.type dynamo",
+                )
+            )
+        implied.append(collector)
         nats_reasons = nats_implied_reasons(config)
         if nats_reasons:
             nats_options = {}
@@ -203,12 +257,42 @@ class DynamoFrontend(DynamicFrontend):
         """Dynamo's /health counts registered generate instances.
 
         A vLLM worker registers one per DP rank (per_gpu launch) or one per
-        node-local process (per_node launch); every other engine registers one per
-        logical worker.
+        node-local process (per_node launch). With native-gRPC sidecars, another
+        engine registers one per sidecar (``dynamo_sidecar_health_entries``);
+        otherwise it registers one per logical worker. Role-specific engines count
+        per role: a vLLM prefill engine keeps the vLLM rules, and a TileRT decode
+        engine registers one per front process (``engine.dynamo.front_procs``).
         """
         logical_prefill, logical_decode, worker_desc = logical_health_expectations(config)
+        if (
+            getattr(config, "has_role_backends", False)
+            and config.topology.num_agg == 0
+            and not isinstance(config.backend, VLLMBackend)
+        ):
+            # Role-specific engines behind the Dynamo frontend: the serving role is not
+            # vLLM, but the prefill role may still run vLLM workers that register
+            # in-process, and the decode engine names its own registrations.
+            n_prefill = logical_prefill
+            prefill_backend = config.backend_for_role("prefill")
+            if isinstance(prefill_backend, VLLMBackend):
+                n_prefill = vllm_health_entries(config, "prefill", logical_prefill, processes, backend=prefill_backend)
+            decode_backend = config.backend_for_role("decode")
+            n_decode = (
+                decode_backend.dynamo_decode_registrations(logical_decode)
+                if isinstance(decode_backend, TileRTBackend)
+                else logical_decode
+            )
+            return (
+                n_prefill,
+                n_decode,
+                f"{n_prefill}P + {n_decode}D Dynamo generate instances; logical workers: {worker_desc}",
+            )
         if not isinstance(config.backend, VLLMBackend):
-            return logical_prefill, logical_decode, worker_desc
+            if processes is None or not (config.dynamo.sidecar or self.dials_native_grpc):
+                return logical_prefill, logical_decode, worker_desc
+            n_prefill, n_decode = dynamo_sidecar_health_entries(config, processes)
+            kind = "Dynamo sidecars" if config.dynamo.sidecar else "directly dialed engines"
+            return n_prefill, n_decode, f"{n_prefill}P + {n_decode}D {kind}; logical workers: {worker_desc}"
         if config.topology.num_agg > 0:
             n_prefill = 0
             n_decode = vllm_health_entries(config, "aggregated", logical_decode, processes)
@@ -235,18 +319,21 @@ class DynamoFrontend(DynamicFrontend):
 
         processes: list[ManagedProcess] = []
         frontend_args = dict(config.frontend.args or {})
-        worker_selection = getattr(config.frontend, "worker_selection", None)
-        if worker_selection is not None:
+        router_policy_config = config.frontend.router_policy_config
+        if isinstance(router_policy_config, dict):
             policy_path = runtime.log_dir / ROUTER_POLICY_CONFIG_FILENAME
-            policy_path.write_text(yaml.safe_dump({"worker_selection": worker_selection}, sort_keys=False))
-            frontend_args["router-policy-config"] = ROUTER_POLICY_CONFIG_CONTAINER_PATH
+            policy_path.write_text(yaml.safe_dump(router_policy_config, sort_keys=False))
             logger.info("Dynamo router policy config written to %s", policy_path)
+        policy_container_path = router_policy_config_path(router_policy_config)
+        if policy_container_path is not None:
+            frontend_args["router-policy-config"] = policy_container_path
 
         for idx, node in enumerate(topology.frontend_nodes):
             logger.info("Starting dynamo frontend %d on %s", idx, node)
 
             frontend_log = runtime.log_dir / f"{node}_frontend_{idx}.out"
             cmd = ["python3", "-m", "dynamo.frontend", f"--http-port={topology.frontend_port}"]
+            cmd.extend(self.get_managed_frontend_args(config, backend, backend_processes, runtime))
             cmd.extend(self.get_frontend_args_list(frontend_args))
 
             automatic_nsys = getattr(config, "observability_nsys_enabled", False) is True
@@ -264,7 +351,7 @@ class DynamoFrontend(DynamicFrontend):
             cmd = numactl_prefix(config) + cmd
 
             env_to_set = {
-                **discovery_env(config, runtime),
+                **(discovery_env(config, runtime) if self.uses_discovery_plane else {}),
                 "DYN_REQUEST_PLANE": config.dynamo.request_plane,
                 "DYN_SKIP_SGLANG_LOG_FORMATTING": "1",
             }
