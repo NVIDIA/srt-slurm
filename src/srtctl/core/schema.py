@@ -2843,9 +2843,18 @@ def _serialize_node_install(install_cmd: str) -> str:
     resolve_dir = 'DYN_LOCK_DIR="$(python3 -c \'import sys; print(sys.prefix)\' 2>/dev/null || echo "${HOME:-/root}")"'
     lock = '"$DYN_LOCK_DIR/.srtctl_dynamo_install.lock"'
     sentinel = '"$DYN_LOCK_DIR/.srtctl_dynamo_install.complete"'
+    # Checked after taking the lock: a task that waited behind a failed install finds out
+    # here, with one clear line, instead of through bash's "python3: command not found".
+    python_check = (
+        "if ! python3 -c 'import sys' >/dev/null 2>&1; then "
+        "echo 'ERROR: container python3 unavailable (missing from PATH or fails to start); "
+        "cannot install dynamo. The container filesystem may be damaged, e.g. by an earlier "
+        "failed install on this node.' >&2; exit 1; fi; "
+    )
     return (
         f"{resolve_dir} && "
         f"( flock -x 200; "
+        f"{python_check}"
         f"if [ -f {sentinel} ]; then "
         f"echo 'dynamo install already completed in this environment, skipping'; "
         f"else {{ {install_cmd} ; }} && touch {sentinel}; fi "
