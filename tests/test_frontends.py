@@ -288,70 +288,37 @@ class TestFrontendProperties:
         frontend = VLLMFrontend()
         assert frontend.type == "vllm"
 
-    def test_dynamo_health_endpoint(self):
-        """DynamoFrontend uses /health endpoint."""
-        frontend = DynamoFrontend()
-        assert frontend.health_endpoint == "/health"
-
     @staticmethod
-    def _probe_dynamo(bodies: dict[str, tuple[int, dict]]) -> tuple[list[str], WorkerHealthResult]:
-        """Probe a fake Dynamo frontend for 1P + 1D; ``bodies`` maps each path to its status and JSON body."""
-        requested: list[str] = []
-
-        def get(url: str, timeout: float) -> SimpleNamespace:
-            path = url.removeprefix("http://node0:8000")
-            requested.append(path)
-            status, body = bodies[path]
-            return SimpleNamespace(status_code=status, json=lambda: body)
-
-        with patch("srtctl.frontends.dynamo.requests.get", side_effect=get):
+    def _probe_dynamo(body: dict, status: int = 200) -> WorkerHealthResult:
+        with patch("srtctl.core.health.requests.get") as get:
+            get.return_value.status_code = status
+            get.return_value.json.return_value = body
             result = DynamoFrontend().probe_ready("node0", 8000, 1, 1, None)
-        return requested, result
+            get.assert_called_once_with("http://node0:8000/health?instances=true", timeout=5.0)
+        return result
 
     _DYNAMO_INSTANCES: ClassVar[list[dict[str, str]]] = [
         {"component": "prefill", "endpoint": "generate"},
         {"component": "tensorrt_llm", "endpoint": "generate"},
     ]
 
-    def test_dynamo_probe_reads_instances_from_listing_health(self):
-        """A frontend that lists instances in /health (before ai-dynamo/dynamo#16454) gets one request."""
-        requested, result = self._probe_dynamo({"/health": (200, {"instances": self._DYNAMO_INSTANCES})})
-        assert requested == ["/health"]
-        assert result.ready
-
-    def test_dynamo_probe_asks_for_instances_when_health_is_status_only(self):
-        """A status-only /health (ai-dynamo/dynamo#16454) falls back to /health?instances=true."""
-        requested, result = self._probe_dynamo(
-            {
-                "/health": (200, {"status": "healthy", "stage": "ready"}),
-                "/health?instances=true": (
-                    200,
-                    {"status": "healthy", "stage": "ready", "instances": self._DYNAMO_INSTANCES},
-                ),
-            }
-        )
-        assert requested == ["/health", "/health?instances=true"]
+    def test_dynamo_probe_counts_instances(self):
+        result = self._probe_dynamo({"instances": self._DYNAMO_INSTANCES})
         assert result.ready
         assert result.prefill_ready == 1 and result.decode_ready == 1
 
-    def test_dynamo_probe_counts_partial_registration_from_fallback(self):
-        """The fallback listing is counted like /health: a missing decode keeps the job waiting."""
-        requested, result = self._probe_dynamo(
-            {
-                "/health": (200, {"status": "healthy", "stage": "ready"}),
-                "/health?instances=true": (200, {"instances": self._DYNAMO_INSTANCES[:1]}),
-            }
-        )
-        assert requested == ["/health", "/health?instances=true"]
+    def test_dynamo_probe_counts_partial_registration(self):
+        result = self._probe_dynamo({"instances": self._DYNAMO_INSTANCES[:1]})
         assert not result.ready
         assert "Have 1 prefills and 0 decodes" in result.message
 
-    def test_dynamo_probe_not_ready_without_fallback_on_http_error(self):
-        """A non-200 /health is not ready and skips the instance listing."""
-        requested, result = self._probe_dynamo({"/health": (503, {"status": "unhealthy"})})
-        assert requested == ["/health"]
+    def test_dynamo_probe_requires_instances_even_when_healthy(self):
+        assert not self._probe_dynamo({"status": "healthy", "stage": "ready"}).ready
+
+    def test_dynamo_probe_not_ready_on_http_error(self):
+        result = self._probe_dynamo({"status": "unhealthy"}, status=503)
         assert not result.ready
-        assert "/health returned HTTP 503" in result.message
+        assert "/health?instances=true returned HTTP 503" in result.message
 
     def test_sglang_health_endpoint(self):
         """SGLangFrontend uses /workers endpoint."""
