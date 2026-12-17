@@ -229,6 +229,33 @@ def test_prefetch_skips_when_wheels_and_closure_are_staged(monkeypatch, tmp_path
     )
 
 
+def test_prefetch_replaces_incomplete_closure(monkeypatch, tmp_path: Path):
+    """A closure directory without its lock file is restaged, not merged into."""
+    wheel_dir = tmp_path / "wheels"
+    _stage_wheels(wheel_dir)
+    deps_dir = wheel_dir / "deps" / f"{VERSION}-aarch64-cp312"
+    deps_dir.mkdir(parents=True)
+    (deps_dir / "stale-0.1-py3-none-any.whl").touch()
+    calls = []
+
+    def fake_run(command, check):
+        calls.append(command)
+        dest = Path(command[command.index("--dest") + 1])
+        assert dest != deps_dir, "the closure is downloaded into a staging directory first"
+        (dest / DEP_WHEELS[0]).touch()
+
+    monkeypatch.setattr(dynamo_wheels.subprocess, "run", fake_run)
+
+    dynamo_wheels.prefetch(
+        env={"DYNAMO_VERSION": VERSION, "DYNAMO_WHEEL_ARCH": "aarch64", "DYNAMO_WHEEL_HOST_DIR": str(wheel_dir)}
+    )
+
+    assert len(calls) == 1
+    assert sorted(path.name for path in deps_dir.iterdir()) == [DEP_WHEELS[0], "requirements.lock"]
+    assert (deps_dir / "requirements.lock").read_text().splitlines()[1:] == ["jax==0.6.2"]
+    assert [path.name for path in deps_dir.parent.iterdir()] == [deps_dir.name]
+
+
 def test_prefetch_closure_failure_leaves_no_partial_closure(monkeypatch, tmp_path: Path, capsys):
     """A failed closure download warns and leaves nothing that install would treat as complete."""
     wheel_dir = tmp_path / "wheels"
