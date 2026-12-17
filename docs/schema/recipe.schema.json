@@ -4035,6 +4035,14 @@
         "cpu_power": {
           "$ref": "#/$defs/CpuPowerConfig",
           "description": "In-job CPU power collector on each node, independent of `cpu_power_exporter`."
+        },
+        "origin": {
+          "enum": [
+            "recipe",
+            "nvidia_default"
+          ],
+          "description": "Internal: who wrote this block. srtctl sets `nvidia_default` when it applies the NVIDIA power default (docs/power-telemetry.md); for such a block SrtConfig drops, with a warning, whatever the recipe cannot run instead of failing it. Kept in dumped configs.",
+          "default": "recipe"
         }
       },
       "description": "DCGM power telemetry for benchmark measurement windows."

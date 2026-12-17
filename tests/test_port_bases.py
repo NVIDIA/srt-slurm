@@ -210,7 +210,8 @@ def _moved_back(plan: str) -> tuple[str, set[str]]:
 @functools.cache
 def _moved_plan(recipe: Path) -> str:
     """An example's launch plan with every listed kind moved; rendered once for the tests below."""
-    return render_launch_plan(recipe, cluster_config={"port_bases": _NEW_BASES})
+    # Power off: any srtslurm.yaml turns the NVIDIA power default on, which the no-cluster default lacks.
+    return render_launch_plan(recipe, cluster_config={"port_bases": _NEW_BASES, "default_power_telemetry": "disabled"})
 
 
 @pytest.mark.parametrize("recipe", example_recipes(), ids=lambda path: path.relative_to(REPO_ROOT).as_posix())
@@ -257,7 +258,7 @@ def test_vllm_publisher_and_dynamo_subscriber_move_together(tmp_path: Path, monk
     path = REPO_ROOT / "examples/vllm/dynamo-agg.yaml"
 
     default = render_launch_plan(path)
-    moved = render_launch_plan(path, cluster_config=MOVED)
+    moved = render_launch_plan(path, cluster_config=MOVED | {"default_power_telemetry": "disabled"})
 
     assert "python3 -m dynamo.vllm" in default
     for plan, first in ((default, KV_EVENTS_PORTS.base), (moved, 3100)):

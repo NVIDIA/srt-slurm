@@ -309,6 +309,7 @@ DCGM power telemetry for benchmark measurement windows.
 | `collector_join_timeout_seconds` | float \| None | `None` | None derives a safe shutdown budget from request_timeout_seconds. |
 | `cpu_power_exporter` | [CpuPowerExporterConfig](#cpupowerexporterconfig) \| None | `None` | Head-node scrape of a per-node CPU power exporter. Setting the block enables it. |
 | `cpu_power` | [CpuPowerConfig](#cpupowerconfig) | `CpuPowerConfig()` | In-job CPU power collector on each node, independent of `cpu_power_exporter`. |
+| `origin` | one of `'recipe'`, `'nvidia_default'` | `'recipe'` | Internal: who wrote this block. srtctl sets `nvidia_default` when it applies the NVIDIA power default (docs/power-telemetry.md); for such a block SrtConfig drops, with a warning, whatever the recipe cannot run instead of failing it. Kept in dumped configs. |
 
 ### FormattablePath
 
@@ -905,6 +906,7 @@ Top-level keys of `srtslurm.yaml`. Recipes inherit these defaults and resolve al
 | `visible_devices_env` | str | `'CUDA_VISIBLE_DEVICES'` | GPU-subset mask passed to workers; ROCm clusters use ROCR_VISIBLE_DEVICES. |
 | `port_bases` | dict[str, int] \| None | `None` | First port of a per-process port block, by port kind, for clusters whose nodes already run a service on the default (e.g. `{kv_events: 3100}`). Kinds and rules: docs/cluster-config.md. |
 | `default_gpu_exporter` | [TelemetryExporterConfig](#telemetryexporterconfig) \| None | `<lambda>()` | Recipe exporter settings win. Explicit null disables the GPU default only. |
+| `default_power_telemetry` | one of `'auto'`, `'enabled'`, `'disabled'` | `'auto'` | NVIDIA power default (docs/power-telemetry.md): `auto` turns CPU and GPU power on for NVIDIA gpu_types, `enabled` for every gpu_type, `disabled` never. Recipe telemetry wins. |
 | `use_gpus_per_node_directive` | bool | `True` | Emit `#SBATCH --gpus-per-node`. Set false on clusters that reject or ignore it. |
 | `use_segment_sbatch_directive` | bool | `True` | Emit `#SBATCH --segment` so the allocation stays inside one topology segment (NVL72 domain). |
 | `use_exclusive_sbatch_directive` | bool | `False` | Emit `#SBATCH --exclusive` to keep other jobs off the allocated nodes. |
