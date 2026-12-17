@@ -19,6 +19,8 @@ def make_config(
     frontend_type: str = "dynamo",
     nginx_raise_ulimit: bool = False,
     nginx_session_affinity: bool = False,
+    nginx_session_affinity_header: str = "X-Dynamo-Session-ID",
+    nginx_session_affinity_parent_header: str | None = None,
 ) -> SrtConfig:
     """Create a minimal SrtConfig for testing."""
     return SrtConfig(
@@ -32,6 +34,8 @@ def make_config(
             num_additional_frontends=num_additional_frontends,
             nginx_raise_ulimit=nginx_raise_ulimit,
             nginx_session_affinity=nginx_session_affinity,
+            nginx_session_affinity_header=nginx_session_affinity_header,
+            nginx_session_affinity_parent_header=nginx_session_affinity_parent_header,
         ),
     )
 
@@ -216,6 +220,55 @@ class TestNginxConfigGeneration:
         assert "map $http_x_dynamo_session_id $frontend_hash_key" in nginx_config
         assert '"" $request_id' in nginx_config
         assert "hash $frontend_hash_key consistent" in nginx_config
+
+    def test_nginx_config_session_affinity_parent_header_coalesce(self):
+        """Parent header takes precedence over session header, falling back to session ID then request ID."""
+        config = make_config(
+            enable_multiple_frontends=True,
+            nginx_session_affinity=True,
+            nginx_session_affinity_header="X-Dynamo-Session-ID",
+            nginx_session_affinity_parent_header="X-Dynamo-Parent-Session-ID",
+        )
+        runtime = make_runtime(["node0", "node1"])
+        topology = FrontendTopology(
+            nginx_node="node0",
+            frontend_nodes=["node1"],
+            frontend_port=8180,
+            public_port=8000,
+        )
+
+        orchestrator = SweepOrchestrator(config=config, runtime=runtime)
+        with patch("srtctl.cli.mixins.frontend_stage.get_hostname_ip", return_value="10.0.0.1"):
+            nginx_config = orchestrator._generate_nginx_config(topology)
+
+        assert "map $http_x_dynamo_session_id $frontend_session_or_req" in nginx_config
+        assert '"" $request_id' in nginx_config
+        assert "map $http_x_dynamo_parent_session_id $frontend_hash_key" in nginx_config
+        assert '"" $frontend_session_or_req' in nginx_config
+        assert "hash $frontend_hash_key consistent" in nginx_config
+
+    def test_nginx_config_session_affinity_same_parent_and_session_header_collapses(self):
+        """Identical parent and session header names emit the single-map form."""
+        config = make_config(
+            enable_multiple_frontends=True,
+            nginx_session_affinity=True,
+            nginx_session_affinity_header="X-Dynamo-Session-ID",
+            nginx_session_affinity_parent_header="x-dynamo-session-id",
+        )
+        runtime = make_runtime(["node0", "node1"])
+        topology = FrontendTopology(
+            nginx_node="node0",
+            frontend_nodes=["node1"],
+            frontend_port=8180,
+            public_port=8000,
+        )
+
+        orchestrator = SweepOrchestrator(config=config, runtime=runtime)
+        with patch("srtctl.cli.mixins.frontend_stage.get_hostname_ip", return_value="10.0.0.1"):
+            nginx_config = orchestrator._generate_nginx_config(topology)
+
+        assert "map $http_x_dynamo_session_id $frontend_hash_key" in nginx_config
+        assert "$frontend_session_or_req" not in nginx_config
 
     def test_nginx_config_raises_nofile_when_enabled(self):
         """worker_rlimit_nofile appears only when nginx_raise_ulimit is set."""

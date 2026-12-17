@@ -19,10 +19,22 @@ http {
     # Keep a Dynamo session on one frontend. Anonymous requests use NGINX's
     # generated request ID so an empty session header cannot pin all traffic.
 {% set _sess_key = "$http_" ~ (nginx_session_affinity_header | lower | replace("-", "_")) %}
+{% if nginx_session_affinity_parent_header and (nginx_session_affinity_parent_header | lower) != (nginx_session_affinity_header | lower) %}
+{% set _parent_key = "$http_" ~ (nginx_session_affinity_parent_header | lower | replace("-", "_")) %}
+    map {{ _sess_key }} $frontend_session_or_req {
+        default {{ _sess_key }};
+        "" $request_id;
+    }
+    map {{ _parent_key }} $frontend_hash_key {
+        default {{ _parent_key }};
+        "" $frontend_session_or_req;
+    }
+{% else %}
     map {{ _sess_key }} $frontend_hash_key {
         default {{ _sess_key }};
         "" $request_id;
     }
+{% endif %}
 {% endif %}
 
     # Agentic replay reproduces recorded think-time, so a session's connection can

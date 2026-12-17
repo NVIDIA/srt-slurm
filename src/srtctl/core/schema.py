@@ -18,6 +18,7 @@ import itertools
 import logging
 import math
 import os
+import re
 import shlex
 import signal
 from collections.abc import Iterator, Mapping, Sequence
@@ -3096,17 +3097,22 @@ class FrontendConfig:
         nginx_raise_ulimit: Raise nofile before nginx and set ``worker_rlimit_nofile``
             in generated nginx.conf. Off by default; enable on clusters that allow it.
             Override per job or set ``nginx_raise_ulimit`` in srtslurm.yaml for the cluster.
-        nginx_session_affinity: Consistently hash ``nginx_session_affinity_header`` to a
-            frontend. Requests without that header use a generated request ID and stay distributed.
+        nginx_session_affinity: Use consistent hashing across NGINX frontends.
+            Check the optional parent header first, then the session header,
+            then a generated request ID.
         nginx_keepalive_timeout: Idle timeout for client and upstream keepalive
             connections in the generated nginx.conf (default "600s"). nginx's own
             default is 75s, which closes a session's connection during the long
             recorded think-time of an agentic replay; the client's next write on
             that pooled socket then fails with "broken pipe" / "server
             disconnected" and nothing is logged server-side.
-        nginx_session_affinity_header: Header hashed when affinity is on (default
-            ``X-Dynamo-Session-ID``). Set ``X-Correlation-ID`` for clients (e.g. aiperf) that
-            carry the session id in that header instead.
+        nginx_session_affinity_header: Session header for NGINX affinity (default
+            ``X-Dynamo-Session-ID``). Use ``X-Correlation-ID`` if the client sends
+            session IDs there. Both header names allow only ASCII letters, digits and hyphens.
+        nginx_session_affinity_parent_header: Optional header such as
+            ``X-Dynamo-Parent-Session-ID``. Its value must match the parent's session
+            ID in the same ID space. Direct parent IDs only group one level.
+            A shared root ID pins the whole tree to one frontend and can skew load.
         router_policy_config: Dynamo's ``--router-policy-config`` document, as a path or
             inline. A string is a path to the YAML file: relative to srtctl's
             ``configs/`` directory (mounted at ``/configs``), or an absolute path
@@ -3139,6 +3145,7 @@ class FrontendConfig:
     nginx_raise_ulimit: bool = False
     nginx_session_affinity: bool = False
     nginx_session_affinity_header: str = "X-Dynamo-Session-ID"
+    nginx_session_affinity_parent_header: str | None = None
     nginx_keepalive_timeout: str = "600s"
     router_policy_config: dict[str, Any] | str | None = None
     epp_config: dict[str, Any] | None = None
@@ -3214,8 +3221,6 @@ class HealthCheckConfig:
     Schema: ClassVar[type[Schema]] = Schema
 
     def __post_init__(self) -> None:
-        import re
-
         for pattern in self.extra_fatal_log_patterns:
             try:
                 re.compile(pattern)
@@ -4126,6 +4131,13 @@ class SrtConfig:
             frontend.validate(self)
         except ValueError as exc:
             raise ValidationError(str(exc)) from exc
+        parent_header = self.frontend.nginx_session_affinity_parent_header
+        for name, value in (
+            ("nginx_session_affinity_header", self.frontend.nginx_session_affinity_header),
+            ("nginx_session_affinity_parent_header", parent_header),
+        ):
+            if value is not None and not re.fullmatch(r"[A-Za-z0-9-]+", value):
+                raise ValidationError(f"frontend.{name} must contain only ASCII letters, digits and hyphens")
         if self.frontend.client_side_load_balancing:
             ignored = [
                 f"frontend.{item.name}"
@@ -4134,6 +4146,13 @@ class SrtConfig:
             ]
             if ignored:
                 logger.warning("frontend.load_balancer: client ignores %s", ", ".join(ignored))
+        elif parent_header is not None and not (
+            self.frontend.nginx_session_affinity and self.frontend.enable_multiple_frontends
+        ):
+            logger.warning(
+                "frontend.nginx_session_affinity_parent_header is ignored unless "
+                "frontend.nginx_session_affinity and frontend.enable_multiple_frontends are both true"
+            )
 
     def _validate_het_jobs(self):
         """When ``resources.het_jobs`` is set to True, enforce supported shape.
