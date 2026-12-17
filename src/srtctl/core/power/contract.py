@@ -60,6 +60,20 @@ UTILIZATION_METRICS: tuple[UtilizationMetric, ...] = (
 MANIFEST_FILENAME = "manifest.json"
 SAMPLES_FILENAME = "samples.csv"
 WINDOWS_DIRNAME = "windows"
+# Outside the publication contract; header is these key columns, then the extra metric and label names.
+EXTRA_METRICS_FILENAME = "extra-metrics.csv"
+EXTRA_METRICS_SCHEMA_VERSION = 1
+EXTRA_METRICS_KEY_COLUMNS = (
+    "schema_version",
+    "timestamp_unix",
+    "scrape_seq",
+    "hostname",
+    "gpu_index",
+    "gpu_uuid",
+)
+# `kind: dcgm` defaults: the only extras dcgm-exporter's image `default-counters.csv` enables.
+DCGM_EXTRA_METRICS = ("DCGM_FI_DEV_TOTAL_ENERGY_CONSUMPTION",)
+DCGM_EXTRA_LABELS = ("DCGM_FI_DRIVER_VERSION",)
 
 SAMPLES_HEADER_V1 = (
     "schema_version",

@@ -502,6 +502,8 @@ Configuration for a metrics exporter deployed on worker nodes.
 | `kind` | one of `'dcgm'`, `'custom'` | `'dcgm'` | GPU exporter kind: `dcgm` (built-in DCGM command, labels, metrics and tachometer scrape) or `custom` (any other exporter; set `command`, `gpu_labels` and `gpu_metrics`, and tachometer keeps its rows as served). |
 | `gpu_labels` | [GpuLabelsConfig](#gpulabelsconfig) \| None | `None` | GPU power telemetry: labels identifying a GPU in the scrape; unset means DCGM (`gpu`, `UUID`). |
 | `gpu_metrics` | [GpuMetricsConfig](#gpumetricsconfig) \| None | `None` | GPU power telemetry: per-GPU metrics to record; unset means DCGM. |
+| `gpu_extra_metrics` | list[str] \| None | `None` | GPU power telemetry: per-GPU metrics to copy into `extra-metrics.csv`; unset means DCGM's for `kind: dcgm`. |
+| `gpu_extra_labels` | list[str] \| None | `None` | GPU power telemetry: power-sample labels to copy into `extra-metrics.csv`; unset means DCGM's for `kind: dcgm`. |
 
 ### CpuPowerExporterConfig
 

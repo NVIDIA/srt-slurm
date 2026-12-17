@@ -25,6 +25,7 @@ import requests
 
 from srtctl.core.power.contract import (
     COLLECT_CYCLE_TIMEOUT_GRACE_SECONDS,
+    EXTRA_METRICS_FILENAME,
     FATAL_LIFECYCLE_REASONS,
     MANIFEST_FILENAME,
     OPERATIONAL_FAILURE_REASONS,
@@ -49,7 +50,13 @@ from srtctl.core.power.manifest import (
 )
 from srtctl.core.power.mapping import DCGM_POWER_MAPPING, PowerMetricMapping
 from srtctl.core.power.parser import parse_power_scrape
-from srtctl.core.power.samples import SampleRow, SampleWriter, derive_observed_devices, read_samples
+from srtctl.core.power.samples import (
+    ExtraMetricsWriter,
+    SampleRow,
+    SampleWriter,
+    derive_observed_devices,
+    read_samples,
+)
 from srtctl.core.power.topology import ExpectedDevice, validate_devices
 from srtctl.core.power.windows import convert_running_windows, validate_expected_windows
 from srtctl.core.processes import ManagedProcess
@@ -140,6 +147,7 @@ class PowerTelemetrySession:
         self._thread: threading.Thread | None = None
         self._writer: SampleWriter | None = None
         self._diagnostics: ScrapeDiagnostics | None = None
+        self._extra_metrics: ExtraMetricsWriter | None = None
         self._exporters: list[ManagedProcess] = []
 
         self._scrape_seq = 0
@@ -200,6 +208,11 @@ class PowerTelemetrySession:
         self.windows_dir.mkdir(parents=True, exist_ok=True)
         self._writer = SampleWriter(self.samples_path)
         self._diagnostics = ScrapeDiagnostics(self.power_dir / "scrape-timings.jsonl")
+        mapping = self._settings.mapping
+        if mapping.extra_metrics or mapping.extra_labels:
+            self._extra_metrics = ExtraMetricsWriter(
+                self.power_dir / EXTRA_METRICS_FILENAME, (*mapping.extra_metrics, *mapping.extra_labels)
+            )
         self._write_manifest()
 
     def add_exporter(self, process: ManagedProcess) -> None:
@@ -368,6 +381,8 @@ class PowerTelemetrySession:
                 ):
                     self._ready_at_monotonic = time.monotonic()
                     self._ready.set()
+                if self._extra_metrics is not None:
+                    self._extra_metrics.record(rows)
             return len(rows)
         finally:
             finished_at = time.monotonic()
@@ -438,6 +453,7 @@ class PowerTelemetrySession:
                 gpu_util_pct=reading.gpu_util_pct,
                 sm_active=reading.sm_active,
                 temperature_c=reading.temperature_c,
+                extra_cells=reading.extra_cells,
             )
             for reading in (scrape.readings if scrape is not None else ())
         ]
@@ -521,6 +537,8 @@ class PowerTelemetrySession:
             self._outcome = self._minimal_terminal_manifest()
             if self._diagnostics is not None:
                 self._diagnostics.close(deadline)
+            if self._extra_metrics is not None:
+                self._extra_metrics.close(deadline)
             return self._outcome
         try:
             self._mutation_disabled = True
@@ -532,6 +550,8 @@ class PowerTelemetrySession:
         self._outcome = self._finalize_manifest(allow_window_mutation=allow_window_mutation)
         if self._diagnostics is not None:
             self._diagnostics.close(deadline)
+        if self._extra_metrics is not None:
+            self._extra_metrics.close(deadline)
         return self._outcome
 
     def _minimal_terminal_manifest(self) -> SessionOutcome:

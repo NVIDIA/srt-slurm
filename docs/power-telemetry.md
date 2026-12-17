@@ -159,6 +159,36 @@ The artifact layout is identical for every exporter. `manifest.json` records
 `source_metric`, `power_scope`, `utilization_metrics` and `temperature_metric`, so a consumer can tell
 the measurement boundaries apart without the config.
 
+### Extra metrics and labels
+
+`extra-metrics.csv` holds further per-GPU series and labels of the same exporter,
+as served, one row per `samples.csv` row. Its columns are
+`schema_version,timestamp_unix,scrape_seq,hostname,gpu_index,gpu_uuid`, then the
+metric names, then the label names. Labels come from the GPU's accepted power
+sample; a metric that is missing, duplicated or non-finite leaves an empty cell.
+
+`kind: dcgm` keeps `DCGM_FI_DEV_TOTAL_ENERGY_CONSUMPTION` and the
+`DCGM_FI_DRIVER_VERSION` label, the only extras the image's
+[`default-counters.csv`](https://github.com/NVIDIA/dcgm-exporter/blob/b97b7633e3f39f7a537bd77561cc0ec0c2dca3f5/etc/default-counters.csv)
+enables; `kind: custom` keeps none. `gpu_extra_metrics` and `gpu_extra_labels`
+replace the defaults, and empty lists turn the file off. The exporter must serve
+the named series, so further DCGM fields need a counters file passed with `-f`:
+
+```yaml
+telemetry:
+  enabled: true
+  dcgm_exporter:
+    container_image: nvcr.io#nvidia/k8s/dcgm-exporter:3.3.9-3.6.1-ubuntu22.04
+    port: 9401
+    # Add configs/dcgm-counters.csv (enabling these fields) yourself; the repo does not ship it.
+    command: "dcgm-exporter --collect-interval=100 --address :{port} -f /configs/dcgm-counters.csv"
+    gpu_extra_metrics: [DCGM_FI_DEV_TOTAL_ENERGY_CONSUMPTION, DCGM_FI_DEV_POWER_MGMT_LIMIT]
+    gpu_extra_labels: [DCGM_FI_DRIVER_VERSION, DCGM_FI_DEV_VBIOS_VERSION]
+```
+
+The file is outside the publication contract: a slow or failed write drops its
+rows and never changes `samples.csv`, `manifest.json` or the exit code.
+
 ### Example: a `kind: custom` exporter
 
 Any Prometheus exporter that reports per-GPU power can be used. This example
@@ -209,6 +239,7 @@ For any `kind: custom` exporter:
 <log_dir>/<storage_subdir>/
 ├── manifest.json
 ├── samples.csv
+├── extra-metrics.csv   # unless the exporter block keeps no extra metrics or labels
 └── windows/
     └── <benchmark-result-stem>.json
 ```

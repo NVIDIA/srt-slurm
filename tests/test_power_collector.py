@@ -197,7 +197,7 @@ def _manifest(session):
 
 
 class TestScrapeDiagnostics:
-    def test_queue_overflow_is_bounded_and_reported(self, tmp_path, monkeypatch):
+    def test_queue_overflow_is_bounded_and_reported(self, tmp_path, monkeypatch, caplog):
         monkeypatch.setattr("srtctl.core.power.diagnostics._MAX_PENDING_RECORDS", 2)
         entered, release = threading.Event(), threading.Event()
         real_open = Path.open
@@ -223,6 +223,7 @@ class TestScrapeDiagnostics:
         records = [json.loads(line) for line in path.read_text().splitlines()]
         assert [record["scrape_seq"] for record in records[:-1]] == [0, 1]
         assert records[-1] == {"event": "diagnostic_summary", "dropped_records": 8}
+        assert "timings.jsonl dropped 8 records" in caplog.text
 
     def test_write_wait_and_schedule_lag_have_separate_monotonic_timings(self, tmp_path):
         session = _session(tmp_path, [], windows=[])
