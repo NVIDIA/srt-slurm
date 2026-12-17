@@ -571,6 +571,7 @@ def test_mooncake_router_starts_only_after_workers_are_healthy(connector: str, w
         nodes=SimpleNamespace(het_group_for=lambda _node: None),
     )
     config = SimpleNamespace(
+        setup_script=None,
         backend=SimpleNamespace(type="vllm"),
         health_check=SimpleNamespace(max_attempts=360, interval_seconds=10),
         frontend=SimpleNamespace(args={}, env={}, container_image=None),
@@ -827,7 +828,7 @@ def test_router_launch_uses_router_image_env_setup_and_captured_log() -> None:
 def test_vllm_router_setup_preamble_is_adapter_specific() -> None:
     frontend = VLLMRouterFrontend()
 
-    assert frontend.build_bash_preamble(SimpleNamespace()) is None
+    assert frontend.build_bash_preamble(SimpleNamespace(setup_script=None)) is None
     assert frontend.build_bash_preamble(SimpleNamespace(setup_script="router deps.sh")).startswith(
         "setup_script='router deps.sh'"
     )

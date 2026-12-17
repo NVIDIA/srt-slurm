@@ -41,6 +41,23 @@ logger = logging.getLogger(__name__)
 DEFAULT_LAUNCHER = "slurm"
 
 
+def setup_script_preamble(config: SrtConfig) -> str | None:
+    """Build the shell command that runs the recipe setup script inside a container."""
+    setup_script = config.setup_script
+    if not isinstance(setup_script, str) or not setup_script:
+        return None
+    script_name = shlex.quote(setup_script)
+    return (
+        f"setup_script={script_name} && "
+        'script_path="/configs/${setup_script}" && '
+        'patch_script_path="/configs/patches/${setup_script}" && '
+        'echo "Running setup script: ${script_path} (fallback ${patch_script_path})" && '
+        'if [ -f "${script_path}" ]; then bash "${script_path}"; '
+        'elif [ -f "${patch_script_path}" ]; then bash "${patch_script_path}"; '
+        'else echo "WARNING: ${script_path} or ${patch_script_path} not found"; fi'
+    )
+
+
 @dataclass(frozen=True)
 class LaunchSpec:
     """One process launch, independent of where it runs. Fields mirror ``start_srun_process``."""

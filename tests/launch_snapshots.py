@@ -181,7 +181,7 @@ def _normalize(text: str, replacements: dict[str, str]) -> str:
 
     for pattern in RANDOM_VALUES:
         text = pattern.sub("<random>", text)
-    return text
+    return re.sub(r"(/profiles/[^\s/]+/)tmp[a-z0-9_]+(/extract\.sqlite)", r"\1<tmp>\2", text)
 
 
 def render_launch_plan(recipe: Path, cluster_config: dict[str, Any] | None = None) -> str:
@@ -211,6 +211,11 @@ def render_launch_plan(recipe: Path, cluster_config: dict[str, Any] | None = Non
                 ),
             ):
                 config = load_config(recipe)
+                if recipe == EXAMPLES_DIR / "features/nsys-extract.yaml":
+                    # Mock workers do not write the native report consumed by postprocessing.
+                    report = output_dir / "logs/profiles/agg/node-01_agg_w0_profile_gpu0.nsys-rep"
+                    report.parent.mkdir(parents=True)
+                    report.touch()
                 with _example_environment(recipe, config.post_eval.passthrough_env):
                     nodes = config.total_nodes
                     options = MockOptions(
