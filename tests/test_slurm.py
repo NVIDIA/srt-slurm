@@ -456,6 +456,28 @@ def test_srun_options_use_equals_separator() -> None:
     assert "--exclusive" in srun_cmd
 
 
+def test_container_srun_options_are_left_off_steps_without_a_container() -> None:
+    options = {"container-workdir": "/workspace", "no-container-remap-root": "", "cpu-bind": "none"}
+    with (
+        patch("srtctl.core.slurm.get_slurm_job_id", return_value="12345"),
+        patch("srtctl.core.slurm._get_cluster_bash_preamble", return_value=None),
+        patch("subprocess.Popen") as mock_popen,
+    ):
+        mock_popen.return_value = MagicMock()
+        start_srun_process(["true"], srun_options=options)
+        host = mock_popen.call_args.args[0]
+        start_srun_process(["true"], container_image="/images/model.sqsh", srun_options=options)
+        container = mock_popen.call_args.args[0]
+        start_srun_process(["true"], srun_options={**options, "container-name": "custom"})
+        named = mock_popen.call_args.args[0]
+
+    assert "--cpu-bind=none" in host
+    assert not [arg for arg in host if "container-" in arg]
+    for srun_cmd in (container, named):
+        assert "--container-workdir=/workspace" in srun_cmd
+        assert "--no-container-remap-root" in srun_cmd
+
+
 def test_srun_export_env_renders_export_with_all_prefix() -> None:
     with (
         patch("srtctl.core.slurm.get_slurm_job_id", return_value="12345"),

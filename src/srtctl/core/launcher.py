@@ -266,8 +266,12 @@ class SlurmLauncher(Launcher):
                 srun_cmd.extend(["--container-mounts", mount_str])
 
         if spec.srun_options:
+            # Pyxis prints "srun: error: pyxis: ignoring --container-..." for these on a step with no container.
+            containerized = bool(spec.container_image) or "container-name" in spec.srun_options
             for key, value in spec.srun_options.items():
                 if key == "container-name" and resolved_container_name.name:
+                    continue
+                if not containerized and key.removeprefix("no-").startswith("container-"):
                     continue
                 if value:
                     srun_cmd.append(f"--{key}={value}")

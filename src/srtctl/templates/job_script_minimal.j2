@@ -177,7 +177,7 @@ cd "${SRTCTL_SOURCE}"
 # "Directory not empty" / "Failed to spawn 'python -m'" / missing CACHEDIR.TAG
 # errors. The flock serializes only the venv init; the lock is released
 # before the actual sweep so jobs still run in parallel.
-flock -x "${UV_PROJECT_ENVIRONMENT}.lock" uv sync --python 3.12 --no-dev
+flock -x "${UV_PROJECT_ENVIRONMENT}.lock" uv sync --quiet --python 3.12 --no-dev
 # scancel signals only this shell: forward SIGTERM so the orchestrator can record it and clean up.
 # Ctrl-C (launcher: docker) already reaches the orchestrator; the INT trap only keeps this shell waiting.
 trap 'kill -TERM "${SWEEP_PID}" 2>/dev/null' TERM

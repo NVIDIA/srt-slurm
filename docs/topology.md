@@ -308,6 +308,8 @@ srun_options:
 
 `srun_options` applies to every srun step the job launches (workers, frontends, benchmark, telemetry). Set `roles.<role>.srun_options` to override individual keys for that role's inference worker steps. Other keys are inherited from the recipe's `srun_options`; non-worker steps keep the recipe options.
 
+Pyxis container flags (`container-*`, `no-container-*`) are left off steps that run on the host with no container, because Pyxis reports each one as an error there.
+
 ```yaml
 roles:
   prefill:
