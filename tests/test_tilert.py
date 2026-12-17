@@ -135,8 +135,7 @@ def test_router_advertises_all_decode_control_ports(tmp_path: Path) -> None:
     ]
     assert set(health) == {f"http://{hosts[p.node]}:{p.http_port}/health" for p in orchestrator.backend_processes}
     for process in orchestrator.backend_processes:
-        expected = process.http_port if process.endpoint_mode == "prefill" else None
-        assert frontend.worker_metrics_port(process, orchestrator.runtime) == expected
+        assert frontend.worker_metrics_port(process, orchestrator.runtime) == process.http_port
 
 
 def test_decode_spanning_nodes_requires_multi_node_launch() -> None:

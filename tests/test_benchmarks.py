@@ -673,7 +673,7 @@ class TestCustomBenchmarkRunner:
             "http://ip-node-a:7500/metrics,http://ip-node-c:7502/metrics,http://ip-node-e:7504/metrics"
         )
 
-    def test_tilert_custom_metrics_exclude_decode_without_hiding_routing_endpoints(self):
+    def test_tilert_custom_metrics_include_decode(self):
         from unittest.mock import patch
 
         from srtctl.benchmarks.custom import CustomBenchmarkRunner
@@ -692,7 +692,9 @@ class TestCustomBenchmarkRunner:
         ):
             env = stage._get_benchmark_env(CustomBenchmarkRunner())
 
-        assert env["AIPERF_SERVER_METRICS_URLS"] == "http://ip-node-a:6100/metrics"
+        assert env["AIPERF_SERVER_METRICS_URLS"] == (
+            "http://ip-node-a:6100/metrics,http://ip-node-b:6100/metrics,http://ip-node-b:6132/metrics"
+        )
         assert env["SRT_PREFILL_ENDPOINTS"] == "ip-node-a:6100"
         assert env["SRT_DECODE_ENDPOINTS"] == "ip-node-b:6100,ip-node-b:6132"
 
