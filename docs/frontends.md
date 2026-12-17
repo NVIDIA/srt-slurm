@@ -54,6 +54,40 @@ frontend:
 
 Fields: [FrontendConfig](schema-reference.md#frontendconfig), [PlacementConfig](schema-reference.md#placementconfig).
 
+#### NGINX session affinity
+
+On multi-node jobs with multiple frontends behind NGINX, enable consistent
+hashing to keep a session on one frontend. The
+[Mocker example](https://github.com/NVIDIA/srt-slurm/blob/main/examples/mocker/dynamo-nginx-affinity.yaml) sends a parent
+request and a child request through the same public endpoint.
+
+```yaml
+frontend:
+  type: dynamo
+  enable_multiple_frontends: true
+  load_balancer: nginx
+  nginx_session_affinity: true
+  nginx_session_affinity_header: X-Dynamo-Session-ID
+  nginx_session_affinity_parent_header: X-Dynamo-Parent-Session-ID
+```
+
+The client supplies the headers. For AgentX with a compatible AIPerf client,
+set `AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID: "true"` in
+`benchmark.env`. NGINX hashes the first nonempty value from the optional
+parent header, the session header and finally `$request_id`. It forwards both
+headers unchanged. Use only ASCII letters, digits and hyphens in header names.
+
+If the parent sends session ID `A`, a child sending session ID `B` and parent
+ID `A` also hashes on `A`. Both headers must use the same ID space. For
+example, if sessions use `X-Correlation-ID`, the parent value must be the
+parent's correlation ID.
+
+A grandchild that names its direct parent `B` hashes on `B` and may reach
+another frontend. To keep a whole tree together, configure the affinity
+parent header to read a separate root ID supplied by the client on every
+descendant. Keep the direct parent header for Dynamo. A few large trees
+can concentrate traffic on a single frontend.
+
 #### Client-side load balancing
 
 Set `frontend.load_balancer: client` to send requests directly to the frontends. With

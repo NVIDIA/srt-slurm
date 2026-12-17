@@ -1283,12 +1283,12 @@
         },
         "nginx_session_affinity": {
           "type": "boolean",
-          "description": "Consistently hash ``nginx_session_affinity_header`` to a frontend. Requests without that header use a generated request ID and stay distributed.",
+          "description": "Use consistent hashing across NGINX frontends. Check the optional parent header first, then the session header, then a generated request ID.",
           "default": false
         },
         "nginx_session_affinity_header": {
           "type": "string",
-          "description": "Header hashed when affinity is on (default ``X-Dynamo-Session-ID``). Set ``X-Correlation-ID`` for clients (e.g. aiperf) that carry the session id in that header instead.",
+          "description": "Session header for NGINX affinity (default ``X-Dynamo-Session-ID``). Use ``X-Correlation-ID`` if the client sends session IDs there. Both header names allow only ASCII letters, digits and hyphens.",
           "default": "X-Dynamo-Session-ID"
         },
         "nginx_session_affinity_parent_header": {
@@ -1300,7 +1300,7 @@
               "type": "null"
             }
           ],
-          "description": "Optional parent-session header checked before ``nginx_session_affinity_header`` when affinity is on (e.g. ``X-Dynamo-Parent-Session-ID``). Subagent requests carrying this header hash on the parent session ID so they land on the same frontend as their parent; requests without it fall back to ``nginx_session_affinity_header`` and then ``$request_id``.",
+          "description": "Optional header such as ``X-Dynamo-Parent-Session-ID``. Its value must match the parent's session ID in the same ID space. Direct parent IDs only group one level. A shared root ID pins the whole tree to one frontend and can skew load.",
           "default": null
         },
         "nginx_keepalive_timeout": {
