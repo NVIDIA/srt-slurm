@@ -345,7 +345,9 @@ def test_run_eval_failure_is_a_failed_eval_without_code(tmp_path, monkeypatch):
 def test_sigterm_during_readiness_fails_the_stage_and_still_writes_cleanup(tmp_path, restore_signal_handlers):
     with (
         patch.object(
-            SweepOrchestrator, "_wait_for_service_ready", lambda self, stop: signal.raise_signal(signal.SIGTERM)
+            SweepOrchestrator,
+            "_wait_for_service_ready",
+            lambda self, stop, registry: signal.raise_signal(signal.SIGTERM),
         ),
         pytest.raises(SystemExit),
     ):
