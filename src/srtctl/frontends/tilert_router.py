@@ -92,8 +92,8 @@ class TileRTRouterFrontend(StaticRouterFrontend):
         )
 
     def worker_metrics_port(self, process: Process, runtime: RuntimeContext) -> int | None:
-        """Only vLLM prefill serves Prometheus metrics; TileRT decode has no /metrics route."""
-        if process.endpoint_mode == "prefill" and process.is_leader and process.http_port > 0:
+        """vLLM prefill and TileRT decode serve Prometheus metrics on their HTTP port."""
+        if process.is_leader and process.http_port > 0:
             return process.http_port
         return None
 
