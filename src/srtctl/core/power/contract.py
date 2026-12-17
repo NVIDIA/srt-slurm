@@ -59,6 +59,7 @@ UTILIZATION_METRICS: tuple[UtilizationMetric, ...] = (
 
 MANIFEST_FILENAME = "manifest.json"
 SAMPLES_FILENAME = "samples.csv"
+NVSWITCH_SAMPLES_FILENAME = "nvswitch_samples.csv"
 WINDOWS_DIRNAME = "windows"
 
 SAMPLES_HEADER_V1 = (

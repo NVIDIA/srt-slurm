@@ -3,8 +3,10 @@
 
 """Head-node power collector lifecycle against fake DCGM endpoints."""
 
+import csv
 import hashlib
 import json
+import logging
 import subprocess
 import threading
 import time
@@ -22,7 +24,9 @@ from srtctl.core.power.contract import MANIFEST_FILENAME, SAMPLES_FILENAME, WIND
 from srtctl.core.power.diagnostics import ScrapeDiagnostics
 from srtctl.core.power.identity import WorkerGpuIdentity, WorkerIdentityProof
 from srtctl.core.power.manifest import ExpectedWindow
+from srtctl.core.power.nvswitch_session import HEADER, NvSwitchPowerCollector, parse_switch_scrape
 from srtctl.core.power.samples import SampleRow, read_samples
+from srtctl.core.power.scrape_collector import ScrapeEndpoint, ScrapeSettings
 from srtctl.core.power.session import (
     PowerEndpoint,
     PowerSessionSettings,
@@ -1660,3 +1664,175 @@ class TestShutdown:
         assert manifest["max_scrape_duration_seconds"] > 0
         assert len(manifest["observed_devices"]) == 2 * GPUS_PER_NODE
         assert Path(manifest["dcgm_exporter"]["container_image_resolved"]).name == "dcgm-exporter.sqsh"
+
+
+def _switch_collector(tmp_path, *pairs):
+    return NvSwitchPowerCollector(
+        settings=ScrapeSettings(
+            power_dir=tmp_path / "power",
+            sample_interval_seconds=0.05,
+            request_timeout_seconds=0.5,
+            collector_join_timeout_seconds=5.0,
+            exporter_port=9402,
+        ),
+        nodes=[hostname for hostname, _ in pairs],
+        endpoints=[ScrapeEndpoint(hostname, url) for hostname, url in pairs if url],
+    )
+
+
+def _switch_rows(collector):
+    with open(collector.samples_path, newline="") as handle:
+        header, *rows = csv.reader(handle)
+    assert tuple(header) == HEADER
+    return [row[2:] for row in rows]
+
+
+def _switches(model, *lines):
+    return f'DCGM_FI_DEV_GPU_TEMP{{gpu="0",modelName="{model}"}} 40\n' + "".join(
+        f"DCGM_FI_DEV_NVSWITCH_POWER_{line}\n" for line in lines
+    )
+
+
+class TestNvSwitchCollector:
+    def test_repeated_switch_labels_and_both_metric_spellings_are_recorded(self, tmp_path, exporters):
+        # dcgm-exporter 4.4.1-4.6.0 through 4.5.3-4.8.2 labels every switch nvswitch0; H200 uses the
+        # _WATTS names. A 0 W rail is left blank; an all-zero switch writes no row but keeps its repeat slot.
+        b300 = exporters(
+            _switches(
+                "NVIDIA B300",
+                'VDD{nvswitch="nvswitch0"} 289',
+                'VDD{nvswitch="nvswitch0"} 295',
+                'VDD{nvswitch="nvswitch0"} 0',
+            )
+        )
+        h200 = exporters(
+            _switches(
+                "NVIDIA H200",
+                *(f'{r}_WATTS{{nvswitch="nvswitch1"}} {w}' for r, w in (("VDD", 20), ("DVDD", 5), ("HVDD", 0))),
+            )
+        )
+        collector = _switch_collector(tmp_path, ("node-a", b300.url), ("node-b", h200.url))
+
+        collector.collect_once()
+        collector.stop_and_finalize()
+
+        assert _switch_rows(collector) == [
+            ["0", "node-a", "nvswitch0", "NVIDIA B300", "289.0", "", ""],
+            ["0", "node-a", "nvswitch0#1", "NVIDIA B300", "295.0", "", ""],
+            ["0", "node-b", "nvswitch1", "NVIDIA H200", "20.0", "5.0", ""],
+        ]
+
+    def test_repeated_labels_keep_scrape_order_past_ten_switches(self):
+        lines = [f'VDD{{nvswitch="nvswitch0"}} {300 + n}' for n in range(11)]
+        _, switches = parse_switch_scrape(_switches("NVIDIA H100", *lines))
+        assert [switches[name]["vdd_w"] for name in switches] == [300.0 + n for n in range(11)]
+
+    def test_a_skipped_rail_drops_the_scrape_instead_of_shifting_watts_onto_another_switch(self, tmp_path, exporters):
+        # node-a's rails disagree on the switch count; node-b's second scrape lost a whole switch.
+        h100 = exporters(
+            _switches(
+                "NVIDIA H100",
+                'VDD{nvswitch="nvswitch0"} 10',
+                'VDD{nvswitch="nvswitch0"} 11',
+                'DVDD{nvswitch="nvswitch0"} 20',
+            )
+        )
+        b300 = exporters(_switches("NVIDIA B300", 'VDD{nvswitch="nvswitch0"} 289', 'VDD{nvswitch="nvswitch0"} 295'))
+        collector = _switch_collector(tmp_path, ("node-a", h100.url), ("node-b", b300.url))
+
+        collector.collect_once()
+        b300.body = _switches("NVIDIA B300", 'VDD{nvswitch="nvswitch0"} 295')
+        collector.collect_once()
+        collector.stop_and_finalize()
+
+        assert [row[:3] for row in _switch_rows(collector)] == [
+            ["0", "node-b", "nvswitch0"],
+            ["0", "node-b", "nvswitch0#1"],
+        ]
+
+    def test_a_missing_uniquely_labeled_switch_keeps_the_other_switches(self, tmp_path, exporters):
+        # dcgm-exporter 4.8.4+ names each switch, so losing one cannot misplace the others.
+        b300 = exporters(_switches("NVIDIA B300", 'VDD{nvswitch="nvswitch0"} 289', 'VDD{nvswitch="nvswitch1"} 295'))
+        collector = _switch_collector(tmp_path, ("node-a", b300.url))
+
+        collector.collect_once()
+        b300.body = _switches("NVIDIA B300", 'VDD{nvswitch="nvswitch1"} 296')
+        collector.collect_once()
+        collector.stop_and_finalize()
+
+        assert [row[:3] for row in _switch_rows(collector)] == [
+            ["0", "node-a", "nvswitch0"],
+            ["0", "node-a", "nvswitch1"],
+            ["1", "node-a", "nvswitch1"],
+        ]
+
+    def test_a_cycle_that_outlives_the_join_writes_nothing_after_finalize(self, tmp_path, exporters):
+        b300 = exporters(_switches("NVIDIA B300", 'VDD{nvswitch="nvswitch0"} 289'))
+        collector = _switch_collector(tmp_path, ("node-a", b300.url))
+        collector.collect_once()
+        collector.stop_and_finalize()
+
+        collector.collect_once()
+
+        assert [row[0] for row in _switch_rows(collector)] == ["0"]
+
+    def test_finalize_names_each_node_that_recorded_no_switch_rows(self, tmp_path, exporters, caplog):
+        # An HTTP 500 (dcgm-exporter 4.6.0-4.8.3), a scrape without switch fields, an unparseable
+        # body and an unresolved address all write no file.
+        failing = exporters(_switches("NVIDIA B300", 'VDD{nvswitch="nvswitch0"} 289'), fail_requests=2)
+        no_switches = exporters(_switches("NVIDIA B300"))
+        garbled = exporters("DCGM_FI_DEV_NVSWITCH_POWER_VDD{nvswitch= 289\n")
+        collector = _switch_collector(
+            tmp_path,
+            ("node-a", failing.url),
+            ("node-b", no_switches.url),
+            ("node-c", garbled.url),
+            ("node-d", None),
+        )
+
+        collector.collect_once()
+        collector.collect_once()
+        with caplog.at_level(logging.INFO, logger="srtctl.core.power.nvswitch_session"):
+            collector.stop_and_finalize()
+
+        assert not collector.samples_path.exists()
+        assert "node-a: 0 rows, 2 failed scrapes, 0 scrapes without switch rows" in caplog.text
+        assert "node-b: 0 rows, 0 failed scrapes, 2 scrapes without switch rows" in caplog.text
+        assert "node-c: 0 rows, 2 failed scrapes, 0 scrapes without switch rows" in caplog.text
+        assert "node-d: no rows, its address did not resolve" in caplog.text
+
+    def test_a_switch_reading_zero_keeps_its_place_among_repeated_labels(self, tmp_path, exporters):
+        b300 = exporters(_switches("NVIDIA B300", 'VDD{nvswitch="nvswitch0"} 289', 'VDD{nvswitch="nvswitch0"} 295'))
+        collector = _switch_collector(tmp_path, ("node-a", b300.url))
+
+        collector.collect_once()
+        b300.body = _switches("NVIDIA B300", 'VDD{nvswitch="nvswitch0"} 0', 'VDD{nvswitch="nvswitch0"} 295')
+        collector.collect_once()
+        collector.stop_and_finalize()
+
+        assert [row[:3] for row in _switch_rows(collector)] == [
+            ["0", "node-a", "nvswitch0"],
+            ["0", "node-a", "nvswitch0#1"],
+            ["1", "node-a", "nvswitch0#1"],
+        ]
+
+    def test_losing_the_host_hostengine_stops_switch_rows_but_not_gpu_power(self, tmp_path, exporters):
+        # The switch exporter exits when the host hostengine drops; the GPU exporter embeds its own DCGM.
+        gpu = [exporters(_body(prefix)) for prefix in "ab"]
+        switch = exporters(_switches("NVIDIA B300", 'VDD{nvswitch="nvswitch0"} 289'))
+        session = _session(tmp_path, _endpoints(("node-a", gpu[0].url), ("node-b", gpu[1].url)), windows=[])
+        collector = _switch_collector(tmp_path, ("node-a", switch.url))
+        session.initialize()
+
+        for cycle in range(4):
+            if cycle == 2:
+                switch.stop()
+            session.collect_once()
+            collector.collect_once()
+        collector.stop_and_finalize()
+        outcome = session.stop_and_finalize()
+
+        assert (outcome.status, outcome.reason_codes) == ("complete", ())
+        rows, _ = read_samples(session.power_dir / SAMPLES_FILENAME)
+        assert sorted({row.scrape_seq for row in rows if row.hostname == "node-a"}) == [0, 1, 2, 3]
+        assert [row[0] for row in _switch_rows(collector)] == ["0", "1"]

@@ -307,6 +307,7 @@ DCGM power telemetry for benchmark measurement windows.
 | `collector_join_timeout_seconds` | float \| None | `None` | None derives a safe shutdown budget from request_timeout_seconds. |
 | `cpu_power_exporter` | [CpuPowerExporterConfig](#cpupowerexporterconfig) \| None | `None` | Head-node scrape of a per-node CPU power exporter. Setting the block enables it. |
 | `cpu_power` | [CpuPowerConfig](#cpupowerconfig) | `CpuPowerConfig()` | In-job CPU power collector on each node, independent of `cpu_power_exporter`. |
+| `nvswitch_exporter` | [TelemetryExporterConfig](#telemetryexporterconfig) \| None | `None` | DCGM exporter for NVSwitch rail power (fields 705-707), apart from `dcgm_exporter` so a host hostengine restart loses only switch rows. Unset inherits the cluster default. |
 
 ### FormattablePath
 
@@ -893,6 +894,7 @@ Top-level keys of `srtslurm.yaml`. Recipes inherit these defaults and resolve al
 | `visible_devices_env` | str | `'CUDA_VISIBLE_DEVICES'` | GPU-subset mask passed to workers; ROCm clusters use ROCR_VISIBLE_DEVICES. |
 | `port_bases` | dict[str, int] \| None | `None` | First port of a per-process port block, by port kind, for clusters whose nodes already run a service on the default (e.g. `{kv_events: 3100}`). Kinds and rules: docs/cluster-config.md. |
 | `default_gpu_exporter` | [TelemetryExporterConfig](#telemetryexporterconfig) \| None | `<lambda>()` | Recipe exporter settings win. Explicit null disables the GPU default only. |
+| `default_nvswitch_exporter` | [TelemetryExporterConfig](#telemetryexporterconfig) \| None | `None` | NVSwitch power exporter for recipes that enable telemetry without `telemetry.nvswitch_exporter`. |
 | `use_gpus_per_node_directive` | bool | `True` | Emit `#SBATCH --gpus-per-node`. Set false on clusters that reject or ignore it. |
 | `use_segment_sbatch_directive` | bool | `True` | Emit `#SBATCH --segment` so the allocation stays inside one topology segment (NVL72 domain). |
 | `use_exclusive_sbatch_directive` | bool | `False` | Emit `#SBATCH --exclusive` to keep other jobs off the allocated nodes. |

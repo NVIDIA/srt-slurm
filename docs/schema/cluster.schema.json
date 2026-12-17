@@ -119,6 +119,18 @@
       ],
       "description": "Recipe exporter settings win. Explicit null disables the GPU default only."
     },
+    "default_nvswitch_exporter": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TelemetryExporterConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "NVSwitch power exporter for recipes that enable telemetry without `telemetry.nvswitch_exporter`.",
+      "default": null
+    },
     "use_gpus_per_node_directive": {
       "type": "boolean",
       "description": "Emit `#SBATCH --gpus-per-node`. Set false on clusters that reject or ignore it.",

@@ -420,6 +420,45 @@ class TestClusterDefaultFlowsIntoPowerTelemetry:
         config = SrtConfig.Schema().load(resolved)
         assert config.telemetry.dcgm_exporter is not None
 
+    def test_the_cluster_nvswitch_exporter_runs_beside_the_gpu_exporter(self):
+        switch = {"container_image": "dcgm-exporter", "port": 9402}
+        cluster = {"default_gpu_exporter": AMD_CLUSTER_EXPORTER, "default_nvswitch_exporter": switch}
+        config = SrtConfig.Schema().load(resolve_config_with_defaults(_recipe({"enabled": True}), cluster))
+        assert (config.telemetry.dcgm_exporter.port, config.telemetry.nvswitch_exporter.port) == (5000, 9402)
+        with pytest.raises(ValidationError, match="nvswitch_exporter.port=5000 collides"):
+            SrtConfig.Schema().load(
+                resolve_config_with_defaults(
+                    _recipe({"enabled": True}), {**cluster, "default_nvswitch_exporter": {**switch, "port": 5000}}
+                )
+            )
+
+    @pytest.mark.parametrize(
+        ("override", "error"),
+        [
+            ({"container_image": ""}, "nvswitch_exporter.container_image must be non-empty"),
+            (
+                {
+                    "kind": "custom",
+                    "command": "x",
+                    "gpu_labels": {"index": "gpu", "identity": "UUID"},
+                    "gpu_metrics": {"power": {"metric": "x", "scope": "y"}},
+                },
+                "nvswitch_exporter does not read",
+            ),
+            ({"gpu_metrics": {"power": {"metric": "x", "scope": "y"}}}, "nvswitch_exporter does not read"),
+            ({"container_image": "", "binary": "/usr/bin/dcgm-exporter"}, "command is required with `binary`"),
+        ],
+    )
+    def test_the_nvswitch_exporter_rejects_settings_it_cannot_use(self, override, error):
+        switch = {"container_image": "dcgm-exporter", "port": 9402, **override}
+        with pytest.raises(ValidationError, match=error):
+            SrtConfig.Schema().load(
+                resolve_config_with_defaults(
+                    _recipe({"enabled": True, "nvswitch_exporter": switch}),
+                    {"default_gpu_exporter": AMD_CLUSTER_EXPORTER},
+                )
+            )
+
     def test_an_explicit_null_exporter_keeps_a_cpu_only_recipe(self):
         resolved = resolve_config_with_defaults(
             _recipe({"enabled": True, "dcgm_exporter": None, "cpu_power_exporter": {"port": 9405}}),

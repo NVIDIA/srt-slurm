@@ -354,7 +354,7 @@ def mock_infrastructure(*, options: MockOptions, output_dir: Path):
         ("srtctl.cli.mixins.worker_stage.get_hostname_ip", _fake_hostname_ip),
         ("srtctl.chaos.targets.get_hostname_ip", _fake_hostname_ip),
         ("srtctl.core.power.session.get_hostname_ip", _fake_hostname_ip),
-        ("srtctl.core.power.cpu_session.get_hostname_ip", _fake_hostname_ip),
+        ("srtctl.core.power.scrape_collector.get_hostname_ip", _fake_hostname_ip),
         # Port / model readiness checks.
         ("srtctl.core.health.wait_for_port", _fake_wait_for_port),
         ("srtctl.cli.do_sweep.wait_for_port", _fake_wait_for_port),
