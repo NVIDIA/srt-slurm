@@ -82,12 +82,12 @@ from srtctl.core.lockfile import load_lockfile_fingerprints
 from srtctl.core.log_spool import SYNC_INTERVAL_SECONDS as SPOOL_SYNC_INTERVAL_SECONDS
 from srtctl.core.runtime import Nodes, resolve_local_model_mount, resolve_model_path
 from srtctl.core.schema import SrtConfig, installs_dynamo
+from srtctl.core.setup_checks import cpu_power_exporter_problem
 from srtctl.core.status import create_job_record
 from srtctl.core.validation import preflight_config_variants
 from srtctl.frontends.dynamo import router_policy_config_path
 from srtctl.launch_plan import LAUNCH_PLAN_FILENAME, write_launch_plan
 from srtctl.ports import FRONTEND_PUBLIC_PORT, MOONCAKE_MASTER_PORT
-from srtctl.runtime_scripts.dynamo_wheels import arch_from_binary, detect_target_arch
 from srtctl.status_server.server import add_arguments as add_status_server_arguments
 from srtctl.status_server.server import serve as serve_status_server
 
@@ -997,29 +997,6 @@ def show_config_details(config: SrtConfig) -> None:
         console.print(Panel(details, border_style="blue"))
 
 
-def _cpu_power_exporter_problem(srtctl_source: Path) -> str | None:
-    """Why the installed exporter could not run on the compute nodes, if it could not.
-
-    Existence alone is not enough: a partial download leaves a file srun cannot
-    execute, and a checkout carried between architectures leaves one built for
-    the wrong machine. Either way the failure surfaces only once the allocation
-    is already running. The intended architecture is the compute architecture
-    make setup ARCH= installed, not this submit host, which is routinely a
-    different machine; when neither can be read, nothing is claimed.
-    """
-    label = "bin/cpu-power-exporter (compute-arch ACPI CPU power exporter)"
-    exporter = srtctl_source / "bin" / "cpu-power-exporter"
-    if not exporter.is_file():
-        return label
-    if not os.access(exporter, os.X_OK):
-        return f"{label} — present but not executable"
-    installed = arch_from_binary(exporter)
-    target = detect_target_arch(srtctl_source)
-    if installed is not None and installed != target:
-        return f"{label} — built for {installed}, but the compute nodes are {target}"
-    return None
-
-
 def validate_setup(srtctl_source: Path, config: SrtConfig | None = None) -> None:
     """Validate that make setup has been run and required binaries exist.
 
@@ -1044,7 +1021,7 @@ def validate_setup(srtctl_source: Path, config: SrtConfig | None = None) -> None
         config is not None and config.telemetry.enabled and config.telemetry.cpu_power_exporter is not None
     )
     if cpu_power_enabled:
-        problem = _cpu_power_exporter_problem(srtctl_source)
+        problem = cpu_power_exporter_problem(srtctl_source)
         if problem is not None:
             missing.append(problem)
 

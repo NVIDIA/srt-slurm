@@ -195,6 +195,87 @@ def require_current_schema(config: Mapping[str, Any]) -> None:
         )
 
 
+# GPU types srtctl treats as NVIDIA for the power default (lower-case, as in resources.gpu_type).
+# A type missing here gets no default; the cluster's `default_power_telemetry: enabled` forces it.
+NVIDIA_GPU_TYPES: frozenset[str] = frozenset(
+    {
+        "a100",
+        "h100",
+        "h200",
+        "h20",
+        "b200",
+        "b300",
+        "gb200",
+        "gb300",
+        "l4",
+        "l40s",
+        "rtx5090",
+        "rtx6000pro",
+        "vrnvl72",
+    }
+)
+
+# A `telemetry` block that sets any of these has made its own power choice and is left untouched.
+# A block with only tuning keys (timeouts, intervals, storage_subdir, ...) is merged with the default.
+POWER_CHOICE_KEYS: tuple[str, ...] = ("enabled", "dcgm_exporter", "cpu_power_exporter", "cpu_power")
+
+# The power default for NVIDIA platforms. No `dcgm_exporter`: the GPU exporter comes from the
+# cluster `default_gpu_exporter` (the built-in DCGM exporter when srtslurm.yaml does not set one).
+NVIDIA_POWER_DEFAULT: dict[str, Any] = {
+    "enabled": True,
+    "collect_interval_ms": 1000,
+    "startup_timeout_seconds": 180.0,
+    "storage_subdir": "power",
+    "required": False,
+    "cpu_power_exporter": {"port": 9405, "source": "auto"},
+}
+
+
+def apply_nvidia_power_default(config: dict[str, Any], cluster_config: Mapping[str, Any]) -> None:
+    """Turn on CPU and GPU power telemetry for an NVIDIA recipe that has not chosen for itself.
+
+    NVIDIA is the resolved ``resources.gpu_type`` (else the cluster ``default_gpu_type``) being
+    in :data:`NVIDIA_GPU_TYPES`; the cluster ``default_power_telemetry`` (``auto`` / ``enabled``
+    / ``disabled``) overrides that either way. A recipe ``telemetry`` block that sets one of
+    :data:`POWER_CHOICE_KEYS` is left as written; one with only tuning keys is merged under the
+    default, its own values winning. The block is marked ``origin: nvidia_default`` so
+    ``SrtConfig`` turns it off with a warning on a recipe that cannot run it.
+
+    Only called with a cluster config, so a run without srtslurm.yaml gets no default.
+    """
+    mode = cluster_config.get("default_power_telemetry") or "auto"
+    if mode == "disabled":
+        logger.debug("NVIDIA power default off: default_power_telemetry is disabled")
+        return
+    if mode == "auto":
+        resources = config.get("resources")
+        recipe_gpu_type = resources.get("gpu_type") if isinstance(resources, dict) else None
+        gpu_type = str(recipe_gpu_type or cluster_config.get("default_gpu_type") or "").strip().lower()
+        if not gpu_type:
+            logger.debug("NVIDIA power default off: no gpu_type")
+            return
+        if gpu_type not in NVIDIA_GPU_TYPES:
+            logger.info(
+                "NVIDIA power default off: gpu_type %r is not an NVIDIA gpu_type; "
+                "set default_power_telemetry in srtslurm.yaml to override",
+                gpu_type,
+            )
+            return
+
+    telemetry = config.get("telemetry", {})
+    if not isinstance(telemetry, dict):
+        # `telemetry: null` or a malformed value is the recipe's own; the schema reports it.
+        logger.debug("NVIDIA power default off: recipe telemetry is not a mapping")
+        return
+    chosen = [key for key in POWER_CHOICE_KEYS if key in telemetry]
+    if chosen:
+        logger.debug("NVIDIA power default off: recipe telemetry sets %s", ", ".join(chosen))
+        return
+    merged = {**copy.deepcopy(NVIDIA_POWER_DEFAULT), **telemetry, "origin": "nvidia_default"}
+    config["telemetry"] = merged
+    logger.debug("Applied NVIDIA power default (kept recipe keys: %s)", ", ".join(sorted(telemetry)) or "none")
+
+
 def resolve_config_with_defaults(user_config: dict[str, Any], cluster_config: dict[str, Any] | None) -> dict[str, Any]:
     """
     Resolve user config by applying cluster defaults and aliases.
@@ -255,6 +336,9 @@ def resolve_config_with_defaults(user_config: dict[str, Any], cluster_config: di
         if "gpus_per_node" not in resources_defaults and cluster_config.get("gpus_per_node") is not None:
             resources_defaults["gpus_per_node"] = cluster_config["gpus_per_node"]
             logger.debug("Applied cluster gpus_per_node: %s", resources_defaults["gpus_per_node"])
+
+    # Before the GPU exporter step below, so the default block inherits the cluster exporter.
+    apply_nvidia_power_default(config, cluster_config)
 
     default_sbatch_directives = cluster_config.get("default_sbatch_directives")
     if isinstance(default_sbatch_directives, dict):

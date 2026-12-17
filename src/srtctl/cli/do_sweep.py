@@ -51,7 +51,7 @@ from srtctl.core.processes import (
 )
 from srtctl.core.resource_snapshot import record_resource_snapshot
 from srtctl.core.runtime import RuntimeContext
-from srtctl.core.schema import SrtConfig, container_creation_env
+from srtctl.core.schema import SrtConfig, container_creation_env, power_telemetry_runs
 from srtctl.core.slurm import resolve_container_name, start_srun_process
 from srtctl.core.status import JobStage, JobStatus, LogStreamer, StatusReporter, tachometer_outbox
 from srtctl.core.supervisor import WORKER_RESTARTS_FILENAME
@@ -946,7 +946,7 @@ class SweepOrchestrator(
                 self.start_services("after_frontend", registry)
 
             if self.config.telemetry.enabled:
-                if os.environ.get("EVAL_ONLY", "false").lower() == "true":
+                if not power_telemetry_runs(self.config):
                     # Eval-only runs skip the benchmark stage, so every expected
                     # measurement window would be missing and required telemetry
                     # would fail an otherwise successful evaluation.

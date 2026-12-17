@@ -89,11 +89,86 @@ not require the top-level `container_image` or a `node_exporter`, because the
 collector runs inside srtctl. Config loading validates the block and rejects
 inconsistent values with actionable messages; in particular
 `collect_interval_ms` must not exceed the 3-second max sample gap the validator
-accepts, or every window would fail `sample_gap_exceeded`. Telemetry stays
-disabled by default.
+accepts, or every window would fail `sample_gap_exceeded`. Telemetry is off by
+default, except on NVIDIA platforms (see [NVIDIA power default](#nvidia-power-default)).
 The collector join timeout must exceed two complete request-cycle budgets
 (`2 * (2 * request_timeout_seconds + 1 second)`), covering a scrape already in
 flight when shutdown starts plus the final bracketing scrape.
+
+## NVIDIA power default
+
+On NVIDIA platforms srtctl turns on CPU and GPU power telemetry for a recipe that has
+not made its own power choice. While resolving cluster defaults it adds this block:
+
+```yaml
+telemetry:
+  enabled: true
+  collect_interval_ms: 1000
+  startup_timeout_seconds: 180.0
+  storage_subdir: power
+  required: false
+  cpu_power_exporter:
+    port: 9405
+    source: auto
+```
+
+The GPU exporter is not part of the block: it comes from the cluster
+`default_gpu_exporter`, as for any recipe that enables telemetry without one. A cluster
+that sets `default_gpu_exporter: null` gets a CPU-only run.
+
+**When it applies.** Only when `srtslurm.yaml` is present (a run without one gets no
+default). The cluster key `default_power_telemetry` decides:
+
+- `auto` (the default): the recipe's `resources.gpu_type`, else the cluster
+  `default_gpu_type`, must be an NVIDIA type (`NVIDIA_GPU_TYPES` in
+  `src/srtctl/core/config.py`: `a100`, `h100`, `h200`, `h20`, `b200`, `b300`, `gb200`,
+  `gb300`, `l4`, `l40s`, `rtx5090`, `rtx6000pro`, `vrnvl72`). Other or unset types get
+  nothing, with an INFO line for an unrecognised type.
+- `enabled`: every recipe gets it, whatever its `gpu_type`.
+- `disabled`: no recipe gets it.
+
+**Recipe telemetry wins.** A recipe `telemetry` block that sets any of `enabled`,
+`dcgm_exporter`, `cpu_power_exporter` or `cpu_power` is used exactly as written, so
+`telemetry: {enabled: false}` opts a recipe out. A block that sets only tuning keys
+(`collector_join_timeout_seconds`, `startup_timeout_seconds`, `storage_subdir`, ...) is
+merged with the default and its own values win.
+
+**What runs is decided once.** The added block carries `origin: nvidia_default`
+(internal, srtctl sets it; it stays in dumped configs so a resubmitted one is decided
+again). When the recipe is loaded, srtctl decides what of the default can run, and
+every later step reads that decision: `srtctl apply`'s setup check, preflight, the
+launch. A default that cannot run never fails a submit; it logs a warning and the run
+goes ahead with less power data.
+
+- **Neither leg** (`NVIDIA power default skipped: <reason>`): a Tachometer writing to
+  the same `storage_subdir`, or a bad value in a merged tuning key
+  (`collect_interval_ms`, the timeouts, `storage_subdir`). The recipe's values are
+  kept as written; the run has no power telemetry, as without the default.
+- **GPU power only dropped** (`NVIDIA power default: GPU power skipped: <reason>`):
+  the cluster `default_gpu_exporter` has no `container_image` (a host-native
+  `binary:` exporter), a local image path that does not exist on the host loading the
+  recipe (the check preflight makes), or a bad port; an unsupported `benchmark.type`,
+  no `benchmark.concurrencies` or a dedicated infra node (GPU power's own checks, as for
+  a recipe that enables it); or the Tachometer configures its own `dcgm_exporter`.
+  CPU power still runs.
+- **CPU power only dropped** (`NVIDIA power default: CPU power skipped: <reason>`):
+  `bin/cpu-power-exporter` is not installed in the srtctl checkout (it is optional in
+  `make setup`), or port 9405 is taken on the worker nodes: by the GPU exporter, a
+  Tachometer exporter, or a worker port, including ports moved by srtslurm.yaml
+  `port_bases`. GPU power still runs.
+- With both legs dropped, the default is off (`neither GPU nor CPU power can run`).
+
+A recipe that wrote its own telemetry, including `enabled: true` beside tuning keys,
+gets none of this: it fails on the same checks, as before. Hand-writing
+`origin: nvidia_default` opts a block into the default's treatment.
+
+The warnings appear twice for one job: at submit and again when the job loads its
+config.
+
+**`EVAL_ONLY=true`.** Eval-only runs skip power telemetry at runtime (there is no
+benchmark window to measure). The Tachometer then keeps its own DCGM exporter, so GPU
+metrics are still collected. This holds for any enabled telemetry, not only the
+default.
 
 ## GPU exporter labels and metrics
 

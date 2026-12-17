@@ -102,6 +102,18 @@ def _check_path(path_str: str, *, expect: str) -> tuple[bool, str]:
     return True, f"exists: {path}"
 
 
+def unavailable_local_container(image: str) -> bool:
+    """A local container path (not a registry URI) that is not a file on this host.
+
+    Preflight reports such a telemetry image; the NVIDIA power default drops its GPU
+    leg on it (``SrtConfig._power_default_gpu_blockers``), so the two agree.
+    """
+    if not image or _is_registry_uri(image):
+        return False
+    ok, _ = _check_path(_expand_path(image), expect="file")
+    return not ok
+
+
 def _preflight_model(
     raw_config: dict[str, Any],
     resolved_config: dict[str, Any],
@@ -324,11 +336,7 @@ def _preflight_telemetry(
             for key in path:
                 resolved_value = (resolved_value or {}).get(key) if isinstance(resolved_value, dict) else None
                 raw_value = (raw_value or {}).get(key) if isinstance(raw_value, dict) else None
-            if not resolved_value or _is_registry_uri(str(resolved_value)):
-                continue
-
-            ok, _ = _check_path(_expand_path(resolved_value), expect="file")
-            if ok:
+            if not unavailable_local_container(str(resolved_value or "")):
                 continue
 
             if raw_value in aliases:
@@ -478,13 +486,13 @@ def preflight_config_variants(
     variants = (
         generate_override_configs(raw_config, selector=selector) if "base" in raw_config else [("base", raw_config)]
     )
-    from srtctl.core.schema import SrtConfig
+    from srtctl.core.schema import SrtConfig, TelemetryConfig
 
     results: list[PreflightResult] = []
     for suffix, variant in variants:
         try:
             resolved = resolve_config_with_defaults(variant, active_cluster_config)
-            SrtConfig.Schema().load(resolved)
+            loaded = SrtConfig.Schema().load(resolved)
         except (TypeError, ValueError, MarshmallowValidationError) as exc:
             # A pre-2.0 layout, a malformed block, or any rule the schema enforces is a
             # finding for this variant, not a crash of the whole preflight.
@@ -506,7 +514,10 @@ def preflight_config_variants(
         topology_issues = validate_topology(
             resolved.get("roles"), service_nodes=_declared_service_nodes(resolved.get("services"))
         )
-        telemetry_issues = _preflight_telemetry(variant, resolved, active_cluster_config)
+        # Telemetry as the schema decided it: a NVIDIA power default it skipped, or a leg it
+        # dropped, has no image to check (the resolved dict still holds the default as added).
+        decided = {**resolved, "telemetry": TelemetryConfig.Schema().dump(loaded.telemetry)}
+        telemetry_issues = _preflight_telemetry(variant, decided, active_cluster_config)
         issues = [*model_issues, *container_issues, *topology_issues, *telemetry_issues]
         results.append(
             PreflightResult(

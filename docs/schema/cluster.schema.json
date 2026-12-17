@@ -119,6 +119,15 @@
       ],
       "description": "Recipe exporter settings win. Explicit null disables the GPU default only."
     },
+    "default_power_telemetry": {
+      "enum": [
+        "auto",
+        "enabled",
+        "disabled"
+      ],
+      "description": "NVIDIA power default (docs/power-telemetry.md): `auto` turns CPU and GPU power on for NVIDIA gpu_types, `enabled` for every gpu_type, `disabled` never. Recipe telemetry wins.",
+      "default": "auto"
+    },
     "use_gpus_per_node_directive": {
       "type": "boolean",
       "description": "Emit `#SBATCH --gpus-per-node`. Set false on clusters that reject or ignore it.",
