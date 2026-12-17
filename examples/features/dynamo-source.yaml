@@ -30,7 +30,7 @@ resources:
 dynamo:
   source:
     git: https://github.com/ai-dynamo/dynamo
-    rev: v1.4.2               # same release the PyPI examples install
+    rev: v1.8.0               # same release the PyPI examples install
 
 frontend:
   type: dynamo

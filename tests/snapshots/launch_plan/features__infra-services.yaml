@@ -4,21 +4,10 @@ job:
   name: qwen3-0.6b-infra-services
   total_nodes: 2
 processes:
-  agg/0/0:
+  agg-sidecar/0/0:
     command:
-    - python3 -m dynamo.sglang
-    - --context-length 4096
-    - --disable-piecewise-cuda-graph
-    - --dump-config-to /logs/node1_config.json
-    - --enable-metrics
-    - --host 0.0.0.0
-    - --mem-fraction-static 0.5
-    - --model-path /model
-    - --nccl-port 17500
-    - --port 6100
-    - --request-plane tcp
-    - --served-model-name Qwen/Qwen3-0.6B
-    - --tensor-parallel-size 1
+    - python3 -m dynamo.sglang.sidecar
+    - --grpc-endpoint 127.0.0.1:19000
     env:
       CUDA_VISIBLE_DEVICES: '0'
       DYN_LIFECYCLE_TRACE_ENABLED: '1'
@@ -36,6 +25,8 @@ processes:
       PYTHONUNBUFFERED: '1'
       SGLANG_CUDA_COREDUMP_BEFORE_CRASH: '0'
       SGLANG_PYSPY_DUMP_BEFORE_CRASH: '0'
+      SGLANG_RUST_BUILD_MODE: never
+      SGLANG_RUST_SERVER: '1'
     gpus:
     - 0
     node: node1
@@ -55,23 +46,11 @@ processes:
       env:ETCD_ENDPOINTS: <ip:node0>:2379 -> etcd/0/0 flag:--listen-client-urls (etcd_client)
       env:NATS_SERVER: <ip:node0>:4222 (nats)
       env:OTEL_EXPORTER_OTLP_ENDPOINT: <ip:node1>:4317 (otel_grpc)
-      flag:--nccl-port: 17500 (serves, nccl)
-      flag:--port: 6100 (serves, http)
-  agg/1/0:
+      flag:--grpc-endpoint: 127.0.0.1:19000 -> agg/0/0 flag:--grpc-port (sidecar_grpc)
+  agg-sidecar/1/0:
     command:
-    - python3 -m dynamo.sglang
-    - --context-length 4096
-    - --disable-piecewise-cuda-graph
-    - --dump-config-to /logs/node1_config.json
-    - --enable-metrics
-    - --host 0.0.0.0
-    - --mem-fraction-static 0.5
-    - --model-path /model
-    - --nccl-port 17501
-    - --port 6132
-    - --request-plane tcp
-    - --served-model-name Qwen/Qwen3-0.6B
-    - --tensor-parallel-size 1
+    - python3 -m dynamo.sglang.sidecar
+    - --grpc-endpoint 127.0.0.1:19001
     env:
       CUDA_VISIBLE_DEVICES: '1'
       DYN_LIFECYCLE_TRACE_ENABLED: '1'
@@ -89,6 +68,8 @@ processes:
       PYTHONUNBUFFERED: '1'
       SGLANG_CUDA_COREDUMP_BEFORE_CRASH: '0'
       SGLANG_PYSPY_DUMP_BEFORE_CRASH: '0'
+      SGLANG_RUST_BUILD_MODE: never
+      SGLANG_RUST_SERVER: '1'
     gpus:
     - 1
     node: node1
@@ -108,6 +89,117 @@ processes:
       env:ETCD_ENDPOINTS: <ip:node0>:2379 -> etcd/0/0 flag:--listen-client-urls (etcd_client)
       env:NATS_SERVER: <ip:node0>:4222 (nats)
       env:OTEL_EXPORTER_OTLP_ENDPOINT: <ip:node1>:4317 (otel_grpc)
+      flag:--grpc-endpoint: 127.0.0.1:19001 -> agg/1/0 flag:--grpc-port (sidecar_grpc)
+  agg/0/0:
+    command:
+    - python3 -m sglang.launch_server
+    - --context-length 4096
+    - --disable-piecewise-cuda-graph
+    - --enable-metrics
+    - --grpc-port 19000
+    - --host 0.0.0.0
+    - --incremental-streaming-output
+    - --mem-fraction-static 0.5
+    - --model-path /model
+    - --nccl-port 17500
+    - --port 6100
+    - --served-model-name Qwen/Qwen3-0.6B
+    - --tensor-parallel-size 1
+    env:
+      CUDA_VISIBLE_DEVICES: '0'
+      DYN_LIFECYCLE_TRACE_ENABLED: '1'
+      DYN_LOG: info,dynamo_runtime::pipeline::network::ingress::push_handler=warn
+      DYN_REQUEST_PLANE: tcp
+      DYN_SKIP_SGLANG_LOG_FORMATTING: '1'
+      DYN_SYSTEM_PORT: '7500'
+      ENROOT_REMAP_ROOT: 'yes'
+      ETCD_ENDPOINTS: http://<ip:node0>:2379
+      HEAD_NODE_IP: <ip:node1>
+      NATS_SERVER: nats://<ip:node0>:4222
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://<ip:node1>:4317
+      OTEL_EXPORT_ENABLED: '1'
+      OTEL_SERVICE_NAME: dynamo-agg
+      PYTHONUNBUFFERED: '1'
+      SGLANG_CUDA_COREDUMP_BEFORE_CRASH: '0'
+      SGLANG_PYSPY_DUMP_BEFORE_CRASH: '0'
+      SGLANG_RUST_BUILD_MODE: never
+      SGLANG_RUST_SERVER: '1'
+    gpus:
+    - 0
+    node: node1
+    paths:
+      container: null
+      image: sglang
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - qwen3-0.6b:/model
+    ports:
+      env:DYN_SYSTEM_PORT: 7500 (serves, sys)
+      env:ETCD_ENDPOINTS: <ip:node0>:2379 -> etcd/0/0 flag:--listen-client-urls (etcd_client)
+      env:NATS_SERVER: <ip:node0>:4222 (nats)
+      env:OTEL_EXPORTER_OTLP_ENDPOINT: <ip:node1>:4317 (otel_grpc)
+      flag:--grpc-port: 19000 (serves, sidecar_grpc)
+      flag:--nccl-port: 17500 (serves, nccl)
+      flag:--port: 6100 (serves, http)
+  agg/1/0:
+    command:
+    - python3 -m sglang.launch_server
+    - --context-length 4096
+    - --disable-piecewise-cuda-graph
+    - --enable-metrics
+    - --grpc-port 19001
+    - --host 0.0.0.0
+    - --incremental-streaming-output
+    - --mem-fraction-static 0.5
+    - --model-path /model
+    - --nccl-port 17501
+    - --port 6132
+    - --served-model-name Qwen/Qwen3-0.6B
+    - --tensor-parallel-size 1
+    env:
+      CUDA_VISIBLE_DEVICES: '1'
+      DYN_LIFECYCLE_TRACE_ENABLED: '1'
+      DYN_LOG: info,dynamo_runtime::pipeline::network::ingress::push_handler=warn
+      DYN_REQUEST_PLANE: tcp
+      DYN_SKIP_SGLANG_LOG_FORMATTING: '1'
+      DYN_SYSTEM_PORT: '7501'
+      ENROOT_REMAP_ROOT: 'yes'
+      ETCD_ENDPOINTS: http://<ip:node0>:2379
+      HEAD_NODE_IP: <ip:node1>
+      NATS_SERVER: nats://<ip:node0>:4222
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://<ip:node1>:4317
+      OTEL_EXPORT_ENABLED: '1'
+      OTEL_SERVICE_NAME: dynamo-agg
+      PYTHONUNBUFFERED: '1'
+      SGLANG_CUDA_COREDUMP_BEFORE_CRASH: '0'
+      SGLANG_PYSPY_DUMP_BEFORE_CRASH: '0'
+      SGLANG_RUST_BUILD_MODE: never
+      SGLANG_RUST_SERVER: '1'
+    gpus:
+    - 1
+    node: node1
+    paths:
+      container: null
+      image: sglang
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - qwen3-0.6b:/model
+    ports:
+      env:DYN_SYSTEM_PORT: 7501 (serves, sys)
+      env:ETCD_ENDPOINTS: <ip:node0>:2379 -> etcd/0/0 flag:--listen-client-urls (etcd_client)
+      env:NATS_SERVER: <ip:node0>:4222 (nats)
+      env:OTEL_EXPORTER_OTLP_ENDPOINT: <ip:node1>:4317 (otel_grpc)
+      flag:--grpc-port: 19001 (serves, sidecar_grpc)
       flag:--nccl-port: 17501 (serves, nccl)
       flag:--port: 6132 (serves, http)
   benchmark/0/0:

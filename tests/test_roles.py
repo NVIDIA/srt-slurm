@@ -371,7 +371,8 @@ def test_per_role_kv_events_and_sidecar() -> None:
     [
         ("vllm", "dynamo", None, True),
         ("trtllm", "dynamo", None, True),
-        ("sglang", "dynamo", None, True),
+        ("sglang", "dynamo", None, False),
+        ("sglang", "dynamo", False, False),
         ("tokenspeed", "dynamo", None, False),
         ("vllm", "dynamo", True, False),
         ("trtllm", "dynamo", True, False),
@@ -384,6 +385,37 @@ def test_python_worker_warns_to_use_a_sidecar(caplog, engine, frontend, sidecar,
     with caplog.at_level("WARNING", logger="srtctl.core.schema"):
         SrtConfig.Schema().load(_minimal(engine=engine, roles={"agg": role}, frontend=frontend_config))
     assert ("Sidecar mode will become the default soon" in caplog.text) is warns
+
+
+@pytest.mark.parametrize(
+    ("engine", "frontend", "role_sidecar", "dynamo_sidecar", "resolved"),
+    [
+        ("sglang", "dynamo", None, None, True),
+        ("sglang", "dynamo", False, None, False),
+        ("sglang", "dynamo", None, False, False),
+        ("sglang", "sglang", None, None, False),
+        ("vllm", "dynamo", None, None, False),
+        ("trtllm", "dynamo", None, None, False),
+        ("vllm", "dynamo", True, None, True),
+    ],
+)
+def test_unset_sidecar_follows_the_engine_default(engine, frontend, role_sidecar, dynamo_sidecar, resolved) -> None:
+    """SGLang behind the Dynamo frontend runs sidecars unless a role or ``dynamo.sidecar`` says false."""
+    role: dict = {"nodes": 1, "workers": 1}
+    if role_sidecar is not None:
+        role["sidecar"] = role_sidecar
+    recipe = _minimal(engine=engine, roles={"agg": role}, frontend={"type": frontend, "enable_multiple_frontends": False})
+    if dynamo_sidecar is not None:
+        recipe["dynamo"] = {"sidecar": dynamo_sidecar}
+    assert SrtConfig.Schema().load(recipe).dynamo.sidecar is resolved
+
+
+@pytest.mark.parametrize(("role_sidecar", "dynamo_sidecar"), [(False, True), (True, False)])
+def test_role_sidecar_must_agree_with_an_explicit_dynamo_sidecar(role_sidecar, dynamo_sidecar) -> None:
+    recipe = _minimal(engine="sglang", roles={"agg": {"nodes": 1, "workers": 1, "sidecar": role_sidecar}})
+    recipe["dynamo"] = {"sidecar": dynamo_sidecar}
+    with pytest.raises(ValidationError, match="disagrees with dynamo.sidecar"):
+        SrtConfig.Schema().load(recipe)
 
 
 def test_per_role_critical_feeds_the_worker_flag() -> None:

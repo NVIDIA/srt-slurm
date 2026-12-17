@@ -209,12 +209,12 @@ class TestDynamoConfig:
     """Tests for DynamoConfig."""
 
     def test_default_version(self):
-        """Default is version 1.7.0."""
+        """Default is version 1.8.0."""
 
         from srtctl.core.schema import DynamoConfig
 
         config = DynamoConfig()
-        assert config.pypi_version == "1.7.0"
+        assert config.pypi_version == "1.8.0"
         assert config.git_rev is None
         assert config.top_of_tree is False
         assert config.wheel_version is None
