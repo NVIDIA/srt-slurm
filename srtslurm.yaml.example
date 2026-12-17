@@ -37,6 +37,13 @@ default_time_limit: "04:00:00"
 #     temperature:
 #       metric: gpu_junction_temperature
 
+# On HGX nodes with NVSwitches, record switch rail power through a second exporter that
+# reads the host's DCGM hostengine (docs/power-telemetry.md). Recipes with telemetry
+# enabled inherit it; the image's DCGM must match the host's.
+# default_nvswitch_exporter:
+#   container_image: "nvcr.io#nvidia/k8s/dcgm-exporter:4.5.2-4.8.1-distroless"
+#   port: 9402
+
 # Some clusters see intermittent git smart-HTTP failures negotiating HTTP/2
 # against github.com (stalls, or truncated responses git misreports as
 # "could not read Username" auth-prompt failures) from certain network paths.

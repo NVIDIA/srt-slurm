@@ -638,6 +638,19 @@ class TestPreflightConfigVariants:
         telemetry_errors = [issue for issue in results[0].errors if issue.code == "telemetry-container-not-available"]
         assert [issue.field for issue in telemetry_errors] == ["telemetry.dcgm_exporter.container_image"]
 
+    def test_dcgm_power_preflight_rejects_missing_switch_exporter_image(self, tmp_path):
+        model_dir = tmp_path / "model"
+        model_dir.mkdir()
+        container_file = tmp_path / "container.sqsh"
+        container_file.write_text("sqsh")
+        recipe = self._dcgm_power_recipe(model_dir, container_file, "nvcr.io/nvidia/k8s/dcgm-exporter:3.3.9-3.6.1")
+        recipe["telemetry"]["nvswitch_exporter"] = {"container_image": str(tmp_path / "missing.sqsh"), "port": 9402}
+
+        results = preflight_config_variants(recipe)
+
+        telemetry_errors = [issue for issue in results[0].errors if issue.code == "telemetry-container-not-available"]
+        assert [issue.field for issue in telemetry_errors] == ["telemetry.nvswitch_exporter.container_image"]
+
     def test_telemetry_disabled_skips_preflight(self, tmp_path):
         model_dir = tmp_path / "model"
         model_dir.mkdir()

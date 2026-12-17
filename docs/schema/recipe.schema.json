@@ -3989,6 +3989,18 @@
         "cpu_power": {
           "$ref": "#/$defs/CpuPowerConfig",
           "description": "In-job CPU power collector on each node, independent of `cpu_power_exporter`."
+        },
+        "nvswitch_exporter": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TelemetryExporterConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "DCGM exporter for NVSwitch rail power (fields 705-707), apart from `dcgm_exporter` so a host hostengine restart loses only switch rows. Unset inherits the cluster default.",
+          "default": null
         }
       },
       "description": "DCGM power telemetry for benchmark measurement windows."

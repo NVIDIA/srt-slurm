@@ -284,6 +284,7 @@ _TACHOMETER_IMAGE_FIELDS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 _POWER_IMAGE_FIELDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("telemetry.dcgm_exporter.container_image", ("dcgm_exporter", "container_image")),
+    ("telemetry.nvswitch_exporter.container_image", ("nvswitch_exporter", "container_image")),
 )
 
 
