@@ -80,8 +80,9 @@ from srtctl.core.image_bake import (
 from srtctl.core.launcher import get_launcher
 from srtctl.core.lockfile import load_lockfile_fingerprints
 from srtctl.core.log_spool import SYNC_INTERVAL_SECONDS as SPOOL_SYNC_INTERVAL_SECONDS
+from srtctl.core.power_default import PowerDefaultDecision, prepare_power_default
 from srtctl.core.runtime import Nodes, resolve_local_model_mount, resolve_model_path
-from srtctl.core.schema import SrtConfig, installs_dynamo
+from srtctl.core.schema import SrtConfig, installs_dynamo, power_telemetry_runs
 from srtctl.core.setup_checks import cpu_power_exporter_problem
 from srtctl.core.status import create_job_record
 from srtctl.core.validation import preflight_config_variants
@@ -122,10 +123,11 @@ def _format_preflight_error(label: str, results: list[Any]) -> str:
     return "\n".join(lines)
 
 
-def _assert_preflight_passed(raw_config: dict[str, Any], *, label: str) -> None:
+def _assert_preflight_passed(raw_config: dict[str, Any], *, label: str, decided: SrtConfig | None = None) -> None:
     results = preflight_config_variants(
         raw_config,
         cluster_config=load_cluster_config(),
+        decided=decided,
     )
     failed = [result for result in results if not result.ok]
     if failed:
@@ -188,7 +190,7 @@ def _spawn_mock_worker(submission: dict, tick_s: float) -> None:
     process can exit cleanly while the child keeps ticking.
     """
     output_dir = Path(submission["output_dir"])
-    config_path = submission["config_path"]
+    config_path = submission["runtime_config_path"]
     job_id = submission["slurm_job_id"]
     log_path = output_dir / "mock_worker.log"
     log_fh = log_path.open("w")
@@ -275,12 +277,12 @@ def _metrics_suffix(service) -> str:
     return " metrics=" + ",".join(parts)
 
 
-def show_config_details(config: SrtConfig) -> None:
+def show_config_details(config: SrtConfig, power_default: PowerDefaultDecision | None = None) -> None:
     """Display container mounts and environment variables for dry-run verification.
 
     Shows all mounts (from built-in defaults, srtslurm.yaml, and recipe) and all
     environment variables (global and backend per-mode) so users can verify their
-    config is correct before submitting.
+    config is correct before submitting, and the NVIDIA power default decision.
     """
     console.print(f"Launcher: {get_launcher().name}")
     if config.output.spool_dir is None:
@@ -776,6 +778,7 @@ def show_config_details(config: SrtConfig) -> None:
         or config.observability.enabled
         or config.observability.tachometer.enabled
         or config.telemetry.enabled
+        or power_default is not None
         or mooncake_cfg is not None
         or config.profiling.enabled
         or config.frontend.router_policy_config is not None
@@ -885,7 +888,8 @@ def show_config_details(config: SrtConfig) -> None:
             details.add_row("observability", "storage_subdir", tachometer.storage_subdir)
             details.add_row("observability", "collect_interval_ms", str(tachometer.collect_interval_ms))
             details.add_row("observability", "binary_path", tachometer.binary_path)
-            if config.telemetry.enabled:
+            # Same rule as the implied dcgm-exporter service (services/implicit.py).
+            if power_telemetry_runs(config) and config.telemetry.dcgm_exporter is not None:
                 details.add_row("observability", "dcgm_exporter", "shared with power telemetry")
             elif tachometer.resolved_dcgm_exporter is not None:
                 dcgm = tachometer.resolved_dcgm_exporter
@@ -898,9 +902,18 @@ def show_config_details(config: SrtConfig) -> None:
                 launch = f"host binary {proc.binary}" if proc.binary else proc.container_image
                 details.add_row("observability", "process_exporter", f"{launch} :{proc.port}")
 
+        if power_default is not None:
+            details.add_row("telemetry", "power_default", power_default.summary())
+            for reason in power_default.reasons:
+                details.add_row("telemetry", "power_default reason", Text(reason, overflow="fold"))
+
         if config.telemetry.enabled:
             exporter = config.telemetry.dcgm_exporter
-            details.add_row("telemetry", "provider", "dcgm-power")
+            cpu_on = config.telemetry.cpu_power_exporter is not None or config.telemetry.cpu_power.enabled
+            legs = [name for name, on in (("GPU", exporter is not None), ("CPU", cpu_on)) if on]
+            details.add_row("telemetry", "power", " + ".join(legs))
+            if exporter is not None:
+                details.add_row("telemetry", "provider", "dcgm-power")
             details.add_row("telemetry", "required", str(config.telemetry.required))
             details.add_row("telemetry", "artifacts", f"<log_dir>/{config.telemetry.storage_subdir}")
             if exporter is not None:
@@ -1311,20 +1324,26 @@ def _render_to_dir(
     runtime_config_text: str | None,
     srtctl_source: Path,
     serve_only: bool = False,
+    power_default: PowerDefaultDecision | None = None,
 ) -> str:
     """Write the sbatch script, the recipe(s) it stages, and its launch plan into render_dir.
 
     A rendered script is submitted by someone else, so it has to carry everything
     ``submit_with_orchestrator`` would otherwise arrange after sbatch returns: the
-    recipe under OUTPUT_DIR (the template copies it from render_dir at job start) and
-    the git-state snapshot of any mounted checkouts. The script path is the last line
-    on stdout so a caller can do ``sbatch --parsable "$(srtctl render ...)"``.
+    recipe under OUTPUT_DIR (the template copies it from render_dir at job start), the
+    runtime config with the power default decided here, and the git-state snapshot of
+    any mounted checkouts. ``render.json`` records the power default decision. The script
+    path is the last line on stdout so a caller can do ``sbatch --parsable "$(srtctl render ...)"``.
     """
     render_dir.mkdir(parents=True, exist_ok=True)
     staged_recipe = render_dir / "config.yaml"
+    # The job copies every *.yaml here: a runtime config an earlier render left would ship too.
+    for stale in render_dir.glob("config_*.yaml"):
+        if not stale.samefile(source_config_path):
+            stale.unlink()
     if not (staged_recipe.exists() and staged_recipe.samefile(source_config_path)):
         shutil.copy(source_config_path, staged_recipe)
-    if runtime_config_text is not None and runtime_config_filename != "config.yaml":
+    if runtime_config_text is not None:
         (render_dir / runtime_config_filename).write_text(runtime_config_text)
     git_sources = git_snapshot_sources_from_extra_mounts(config)
     if git_sources:
@@ -1333,6 +1352,8 @@ def _render_to_dir(
     script_path.write_text(script_content)
     script_path.chmod(0o755)
     placement = {**render_placement(config), "script": str(script_path.resolve())}
+    if power_default is not None:
+        placement["power_default"] = power_default.to_dict()
     (render_dir / "render.json").write_text(json.dumps(placement, indent=2) + "\n")
     _write_launch_plan(
         render_dir,
@@ -1359,6 +1380,7 @@ def submit_with_orchestrator(
     runtime_config_text: str | None = None,
     serve_only: bool = False,
     render_dir: Path | None = None,
+    power_default: PowerDefaultDecision | None = None,
 ) -> str | None:
     """Submit job using the new Python orchestrator.
 
@@ -1371,16 +1393,19 @@ def submit_with_orchestrator(
         tags: Optional tags for the run
         setup_script: Optional custom setup script name (overrides config)
         output_dir: Custom output directory (CLI flag, highest priority)
-        variant_suffix: If set (e.g. "base", "lowmem"), also save config_path
-                        as config_{variant_suffix}.yaml in the job output dir.
-        source_config_path: If set, save the original source YAML as config.yaml
-                            while the job executes a resolved variant config.
-        runtime_config_text: Resolved runtime YAML written under OUTPUT_DIR when
-                             source_config_path is set.
+        variant_suffix: Names the runtime config ``config_{variant_suffix}.yaml`` (override
+                        variants); without it the runtime config is ``config_resolved.yaml``.
+        source_config_path: If set, saved as config.yaml instead of config_path (the
+                            override file a variant came from).
+        runtime_config_text: The config the job runs, written under OUTPUT_DIR beside
+                             config.yaml: an override variant, or a recipe with the NVIDIA
+                             power default decided. None: the job runs config.yaml.
         serve_only: Keep the inference endpoint running without launching a benchmark.
         render_dir: Write the sbatch script and staged recipe here instead of submitting.
             The script is self-contained: whoever runs ``sbatch`` on it gets the same
             job ``srtctl apply`` would have submitted.
+        power_default: The NVIDIA power default decision (``prepare_power_default``), shown
+            by dry-run and recorded in ``<job_id>.json`` / ``render.json``.
 
     Returns:
         job_id string on success, the rendered script path when render_dir is set,
@@ -1393,11 +1418,7 @@ def submit_with_orchestrator(
     cluster_port_bases()
 
     runtime_config_filename = "config.yaml"
-    resolved_runtime_config_text: str | None = None
-    if source_config_path:
-        if runtime_config_text is None:
-            raise ValueError("runtime_config_text is required when source_config_path is set")
-        resolved_runtime_config_text = runtime_config_text
+    if runtime_config_text is not None:
         runtime_config_filename = f"config_{variant_suffix}.yaml" if variant_suffix else "config_resolved.yaml"
 
     with reraise_as(FailureCode.RECIPE_INVALID, ValueError):
@@ -1443,7 +1464,7 @@ def submit_with_orchestrator(
         syntax = Syntax(script_content, "bash", theme="monokai", line_numbers=True)
         console.print(Panel(syntax, title="Generated sbatch Script", border_style="cyan"))
         console.print()
-        show_config_details(config)
+        show_config_details(config, power_default)
 
         # Show running summary + identity in dry-run too
         _print_running_summary(config, console, serve_only=serve_only)
@@ -1461,9 +1482,10 @@ def submit_with_orchestrator(
             config,
             source_config_path=source_config_path or config_path,
             runtime_config_filename=runtime_config_filename,
-            runtime_config_text=resolved_runtime_config_text,
+            runtime_config_text=runtime_config_text,
             srtctl_source=srtctl_source,
             serve_only=serve_only,
+            power_default=power_default,
         )
 
     # Write script to temp file
@@ -1499,10 +1521,8 @@ def submit_with_orchestrator(
             # Contents only: a share mounted with fixed modes (SMB/CIFS) refuses the chmod
             # shutil.copy does, and sbatch has already accepted the job at this point.
             shutil.copyfile(source_config_path or config_path, job_output_dir / "config.yaml")
-            if source_config_path:
-                assert resolved_runtime_config_text is not None
-                runtime_config_path = job_output_dir / runtime_config_filename
-                runtime_config_path.write_text(resolved_runtime_config_text)
+            if runtime_config_text is not None:
+                (job_output_dir / runtime_config_filename).write_text(runtime_config_text)
         with reraise_as(FailureCode.SBATCH_ARCHIVE_FAILED, OSError):
             shutil.copyfile(script_path, job_output_dir / "sbatch_script.sh")
         git_sources = git_snapshot_sources_from_extra_mounts(config)
@@ -1546,6 +1566,8 @@ def submit_with_orchestrator(
                 "osl": config.benchmark.osl,
             },
         }
+        if power_default is not None:
+            metadata["power_default"] = power_default.to_dict()
         if serve_only:
             metadata["serve_only"] = True
         if tags:
@@ -1571,6 +1593,8 @@ def submit_with_orchestrator(
                 "output_dir": str(job_output_dir),
                 "metadata_path": str(job_output_dir / f"{job_id}.json"),
                 "config_path": str(config_path),
+                # The file the job runs; the --mock worker loads it, as do_sweep would.
+                "runtime_config_path": str(job_output_dir / runtime_config_filename),
                 "tags": list(tags) if tags else None,
             }
         )
@@ -1628,10 +1652,13 @@ def submit_single(
     enforce_preflight: bool = True,
     serve_only: bool = False,
     render_dir: Path | None = None,
+    preflight_on: bool = True,
 ) -> str | None:
     """Submit a single job from YAML config.
 
     Uses the orchestrator by default. This is the recommended submission method.
+    Every submit, dry-run and render path ends here, and this is where the NVIDIA power
+    default is decided (``prepare_power_default``) and written into the job's runtime config.
 
     Args:
         config_path: Path to YAML config file
@@ -1646,6 +1673,10 @@ def submit_single(
         runtime_config_text: Resolved runtime YAML written under OUTPUT_DIR for
                              override submissions.
         serve_only: Keep the inference endpoint running without launching a benchmark.
+        preflight_on: Whether preflight is on for this submit: not ``--no-preflight`` and not
+            srtslurm.yaml ``preflight: false``. Unlike ``enforce_preflight`` it stays on for
+            dry-run and ``--mock``, so they decide the power default as apply would. With it
+            off, a local GPU exporter image missing on this host does not drop the GPU leg.
 
     Returns:
         job_id string on success, None for dry_run.
@@ -1658,15 +1689,22 @@ def submit_single(
         raise ValueError("Either config_path or config must be provided")
 
     if runtime_config_text is not None:
-        raw_config = yaml.safe_load(runtime_config_text)
+        recipe_text: str | None = runtime_config_text
     elif config_path is not None:
-        with open(config_path) as f:
-            raw_config = yaml.safe_load(f)
+        recipe_text = Path(config_path).read_text()
     else:
-        raw_config = SrtConfig.Schema().dump(config)
+        recipe_text = None
+    raw_config = yaml.safe_load(recipe_text) if recipe_text is not None else SrtConfig.Schema().dump(config)
+
+    with reraise_as(FailureCode.RECIPE_INVALID, *_RECIPE_ERRORS):
+        config, power_default, decided_text = prepare_power_default(
+            recipe_text, config, preflight=preflight_on, cluster_config=load_cluster_config()
+        )
+    if decided_text is not None:
+        runtime_config_text = decided_text
 
     if enforce_preflight:
-        _assert_preflight_passed(raw_config, label=str(config_path or "<inline-config>"))
+        _assert_preflight_passed(raw_config, label=str(config_path or "<inline-config>"), decided=config)
 
     # Always use orchestrator mode
     return submit_with_orchestrator(
@@ -1681,6 +1719,7 @@ def submit_single(
         runtime_config_text=runtime_config_text,
         serve_only=serve_only,
         render_dir=render_dir,
+        power_default=power_default,
     )
 
 
@@ -1701,6 +1740,7 @@ def submit_sweep(
     tags: list[str] | None = None,
     output_dir: Path | None = None,
     enforce_preflight: bool = True,
+    preflight_on: bool = True,
 ):
     """Submit parameter sweep.
 
@@ -1712,6 +1752,8 @@ def submit_sweep(
         output_dir: Custom output directory (CLI flag, highest priority)
         enforce_preflight: When False, skip the pre-submit model/container/telemetry
             FS checks for every variant (propagated to submit_single).
+        preflight_on: Whether preflight is on for this submit (see ``submit_single``); the
+            NVIDIA power default of every point, dry-run included, is decided with it.
     """
     from srtctl.core.sweep import SweepPointError, generate_sweep_configs
 
@@ -1758,12 +1800,26 @@ def submit_sweep(
         with open(sweep_dir / "sweep_config.yaml", "w") as f:
             yaml.dump(sweep_config, f, default_flow_style=False)
 
+        cluster_config = load_cluster_config()
         for i, (config_dict, _params) in enumerate(configs, 1):
             job_name = config_dict.get("name", f"job_{i}")
             job_dir = sweep_dir / f"job_{i:03d}_{job_name}"
             job_dir.mkdir(exist_ok=True)
-            with open(job_dir / "config.yaml", "w") as f:
+            point_path = job_dir / "config.yaml"
+            with open(point_path, "w") as f:
                 yaml.dump(config_dict, f, default_flow_style=False)
+            # Decided as apply decides each point; the runtime config is what that job would run.
+            with reraise_as(FailureCode.RECIPE_INVALID, *_RECIPE_ERRORS):
+                _config, power_default, runtime_text = prepare_power_default(
+                    point_path.read_text(),
+                    load_config(point_path),
+                    preflight=preflight_on,
+                    cluster_config=cluster_config,
+                )
+            if runtime_text is not None:
+                (job_dir / "config_resolved.yaml").write_text(runtime_text)
+            reasons = f": {'; '.join(power_default.reasons)}" if power_default.reasons else ""
+            console.print(f"[dim]{job_name}:[/] power default {power_default.summary()}{reasons}", soft_wrap=True)
 
         console.print(f"[dim]📁 Output:[/] {sweep_dir}")
         return
@@ -1797,6 +1853,7 @@ def submit_sweep(
                         tags=tags,
                         output_dir=output_dir,
                         enforce_preflight=enforce_preflight,
+                        preflight_on=preflight_on,
                     )
             finally:
                 with contextlib.suppress(OSError):
@@ -1828,6 +1885,7 @@ def submit_directory(
     force_sweep: bool = False,
     output_dir: Path | None = None,
     enforce_preflight: bool = True,
+    preflight_on: bool = True,
 ) -> None:
     """Submit all YAML configs in a directory recursively.
 
@@ -1841,6 +1899,7 @@ def submit_directory(
         enforce_preflight: When False, skip the pre-submit model/container/telemetry
             FS checks for every config (propagated to submit_single / submit_sweep /
             submit_override).
+        preflight_on: Whether preflight is on for this submit (see ``submit_single``).
     """
     yaml_files = find_yaml_files(directory)
 
@@ -1888,6 +1947,7 @@ def submit_directory(
                         tags=tags,
                         output_dir=output_dir,
                         enforce_preflight=enforce_preflight,
+                        preflight_on=preflight_on,
                     )
                 elif force_sweep or is_sweep_config(yaml_file):
                     submit_sweep(
@@ -1897,6 +1957,7 @@ def submit_directory(
                         tags=tags,
                         output_dir=output_dir,
                         enforce_preflight=enforce_preflight,
+                        preflight_on=preflight_on,
                     )
                 else:
                     submit_single(
@@ -1906,6 +1967,7 @@ def submit_directory(
                         tags=tags,
                         output_dir=output_dir,
                         enforce_preflight=enforce_preflight,
+                        preflight_on=preflight_on,
                     )
             success_count += 1
         except Exception as e:
@@ -2062,6 +2124,7 @@ def submit_override(
     enforce_preflight: bool = True,
     serve_only: bool = False,
     render_dir: Path | None = None,
+    preflight_on: bool = True,
 ) -> None:
     """Expand an override config file and submit each variant.
 
@@ -2079,6 +2142,7 @@ def submit_override(
             FS checks for every expanded variant (propagated to submit_single /
             submit_sweep).
         serve_only: Keep the inference endpoint running without launching a benchmark.
+        preflight_on: Whether preflight is on for this submit (see ``submit_single``).
     """
     with reraise_as(FailureCode.RECIPE_INVALID, *_RECIPE_ERRORS):
         with open(config_path) as f:
@@ -2146,6 +2210,7 @@ def submit_override(
                         tags=tags,
                         output_dir=output_dir,
                         enforce_preflight=enforce_preflight,
+                        preflight_on=preflight_on,
                     )
                 finally:
                     with contextlib.suppress(OSError):
@@ -2164,6 +2229,7 @@ def submit_override(
                     enforce_preflight=enforce_preflight,
                     serve_only=serve_only,
                     render_dir=render_dir,
+                    preflight_on=preflight_on,
                 )
 
 
@@ -3048,6 +3114,8 @@ def _run():
             if cluster_preflight is False and not (mock_mode or is_dry_run or no_preflight):
                 logger.info("preflight skipped: srtslurm.yaml sets preflight: false")
             enforce_preflight = not (mock_mode or is_dry_run or no_preflight or cluster_preflight is False)
+            # Whether this submit would preflight; dry-run and --mock decide the power default as apply would.
+            preflight_on = not (no_preflight or cluster_preflight is False)
 
             # Handle directory input
             if effective_config_path.is_dir():
@@ -3065,6 +3133,7 @@ def _run():
                     force_sweep=args.sweep,
                     output_dir=output_dir,
                     enforce_preflight=enforce_preflight,
+                    preflight_on=preflight_on,
                 )
             elif is_override_config(effective_config_path):
                 submit_override(
@@ -3077,6 +3146,7 @@ def _run():
                     enforce_preflight=enforce_preflight,
                     serve_only=serve_only,
                     render_dir=render_dir,
+                    preflight_on=preflight_on,
                 )
             else:
                 if selector:
@@ -3094,6 +3164,7 @@ def _run():
                         tags=tags,
                         output_dir=output_dir,
                         enforce_preflight=enforce_preflight,
+                        preflight_on=preflight_on,
                     )
                 else:
                     submit_single(
@@ -3105,6 +3176,7 @@ def _run():
                         enforce_preflight=enforce_preflight,
                         serve_only=serve_only,
                         render_dir=render_dir,
+                        preflight_on=preflight_on,
                     )
         # Mock-mode post-submit: spawn the detached orchestrator worker so the
         # real SweepOrchestrator runs against the output_dir that submit just

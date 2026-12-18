@@ -27,7 +27,7 @@ from srtctl.ports import validate_port_bases
 
 from .lockfile import verify_lock_integrity
 from .roles import ROLE_NAMES
-from .schema import ClusterConfig, SrtConfig
+from .schema import TELEMETRY_ORIGIN_NVIDIA_DEFAULT_PENDING, ClusterConfig, SrtConfig
 
 logger = logging.getLogger(__name__)
 
@@ -231,49 +231,83 @@ NVIDIA_POWER_DEFAULT: dict[str, Any] = {
 }
 
 
-def apply_nvidia_power_default(config: dict[str, Any], cluster_config: Mapping[str, Any]) -> None:
-    """Turn on CPU and GPU power telemetry for an NVIDIA recipe that has not chosen for itself.
+def recipe_power_choice(config: Mapping[str, Any]) -> list[str] | None:
+    """The :data:`POWER_CHOICE_KEYS` a recipe's ``telemetry`` block sets; None when it is not a mapping.
+
+    An empty list means the recipe left power to the NVIDIA power default.
+    """
+    telemetry = config.get("telemetry", {})
+    if not isinstance(telemetry, Mapping):
+        return None
+    return [key for key in POWER_CHOICE_KEYS if key in telemetry]
+
+
+def nvidia_power_default_skip_reason(config: Mapping[str, Any], cluster_config: Mapping[str, Any] | None) -> str | None:
+    """Why the NVIDIA power default is not added to this recipe, or None when it is.
 
     NVIDIA is the resolved ``resources.gpu_type`` (else the cluster ``default_gpu_type``) being
     in :data:`NVIDIA_GPU_TYPES`; the cluster ``default_power_telemetry`` (``auto`` / ``enabled``
     / ``disabled``) overrides that either way. A recipe ``telemetry`` block that sets one of
-    :data:`POWER_CHOICE_KEYS` is left as written; one with only tuning keys is merged under the
-    default, its own values winning. The block is marked ``origin: nvidia_default`` so
-    ``SrtConfig`` turns it off with a warning on a recipe that cannot run it.
+    :data:`POWER_CHOICE_KEYS` is left as written. A run without srtslurm.yaml gets no default.
+    """
+    if cluster_config is None:
+        return "no srtslurm.yaml was found"
+    mode = cluster_config.get("default_power_telemetry") or "auto"
+    if mode == "disabled":
+        return "srtslurm.yaml sets default_power_telemetry: disabled"
+    if mode == "auto":
+        resources = config.get("resources")
+        recipe_gpu_type = resources.get("gpu_type") if isinstance(resources, Mapping) else None
+        gpu_type = str(recipe_gpu_type or cluster_config.get("default_gpu_type") or "").strip().lower()
+        if not gpu_type:
+            return "no gpu_type (recipe resources.gpu_type or srtslurm.yaml default_gpu_type)"
+        if gpu_type not in NVIDIA_GPU_TYPES:
+            return (
+                f"gpu_type {gpu_type!r} is not an NVIDIA gpu_type; "
+                "set default_power_telemetry in srtslurm.yaml to override"
+            )
+    chosen = recipe_power_choice(config)
+    if chosen is None:
+        # `telemetry: null` or a malformed value is the recipe's own; the schema reports it.
+        return "recipe telemetry is not a mapping"
+    if chosen:
+        return f"recipe telemetry sets {', '.join(chosen)}"
+    return None
+
+
+def apply_nvidia_power_default(config: dict[str, Any], cluster_config: Mapping[str, Any]) -> None:
+    """Add CPU and GPU power telemetry to an NVIDIA recipe that has not chosen for itself.
+
+    :func:`nvidia_power_default_skip_reason` decides whether it applies. A recipe ``telemetry``
+    block with only tuning keys is merged under the default, its own values winning. The block
+    is marked ``origin: nvidia_default_pending``: ``decide_power_default``
+    (``core/power_default.py``) decides what of it can run, at submit, and marks it decided.
 
     Only called with a cluster config, so a run without srtslurm.yaml gets no default.
     """
-    mode = cluster_config.get("default_power_telemetry") or "auto"
-    if mode == "disabled":
-        logger.debug("NVIDIA power default off: default_power_telemetry is disabled")
+    reason = nvidia_power_default_skip_reason(config, cluster_config)
+    if reason is not None:
+        level = logging.INFO if "is not an NVIDIA gpu_type" in reason else logging.DEBUG
+        logger.log(level, "NVIDIA power default off: %s", reason)
         return
-    if mode == "auto":
-        resources = config.get("resources")
-        recipe_gpu_type = resources.get("gpu_type") if isinstance(resources, dict) else None
-        gpu_type = str(recipe_gpu_type or cluster_config.get("default_gpu_type") or "").strip().lower()
-        if not gpu_type:
-            logger.debug("NVIDIA power default off: no gpu_type")
-            return
-        if gpu_type not in NVIDIA_GPU_TYPES:
-            logger.info(
-                "NVIDIA power default off: gpu_type %r is not an NVIDIA gpu_type; "
-                "set default_power_telemetry in srtslurm.yaml to override",
-                gpu_type,
-            )
-            return
-
     telemetry = config.get("telemetry", {})
-    if not isinstance(telemetry, dict):
-        # `telemetry: null` or a malformed value is the recipe's own; the schema reports it.
-        logger.debug("NVIDIA power default off: recipe telemetry is not a mapping")
-        return
-    chosen = [key for key in POWER_CHOICE_KEYS if key in telemetry]
-    if chosen:
-        logger.debug("NVIDIA power default off: recipe telemetry sets %s", ", ".join(chosen))
-        return
-    merged = {**copy.deepcopy(NVIDIA_POWER_DEFAULT), **telemetry, "origin": "nvidia_default"}
+    merged = {**copy.deepcopy(NVIDIA_POWER_DEFAULT), **telemetry, "origin": TELEMETRY_ORIGIN_NVIDIA_DEFAULT_PENDING}
     config["telemetry"] = merged
     logger.debug("Applied NVIDIA power default (kept recipe keys: %s)", ", ".join(sorted(telemetry)) or "none")
+
+
+def reject_pending_power_default(config: Mapping[str, Any]) -> None:
+    """Refuse a YAML document that spells the in-memory ``nvidia_default_pending`` origin.
+
+    Only :func:`apply_nvidia_power_default` sets it, between loading and the submit-time
+    decision; a file carrying it would skip that decision.
+    """
+    telemetry = config.get("telemetry")
+    if isinstance(telemetry, Mapping) and telemetry.get("origin") == TELEMETRY_ORIGIN_NVIDIA_DEFAULT_PENDING:
+        raise RecipeInvalidError(
+            f"telemetry.origin: {TELEMETRY_ORIGIN_NVIDIA_DEFAULT_PENDING} is internal to srtctl and cannot be "
+            "written in a recipe; to get the NVIDIA power default, leave the telemetry power keys unset"
+        )
 
 
 def resolve_config_with_defaults(user_config: dict[str, Any], cluster_config: dict[str, Any] | None) -> dict[str, Any]:
@@ -298,6 +332,7 @@ def resolve_config_with_defaults(user_config: dict[str, Any], cluster_config: di
             see :func:`require_current_schema`.
     """
     require_current_schema(user_config)
+    reject_pending_power_default(user_config)
 
     # Deep copy to avoid mutating original
     config = copy.deepcopy(user_config)

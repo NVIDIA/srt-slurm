@@ -106,12 +106,23 @@ def unavailable_local_container(image: str) -> bool:
     """A local container path (not a registry URI) that is not a file on this host.
 
     Preflight reports such a telemetry image; the NVIDIA power default drops its GPU
-    leg on it (``SrtConfig._power_default_gpu_blockers``), so the two agree.
+    leg on it when preflight is on (``core/power_default.py``), so the two agree.
     """
     if not image or _is_registry_uri(image):
         return False
     ok, _ = _check_path(_expand_path(image), expect="file")
     return not ok
+
+
+def local_container_file_missing(image: str) -> bool:
+    """A container image srun reads as a file (``/...`` or ``./...``) that is not a file on this node.
+
+    The runtime's classification (``runtime.resolve_container_image``): any other value is
+    handed to ``srun --container-image`` as an image name. The telemetry stage checks it on
+    the node that launches the exporter.
+    """
+    expanded = os.path.expandvars(image or "")
+    return expanded.startswith(("/", "./")) and not Path(expanded).is_file()
 
 
 def _preflight_model(
@@ -481,18 +492,28 @@ def preflight_config_variants(
     *,
     cluster_config: dict[str, Any] | None = None,
     selector: str | None = None,
+    decided: SrtConfig | None = None,
 ) -> list[PreflightResult]:
+    """Check each variant's model, containers, topology and telemetry images on this host.
+
+    Telemetry is checked as the NVIDIA power default decided it: ``decided`` is the config
+    ``srtctl apply`` already decided for this one-variant recipe; without it each variant is
+    decided here (``decide_power_default`` with preflight on).
+    """
     active_cluster_config = cluster_config
     variants = (
         generate_override_configs(raw_config, selector=selector) if "base" in raw_config else [("base", raw_config)]
     )
+    if decided is not None and len(variants) != 1:
+        raise ValueError("a decided config only describes a recipe with exactly one variant")
+    from srtctl.core.power_default import decide_power_default
     from srtctl.core.schema import SrtConfig, TelemetryConfig
 
     results: list[PreflightResult] = []
     for suffix, variant in variants:
         try:
             resolved = resolve_config_with_defaults(variant, active_cluster_config)
-            loaded = SrtConfig.Schema().load(resolved)
+            loaded = decided or decide_power_default(SrtConfig.Schema().load(resolved), preflight=True)[0]
         except (TypeError, ValueError, MarshmallowValidationError) as exc:
             # A pre-2.0 layout, a malformed block, or any rule the schema enforces is a
             # finding for this variant, not a crash of the whole preflight.
@@ -514,10 +535,10 @@ def preflight_config_variants(
         topology_issues = validate_topology(
             resolved.get("roles"), service_nodes=_declared_service_nodes(resolved.get("services"))
         )
-        # Telemetry as the schema decided it: a NVIDIA power default it skipped, or a leg it
-        # dropped, has no image to check (the resolved dict still holds the default as added).
-        decided = {**resolved, "telemetry": TelemetryConfig.Schema().dump(loaded.telemetry)}
-        telemetry_issues = _preflight_telemetry(variant, decided, active_cluster_config)
+        # Telemetry as decide_power_default decided it: a NVIDIA power default it skipped, or a leg
+        # it dropped, has no image to check (the resolved dict still holds the default as added).
+        decided_resolved = {**resolved, "telemetry": TelemetryConfig.Schema().dump(loaded.telemetry)}
+        telemetry_issues = _preflight_telemetry(variant, decided_resolved, active_cluster_config)
         issues = [*model_issues, *container_issues, *topology_issues, *telemetry_issues]
         results.append(
             PreflightResult(

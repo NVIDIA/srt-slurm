@@ -4022,9 +4022,10 @@
         "origin": {
           "enum": [
             "recipe",
-            "nvidia_default"
+            "nvidia_default",
+            "nvidia_default_pending"
           ],
-          "description": "Internal: who wrote this block. srtctl sets `nvidia_default` when it applies the NVIDIA power default (docs/power-telemetry.md); for such a block SrtConfig drops, with a warning, whatever the recipe cannot run instead of failing it. Kept in dumped configs.",
+          "description": "Internal: who wrote this block. srtctl writes `nvidia_default` into the runtime config of a job whose recipe left power to the NVIDIA power default (docs/power-telemetry.md); such a block is already decided and is validated like a recipe's own. `nvidia_default_pending` exists only in memory before the submit decides; a file that spells it is rejected.",
           "default": "recipe"
         }
       },

@@ -44,6 +44,7 @@ from srtctl.core.health import wait_for_port
 from srtctl.core.launcher import get_launcher
 from srtctl.core.lockfile import write_lockfile
 from srtctl.core.log_spool import LogSpool, live_path
+from srtctl.core.power_default import PowerDefaultDecision, require_power_default_decided
 from srtctl.core.processes import (
     ProcessRegistry,
     setup_signal_handlers,
@@ -116,6 +117,7 @@ class SweepOrchestrator(
     serve_only: bool = False
     failures: FailureLog = field(default_factory=FailureLog.disabled)
     events: EventLog = field(default_factory=EventLog.disabled)
+    config_path: Path | None = None
 
     @property
     def backend(self):
@@ -845,6 +847,12 @@ class SweepOrchestrator(
             logger.info("Pool %s: %s", pool, ", ".join(nodes))
         if self.config.profiling.enabled:
             logger.info("Profiling: %s", self.config.profiling.type)
+        power_default = PowerDefaultDecision.from_dict(self.power_default_record)
+        logger.info(
+            "NVIDIA power default: %s%s",
+            power_default.summary(),
+            f"; {'; '.join(power_default.reasons)}" if power_default.reasons else "",
+        )
 
         resource_snapshot = record_resource_snapshot(self.config, self.runtime)
 
@@ -853,7 +861,13 @@ class SweepOrchestrator(
         reporter.report_started(self.config, self.runtime, resource_snapshot=resource_snapshot)
 
         # Write initial lockfile with config + SLURM/resource context (worker fingerprints added after run)
-        write_lockfile(self.runtime.log_dir.parent, self.config, self.runtime.log_dir)
+        write_lockfile(
+            self.runtime.log_dir.parent,
+            self.config,
+            self.runtime.log_dir,
+            recipe_path=self.config_path,
+            power_default=self.power_default_record,
+        )
 
         registry = ProcessRegistry(job_id=self.runtime.job_id)
         stop_event = threading.Event()
@@ -1115,6 +1129,8 @@ def main():
 
         with reraise_as(FailureCode.RECIPE_INVALID, Exception):
             config = load_config(config_path)
+            # Submit decides the NVIDIA power default and writes it into this file; never here.
+            require_power_default_decided(config)
         failures.configure(config.reporting)
         events.configure(config.reporting)
 
@@ -1133,7 +1149,12 @@ def main():
         assert job_id is not None
         runtime = RuntimeContext.from_config(config, job_id)
         orchestrator = SweepOrchestrator(
-            config=config, runtime=runtime, serve_only=args.serve_only, failures=failures, events=events
+            config=config,
+            runtime=runtime,
+            serve_only=args.serve_only,
+            failures=failures,
+            events=events,
+            config_path=config_path,
         )
         exit_code = orchestrator.run()
 

@@ -26,6 +26,7 @@ from srtctl.core.power.manifest import ExpectedWindow
 from srtctl.core.power.mapping import DCGM_EXPORTER_COMMAND_TEMPLATE, TACHOMETER_SCRAPE
 from srtctl.core.power.session import PowerSessionSettings, PowerTelemetrySession
 from srtctl.core.power.topology import DeviceAssignment, build_expected_devices, build_pool_expected_devices
+from srtctl.core.power_default import require_power_default_decided
 from srtctl.core.processes import ManagedProcess, ProcessRegistry, list_step_ids
 from srtctl.core.schema import TelemetryExporterConfig
 from srtctl.core.slurm import start_srun_process
@@ -37,6 +38,7 @@ from srtctl.core.telemetry import (
     generate_tachometer_config,
     sidecar_worker_metrics_targets,
 )
+from srtctl.core.validation import local_container_file_missing
 
 if TYPE_CHECKING:
     from srtctl.core.runtime import RuntimeContext
@@ -187,8 +189,11 @@ class TelemetryStageMixin:
 
         Every provider-originated startup failure becomes session state once the
         session exists, so the orchestrator can still finalize artifacts and
-        decide the exit code after the benchmark stage.
+        decide the exit code after the benchmark stage. An exporter image that is a
+        local path missing on this node is one: the exporter is not started and the
+        manifest records ``exporter_image_missing`` instead of a startup timeout.
         """
+        require_power_default_decided(self.config)
         telemetry = self.config.telemetry
         if not telemetry.enabled:
             return None
@@ -236,6 +241,18 @@ class TelemetryStageMixin:
         session.record_clock_sync_failures(getattr(self, "_clock_sync_failures", ()))
         session.initialize()
         logger.info("Starting GPU power telemetry (%s, artifacts under %s)", mapping.power_metric, power_dir)
+
+        if local_container_file_missing(exporter_config.container_image):
+            # Submit checks the image only with preflight on; a cluster whose images live on the
+            # compute nodes is checked here, without waiting out startup_timeout_seconds.
+            logger.warning(
+                "GPU power exporter not started: container image %r is a local path that does not exist on this "
+                "node; the power manifest records %s",
+                exporter_config.container_image,
+                Reason.EXPORTER_IMAGE_MISSING,
+            )
+            session.record_reason(Reason.EXPORTER_IMAGE_MISSING)
+            return session
 
         def own(process: ManagedProcess) -> None:
             registry.add_process(process)
@@ -366,6 +383,7 @@ class TelemetryStageMixin:
         failure is absorbed here rather than raised, since CPU power must
         never affect the benchmark or the job's exit code.
         """
+        require_power_default_decided(self.config)
         telemetry = self.config.telemetry
         if not telemetry.enabled or telemetry.cpu_power_exporter is None:
             return None

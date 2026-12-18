@@ -106,7 +106,8 @@ The directory name follows the pattern: `{job_id}_{prefill}P_{decode}D_{timestam
 ```
 logs/4459_4P_1D_20251122_041341/
 │
-├── config.yaml                              # Resolved job configuration
+├── config.yaml                              # The recipe as submitted
+├── config_resolved.yaml                     # What the job ran, when srtctl wrote its telemetry block
 ├── {node}_config.json                       # Engine args dumped by each worker leader
 ├── sbatch_script.sh                         # Generated SLURM script
 ├── nginx.conf                               # Load balancer configuration
@@ -223,9 +224,16 @@ Every prefill, decode and aggregated worker log gets the same markers, so
 `grep -n '^========' *_w*.out` gives the timeline of a run, and the lines
 between two markers are exactly what that concurrency level produced.
 
-### config.yaml
+### config.yaml and the runtime config
 
-The fully resolved configuration showing exactly what ran, with all aliases expanded and defaults applied.
+`config.yaml` is the recipe as submitted (for an override file, the whole file). The job
+runs `config.yaml`, or a runtime config next to it when srtctl wrote one:
+`config_<variant>.yaml` for an override variant, `config_resolved.yaml` for a recipe that
+left power telemetry to the [NVIDIA power default](power-telemetry.md#nvidia-power-default).
+A runtime config is the recipe with that variant applied and the `telemetry` block srtctl
+decided at submit; cluster aliases and defaults are still resolved by the job, so neither
+file is the fully resolved configuration. `<job_id>.json` records the power default
+decision under `power_default`.
 
 ## Common Commands
 

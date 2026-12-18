@@ -133,12 +133,13 @@ default). The cluster key `default_power_telemetry` decides:
 (`collector_join_timeout_seconds`, `startup_timeout_seconds`, `storage_subdir`, ...) is
 merged with the default and its own values win.
 
-**What runs is decided once.** The added block carries `origin: nvidia_default`
-(internal, srtctl sets it; it stays in dumped configs so a resubmitted one is decided
-again). When the recipe is loaded, srtctl decides what of the default can run, and
-every later step reads that decision: `srtctl apply`'s setup check, preflight, the
-launch. A default that cannot run never fails a submit; it logs a warning and the run
-goes ahead with less power data.
+**What runs is decided once, at submit.** `srtctl apply`, `srtctl dry-run` and
+`srtctl render` decide what of the default can run, on the submitting host; loading a
+recipe anywhere else (the job, a sweep's point check) never decides. `srtctl preflight`
+decides the same way, with preflight on, only to know which images to check.
+Every later step reads that decision: `apply`'s setup check, preflight, the launch. A
+default that cannot run never fails a submit; it logs a warning and the run goes ahead
+with less power data.
 
 - **Neither leg** (`NVIDIA power default skipped: <reason>`): a Tachometer writing to
   the same `storage_subdir`, or a bad value in a merged tuning key
@@ -146,8 +147,9 @@ goes ahead with less power data.
   kept as written; the run has no power telemetry, as without the default.
 - **GPU power only dropped** (`NVIDIA power default: GPU power skipped: <reason>`):
   the cluster `default_gpu_exporter` has no `container_image` (a host-native
-  `binary:` exporter), a local image path that does not exist on the host loading the
-  recipe (the check preflight makes), or a bad port; an unsupported `benchmark.type`,
+  `binary:` exporter), a local image path that does not exist on the submitting host
+  (the check preflight makes; only while preflight is on, see below), or a bad port;
+  an unsupported `benchmark.type`,
   no `benchmark.concurrencies` or a dedicated infra node (GPU power's own checks, as for
   a recipe that enables it); or the Tachometer configures its own `dcgm_exporter`.
   CPU power still runs.
@@ -157,13 +159,63 @@ goes ahead with less power data.
   Tachometer exporter, or a worker port, including ports moved by srtslurm.yaml
   `port_bases`. GPU power still runs.
 - With both legs dropped, the default is off (`neither GPU nor CPU power can run`).
+  A default that is off has `enabled: false` and neither exporter.
 
-A recipe that wrote its own telemetry, including `enabled: true` beside tuning keys,
-gets none of this: it fails on the same checks, as before. Hand-writing
-`origin: nvidia_default` opts a block into the default's treatment.
+**Preflight off.** With `srtctl apply --no-preflight`, or `preflight: false` in
+`srtslurm.yaml` (clusters whose images live only on the compute nodes), a local GPU
+exporter image that is missing on the submitting host does not drop the GPU leg. The
+telemetry stage checks the image on the node that launches the exporter instead: if
+the local path does not exist there, it does not start the exporter, logs a warning,
+and records `exporter_image_missing` in the power manifest, without waiting out
+`startup_timeout_seconds`. `dry-run` and `--mock` decide as `apply` would with the same
+flags.
 
-The warnings appear twice for one job: at submit and again when the job loads its
-config.
+**The job runs the decision.** Whenever the recipe makes no power choice of its own
+(including when the default does not apply: a non-NVIDIA `gpu_type`,
+`default_power_telemetry: disabled`, no `srtslurm.yaml`), the submit writes a runtime
+config next to `config.yaml`, and that is the file the job runs: `config_resolved.yaml`,
+or `config_<variant>.yaml` for an override variant. It is the recipe as submitted, with
+comments, and a `telemetry` block srtctl wrote (a header comment says so; the exporter's
+other keys are left out here):
+
+```yaml
+telemetry:
+  enabled: true
+  collect_interval_ms: 1000
+  startup_timeout_seconds: 180.0
+  storage_subdir: power
+  required: false
+  cpu_power_exporter:       # null when the CPU leg was dropped
+    port: 9405
+    source: auto
+  dcgm_exporter:            # the cluster exporter resolved at submit; null when the GPU leg was dropped
+    container_image: nvcr.io#nvidia/k8s/dcgm-exporter:3.3.9-3.6.1-ubuntu22.04
+    port: 9401
+  origin: nvidia_default
+```
+
+It holds only the default's keys, the recipe's own tuning keys, the legs and
+`origin: nvidia_default`. A default that does not apply is written as
+`telemetry: {enabled: false}` (plus the recipe's tuning keys). The job's loader finds a
+power choice in that block and adds nothing, so a different `srtslurm.yaml`, checkout or
+image on the compute node cannot change what runs. A recipe that makes its own power
+choice runs as written from `config.yaml`.
+
+`origin` is internal. `nvidia_default` marks a block that was decided at submit; the job
+and a resubmitted lockfile use it as written and validate it like a recipe's own block. A
+recipe or file that spells `origin: nvidia_default_pending` (the in-memory state between
+adding the default and deciding it) is rejected. To get the default, leave the power keys
+unset.
+
+**The decision record.** `power_default: {applied, gpu, cpu, reasons}` records the
+decision: `applied` is whether srtctl added the default, `gpu` and `cpu` which legs run,
+`reasons` why a leg or the default was dropped or why it did not apply. It is written to
+`<job_id>.json` (copied into the log directory and sent to the status API), to
+`render.json` for `srtctl render`, and to `lock.resolved.power_default` in
+`recipe.lock.yaml`. `srtctl dry-run` shows it in the Execution Extensions table, and the
+job logs it once at start in `sweep_<job_id>.log`. The lockfile embeds the runtime config,
+so resubmitting it reproduces the decision; the reproduction report compares the two
+runs' `applied`, `gpu` and `cpu`. The warnings are logged once, at submit.
 
 **`EVAL_ONLY=true`.** Eval-only runs skip power telemetry at runtime (there is no
 benchmark window to measure). The Tachometer then keeps its own DCGM exporter, so GPU

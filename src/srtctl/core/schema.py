@@ -2386,11 +2386,14 @@ class CpuPowerConfig:
 
 CpuPowerExporterSource = Literal["auto", "acpi", "dcgm", "rapl"]
 
-# Who wrote a `telemetry` block (TelemetryConfig.origin). `nvidia_default` marks the block
-# srtctl adds on NVIDIA platforms (core/config.py: apply_nvidia_power_default).
+# Who wrote a `telemetry` block (TelemetryConfig.origin). `nvidia_default_pending` marks the
+# block srtctl adds on NVIDIA platforms (core/config.py: apply_nvidia_power_default) until
+# decide_power_default (core/power_default.py) decides what of it runs and sets `nvidia_default`.
+# The pending value exists only in memory: a YAML file that spells it is rejected at load.
 TELEMETRY_ORIGIN_RECIPE = "recipe"
 TELEMETRY_ORIGIN_NVIDIA_DEFAULT = "nvidia_default"
-TelemetryOrigin = Literal["recipe", "nvidia_default"]
+TELEMETRY_ORIGIN_NVIDIA_DEFAULT_PENDING = "nvidia_default_pending"
+TelemetryOrigin = Literal["recipe", "nvidia_default", "nvidia_default_pending"]
 
 # ClusterConfig.default_power_telemetry: `auto` applies the NVIDIA power default when the
 # resolved gpu_type is an NVIDIA GPU; `enabled` / `disabled` force it either way.
@@ -2471,12 +2474,18 @@ class TelemetryConfig:
     cpu_power_exporter: CpuPowerExporterConfig | None = None
     # In-job CPU power collector on each node, independent of `cpu_power_exporter`.
     cpu_power: CpuPowerConfig = field(default_factory=CpuPowerConfig)
-    # Internal: who wrote this block. srtctl sets `nvidia_default` when it applies the NVIDIA
-    # power default (docs/power-telemetry.md); for such a block SrtConfig drops, with a
-    # warning, whatever the recipe cannot run instead of failing it. Kept in dumped configs.
+    # Internal: who wrote this block. srtctl writes `nvidia_default` into the runtime config of
+    # a job whose recipe left power to the NVIDIA power default (docs/power-telemetry.md); such a
+    # block is already decided and is validated like a recipe's own. `nvidia_default_pending`
+    # exists only in memory before the submit decides; a file that spells it is rejected.
     origin: TelemetryOrigin = TELEMETRY_ORIGIN_RECIPE
 
     Schema: ClassVar[type[Schema]] = Schema
+
+    @property
+    def power_default_pending(self) -> bool:
+        """The NVIDIA power default was added and ``decide_power_default`` has not decided it yet."""
+        return self.origin == TELEMETRY_ORIGIN_NVIDIA_DEFAULT_PENDING
 
     @property
     def resolved_collector_join_timeout_seconds(self) -> float:
@@ -3403,10 +3412,8 @@ class SrtConfig:
         self._validate_benchmark_type()
         self._validate_services_only()
         self._validate_services()
-        # After the recipe-shape checks: the power default's port check packs the workers, so a
-        # recipe that does not fit must fail on its own message first. Nothing above reads
-        # telemetry; the NVIDIA power default decides what can run before telemetry is validated.
-        self._apply_power_default_blockers()
+        # A pending NVIDIA power default is validated once decide_power_default (core/power_default.py)
+        # has dropped what cannot run; until then the telemetry checks below skip it.
         self._validate_observability()
         self._validate_telemetry()
         self._warn_dp_launch_mode()
@@ -4734,46 +4741,27 @@ class SrtConfig:
         ]
 
     def _power_default_gpu_blockers(self) -> list[str]:
-        """Why the default's GPU leg (the inherited DCGM exporter) cannot run."""
-        exporter = self.telemetry.dcgm_exporter
-        if exporter is None:
-            return []
-        from srtctl.core.validation import unavailable_local_container
+        """Why the default's GPU leg (the inherited DCGM exporter) cannot run, from the config alone.
 
+        ``decide_power_default`` adds the host check (a local exporter image missing on the
+        submit host); nothing here reads the host.
+        """
+        if self.telemetry.dcgm_exporter is None:
+            return []
         # The benchmark and deployment checks are GPU power's only, as in _validate_dcgm_power:
         # a recipe that enables CPU power alone loads with any benchmark.
-        blockers = [
+        return [
             *self._dcgm_exporter_shape_problems(),
             *self._dcgm_power_recipe_problems(),
             *self._tachometer_dcgm_conflicts(),
         ]
-        if unavailable_local_container(exporter.container_image):
-            # The check preflight makes; a GPU leg it would reject must not fail the submit.
-            blockers.append(
-                f"telemetry.dcgm_exporter.container_image {exporter.container_image!r} is a local container "
-                "path that does not exist on this host"
-            )
-        return blockers
 
-    def _power_default_cpu_blockers(self) -> list[str]:
-        """Why the default's CPU leg (``cpu_power_exporter``) cannot run."""
-        if self.telemetry.cpu_power_exporter is None:
-            return []
-        from srtctl.core.setup_checks import cpu_power_exporter_problem, srtctl_source_dir
-
-        blockers: list[str] = []
-        problem = cpu_power_exporter_problem(srtctl_source_dir())
-        if problem is not None:
-            blockers.append(f"{problem} is missing or cannot run; run make setup ARCH=<compute_arch>")
-        blockers += self._cpu_power_default_port_conflicts()
-        return blockers
-
-    def _cpu_power_default_port_conflicts(self) -> list[str]:
+    def _cpu_power_default_port_conflicts(self, port_bases: dict[str, int]) -> list[str]:
         """Every port the default's CPU exporter would share with another process on a worker node.
 
         Beyond ``_cpu_power_exporter_port_conflicts``: the Tachometer process exporter,
-        and every worker port as the job allocates it, with srtslurm.yaml ``port_bases``
-        applied (``do_sweep`` builds its allocator the same way).
+        and every worker port as the job allocates it, with the srtslurm.yaml ``port_bases``
+        the caller read applied (``do_sweep`` builds its allocator the same way).
         """
         exporter = self.telemetry.cpu_power_exporter
         if exporter is None:
@@ -4787,16 +4775,9 @@ class SrtConfig:
                     "observability.tachometer.process_exporter.port; both run on every worker node"
                 )
 
-        from srtctl.core.config import cluster_port_bases
         from srtctl.core.topology import NodePortAllocator
         from srtctl.ports import SIDECAR_GRPC_PORTS, SYS_PORTS
 
-        try:
-            port_bases = cluster_port_bases()
-        except ValueError as exc:
-            # srtctl apply rejects it with this message before submitting.
-            conflicts.append(f"srtslurm.yaml port_bases is invalid: {exc}")
-            return conflicts
         allocator = NodePortAllocator(bases={**port_bases, SIDECAR_GRPC_PORTS.name: self.dynamo.sidecar_port})
         nodes = [f"validation-worker-{index}" for index in range(self.total_nodes)]
         self.worker_processes(self.allocate_worker_endpoints(nodes), allocator)
@@ -4809,38 +4790,6 @@ class SrtConfig:
                     f"telemetry.cpu_power_exporter.port={exporter.port} falls in the worker {kind} ports {first}-{last}"
                 )
         return conflicts
-
-    def _replace_telemetry(self, **changes: Any) -> None:
-        object.__setattr__(self, "telemetry", dataclasses.replace(self.telemetry, **changes))
-
-    def _apply_power_default_blockers(self) -> None:
-        """Decide what of the NVIDIA power default can run, dropping the rest with a warning.
-
-        The one place that decision is made (docs/power-telemetry.md): setup, preflight
-        and the launch read the result. A whole-run blocker turns the default off; a
-        GPU- or CPU-only blocker drops that leg; with no leg left it is off. Telemetry
-        the recipe wrote itself (``origin: recipe``) is left to the validators.
-        """
-        telemetry = self.telemetry
-        if not telemetry.enabled or telemetry.origin != TELEMETRY_ORIGIN_NVIDIA_DEFAULT:
-            return
-        whole_run = self._power_default_whole_run_blockers()
-        if whole_run:
-            logger.warning("NVIDIA power default skipped: %s", "; ".join(whole_run))
-            self._replace_telemetry(enabled=False, cpu_power_exporter=None)
-            return
-        gpu = self._power_default_gpu_blockers()
-        if gpu:
-            logger.warning("NVIDIA power default: GPU power skipped: %s", "; ".join(gpu))
-            self._replace_telemetry(dcgm_exporter=None)
-        cpu = self._power_default_cpu_blockers()
-        if cpu:
-            logger.warning("NVIDIA power default: CPU power skipped: %s", "; ".join(cpu))
-            self._replace_telemetry(cpu_power_exporter=None)
-        telemetry = self.telemetry
-        if telemetry.dcgm_exporter is None and telemetry.cpu_power_exporter is None and not telemetry.cpu_power.enabled:
-            logger.warning("NVIDIA power default skipped: neither GPU nor CPU power can run")
-            self._replace_telemetry(enabled=False)
 
     @property
     def engines_serve_native_grpc(self) -> bool:
@@ -5046,7 +4995,7 @@ class SrtConfig:
         tachometer = observability.tachometer
         if not observability.tachometer_enabled:
             return
-        conflicts = self._tachometer_telemetry_conflicts()
+        conflicts = [] if self.telemetry.power_default_pending else self._tachometer_telemetry_conflicts()
         if conflicts:
             raise ValidationError(conflicts[0])
 
@@ -5083,7 +5032,7 @@ class SrtConfig:
         enable telemetry for CPU power alone, with no ``dcgm_exporter`` at all.
         """
         telemetry = self.telemetry
-        if telemetry is None:
+        if telemetry is None or telemetry.power_default_pending:
             return
         if not telemetry.enabled:
             if telemetry.cpu_power.enabled:
