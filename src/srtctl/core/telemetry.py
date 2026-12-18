@@ -99,15 +99,14 @@ def sidecar_worker_metrics_targets(
 def sidecar_logical_worker_metrics_target(
     process: Process, processes: Sequence[Process], backend: Backend, frontend: Frontend
 ) -> WorkerMetricsTarget | None:
-    """The one metrics endpoint a Dynamo sidecar job advertises for a logical worker to custom benchmarks.
+    """The one metrics endpoint a Dynamo sidecar job advertises for a custom-benchmark worker process.
 
-    Custom benchmarks receive one URL per logical worker, aligned position by
-    position with ``SRT_*_ENDPOINTS`` (``docs/benchmarks.md``), so ``process``
-    is the worker's routable leader. That is the native engine's own endpoint
-    where it serves one (the leader's HTTP port; for TRT-LLM only with the
-    performance-metrics opt-in, ``TRTLLMBackend.sidecar_engine_metrics_port``),
-    else the sidecar's runtime endpoint, so a consumer that drains on the list
-    always gets a live URL per worker.
+    Custom benchmarks receive one URL per logical leader (aligned with
+    ``SRT_*_ENDPOINTS``), plus each DP-owning follower (``Backend.owns_dp_ranks``).
+    That is the native engine's own endpoint where it serves one (the process's
+    HTTP port; for TRT-LLM only with the performance-metrics opt-in,
+    ``TRTLLMBackend.sidecar_engine_metrics_port``), else the sidecar's runtime
+    endpoint, so every scraped process gets a live URL.
     """
     endpoint_processes = _endpoint_groups(processes)[(process.endpoint_mode, process.endpoint_index)]
     return _sidecar_engine_target(process, endpoint_processes, backend) or _sidecar_runtime_target(

@@ -58,7 +58,7 @@ A sidecar job has two kinds of worker metrics, served by different processes on 
 - **Dynamo runtime metrics.** Every Rust sidecar starts the Dynamo runtime's system status server on `DYN_SYSTEM_PORT` (the worker's allocated system port) and serves the `dynamo_component_*` runtime, request-handler, and lifecycle families at `/metrics`; the vLLM and SGLang KV relays add `kv_publisher_*`. Only a process that runs a sidecar binds this port.
 - **Native engine metrics.** No sidecar bridges or polls the engine's own metrics ([ai-dynamo/dynamo `3e72af98f8a5`](https://github.com/ai-dynamo/dynamo/tree/3e72af98f8a5/lib/sidecar)), so the engine's Prometheus families come from the engine's own HTTP server, on the worker's allocated HTTP port.
 
-Tachometer scrapes both, and built-in AIPerf runners receive the same URLs in `AIPERF_SERVER_METRICS_URLS`. Custom benchmarks keep one URL per logical worker, aligned with `SRT_*_ENDPOINTS`: the leader's native engine endpoint, or the sidecar's runtime endpoint where the engine serves none (see [Benchmarks](benchmarks.md#custom)). Every target has the worker's `hostname`, `worker_index`, `worker_process`, and `worker_role` metadata and the `backend` filter:
+Tachometer scrapes both, and built-in AIPerf runners receive the same URLs in `AIPERF_SERVER_METRICS_URLS`. Custom benchmarks receive one URL per logical leader (aligned with `SRT_*_ENDPOINTS`) plus each DP-owning follower (SGLang attention-DP and vLLM hybrid-DP nodes): the native engine endpoint, or the sidecar's runtime endpoint where the engine serves none (see [Benchmarks](benchmarks.md#custom)). Every target has the worker's `hostname`, `worker_index`, `worker_process`, and `worker_role` metadata and the `backend` filter:
 
 | Target name | URL |
 | --- | --- |
