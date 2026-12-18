@@ -370,6 +370,28 @@ class TestAllocateEndpoints:
         assert decode_eps[0].nodes == ("node1",)
         assert decode_eps[0].gpu_indices == frozenset({0, 1, 2, 3})
 
+    @pytest.mark.parametrize("gpus_per_decode,decode_nodes", [(4, ("node1",)), (8, ("node1", "node2"))])
+    def test_colocated_whole_node_decode_starts_on_a_fresh_node(self, gpus_per_decode, decode_nodes):
+        """With prefill/decode colocation, a decode worker that takes whole nodes skips the partly used prefill
+        node instead of taking its GPUs 0-3 on top of the prefill."""
+        endpoints = allocate_endpoints(
+            num_prefill=1,
+            num_decode=1,
+            num_agg=0,
+            gpus_per_prefill=2,
+            gpus_per_decode=gpus_per_decode,
+            gpus_per_agg=0,
+            gpus_per_node=4,
+            available_nodes=("node0", "node1", "node2"),
+            allow_prefill_decode_colocation=True,
+        )
+
+        placed = [(e.mode, e.nodes, e.gpu_indices) for e in endpoints]
+        assert placed == [
+            ("prefill", ("node0",), frozenset({0, 1})),
+            ("decode", decode_nodes, frozenset({0, 1, 2, 3})),
+        ]
+
 
 class TestEndpointsToProcesses:
     """Tests for endpoints_to_processes function."""

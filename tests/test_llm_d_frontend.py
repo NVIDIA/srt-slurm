@@ -463,16 +463,17 @@ def test_example_launches_sidecar_workers_epp_and_envoy() -> None:
     assert "# exit_code: 0" in plan
     steps = [line[3:] for line in plan.splitlines() if line.startswith("## ")]
     assert steps[:5] == [
-        "service_llm-d-sidecar_decode_0_node-02",
+        "service_llm-d-sidecar_decode_0_node-01",
         "prefill_0_node-01",
-        "decode_0_node-02",
+        "decode_0_node-01",
         "llm-d-epp_0",
         "llm-d-envoy_0",
     ]
     sidecar = next(line.strip() for line in plan.splitlines() if line.strip().startswith("pd-sidecar"))
-    decode = plan.split("## decode_0_node-02")[1].split("## ")[0]
+    decode = plan.split("## decode_0_node-01")[1].split("## ")[0]
     assert f"--port={WORKER_PROXY_PORT_BASE}" in sidecar
-    assert "--model-server-port=6100" in sidecar and "--port 6100" in decode
+    # The decode shares node-01 with the prefill, which holds port 6100.
+    assert "--model-server-port=6132" in sidecar and "--port 6132" in decode
     assert "--kv-connector=nixlv2" in sidecar
 
 
