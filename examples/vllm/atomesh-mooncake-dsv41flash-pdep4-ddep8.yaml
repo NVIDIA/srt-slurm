@@ -7,6 +7,11 @@
 # prefill-error propagation); the worker image needs a ROCm Mooncake transfer engine. Add your cluster's RDMA mounts and MC_*/NCCL fabric
 # settings. Benchmark-specific settings (DSpark forced acceptance, AgentX workloads) belong
 # in the benchmark recipe, not here.
+# To use vLLM Router with the same workers, replace the frontend block with:
+# frontend:
+#   type: vllm-router
+#   container_image: vllm-router
+#   enable_multiple_frontends: false
 schema: 2
 name: dsv41flash-atomesh-vllm-mooncake-pdep4-ddep8
 identity:
