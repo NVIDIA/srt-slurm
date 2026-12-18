@@ -165,6 +165,8 @@ SIDECAR_GRPC_PORTS = PortKind("sidecar_grpc", DYNAMO_SIDECAR_GRPC_PORT)
 PROXY_PORTS = PortKind("proxy", WORKER_PROXY_PORT_BASE, per_node=True)
 # Allocated by the llm-d frontend on each SGLang DP server's node (runtime_scripts/llm_d_dp_rank_proxy.py).
 LLM_D_DP_RANK_PORTS = PortKind("llm_d_dp_rank", LLM_D_DP_RANK_PORT_BASE, per_node=True)
+# Router replicas that share the dedicated frontend node behind nginx (frontend.placement.node: dedicated).
+FRONTEND_REPLICA_PORTS = PortKind("frontend_replica", FRONTEND_INTERNAL_PORT, per_node=True)
 # Engine-specific: the backend allocates these for its own processes.
 NCCL_PORTS = PortKind("nccl", SGLANG_NCCL_PORT_BASE)
 DIST_INIT_PORTS = PortKind("dist_init", SGLANG_DIST_INIT_PORT_BASE, per_node=True)
@@ -184,8 +186,9 @@ TOKENSPEED_METRICS_PORTS = PortKind("tokenspeed_metrics", TOKENSPEED_METRICS_POR
 # allocator hands out every port of it, no consumer reads its base constant directly, and
 # no recipe key already sets its base (tests/test_port_bases.py checks the list). Left out:
 # ``sys`` (a recipe validator recomputes the system ports from the default base), ``dp_rpc``
-# (a vLLM DP worker whose topology allocates no RPC port falls back to the constant) and
-# ``sidecar_grpc`` (``dynamo.sidecar_port`` sets it).
+# (a vLLM DP worker whose topology allocates no RPC port falls back to the constant),
+# ``sidecar_grpc`` (``dynamo.sidecar_port`` sets it) and ``frontend_replica`` (the frontend
+# topology allocates it, from FRONTEND_INTERNAL_PORT like a replica alone on its node).
 CONFIGURABLE_PORT_KINDS: tuple[PortKind, ...] = (
     HTTP_PORTS,
     BOOTSTRAP_PORTS,

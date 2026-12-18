@@ -1,0 +1,275 @@
+schema_version: 1
+srtctl: <version>
+job:
+  name: qwen3-0.6b-mocker-dedicated-frontends
+  total_nodes: 3
+processes:
+  agg/0/0:
+    command:
+    - python3 -m dynamo.mocker
+    - --data-parallel-size 1
+    - --engine-type vllm
+    - --max-num-batched-tokens 8192
+    - --max-num-seqs 256
+    - --model-name qwen3-0.6b
+    - --model-path /model
+    - --num-gpu-blocks-override 16384
+    - --speedup-ratio 100.0
+    env:
+      DYN_LIFECYCLE_TRACE_ENABLED: '1'
+      DYN_LOG: info,dynamo_runtime::pipeline::network::ingress::push_handler=warn
+      DYN_REQUEST_PLANE: tcp
+      DYN_SKIP_SGLANG_LOG_FORMATTING: '1'
+      DYN_SYSTEM_PORT: '7500'
+      ENROOT_REMAP_ROOT: 'yes'
+      ETCD_ENDPOINTS: http://<ip:node0>:2379
+      HEAD_NODE_IP: <ip:node0>
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://<ip:node0>:4317
+      OTEL_EXPORT_ENABLED: '1'
+      OTEL_SERVICE_NAME: dynamo-agg
+    gpus:
+    - 0
+    - 1
+    - 2
+    - 3
+    - 4
+    - 5
+    - 6
+    - 7
+    node: node1
+    paths:
+      container: null
+      image: sglang
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - qwen3-0.6b:/model
+    ports:
+      env:DYN_SYSTEM_PORT: 7500 (serves, sys)
+      env:ETCD_ENDPOINTS: <ip:node0>:2379 -> etcd/0/0 flag:--listen-client-urls (etcd_client)
+      env:OTEL_EXPORTER_OTLP_ENDPOINT: <ip:node0>:4317 (otel_grpc)
+  agg/1/0:
+    command:
+    - python3 -m dynamo.mocker
+    - --data-parallel-size 1
+    - --engine-type vllm
+    - --max-num-batched-tokens 8192
+    - --max-num-seqs 256
+    - --model-name qwen3-0.6b
+    - --model-path /model
+    - --num-gpu-blocks-override 16384
+    - --speedup-ratio 100.0
+    env:
+      DYN_LIFECYCLE_TRACE_ENABLED: '1'
+      DYN_LOG: info,dynamo_runtime::pipeline::network::ingress::push_handler=warn
+      DYN_REQUEST_PLANE: tcp
+      DYN_SKIP_SGLANG_LOG_FORMATTING: '1'
+      DYN_SYSTEM_PORT: '7501'
+      ENROOT_REMAP_ROOT: 'yes'
+      ETCD_ENDPOINTS: http://<ip:node0>:2379
+      HEAD_NODE_IP: <ip:node0>
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://<ip:node0>:4317
+      OTEL_EXPORT_ENABLED: '1'
+      OTEL_SERVICE_NAME: dynamo-agg
+    gpus:
+    - 0
+    - 1
+    - 2
+    - 3
+    - 4
+    - 5
+    - 6
+    - 7
+    node: node2
+    paths:
+      container: null
+      image: sglang
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - qwen3-0.6b:/model
+    ports:
+      env:DYN_SYSTEM_PORT: 7501 (serves, sys)
+      env:ETCD_ENDPOINTS: <ip:node0>:2379 -> etcd/0/0 flag:--listen-client-urls (etcd_client)
+      env:OTEL_EXPORTER_OTLP_ENDPOINT: <ip:node0>:4317 (otel_grpc)
+  benchmark/0/0:
+    command:
+    - |
+      bash -lc python3 -c '
+      import json, os, urllib.request
+      url = "http://{}:{}/v1".format(os.environ["SRT_FRONTEND_HOST"], os.environ["SRT_FRONTEND_PORT"])
+      model = json.load(urllib.request.urlopen(url + "/models"))["data"][0]["id"]
+      body = json.dumps(dict(model=model, prompt="Hello", max_tokens=4)).encode()
+      for session in ("parent", "child"):
+          headers = {"Content-Type": "application/json", "X-Dynamo-Session-ID": session}
+          if session == "child":
+              headers["X-Dynamo-Parent-Session-ID"] = "parent"
+          request = urllib.request.Request(url + "/completions", body, headers)
+          print(json.load(urllib.request.urlopen(request)))
+      '
+    env:
+      AIPERF_SERVER_METRICS_URLS: http://<ip:node1>:7500/metrics,http://<ip:node2>:7501/metrics
+      SRTCTL_FRONTEND_TYPE: dynamo
+      SRT_AGG_ENDPOINTS: <ip:node1>:7500,<ip:node2>:7501
+      SRT_AGG_IPS: <ip:node1>,<ip:node2>
+      SRT_FRONTEND_HOST: <ip:node0>
+      SRT_FRONTEND_PORT: '8000'
+      SRT_GPUS_PER_NODE: '8'
+      SRT_SERVICE_DCGM_EXPORTER_IPS: <ip:node1>,<ip:node2>
+      SRT_SERVICE_DCGM_EXPORTER_NODES: node1,node2
+      SRT_SERVICE_DCGM_EXPORTER_NODE_COUNT: '2'
+      SRT_SERVICE_ETCD_IPS: <ip:node0>
+      SRT_SERVICE_ETCD_NODES: node0
+      SRT_SERVICE_ETCD_NODE_COUNT: '1'
+      SRT_SERVICE_ETCD_PORT: '2379'
+      SRT_SERVICE_NODE_EXPORTER_IPS: <ip:node1>,<ip:node2>
+      SRT_SERVICE_NODE_EXPORTER_NODES: node1,node2
+      SRT_SERVICE_NODE_EXPORTER_NODE_COUNT: '2'
+      SRT_SERVICE_OTEL_COLLECTOR_IPS: <ip:node0>
+      SRT_SERVICE_OTEL_COLLECTOR_NODES: node0
+      SRT_SERVICE_OTEL_COLLECTOR_NODE_COUNT: '1'
+      SRT_SERVICE_PROCESS_EXPORTER_IPS: <ip:node0>,<ip:node1>,<ip:node2>
+      SRT_SERVICE_PROCESS_EXPORTER_NODES: node0,node1,node2
+      SRT_SERVICE_PROCESS_EXPORTER_NODE_COUNT: '3'
+      SRT_WORKER_NODES: node1,node2
+    gpus: null
+    node: node0
+    paths:
+      container: null
+      image: sglang
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - qwen3-0.6b:/model
+    ports:
+      env:AIPERF_SERVER_METRICS_URLS[0]: <ip:node1>:7500 -> agg/0/0 env:DYN_SYSTEM_PORT (sys)
+      env:AIPERF_SERVER_METRICS_URLS[1]: <ip:node2>:7501 -> agg/1/0 env:DYN_SYSTEM_PORT (sys)
+      env:SRT_AGG_ENDPOINTS[0]: <ip:node1>:7500 -> agg/0/0 env:DYN_SYSTEM_PORT (sys)
+      env:SRT_AGG_ENDPOINTS[1]: <ip:node2>:7501 -> agg/1/0 env:DYN_SYSTEM_PORT (sys)
+      env:SRT_FRONTEND_PORT: 8000 (frontend_public)
+      env:SRT_SERVICE_ETCD_PORT: 2379 (etcd_client)
+  etcd/0/0:
+    command:
+    - /configs/etcd
+    - --advertise-client-urls http://<ip:node0>:2379
+    - --data-dir /tmp/etcd
+    - --listen-client-urls http://0.0.0.0:2379
+    env: {}
+    gpus: null
+    node: node0
+    paths:
+      container: null
+      image: sglang
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - qwen3-0.6b:/model
+    ports:
+      flag:--advertise-client-urls: <ip:node0>:2379 (etcd_client)
+      flag:--listen-client-urls: 2379 (serves, etcd_client)
+  frontend/0/0:
+    command:
+    - python3 /srtctl-runtime/frontend_log_buffer.py
+    - -- numactl
+    - --cpunodebind 0
+    - --drop route request completed
+    - --http-port 8180
+    - --max-mb 8192
+    - --membind 0 python3 -m dynamo.frontend
+    - --stats /logs/node0_frontend_0.log_buffer.json
+    env:
+      DYN_LIFECYCLE_TRACE_ENABLED: '1'
+      DYN_REQUEST_PLANE: tcp
+      DYN_SKIP_SGLANG_LOG_FORMATTING: '1'
+      ENROOT_REMAP_ROOT: 'yes'
+      ETCD_ENDPOINTS: http://<ip:node0>:2379
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://<ip:node0>:4317
+      OTEL_EXPORT_ENABLED: '1'
+      OTEL_SERVICE_NAME: dynamo-frontend
+    gpus: null
+    node: node0
+    paths:
+      container: null
+      image: sglang
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - qwen3-0.6b:/model
+    ports:
+      env:ETCD_ENDPOINTS: <ip:node0>:2379 -> etcd/0/0 flag:--listen-client-urls (etcd_client)
+      env:OTEL_EXPORTER_OTLP_ENDPOINT: <ip:node0>:4317 (otel_grpc)
+      flag:--http-port: 8180 (serves, frontend_internal)
+  frontend/1/0:
+    command:
+    - python3 /srtctl-runtime/frontend_log_buffer.py
+    - -- numactl
+    - --cpunodebind 1
+    - --drop route request completed
+    - --http-port 8181
+    - --max-mb 8192
+    - --membind 1 python3 -m dynamo.frontend
+    - --stats /logs/node0_frontend_1.log_buffer.json
+    env:
+      DYN_LIFECYCLE_TRACE_ENABLED: '1'
+      DYN_REQUEST_PLANE: tcp
+      DYN_SKIP_SGLANG_LOG_FORMATTING: '1'
+      ENROOT_REMAP_ROOT: 'yes'
+      ETCD_ENDPOINTS: http://<ip:node0>:2379
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://<ip:node0>:4317
+      OTEL_EXPORT_ENABLED: '1'
+      OTEL_SERVICE_NAME: dynamo-frontend
+    gpus: null
+    node: node0
+    paths:
+      container: null
+      image: sglang
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - qwen3-0.6b:/model
+    ports:
+      env:ETCD_ENDPOINTS: <ip:node0>:2379 -> etcd/0/0 flag:--listen-client-urls (etcd_client)
+      env:OTEL_EXPORTER_OTLP_ENDPOINT: <ip:node0>:4317 (otel_grpc)
+      flag:--http-port: 8181 (serves)
+  nginx/0/0:
+    command:
+    - bash -c nginx -c /logs/nginx.conf -g 'daemon off;'
+    env: {}
+    gpus: null
+    node: node0
+    paths:
+      container: null
+      image: nginx:1.27.4
+      mounts:
+      - <logs>:/logs
+      - <srtctl>/benchmarks:/benchmarks
+      - <srtctl>/configs:/configs
+      - <srtctl>/src/srtctl/benchmarks/scripts:/srtctl-benchmarks
+      - <srtctl>/src/srtctl/runtime_scripts:/srtctl-runtime
+      - <srtctl>/wheelhouse/dynamo:/srtctl-wheels
+      - qwen3-0.6b:/model
+    ports: {}

@@ -54,6 +54,40 @@ frontend:
 
 Fields: [FrontendConfig](schema-reference.md#frontendconfig), [PlacementConfig](schema-reference.md#placementconfig).
 
+#### Frontends on a dedicated node
+
+A single frontend process can become the bottleneck at high request rates, and
+replicas on worker nodes compete with the engines for host CPU and memory. With
+`placement.node: dedicated` and `enable_multiple_frontends: true`, the Dynamo
+frontend (`dynamo` or `dynamo-direct`) runs NGINX and `num_additional_frontends + 1`
+replicas on the dedicated node. NGINX listens on port 8000 and the replicas on
+consecutive ports from 8180. The benchmark client shares the node unless
+`benchmark.placement.node` places it elsewhere. The
+[Mocker example](https://github.com/NVIDIA/srt-slurm/blob/main/examples/mocker/dynamo-dedicated-frontends.yaml)
+runs two replicas.
+
+```yaml
+frontend:
+  type: dynamo
+  placement:
+    node: dedicated
+  enable_multiple_frontends: true
+  num_additional_frontends: 1   # two replicas; the default of 9 starts ten
+  numa_bind: [0, 1]             # replica 0 on NUMA node 0, replica 1 on NUMA node 1
+```
+
+`numa_bind: true` binds every frontend process to NUMA node 0
+(`numactl --cpunodebind=0 --membind=0`). A list spreads the replicas that share a
+node across NUMA nodes: replica `i` binds to entry `i` modulo the list's length.
+List NUMA nodes that have CPUs (`numactl --hardware`); some systems expose GPU
+memory as extra NUMA nodes without CPUs.
+
+Only Dynamo frontend replicas share a node: their one listener is the HTTP port.
+Other routers keep one replica per worker node, behind NGINX on the dedicated
+node, and `load_balancer: client` keeps its replicas on worker nodes. A job with
+one worker node, or with `enable_multiple_frontends: false`, runs a single
+frontend on the dedicated node.
+
 #### NGINX session affinity
 
 On multi-node jobs with multiple frontends behind NGINX, enable consistent
@@ -88,6 +122,39 @@ parent header to read a separate root ID supplied by the client on every
 descendant. Keep the direct parent header for Dynamo. A few large trees
 can concentrate traffic on a single frontend.
 
+NGINX picks the frontend; the Dynamo router then sees each request's own session
+header. Set `nginx_tree_affinity: true` to forward a request that carries the
+parent header with the parent's ID as its session header, so the router handles
+a subagent's requests as part of its parent's session. Requests without the
+parent header pass unchanged, and the parent header is forwarded as sent (Dynamo
+ignores a parent ID equal to the session ID). Tree affinity requires
+`nginx_session_affinity_parent_header`, naming a header other than
+`nginx_session_affinity_header`, and applies wherever NGINX runs, with or
+without `nginx_session_affinity`.
+
+```yaml
+frontend:
+  nginx_session_affinity: true
+  nginx_session_affinity_parent_header: X-Dynamo-Parent-Session-ID
+  nginx_tree_affinity: true
+```
+
+#### NGINX listen backlog and request buffering
+
+```yaml
+frontend:
+  nginx_listen_backlog: 16384     # listen 8000 backlog=16384;
+  nginx_request_buffering: false  # proxy_request_buffering off;
+```
+
+`nginx_listen_backlog` sets the backlog of NGINX's public listen socket. NGINX's
+default (511 on Linux) can overflow when many clients connect at once; the kernel
+caps the value at `net.core.somaxconn`. `nginx_request_buffering: false` streams
+each request body to the frontend as it arrives instead of reading the whole body
+first, which NGINX does in a temporary file for bodies above
+`client_body_buffer_size` (4 MiB with this option). Both keep NGINX's defaults
+unless set.
+
 #### Client-side load balancing
 
 Set `frontend.load_balancer: client` to send requests directly to the frontends. With
@@ -102,6 +169,31 @@ The benchmark receives `SRT_FRONTEND_URLS` as comma-separated HTTP base URLs in
 replica order. A single-frontend allocation produces one URL. Clients that use a
 single endpoint can use `SRT_FRONTEND_HOST` and `SRT_FRONTEND_PORT` for the first
 frontend. See [Using multiple frontend URLs](benchmarks.md#using-multiple-frontend-urls).
+
+#### Frontend log buffer
+
+The Dynamo frontend writes its console log from the threads that serve requests.
+Under `srun --output` the log goes through a pipe, so a log file system that stops
+accepting writes for a while stalls request handling. `frontend.log_buffer` runs
+each Dynamo frontend under `runtime_scripts/frontend_log_buffer.py`, which reads the
+frontend's output as it is written and forwards it to the log from a separate
+thread.
+
+```yaml
+frontend:
+  log_buffer:
+    enabled: true
+    max_mb: 8192                                 # output buffered past this is dropped and counted
+    drop_patterns: ["route request completed"]   # drop log lines that contain any of these
+```
+
+The log keeps its name (`<node>_frontend_<i>.out`) and content and only lags while
+the file system is slow. The wrapper writes its counters (backlog, dropped bytes,
+filtered lines, slowest write) to `<node>_frontend_<i>.log_buffer.json` every 5
+seconds and at exit, forwards termination signals to the frontend, and exits with
+the frontend's exit code. `route request completed` is Dynamo's per-request
+routing line. [`output.spool_dir`](config-reference.md#step-logs-on-local-disk-spool_dir)
+moves every step's log to local disk instead.
 
 #### Dynamo router policy
 

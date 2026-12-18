@@ -1149,6 +1149,25 @@ class TestTachometerConfigGeneration:
         assert "node_exporter_" not in config_text
         assert "process_exporter_" not in config_text
 
+    @patch("srtctl.core.telemetry.get_hostname_ip", return_value="10.0.0.9")
+    def test_frontend_replicas_sharing_a_node_are_scraped_on_their_own_ports(self, _mock_get_hostname_ip):
+        """Replicas on a dedicated frontend node listen on consecutive ports; each gets its own target."""
+        tachometer = TachometerConfig(enabled=True, default_exporters=False)
+        runtime = MagicMock(job_id="12345", run_name="test_12345", network_interface="eth0")
+        runtime.log_dir = Path("/runs/12345/logs")
+        topology = FrontendTopology(
+            nginx_node="fe0", frontend_nodes=["fe0", "fe0"], frontend_port=8180, public_port=8000
+        )
+
+        config_text = generate_tachometer_config(
+            processes=[], frontend_topology=topology, runtime=runtime, tachometer=tachometer
+        )
+
+        assert 'name = "frontend0"' in config_text
+        assert 'url = "http://10.0.0.9:8180/metrics"' in config_text
+        assert 'name = "frontend1"' in config_text
+        assert 'url = "http://10.0.0.9:8181/metrics"' in config_text
+
     @patch("srtctl.core.telemetry.get_hostname_ip", return_value="10.0.0.1")
     def test_process_exporter_targets_frontend_node_even_without_backend(self, _mock_get_hostname_ip):
         """A head-placed or dedicated frontend node hosts no backend process, yet it is

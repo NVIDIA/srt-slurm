@@ -127,20 +127,24 @@ Frontend/router configuration.
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `type` | str | `'dynamo'` | Frontend type - "dynamo" (default), "dynamo-direct" (the Dynamo frontend dialing native SGLang gRPC engines itself, no etcd) and "infera" (Infera router, SGLang workers register in etcd); "sglang-router" (SGLang Model Gateway), "sgl-router" (SGLang's Rust router), "vllm-router", "smg" (Shepherd Model Gateway, any backend), "llm-d" (llm-d Endpoint Picker behind Envoy, vLLM), "atomesh", and "tilert-router" (static routers); "sglang", "vllm", and "trtllm_serve" (direct: the single aggregate worker binds the public port, no router process); "none" (services-only job: no router, no OpenAI endpoint, no worker-count health gate; requires no engine roles). Pre-2.0 recipes spelled the router "sglang"; ``srtctl migrate`` rewrites that to "sglang-router". |
-| `enable_multiple_frontends` | bool | `True` | Launch router replicas across worker nodes when the job has multiple worker nodes. Set to ``False`` for one router. |
-| `num_additional_frontends` | int | `9` | Maximum number of router replicas beyond the first (default: 9). |
+| `enable_multiple_frontends` | bool | `True` | Launch router replicas across worker nodes when the job has multiple worker nodes. With ``placement.node: dedicated``, nginx and every Dynamo frontend replica run on the dedicated node instead, each replica on its own port. Set to ``False`` for one router. |
+| `num_additional_frontends` | int | `9` | Maximum number of router replicas beyond the first (default: 9). On a dedicated frontend node it is the number of replicas beyond the first. |
 | `nginx_container` | str | `'nginx:1.27.4'` | Custom nginx container image (default: nginx:1.27.4) |
 | `nginx_raise_ulimit` | bool | `False` | Raise nofile before nginx and set ``worker_rlimit_nofile`` in generated nginx.conf. Off by default; enable on clusters that allow it. Override per job or set ``nginx_raise_ulimit`` in srtslurm.yaml for the cluster. |
 | `nginx_session_affinity` | bool | `False` | Use consistent hashing across NGINX frontends. Check the optional parent header first, then the session header, then a generated request ID. |
 | `nginx_session_affinity_header` | str | `'X-Dynamo-Session-ID'` | Session header for NGINX affinity (default ``X-Dynamo-Session-ID``). Use ``X-Correlation-ID`` if the client sends session IDs there. Both header names allow only ASCII letters, digits and hyphens. |
 | `nginx_session_affinity_parent_header` | str \| None | `None` | Optional header such as ``X-Dynamo-Parent-Session-ID``. Its value must match the parent's session ID in the same ID space. Direct parent IDs only group one level. A shared root ID pins the whole tree to one frontend and can skew load. |
+| `nginx_tree_affinity` | bool | `False` | Forward a request that carries ``nginx_session_affinity_parent_header`` with that value as its ``nginx_session_affinity_header``, so the Dynamo router handles a subagent's requests as part of its parent's session (Dynamo ignores a parent ID equal to the session ID). Requests without the parent header pass unchanged. Requires ``nginx_session_affinity_parent_header``, naming another header; takes effect wherever NGINX runs, also in front of a single frontend. Off by default. |
 | `nginx_keepalive_timeout` | str | `'600s'` | Idle timeout for client and upstream keepalive connections in the generated nginx.conf (default "600s"). nginx's own default is 75s, which closes a session's connection during the long recorded think-time of an agentic replay; the client's next write on that pooled socket then fails with "broken pipe" / "server disconnected" and nothing is logged server-side. |
+| `nginx_listen_backlog` | int \| None | `None` | ``backlog`` of NGINX's public listen socket, for bursts of new connections such as many clients connecting at once. None (default) keeps NGINX's default (511 on Linux); the kernel caps it at ``net.core.somaxconn``. |
+| `nginx_request_buffering` | bool | `True` | Read each request body completely before proxying it (NGINX's default). ``False`` streams bodies to the frontend as they arrive (``proxy_request_buffering off`` with a 4 MiB ``client_body_buffer_size``), so large prompts are not first written to a temporary file. |
 | `router_policy_config` | dict[str, Any] \| str \| None | `None` | Dynamo's ``--router-policy-config`` document, as a path or inline. A string is a path to the YAML file: relative to srtctl's ``configs/`` directory (mounted at ``/configs``), or an absolute path inside the container. A mapping is the document itself (``worker_selection``, ``request_classifier``, ``policy_classes`` / ``default_policy_class``, ``models``, ``router``); srtctl writes it unchanged to ``/logs/router_policy_config.yaml``. Either way the Dynamo frontend is started with ``--router-policy-config`` and validates the file. |
 | `epp_config` | dict[str, Any] \| None | `None` | llm-d Endpoint Picker configuration (``EndpointPickerConfig``: ``plugins``, ``schedulingProfiles``, ...) for ``frontend.type: llm-d``. srtctl writes it to a file with the ``file-discovery`` plugin and ``dataLayer.discovery`` added, so the EPP reads the job's workers from the endpoints file srtctl renders. Omitted, srtctl runs the scorers of llm-d's no-Kubernetes guide (in prefill and decode profiles for a prefill/decode job). |
 | `args` | dict[str, Any] \| None | `None` | CLI arguments passed to the frontend/router process |
 | `env` | dict[str, str] \| None | `None` | Environment variables for frontend processes |
 | `container_image` | str \| None | `None` | Optional router-specific image. Static routers use the model/backend image when omitted. |
-| `numa_bind` | bool | `False` | Prefix the frontend process command with ``numactl --cpunodebind=0 --membind=0``. Off by default. Has no effect on direct frontends (``sglang``, ``vllm``, aggregate ``trtllm_serve``) that launch no separate frontend process. |
+| `numa_bind` | bool \| list[int] | `False` | ``True`` prefixes the frontend process command with ``numactl --cpunodebind=0 --membind=0``. A list of NUMA node IDs spreads the replicas that share a node over them: replica ``i`` on a node binds its CPUs and memory to entry ``i`` modulo the list's length (``[0, 1]`` alternates two sockets). Off by default. Has no effect on direct frontends (``sglang``, ``vllm``, aggregate ``trtllm_serve``) that launch no separate frontend process. |
+| `log_buffer` | [FrontendLogBufferConfig](#frontendlogbufferconfig) | `FrontendLogBufferConfig()` | Buffer each Dynamo frontend's console output in memory, so a slow log file system cannot stall the frontend. See ``FrontendLogBufferConfig``. |
 | `ctx_router` | dict[str, Any] \| None | `None` | trtllm_serve orchestrator (ser.yaml) options; ignored by other frontends. |
 | `gen_router` | dict[str, Any] \| None | `None` | generation_servers.router |
 | `server_config_extra` | dict[str, Any] \| None | `None` | extra top-level ser.yaml keys |
@@ -418,6 +422,16 @@ How the worker supervisor treats a worker of one role that exits mid-run.
 | `max_restarts` | int | `3` | Relaunches allowed per endpoint over the whole job. |
 | `backoff_seconds` | float | `10.0` | Delay before the first relaunch. Doubles on every further relaunch of the same endpoint (10 s, 20 s, 40 s, ...). |
 | `max_backoff_seconds` | float | `300.0` | Cap on the doubled delay. |
+
+### FrontendLogBufferConfig
+
+In-memory buffer between a Dynamo frontend and its log file (``frontend.log_buffer``).
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `enabled` | bool | `False` | Run each Dynamo frontend under ``runtime_scripts/frontend_log_buffer.py``, which reads the frontend's stdout and stderr as soon as they are written and forwards them to the log in large writes from a separate thread. The frontend writes its console log synchronously from the threads that serve requests, so a log file system that stops accepting writes for a while (srun forwards ``--output`` through a pipe) otherwise stalls request handling. The wrapper writes its counters (backlog, dropped bytes, slowest write) to ``<node>_frontend_<i>.log_buffer.json`` next to the log every 5 seconds. Off by default. |
+| `max_mb` | int | `8192` | Most output in MiB the buffer holds while the log lags; output beyond it is dropped and counted rather than blocking the frontend. |
+| `drop_patterns` | list[str] | `[]` | Drop frontend log lines that contain any of these strings (for example ``route request completed``, Dynamo's per-request routing line) instead of writing them. Empty keeps every line. |
 
 ### PlacementConfig
 

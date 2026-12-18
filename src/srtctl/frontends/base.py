@@ -17,6 +17,9 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeVar
 
+from srtctl.core.topology import NodePortAllocator
+from srtctl.ports import FRONTEND_REPLICA_PORTS
+
 if TYPE_CHECKING:
     from srtctl.backends.base import WorkerMode
     from srtctl.core.health import WorkerHealthResult
@@ -85,6 +88,12 @@ class Frontend(ABC):
     #: The frontend process is ``dynamo.frontend``: the job installs Dynamo for it
     #: (``dynamo.install``) and it accepts ``frontend.router_policy_config``.
     runs_dynamo: ClassVar[bool] = False
+
+    #: Several replicas can run on one node, each on its own port: the router's only
+    #: fixed listener is its HTTP port, which ``start_frontends`` takes per replica from
+    #: ``replica_ports``. With ``placement.node: dedicated`` and ``enable_multiple_frontends``,
+    #: nginx and every replica then run on the dedicated node.
+    replicas_share_node: ClassVar[bool] = False
 
     #: The frontend dials each engine's native gRPC API itself (Dynamo ``--direct``).
     #: A backend with such a server starts the engine exactly as it does beside a
@@ -300,11 +309,27 @@ def frontend_args_to_cli(args: dict[str, Any] | None) -> list[str]:
     return result
 
 
-def numactl_prefix(config: Any) -> list[str]:
-    """``["numactl", "--cpunodebind=0", "--membind=0"]`` when ``frontend.numa_bind`` is set, else ``[]``."""
-    if getattr(config.frontend, "numa_bind", False):
-        return ["numactl", "--cpunodebind=0", "--membind=0"]
-    return []
+def replica_ports(topology: Any) -> list[int]:
+    """Port of each frontend replica, parallel to ``topology.frontend_nodes`` (a ``FrontendTopology``).
+
+    A replica alone on its node listens on ``topology.frontend_port``; replicas that share a node
+    take consecutive ports from it, allocated per node.
+    """
+    allocator = NodePortAllocator(bases={FRONTEND_REPLICA_PORTS.name: topology.frontend_port})
+    return [allocator.next(FRONTEND_REPLICA_PORTS, node) for node in topology.frontend_nodes]
+
+
+def numactl_prefix(config: Any, replica: int = 0) -> list[str]:
+    """``numactl`` CPU and memory binding for a frontend process from ``frontend.numa_bind``, else ``[]``.
+
+    ``true`` binds to NUMA node 0. A list binds the ``replica``-th frontend on a node (counted from 0)
+    to entry ``replica`` modulo the list's length.
+    """
+    numa_bind = getattr(config.frontend, "numa_bind", False)
+    if not numa_bind:
+        return []
+    node = numa_bind[replica % len(numa_bind)] if isinstance(numa_bind, list) else 0
+    return ["numactl", f"--cpunodebind={node}", f"--membind={node}"]
 
 
 def logical_health_expectations(config: Any) -> tuple[int, int, str]:

@@ -20,7 +20,7 @@ from srtctl.core.health import WorkerHealthResult, check_dynamo_health
 from srtctl.core.observability_nsys import wrap_observability_nsys
 from srtctl.core.schema import build_otel_env, container_creation_env
 from srtctl.core.slurm import start_srun_process
-from srtctl.frontends.base import logical_health_expectations, numactl_prefix, register_frontend
+from srtctl.frontends.base import logical_health_expectations, numactl_prefix, register_frontend, replica_ports
 from srtctl.frontends.dynamic_frontend import DynamicFrontend
 from srtctl.services.config import ServiceConfig
 from srtctl.services.implicit import (
@@ -43,6 +43,8 @@ logger = logging.getLogger(__name__)
 
 ROUTER_POLICY_CONFIG_FILENAME = "router_policy_config.yaml"
 ROUTER_POLICY_CONFIG_CONTAINER_PATH = f"/logs/{ROUTER_POLICY_CONFIG_FILENAME}"
+# frontend.log_buffer's wrapper; runtime_scripts/ is mounted at /srtctl-runtime in every container.
+LOG_BUFFER_SCRIPT = "/srtctl-runtime/frontend_log_buffer.py"
 
 
 def router_policy_config_path(router_policy_config: dict[str, Any] | str | None) -> str | None:
@@ -149,6 +151,8 @@ class DynamoFrontend(DynamicFrontend):
     # dynamo.<engine> workers register over the request plane; they bind no OpenAI port.
     worker_launch: ClassVar[Literal["dynamo", "direct"]] = "dynamo"
     runs_dynamo: ClassVar[bool] = True
+    # dynamo.frontend's only fixed listener is --http-port (metrics included).
+    replicas_share_node: ClassVar[bool] = True
     profiling_control_prefix: ClassVar[str] = "/engine/control"
     # Workers register over etcd (and NATS when a plane rides on it). ``--direct`` keeps discovery in-process.
     uses_discovery_plane: ClassVar[bool] = True
@@ -314,11 +318,12 @@ class DynamoFrontend(DynamicFrontend):
         if policy_container_path is not None:
             frontend_args["router-policy-config"] = policy_container_path
 
+        ports = replica_ports(topology)
         for idx, node in enumerate(topology.frontend_nodes):
             logger.info("Starting dynamo frontend %d on %s", idx, node)
 
             frontend_log = runtime.log_dir / f"{node}_frontend_{idx}.out"
-            cmd = ["python3", "-m", "dynamo.frontend", f"--http-port={topology.frontend_port}"]
+            cmd = ["python3", "-m", "dynamo.frontend", f"--http-port={ports[idx]}"]
             cmd.extend(self.get_managed_frontend_args(config, backend, backend_processes, runtime))
             cmd.extend(self.get_frontend_args_list(frontend_args))
 
@@ -334,7 +339,14 @@ class DynamoFrontend(DynamicFrontend):
                 )
                 logger.info("Observability: nsys on frontend %d and all worker ranks", idx)
 
-            cmd = numactl_prefix(config) + cmd
+            cmd = numactl_prefix(config, replica=topology.frontend_nodes[:idx].count(node)) + cmd
+            log_buffer = config.frontend.log_buffer
+            if log_buffer.enabled:
+                stats = f"{runtime.container_log_dir}/{node}_frontend_{idx}.log_buffer.json"
+                wrapper = ["python3", LOG_BUFFER_SCRIPT, "--stats", stats, "--max-mb", str(log_buffer.max_mb)]
+                for pattern in log_buffer.drop_patterns:
+                    wrapper += ["--drop", pattern]
+                cmd = [*wrapper, "--", *cmd]
 
             env_to_set = {
                 **(discovery_env(config, runtime) if self.uses_discovery_plane else {}),

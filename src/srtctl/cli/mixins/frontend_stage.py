@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 from srtctl.core.processes import ManagedProcess
 from srtctl.core.slurm import get_hostname_ip, start_srun_process
 from srtctl.frontends import get_frontend
+from srtctl.frontends.base import FRONTEND_NONE, replica_ports
 from srtctl.ports import FRONTEND_INTERNAL_PORT, FRONTEND_PUBLIC_PORT
 
 if TYPE_CHECKING:
@@ -67,7 +68,7 @@ class FrontendStageMixin:
         raise NotImplementedError
 
     def _compute_frontend_topology(self) -> FrontendTopology:
-        """Place a single frontend or distribute replicas across non-head worker nodes."""
+        """Place a single frontend, or replicas on the dedicated frontend node or across non-head worker nodes."""
         nodes = self.runtime.nodes.worker
         head = self.runtime.nodes.head
         fe_config = self.config.frontend
@@ -90,6 +91,19 @@ class FrontendStageMixin:
                 public_port=FRONTEND_PUBLIC_PORT,
             )
 
+        use_nginx = not fe_config.client_side_load_balancing
+        shares_node = fe_config.type != FRONTEND_NONE and get_frontend(fe_config.type).replicas_share_node
+        if fe_config.placement.dedicated and use_nginx and shares_node:
+            # The dedicated node (head) runs nginx and every replica, each on its own port (replica_ports).
+            frontend_nodes = [head] * (fe_config.num_additional_frontends + 1)
+            logger.info("Frontend topology: nginx and %d frontends on dedicated node %s", len(frontend_nodes), head)
+            return FrontendTopology(
+                nginx_node=head,
+                frontend_nodes=frontend_nodes,
+                frontend_port=FRONTEND_INTERNAL_PORT,
+                public_port=FRONTEND_PUBLIC_PORT,
+            )
+
         other_nodes = [n for n in nodes if n != head]
 
         # Limit number of frontends based on config (num_additional_frontends is extra beyond first)
@@ -98,7 +112,6 @@ class FrontendStageMixin:
             len(other_nodes),
         )
         frontend_nodes = other_nodes[:max_frontends]
-        use_nginx = not fe_config.client_side_load_balancing
 
         logger.info(
             "Frontend topology: %s load balancing, %d frontends on %s",
@@ -178,13 +191,16 @@ class FrontendStageMixin:
 
         return template.render(
             frontend_hosts=frontend_hosts,
-            backend_port=topology.frontend_port,
+            backend_ports=replica_ports(topology),
             listen_port=topology.public_port,
             nginx_raise_ulimit=self.config.frontend.nginx_raise_ulimit,
             nginx_session_affinity=self.config.frontend.nginx_session_affinity,
             nginx_session_affinity_header=self.config.frontend.nginx_session_affinity_header,
             nginx_session_affinity_parent_header=self.config.frontend.nginx_session_affinity_parent_header,
             nginx_keepalive_timeout=self.config.frontend.nginx_keepalive_timeout,
+            nginx_tree_affinity=self.config.frontend.nginx_tree_affinity,
+            nginx_listen_backlog=self.config.frontend.nginx_listen_backlog,
+            nginx_request_buffering=self.config.frontend.nginx_request_buffering,
         )
 
     def start_frontend(
