@@ -185,14 +185,10 @@ processes:
       flag:--listen-client-urls: 2379 (serves, etcd_client)
   frontend/0/0:
     command:
-    - python3 /srtctl-runtime/frontend_log_buffer.py
-    - -- numactl
+    - numactl
     - --cpunodebind 0
-    - --drop route request completed
     - --http-port 8180
-    - --max-mb 8192
     - --membind 0 python3 -m dynamo.frontend
-    - --stats /logs/node0_frontend_0.log_buffer.json
     env:
       DYN_LIFECYCLE_TRACE_ENABLED: '1'
       DYN_REQUEST_PLANE: tcp
@@ -221,14 +217,10 @@ processes:
       flag:--http-port: 8180 (serves, frontend_internal)
   frontend/1/0:
     command:
-    - python3 /srtctl-runtime/frontend_log_buffer.py
-    - -- numactl
+    - numactl
     - --cpunodebind 1
-    - --drop route request completed
     - --http-port 8181
-    - --max-mb 8192
     - --membind 1 python3 -m dynamo.frontend
-    - --stats /logs/node0_frontend_1.log_buffer.json
     env:
       DYN_LIFECYCLE_TRACE_ENABLED: '1'
       DYN_REQUEST_PLANE: tcp

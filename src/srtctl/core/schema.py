@@ -3071,40 +3071,6 @@ class DynamoConfig:
 
 
 @dataclass(frozen=True)
-class FrontendLogBufferConfig:
-    """In-memory buffer between a Dynamo frontend and its log file (``frontend.log_buffer``).
-
-    Attributes:
-        enabled: Run each Dynamo frontend under ``runtime_scripts/frontend_log_buffer.py``,
-            which reads the frontend's stdout and stderr as soon as they are written and
-            forwards them to the log in large writes from a separate thread. The frontend
-            writes its console log synchronously from the threads that serve requests, so
-            a log file system that stops accepting writes for a while (srun forwards
-            ``--output`` through a pipe) otherwise stalls request handling. The wrapper
-            writes its counters (backlog, dropped bytes, slowest write) to
-            ``<node>_frontend_<i>.log_buffer.json`` next to the log every 5 seconds.
-            Off by default.
-        max_mb: Most output in MiB the buffer holds while the log lags; output beyond it is
-            dropped and counted rather than blocking the frontend.
-        drop_patterns: Drop frontend log lines that contain any of these strings (for
-            example ``route request completed``, Dynamo's per-request routing line)
-            instead of writing them. Empty keeps every line.
-    """
-
-    enabled: bool = False
-    max_mb: int = 8192
-    drop_patterns: list[str] = field(default_factory=list)
-
-    Schema: ClassVar[type[Schema]] = Schema
-
-    def __post_init__(self) -> None:
-        if self.max_mb < 1:
-            raise ValidationError(f"frontend.log_buffer.max_mb must be at least 1, got {self.max_mb}")
-        if any(not pattern for pattern in self.drop_patterns):
-            raise ValidationError("frontend.log_buffer.drop_patterns must not contain an empty string")
-
-
-@dataclass(frozen=True)
 class FrontendConfig:
     """Frontend/router configuration.
 
@@ -3190,8 +3156,6 @@ class FrontendConfig:
             alternates two sockets). Off by default. Has no
             effect on direct frontends (``sglang``, ``vllm``, aggregate
             ``trtllm_serve``) that launch no separate frontend process.
-        log_buffer: Buffer each Dynamo frontend's console output in memory, so a slow
-            log file system cannot stall the frontend. See ``FrontendLogBufferConfig``.
     """
 
     type: str = "dynamo"
@@ -3212,7 +3176,6 @@ class FrontendConfig:
     env: dict[str, str] | None = None
     container_image: str | None = None
     numa_bind: bool | list[int] = False
-    log_buffer: FrontendLogBufferConfig = field(default_factory=FrontendLogBufferConfig)
     # trtllm_serve orchestrator (ser.yaml) options; ignored by other frontends.
     ctx_router: dict[str, Any] | None = None  # context_servers.router, e.g. {type: conversation}
     gen_router: dict[str, Any] | None = None  # generation_servers.router
@@ -4174,10 +4137,6 @@ class SrtConfig:
         if self.frontend.router_policy_config is not None and (frontend is None or not frontend.runs_dynamo):
             raise ValidationError(
                 "frontend.router_policy_config requires a Dynamo frontend (frontend.type: dynamo or dynamo-direct)"
-            )
-        if self.frontend.log_buffer.enabled and (frontend is None or not frontend.runs_dynamo):
-            raise ValidationError(
-                "frontend.log_buffer requires a Dynamo frontend (frontend.type: dynamo or dynamo-direct)"
             )
         numa_bind = self.frontend.numa_bind
         if isinstance(numa_bind, list) and (not numa_bind or any(node < 0 for node in numa_bind)):

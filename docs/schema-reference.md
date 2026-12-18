@@ -144,7 +144,6 @@ Frontend/router configuration.
 | `env` | dict[str, str] \| None | `None` | Environment variables for frontend processes |
 | `container_image` | str \| None | `None` | Optional router-specific image. Static routers use the model/backend image when omitted. |
 | `numa_bind` | bool \| list[int] | `False` | ``True`` prefixes the frontend process command with ``numactl --cpunodebind=0 --membind=0``. A list of NUMA node IDs spreads the replicas that share a node over them: replica ``i`` on a node binds its CPUs and memory to entry ``i`` modulo the list's length (``[0, 1]`` alternates two sockets). Off by default. Has no effect on direct frontends (``sglang``, ``vllm``, aggregate ``trtllm_serve``) that launch no separate frontend process. |
-| `log_buffer` | [FrontendLogBufferConfig](#frontendlogbufferconfig) | `FrontendLogBufferConfig()` | Buffer each Dynamo frontend's console output in memory, so a slow log file system cannot stall the frontend. See ``FrontendLogBufferConfig``. |
 | `ctx_router` | dict[str, Any] \| None | `None` | trtllm_serve orchestrator (ser.yaml) options; ignored by other frontends. |
 | `gen_router` | dict[str, Any] \| None | `None` | generation_servers.router |
 | `server_config_extra` | dict[str, Any] \| None | `None` | extra top-level ser.yaml keys |
@@ -422,16 +421,6 @@ How the worker supervisor treats a worker of one role that exits mid-run.
 | `max_restarts` | int | `3` | Relaunches allowed per endpoint over the whole job. |
 | `backoff_seconds` | float | `10.0` | Delay before the first relaunch. Doubles on every further relaunch of the same endpoint (10 s, 20 s, 40 s, ...). |
 | `max_backoff_seconds` | float | `300.0` | Cap on the doubled delay. |
-
-### FrontendLogBufferConfig
-
-In-memory buffer between a Dynamo frontend and its log file (``frontend.log_buffer``).
-
-| Key | Type | Default | Description |
-|---|---|---|---|
-| `enabled` | bool | `False` | Run each Dynamo frontend under ``runtime_scripts/frontend_log_buffer.py``, which reads the frontend's stdout and stderr as soon as they are written and forwards them to the log in large writes from a separate thread. The frontend writes its console log synchronously from the threads that serve requests, so a log file system that stops accepting writes for a while (srun forwards ``--output`` through a pipe) otherwise stalls request handling. The wrapper writes its counters (backlog, dropped bytes, slowest write) to ``<node>_frontend_<i>.log_buffer.json`` next to the log every 5 seconds. Off by default. |
-| `max_mb` | int | `8192` | Most output in MiB the buffer holds while the log lags; output beyond it is dropped and counted rather than blocking the frontend. |
-| `drop_patterns` | list[str] | `[]` | Drop frontend log lines that contain any of these strings (for example ``route request completed``, Dynamo's per-request routing line) instead of writing them. Empty keeps every line. |
 
 ### PlacementConfig
 

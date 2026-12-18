@@ -15,7 +15,7 @@ import yaml
 
 from srtctl.backends import SGLangBackend
 from srtctl.core.health import WorkerHealthResult
-from srtctl.core.schema import FrontendLogBufferConfig, ObservabilityConfig, RoleConfig
+from srtctl.core.schema import ObservabilityConfig, RoleConfig
 from srtctl.frontends import (
     DynamoFrontend,
     SGLangFrontend,
@@ -957,14 +957,7 @@ class TestNumaBind:
             environment={},
         )
         config = SimpleNamespace(
-            frontend=SimpleNamespace(
-                type="dynamo",
-                args=None,
-                env=None,
-                router_policy_config=None,
-                numa_bind=True,
-                log_buffer=FrontendLogBufferConfig(),
-            ),
+            frontend=SimpleNamespace(type="dynamo", args=None, env=None, router_policy_config=None, numa_bind=True),
             observability=ObservabilityConfig(),
             services=[],
             dynamo=SimpleNamespace(
@@ -1004,9 +997,7 @@ def test_dynamo_frontend_is_a_named_step_with_a_drain_timeout():
         environment={},
     )
     config = SimpleNamespace(
-        frontend=SimpleNamespace(
-            type="dynamo", args=None, env=None, router_policy_config=None, log_buffer=FrontendLogBufferConfig()
-        ),
+        frontend=SimpleNamespace(type="dynamo", args=None, env=None, router_policy_config=None),
         observability=ObservabilityConfig(),
         services=[],
         dynamo=SimpleNamespace(install=False, get_install_commands=lambda: "", request_plane="tcp", event_plane=None),
@@ -1037,9 +1028,7 @@ def _dynamo_frontend_call(*, dynamo_install: bool, event_plane: str | None = "zm
         environment={},
     )
     config = SimpleNamespace(
-        frontend=SimpleNamespace(
-            type="dynamo", args=None, env=None, router_policy_config=None, log_buffer=FrontendLogBufferConfig()
-        ),
+        frontend=SimpleNamespace(type="dynamo", args=None, env=None, router_policy_config=None),
         observability=ObservabilityConfig(),
         services=[],
         dynamo=SimpleNamespace(
@@ -1112,11 +1101,7 @@ def test_dynamo_frontend_materializes_inline_router_policy_config(tmp_path):
     }
     config = SimpleNamespace(
         frontend=SimpleNamespace(
-            type="dynamo",
-            args={"router-mode": "kv"},
-            env=None,
-            router_policy_config=router_policy_config,
-            log_buffer=FrontendLogBufferConfig(),
+            type="dynamo", args={"router-mode": "kv"}, env=None, router_policy_config=router_policy_config
         ),
         observability=ObservabilityConfig(),
         services=[],
@@ -1172,11 +1157,7 @@ def test_dynamo_frontend_passes_a_router_policy_config_path(tmp_path):
     )
     config = SimpleNamespace(
         frontend=SimpleNamespace(
-            type="dynamo",
-            args=None,
-            env=None,
-            router_policy_config="router-policies/two-tier.yaml",
-            log_buffer=FrontendLogBufferConfig(),
+            type="dynamo", args=None, env=None, router_policy_config="router-policies/two-tier.yaml"
         ),
         observability=ObservabilityConfig(),
         services=[],

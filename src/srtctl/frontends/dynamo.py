@@ -43,8 +43,6 @@ logger = logging.getLogger(__name__)
 
 ROUTER_POLICY_CONFIG_FILENAME = "router_policy_config.yaml"
 ROUTER_POLICY_CONFIG_CONTAINER_PATH = f"/logs/{ROUTER_POLICY_CONFIG_FILENAME}"
-# frontend.log_buffer's wrapper; runtime_scripts/ is mounted at /srtctl-runtime in every container.
-LOG_BUFFER_SCRIPT = "/srtctl-runtime/frontend_log_buffer.py"
 
 
 def router_policy_config_path(router_policy_config: dict[str, Any] | str | None) -> str | None:
@@ -340,13 +338,6 @@ class DynamoFrontend(DynamicFrontend):
                 logger.info("Observability: nsys on frontend %d and all worker ranks", idx)
 
             cmd = numactl_prefix(config, replica=topology.frontend_nodes[:idx].count(node)) + cmd
-            log_buffer = config.frontend.log_buffer
-            if log_buffer.enabled:
-                stats = f"{runtime.container_log_dir}/{node}_frontend_{idx}.log_buffer.json"
-                wrapper = ["python3", LOG_BUFFER_SCRIPT, "--stats", stats, "--max-mb", str(log_buffer.max_mb)]
-                for pattern in log_buffer.drop_patterns:
-                    wrapper += ["--drop", pattern]
-                cmd = [*wrapper, "--", *cmd]
 
             env_to_set = {
                 **(discovery_env(config, runtime) if self.uses_discovery_plane else {}),

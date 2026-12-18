@@ -34,9 +34,6 @@ frontend:
   nginx_tree_affinity: true
   nginx_listen_backlog: 4096
   nginx_request_buffering: false
-  log_buffer:
-    enabled: true
-    drop_patterns: ["route request completed"]
 
 engine:
   type: mocker

@@ -170,31 +170,6 @@ replica order. A single-frontend allocation produces one URL. Clients that use a
 single endpoint can use `SRT_FRONTEND_HOST` and `SRT_FRONTEND_PORT` for the first
 frontend. See [Using multiple frontend URLs](benchmarks.md#using-multiple-frontend-urls).
 
-#### Frontend log buffer
-
-The Dynamo frontend writes its console log from the threads that serve requests.
-Under `srun --output` the log goes through a pipe, so a log file system that stops
-accepting writes for a while stalls request handling. `frontend.log_buffer` runs
-each Dynamo frontend under `runtime_scripts/frontend_log_buffer.py`, which reads the
-frontend's output as it is written and forwards it to the log from a separate
-thread.
-
-```yaml
-frontend:
-  log_buffer:
-    enabled: true
-    max_mb: 8192                                 # output buffered past this is dropped and counted
-    drop_patterns: ["route request completed"]   # drop log lines that contain any of these
-```
-
-The log keeps its name (`<node>_frontend_<i>.out`) and content and only lags while
-the file system is slow. The wrapper writes its counters (backlog, dropped bytes,
-filtered lines, slowest write) to `<node>_frontend_<i>.log_buffer.json` every 5
-seconds and at exit, forwards termination signals to the frontend, and exits with
-the frontend's exit code. `route request completed` is Dynamo's per-request
-routing line. [`output.spool_dir`](config-reference.md#step-logs-on-local-disk-spool_dir)
-moves every step's log to local disk instead.
-
 #### Dynamo router policy
 
 `frontend.router_policy_config` is the file Dynamo's `--router-policy-config` reads, given as a path or written inline. srtctl does not interpret it: Dynamo validates it at startup, so every section Dynamo accepts works.

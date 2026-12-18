@@ -14,7 +14,6 @@ from srtctl.cli.mixins.frontend_stage import FrontendTopology
 from srtctl.core.runtime import Nodes, RuntimeContext
 from srtctl.core.schema import (
     FrontendConfig,
-    FrontendLogBufferConfig,
     PlacementConfig,
     ResourceConfig,
     RoleConfig,
@@ -573,12 +572,7 @@ class TestDedicatedFrontendNode:
     ):
         mock_mixin_srun.return_value = MagicMock()
         mock_dynamo_srun.return_value = MagicMock()
-        config = make_config(
-            num_additional_frontends=2,
-            placement=DEDICATED,
-            numa_bind=[0, 1],
-            log_buffer=FrontendLogBufferConfig(enabled=True, drop_patterns=["route request completed"]),
-        )
+        config = make_config(num_additional_frontends=2, placement=DEDICATED, numa_bind=[0, 1])
         runtime = make_runtime(["node0", "node1"], head="fe0", log_dir=tmp_path)
         processes = SweepOrchestrator(config=config, runtime=runtime).start_frontend(MagicMock())
 
@@ -589,24 +583,13 @@ class TestDedicatedFrontendNode:
             ("frontend_2", "fe0"),
         ]
         commands = [call.kwargs["command"] for call in mock_dynamo_srun.call_args_list]
-        for index, (command, port, numa) in enumerate(zip(commands, [8180, 8181, 8182], [0, 1, 0], strict=True)):
-            separator = command.index("--")
-            assert command[:separator] == [
-                "python3",
-                "/srtctl-runtime/frontend_log_buffer.py",
-                "--stats",
-                f"/logs/fe0_frontend_{index}.log_buffer.json",
-                "--max-mb",
-                "8192",
-                "--drop",
-                "route request completed",
-            ]
-            assert command[separator + 1 : separator + 4] == [
+        for command, port, numa in zip(commands, [8180, 8181, 8182], [0, 1, 0], strict=True):
+            assert command[:3] == [
                 "numactl",
                 f"--cpunodebind={numa}",
                 f"--membind={numa}",
             ]
-            assert command[separator + 4 : separator + 8] == [
+            assert command[3:7] == [
                 "python3",
                 "-m",
                 "dynamo.frontend",

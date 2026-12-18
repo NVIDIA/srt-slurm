@@ -210,39 +210,6 @@ def test_frontend_numa_bind_rejects_empty_or_negative_list(numa_bind):
         _make_config({"frontend": {"numa_bind": numa_bind}})
 
 
-def test_frontend_log_buffer_defaults_off():
-    log_buffer = _make_config().frontend.log_buffer
-    assert (log_buffer.enabled, log_buffer.max_mb, log_buffer.drop_patterns) == (False, 8192, [])
-
-
-def test_frontend_log_buffer_loads():
-    log_buffer = {"enabled": True, "max_mb": 512, "drop_patterns": ["route request completed"]}
-    loaded = _make_config({"frontend": {"log_buffer": log_buffer}}).frontend.log_buffer
-    assert (loaded.enabled, loaded.max_mb, loaded.drop_patterns) == (True, 512, ["route request completed"])
-
-
-@pytest.mark.parametrize(
-    ("log_buffer", "message"),
-    [
-        ({"enabled": True, "max_mb": 0}, r"frontend\.log_buffer\.max_mb must be at least 1"),
-        ({"enabled": True, "drop_patterns": [""]}, r"frontend\.log_buffer\.drop_patterns must not contain"),
-    ],
-)
-def test_frontend_log_buffer_rejects_bad_values(log_buffer, message):
-    from marshmallow import ValidationError
-
-    with pytest.raises(ValidationError, match=message):
-        _make_config({"frontend": {"log_buffer": log_buffer}})
-
-
-def test_frontend_log_buffer_requires_a_dynamo_frontend():
-    from marshmallow import ValidationError
-
-    frontend = {"type": "sglang-router", "log_buffer": {"enabled": True}}
-    with pytest.raises(ValidationError, match=r"frontend\.log_buffer requires a Dynamo frontend"):
-        _make_config({"frontend": frontend, "engine": "sglang"})
-
-
 # "release ... post-process" on one logical line, or the srtslurm.yaml key itself.
 _NODE_RELEASE_LINE = re.compile(r"releas\w*[^\n]{0,160}post-?process|release_nodes_before_postprocess")
 
