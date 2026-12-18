@@ -328,10 +328,11 @@ class TestTieredCleanup:
         popen.kill.side_effect = kill
         return ManagedProcess(name=name, popen=popen, shutdown_tier=tier, step_name=step, terminate_timeout=1.0)
 
-    def test_cleanup_reports_a_failed_stop(self):
+    @pytest.mark.parametrize("stage", ["request_stop", "await_stop"])
+    def test_cleanup_reports_a_failed_stop(self, stage):
         registry = ProcessRegistry(job_id="1")
         registry.add_process(self._proc("worker", []))
-        with patch.object(ManagedProcess, "await_stop", side_effect=OSError("stop failed")):
+        with patch.object(ManagedProcess, stage, side_effect=OSError("stop failed")):
             assert not registry.cleanup()
 
     def test_tiers_stop_in_order_and_a_tier_is_signalled_at_once(self):

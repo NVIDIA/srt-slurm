@@ -405,6 +405,76 @@ def test_shared_render_refuses_unsafe_cluster_defaults(
         )
 
 
+@pytest.mark.parametrize(
+    "extra, message",
+    [
+        ({"output": {"spool_dir": "/tmp/spool"}}, "spool_dir"),
+        ({"environment": {"SLURM_JOB_ID": "123"}}, "job identity"),
+    ],
+)
+def test_shared_render_rejects_output_collisions(recipe, tmp_path, monkeypatch, extra, message):
+    cluster = tmp_path / "cluster.yaml"
+    cluster.write_text("default_partition: gpu\n")
+    monkeypatch.setenv("SRTSLURM_CONFIG", str(cluster))
+    recipe.write_text(yaml.safe_dump({**RECIPE, **extra}))
+    with patch.object(submit, "validate_setup"), pytest.raises(ValueError, match=message):
+        submit.submit_single(
+            config_path=recipe, render_dir=tmp_path / "out", shared_allocation=True, enforce_preflight=False
+        )
+
+
+@pytest.mark.parametrize("version,nodes", [(1, 2), (2, 1)])
+def test_shared_sweep_rejects_mismatched_contract_before_startup(recipe, tmp_path, monkeypatch, capsys, version, nodes):
+    (tmp_path / "render.json").write_text(json.dumps({"schema_version": version, "total_nodes": 2, "metadata": {}}))
+    monkeypatch.setenv("SLURM_JOB_ID", "123")
+    monkeypatch.setenv("SLURM_JOB_NUM_NODES", str(nodes))
+    monkeypatch.setattr(sys, "argv", ["do_sweep", str(recipe), "--shared-render", str(tmp_path)])
+    with patch.object(RuntimeContext, "from_config") as start, pytest.raises(SystemExit) as exit_info:
+        do_sweep.main()
+    assert exit_info.value.code == 1
+    start.assert_not_called()
+    expected = "Expected a shared render" if version == 1 else "Inherited allocation size differs"
+    assert expected in capsys.readouterr().out
+    assert not (tmp_path / "123.json").exists()
+
+
+def test_shared_render_rejects_serve_only(recipe: Path, tmp_path: Path) -> None:
+    argv = ["srtctl", "render", "-f", str(recipe), "--to", str(tmp_path), "--shared-allocation", "--serve-only"]
+    with (
+        patch.object(submit, "validate_setup"),
+        patch.object(sys, "argv", argv),
+        pytest.raises(SystemExit) as exit_info,
+    ):
+        submit.main()
+    assert exit_info.value.code == 1
+    assert not (tmp_path / "sbatch_script.sh").exists()
+
+
+def test_apply_retains_optional_job_metadata(recipe: Path, tmp_path: Path) -> None:
+    recipe.write_text(yaml.safe_dump(dict(RECIPE, setup_script="prepare.sh")))
+    with (
+        patch.object(submit, "validate_setup"),
+        patch.object(submit, "create_job_record"),
+        patch.object(submit, "get_launcher") as launcher,
+    ):
+        launcher.return_value.validate.return_value = []
+        launcher.return_value.submit.return_value = "456"
+        launcher.return_value.start.return_value = None
+        submit.submit_single(
+            config_path=recipe, serve_only=True, tags=["baseline"], output_dir=tmp_path, enforce_preflight=False
+        )
+    metadata = json.loads((tmp_path / "456" / "456.json").read_text())
+    assert metadata["job_id"] == "456"
+    assert metadata["serve_only"] is True
+    assert metadata["tags"] == ["baseline"]
+    assert metadata["setup_script"] == "prepare.sh"
+
+
+def test_shared_render_cannot_submit_directly(recipe: Path) -> None:
+    with pytest.raises(ValueError, match="plain rendered benchmark"):
+        submit.submit_single(config_path=recipe, shared_allocation=True, enforce_preflight=False)
+
+
 def test_shared_render_requires_pinned_sources(tmp_path: Path) -> None:
     path = tmp_path / "source.yaml"
     path.write_text("dynamo: {source: {rev: v1.0.0}}")
