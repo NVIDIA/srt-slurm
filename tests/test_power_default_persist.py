@@ -179,6 +179,9 @@ def _assert_job_keeps_the_decision(
         assert block["origin"] == "nvidia_default"
         # A dropped leg is an explicit null, so the job's loader cannot add the cluster exporter back.
         assert "dcgm_exporter" in block and "cpu_power_exporter" in block
+        for key in ("dcgm_exporter", "cpu_power_exporter"):
+            if block[key] is None:
+                assert f"\n  {key}: null\n" in text, text  # spelled out, not an empty `key:`
     else:
         assert block == {"enabled": False}
 
@@ -341,6 +344,24 @@ class TestDryRun:
         assert "shared with power telemetry" not in output
         assert "power_default" in output and "GPU power off, CPU power on" in output
         assert "GPU power skipped" in output
+
+    @pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "apply"])
+    def test_deciding_does_not_repeat_the_load_warnings(self, dry_run, host, tmp_path, caplog):
+        # Both legs dropped: the GPU leg by the benchmark, the CPU leg by the missing binary.
+        host.configure({}, binary=False)
+        path = tmp_path / "recipe.yaml"
+        path.write_text(yaml.safe_dump(_recipe(benchmark={"type": "sglang-bench"})))
+
+        with caplog.at_level("WARNING", logger="srtctl.core.schema"):
+            if dry_run:
+                submit.submit_single(config_path=path, dry_run=True, enforce_preflight=False)
+            else:
+                (record,) = _apply(submit.submit_single, config_path=path, output_dir=tmp_path / "out")
+                metadata = json.loads((Path(record["output_dir"]) / f"{record['slurm_job_id']}.json").read_text())
+                assert (metadata["power_default"]["gpu"], metadata["power_default"]["cpu"]) == (False, False)
+
+        sidecar = [r for r in caplog.records if "Sidecar mode is recommended" in r.getMessage()]
+        assert len(sidecar) == 1
 
     def test_a_sweep_dry_run_decides_every_point(self, host, tmp_path, capsys):
         host.configure({}, binary=False)

@@ -60,6 +60,7 @@ from srtctl.core.config import LEGACY_TOP_LEVEL_KEYS
 from srtctl.core.formatting import FormattablePath
 from srtctl.core.roles import ROLE_NAMES
 from srtctl.core.schema import (
+    TELEMETRY_ORIGIN_NVIDIA_DEFAULT_PENDING,
     BenchmarkConfig,
     ClusterConfig,
     RoleConfig,
@@ -323,6 +324,13 @@ def _cell(text: str) -> str:
     return " ".join(text.split()).replace("|", "\\|")
 
 
+# Values a field holds only in memory, never in a file: the loader rejects them in YAML, so the
+# reference and the JSON Schema leave them out of the field's allowed values.
+_IN_MEMORY_VALUES: dict[tuple[str, str], frozenset[Any]] = {
+    ("TelemetryConfig", "origin"): frozenset({TELEMETRY_ORIGIN_NVIDIA_DEFAULT_PENDING}),
+}
+
+
 def field_docs(cls: Any, *, markdown: bool = True) -> list[FieldDoc]:
     """Field table rows for one dataclass, in declaration order."""
     hints = get_type_hints(cls, include_extras=True)
@@ -336,16 +344,20 @@ def field_docs(cls: Any, *, markdown: bool = True) -> list[FieldDoc]:
         literal_values = _literal_values(annotation)
         validator_values = _validator_values(item)
         type_label = _type_label(annotation, markdown=markdown)
-        if validator_values and not literal_values:
+        allowed_values = literal_values or validator_values
+        in_memory = _IN_MEMORY_VALUES.get((cls.__name__, key), frozenset())
+        if in_memory:
+            allowed_values = tuple(value for value in allowed_values if value not in in_memory)
+        if allowed_values and (in_memory or not literal_values):
             quote = "`" if markdown else ""
-            type_label = "one of " + ", ".join(f"{quote}{value!r}{quote}" for value in validator_values)
+            type_label = "one of " + ", ".join(f"{quote}{value!r}{quote}" for value in allowed_values)
         rows.append(
             FieldDoc(
                 key=key,
                 type_label=type_label,
                 default=_default_label(item),
                 description=descriptions.get(item.name, ""),
-                allowed_values=literal_values or validator_values,
+                allowed_values=allowed_values,
             )
         )
     return rows
@@ -757,7 +769,9 @@ def _object_json(cls: type, defs: dict[str, Any]) -> dict[str, Any]:
     required: list[str] = []
     for row in authoring_rows(cls, markdown=False):
         prop: dict[str, Any] = dict(_json_type(annotations[row.key], defs))
-        if row.allowed_values and not _literal_values(annotations[row.key]):
+        if row.allowed_values and (
+            not _literal_values(annotations[row.key]) or (cls.__name__, row.key) in _IN_MEMORY_VALUES
+        ):
             prop = {"enum": list(row.allowed_values)}
         if (shorthand := _JSON_SHORTHANDS.get((cls.__name__, row.key))) is not None:
             prop = {"anyOf": [shorthand, prop]}

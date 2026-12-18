@@ -2389,7 +2389,8 @@ CpuPowerExporterSource = Literal["auto", "acpi", "dcgm", "rapl"]
 # Who wrote a `telemetry` block (TelemetryConfig.origin). `nvidia_default_pending` marks the
 # block srtctl adds on NVIDIA platforms (core/config.py: apply_nvidia_power_default) until
 # decide_power_default (core/power_default.py) decides what of it runs and sets `nvidia_default`.
-# The pending value exists only in memory: a YAML file that spells it is rejected at load.
+# The pending value exists only in memory: a YAML file that spells it is rejected at load, and
+# the schema reference and JSON Schema leave it out (schema_docs._IN_MEMORY_VALUES).
 TELEMETRY_ORIGIN_RECIPE = "recipe"
 TELEMETRY_ORIGIN_NVIDIA_DEFAULT = "nvidia_default"
 TELEMETRY_ORIGIN_NVIDIA_DEFAULT_PENDING = "nvidia_default_pending"
@@ -2476,8 +2477,7 @@ class TelemetryConfig:
     cpu_power: CpuPowerConfig = field(default_factory=CpuPowerConfig)
     # Internal: who wrote this block. srtctl writes `nvidia_default` into the runtime config of
     # a job whose recipe left power to the NVIDIA power default (docs/power-telemetry.md); such a
-    # block is already decided and is validated like a recipe's own. `nvidia_default_pending`
-    # exists only in memory before the submit decides; a file that spells it is rejected.
+    # block is already decided and is validated like a recipe's own.
     origin: TelemetryOrigin = TELEMETRY_ORIGIN_RECIPE
 
     Schema: ClassVar[type[Schema]] = Schema
@@ -5021,6 +5021,17 @@ class SrtConfig:
             raise ValidationError(
                 "observability.tachometer.storage_subdir must be a safe relative path below the run log directory"
             )
+
+    def _validate_decided_telemetry(self) -> None:
+        """Validate the telemetry block alone, as the load does: run once a pending default is decided.
+
+        ``decide_power_default`` swaps the decided block in without re-running ``__post_init__``,
+        whose other checks the load already ran and whose warnings it already printed.
+        """
+        conflicts = [] if self.telemetry.power_default_pending else self._tachometer_telemetry_conflicts()
+        if conflicts:
+            raise ValidationError(conflicts[0])
+        self._validate_telemetry()
 
     def _validate_telemetry(self):
         """Validate telemetry config.

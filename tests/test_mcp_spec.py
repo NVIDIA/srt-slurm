@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import pytest
+import yaml
 
 from srtctl.mcp.spec_tools import (
     explain_field,
@@ -220,6 +221,40 @@ def test_mcp_tools_reject_host_side_cluster_defaults() -> None:
     for tool in (validate_config, preflight_config, resolve_config):
         with pytest.raises(ValueError, match="Host-side srtslurm.yaml is not used"):
             tool(config=config, apply_cluster_defaults=True)
+
+
+def test_mcp_tools_never_return_an_undecided_power_default(tmp_path, monkeypatch) -> None:
+    # A host srtslurm.yaml that would add the NVIDIA power default (origin: nvidia_default_pending
+    # until srtctl apply decides it). The MCP tools read no srtslurm.yaml, so they never add it.
+    cluster = tmp_path / "srtslurm.yaml"
+    cluster.write_text(
+        yaml.safe_dump(
+            {
+                "default_power_telemetry": "enabled",
+                "default_gpu_exporter": {"container_image": "nvcr.io#nvidia/k8s/dcgm-exporter:4", "port": 9401},
+            }
+        )
+    )
+    monkeypatch.setenv("SRTSLURM_CONFIG", str(cluster))
+    config = {
+        "schema": 2,
+        "name": "mcp-power",
+        "model": {"path": "/tmp/model", "container": "/tmp/container.sqsh", "precision": "bf16"},
+        "resources": {"gpu_type": "gb300", "gpus_per_node": 8},
+        "roles": {"agg": {"nodes": 1, "workers": 1}},
+        "benchmark": {"type": "sa-bench", "isl": 1024, "osl": 1024, "concurrencies": [8]},
+    }
+
+    results = [tool(config=config) for tool in (validate_config, preflight_config, resolve_config)]
+
+    # The same recipe resolved with this srtslurm.yaml does carry the pending default.
+    from srtctl.core.config import load_cluster_config, resolve_config_with_defaults
+
+    resolved = resolve_config_with_defaults(config, load_cluster_config())
+    assert resolved["telemetry"]["origin"] == "nvidia_default_pending"
+    assert "nvidia_default_pending" not in repr(results)
+    assert "telemetry" not in results[2]["variants"][0]["config"]
+    assert results[0]["normalized"][0]["config"]["telemetry"]["origin"] == "recipe"
 
 
 def test_server_registers_the_spec_and_job_tools() -> None:

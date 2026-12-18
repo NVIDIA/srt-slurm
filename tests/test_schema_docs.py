@@ -31,6 +31,7 @@ from srtctl.core.schema import (
     ResourceConfig,
     SrtConfig,
     SweepConfig,
+    TelemetryConfig,
 )
 from srtctl.core.schema_docs import (
     BACKEND_TYPES,
@@ -348,6 +349,16 @@ def test_allowed_values_come_from_literals_and_validators() -> None:
     assert values(DynamoConfig, "request_plane") == DynamoConfig._VALID_REQUEST_PLANES
     assert values(SrtConfig, "schema") == (2,)
     assert values(ModelConfig, "path") == ()
+
+
+def test_an_in_memory_origin_is_not_a_documented_value() -> None:
+    # nvidia_default_pending lives only between injection and decide_power_default; a file spelling it is rejected.
+    row = next(row for row in field_docs(TelemetryConfig) if row.key == "origin")
+    assert row.allowed_values == ("recipe", "nvidia_default")
+    assert "nvidia_default_pending" not in row.type_label + row.description
+    origin = json_schema(SrtConfig)["$defs"]["TelemetryConfig"]["properties"]["origin"]
+    assert origin["enum"] == ["recipe", "nvidia_default"]
+    assert "nvidia_default_pending" not in resolve_field_path("telemetry.origin")["leaf"]["allowed_values"]
 
 
 def test_attribute_docstring_becomes_description() -> None:

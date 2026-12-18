@@ -130,11 +130,15 @@ def require_power_default_decided(config: SrtConfig) -> None:
 
 
 def _with_telemetry(config: SrtConfig, telemetry: TelemetryConfig) -> SrtConfig:
-    """``config`` with ``telemetry`` swapped in and validated; keeps a lockfile's attached ``_lock_data``."""
-    replaced = dataclasses.replace(config, telemetry=telemetry)
-    lock_data = getattr(config, "_lock_data", None)
-    if lock_data is not None:
-        object.__setattr__(replaced, "_lock_data", lock_data)
+    """A copy of ``config`` with ``telemetry`` swapped in and the telemetry checks run on it.
+
+    Only the telemetry block changes, so the rest of ``__post_init__`` is not run again: its
+    checks passed at load and its warnings (e.g. the sidecar hint) were already printed. The
+    copy keeps whatever else the instance carries, such as a lockfile's ``_lock_data``.
+    """
+    replaced = copy.copy(config)
+    object.__setattr__(replaced, "telemetry", telemetry)
+    replaced._validate_decided_telemetry()
     return replaced
 
 
@@ -250,14 +254,18 @@ def decided_telemetry_block(
 
 
 def runtime_config_text(recipe_text: str, config: SrtConfig, decision: PowerDefaultDecision) -> str:
-    """``recipe_text`` with its ``telemetry`` key replaced by the decided block, comments kept."""
-    from srtctl.core.yaml_utils import dump_yaml_with_comments, load_yaml_text_with_comments
+    """``recipe_text`` with its ``telemetry`` key replaced by the decided block, comments kept.
+
+    A null in the block (a dropped leg) is written as a literal ``null``, not an empty value.
+    """
+    from srtctl.core.yaml_utils import EXPLICIT_NULL, dump_yaml_with_comments, load_yaml_text_with_comments
 
     document = load_yaml_text_with_comments(recipe_text)
     recipe_telemetry = document.get("telemetry")
-    document["telemetry"] = decided_telemetry_block(
+    block = decided_telemetry_block(
         recipe_telemetry if isinstance(recipe_telemetry, Mapping) else None, config, decision
     )
+    document["telemetry"] = {key: EXPLICIT_NULL if value is None else value for key, value in block.items()}
     return RUNTIME_CONFIG_HEADER + (dump_yaml_with_comments(document) or "")
 
 

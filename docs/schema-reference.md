@@ -307,7 +307,7 @@ DCGM power telemetry for benchmark measurement windows.
 | `collector_join_timeout_seconds` | float \| None | `None` | None derives a safe shutdown budget from request_timeout_seconds. |
 | `cpu_power_exporter` | [CpuPowerExporterConfig](#cpupowerexporterconfig) \| None | `None` | Head-node scrape of a per-node CPU power exporter. Setting the block enables it. |
 | `cpu_power` | [CpuPowerConfig](#cpupowerconfig) | `CpuPowerConfig()` | In-job CPU power collector on each node, independent of `cpu_power_exporter`. |
-| `origin` | one of `'recipe'`, `'nvidia_default'`, `'nvidia_default_pending'` | `'recipe'` | Internal: who wrote this block. srtctl writes `nvidia_default` into the runtime config of a job whose recipe left power to the NVIDIA power default (docs/power-telemetry.md); such a block is already decided and is validated like a recipe's own. `nvidia_default_pending` exists only in memory before the submit decides; a file that spells it is rejected. |
+| `origin` | one of `'recipe'`, `'nvidia_default'` | `'recipe'` | Internal: who wrote this block. srtctl writes `nvidia_default` into the runtime config of a job whose recipe left power to the NVIDIA power default (docs/power-telemetry.md); such a block is already decided and is validated like a recipe's own. |
 
 ### FormattablePath
 
