@@ -9,15 +9,15 @@ Handles frontend/router and nginx startup.
 
 import logging
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from srtctl.core.processes import ManagedProcess
 from srtctl.core.slurm import get_hostname_ip, start_srun_process
+from srtctl.core.topology import NodePortAllocator
 from srtctl.frontends import get_frontend
-from srtctl.frontends.base import FRONTEND_NONE, replica_ports
-from srtctl.ports import FRONTEND_INTERNAL_PORT, FRONTEND_PUBLIC_PORT
+from srtctl.ports import FRONTEND_INTERNAL_PORT, FRONTEND_PUBLIC_PORT, FRONTEND_REPLICA_PORTS
 
 if TYPE_CHECKING:
     from srtctl.core.processes import ProcessRegistry
@@ -33,9 +33,20 @@ class FrontendTopology:
     """Describes where frontends and an optional nginx proxy run."""
 
     nginx_node: str | None  # Node running nginx, or None if no nginx
-    frontend_nodes: list[str]  # Nodes running frontends
-    frontend_port: int  # Port frontends listen on
+    frontend_nodes: list[str]  # Node of each frontend; a node repeats when frontends share it
+    frontend_port: int  # Port a frontend alone on its node listens on
     public_port: int  # Public-facing port (nginx or direct frontend)
+    # Port of each frontend, parallel to frontend_nodes. Left empty, every frontend listens on
+    # frontend_port, which needs each on its own node.
+    frontend_ports: list[int] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if not self.frontend_ports:
+            if len(set(self.frontend_nodes)) < len(self.frontend_nodes):
+                raise ValueError("frontends that share a node need frontend_ports")
+            self.frontend_ports = [self.frontend_port] * len(self.frontend_nodes)
+        if len(self.frontend_ports) != len(self.frontend_nodes):
+            raise ValueError("frontend_ports must name one port per entry of frontend_nodes")
 
     @property
     def uses_nginx(self) -> bool:
@@ -73,6 +84,20 @@ class FrontendStageMixin:
         head = self.runtime.nodes.head
         fe_config = self.config.frontend
 
+        if fe_config.replicas_on_dedicated_node:
+            # The dedicated node (head) runs nginx and every replica, however many worker nodes
+            # there are. Each replica takes its own port, allocated here once for every consumer.
+            frontend_nodes = [head] * (fe_config.additional_frontends(dedicated_node=True) + 1)
+            allocator = NodePortAllocator()
+            logger.info("Frontend topology: nginx and %d frontends on dedicated node %s", len(frontend_nodes), head)
+            return FrontendTopology(
+                nginx_node=head,
+                frontend_nodes=frontend_nodes,
+                frontend_port=FRONTEND_INTERNAL_PORT,
+                public_port=FRONTEND_PUBLIC_PORT,
+                frontend_ports=[allocator.next(FRONTEND_REPLICA_PORTS, node) for node in frontend_nodes],
+            )
+
         # Single node or multiple frontends disabled: single frontend, no nginx.
         # The orchestrator node honors frontend.placement.node (default "head" ->
         # unchanged; "first_decode" -> first GEN worker-leader node).
@@ -92,23 +117,11 @@ class FrontendStageMixin:
             )
 
         use_nginx = not fe_config.client_side_load_balancing
-        shares_node = fe_config.type != FRONTEND_NONE and get_frontend(fe_config.type).replicas_share_node
-        if fe_config.placement.dedicated and use_nginx and shares_node:
-            # The dedicated node (head) runs nginx and every replica, each on its own port (replica_ports).
-            frontend_nodes = [head] * (fe_config.num_additional_frontends + 1)
-            logger.info("Frontend topology: nginx and %d frontends on dedicated node %s", len(frontend_nodes), head)
-            return FrontendTopology(
-                nginx_node=head,
-                frontend_nodes=frontend_nodes,
-                frontend_port=FRONTEND_INTERNAL_PORT,
-                public_port=FRONTEND_PUBLIC_PORT,
-            )
-
         other_nodes = [n for n in nodes if n != head]
 
         # Limit number of frontends based on config (num_additional_frontends is extra beyond first)
         max_frontends = min(
-            fe_config.num_additional_frontends + 1,
+            fe_config.additional_frontends(dedicated_node=False) + 1,
             len(other_nodes),
         )
         frontend_nodes = other_nodes[:max_frontends]
@@ -191,7 +204,7 @@ class FrontendStageMixin:
 
         return template.render(
             frontend_hosts=frontend_hosts,
-            backend_ports=replica_ports(topology),
+            backend_ports=topology.frontend_ports,
             listen_port=topology.public_port,
             nginx_raise_ulimit=self.config.frontend.nginx_raise_ulimit,
             nginx_session_affinity=self.config.frontend.nginx_session_affinity,
@@ -228,6 +241,17 @@ class FrontendStageMixin:
             )
         topology = self._compute_frontend_topology()
         processes: list[ManagedProcess] = []
+        fe = self.config.frontend
+        if (
+            fe.nginx_tree_affinity
+            and fe.enable_multiple_frontends
+            and not fe.client_side_load_balancing
+            and not topology.uses_nginx
+        ):
+            logger.warning(
+                "frontend.nginx_tree_affinity has no effect: this job starts one frontend and no nginx "
+                "(one worker node, no Dynamo frontends on a dedicated node)"
+            )
 
         # Start nginx if topology requires it
         if topology.uses_nginx:

@@ -210,6 +210,15 @@ CONFIGURABLE_PORT_KINDS: tuple[PortKind, ...] = (
 )
 
 
+def assigned_ports() -> dict[int, str]:
+    """Every port this module assigns by default, a fixed port or a kind's first port, and its constant."""
+    return {
+        value: constant
+        for constant, value in globals().items()
+        if constant.endswith(("_PORT", "_PORT_BASE")) and isinstance(value, int)
+    }
+
+
 def validate_port_bases(port_bases: Mapping[str, int]) -> dict[str, int]:
     """Check srtslurm.yaml ``port_bases`` and return it as ``NodePortAllocator`` bases.
 
@@ -223,11 +232,7 @@ def validate_port_bases(port_bases: Mapping[str, int]) -> dict[str, int]:
     at what the node already uses; keeping blocks apart is the allocator's job.
     """
     configurable = {kind.name: kind for kind in CONFIGURABLE_PORT_KINDS}
-    assigned = {
-        value: constant
-        for constant, value in globals().items()
-        if constant.endswith(("_PORT", "_PORT_BASE")) and isinstance(value, int)
-    }
+    assigned = assigned_ports()
     for name, base in port_bases.items():
         kind = configurable.get(name)
         if kind is None:

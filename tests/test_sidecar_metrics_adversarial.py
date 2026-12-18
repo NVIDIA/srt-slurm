@@ -855,7 +855,7 @@ def test_non_sidecar_sglang_followers_keep_their_unallocated_http_port_and_targe
     with patch("srtctl.core.telemetry.get_hostname_ip", lambda node, *_: f"ip-{node}"):
         text = generate_tachometer_config(
             processes=processes,
-            frontend_topology=type("T", (), {"frontend_nodes": [], "frontend_port": 8000})(),
+            frontend_topology=type("T", (), {"frontend_nodes": [], "frontend_port": 8000, "frontend_ports": []})(),
             runtime=runtime,
             tachometer=TachometerConfig(),
         )

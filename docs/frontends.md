@@ -60,8 +60,11 @@ A single frontend process can become the bottleneck at high request rates, and
 replicas on worker nodes compete with the engines for host CPU and memory. With
 `placement.node: dedicated` and `enable_multiple_frontends: true`, the Dynamo
 frontend (`dynamo` or `dynamo-direct`) runs NGINX and `num_additional_frontends + 1`
-replicas on the dedicated node. NGINX listens on port 8000 and the replicas on
-consecutive ports from 8180. The benchmark client shares the node unless
+replicas on the dedicated node, however many worker nodes the job has. Left unset,
+`num_additional_frontends` starts two replicas there and logs a warning; set it to
+choose the count. NGINX listens on port 8000 and the replicas on consecutive ports
+from 8180; recipe validation rejects a count whose ports would reach another port
+srtctl assigns (85 replicas fit). The benchmark client shares the node unless
 `benchmark.placement.node` places it elsewhere. The
 [Mocker example](https://github.com/NVIDIA/srt-slurm/blob/main/examples/mocker/dynamo-dedicated-frontends.yaml)
 runs two replicas.
@@ -72,7 +75,7 @@ frontend:
   placement:
     node: dedicated
   enable_multiple_frontends: true
-  num_additional_frontends: 1   # two replicas; the default of 9 starts ten
+  num_additional_frontends: 1   # two replicas
   numa_bind: [0, 1]             # replica 0 on NUMA node 0, replica 1 on NUMA node 1
 ```
 
@@ -82,11 +85,14 @@ node across NUMA nodes: replica `i` binds to entry `i` modulo the list's length.
 List NUMA nodes that have CPUs (`numactl --hardware`); some systems expose GPU
 memory as extra NUMA nodes without CPUs.
 
-Only Dynamo frontend replicas share a node: their one listener is the HTTP port.
-Other routers keep one replica per worker node, behind NGINX on the dedicated
-node, and `load_balancer: client` keeps its replicas on worker nodes. A job with
-one worker node, or with `enable_multiple_frontends: false`, runs a single
-frontend on the dedicated node.
+Only Dynamo frontend replicas share a node: their one listener is the HTTP port
+(`--http-port`, which also serves metrics), and each replica gets its own. A
+listener turned on through `frontend.args` keeps one fixed port in every replica
+and collides on the shared node; for example `kserve-grpc-server` binds
+`--grpc-metrics-port` (8788), and validation warns about it. Run one replica for
+such options. Other routers keep one replica per worker node, behind NGINX on the
+dedicated node, and `load_balancer: client` keeps its replicas on worker nodes.
+With `enable_multiple_frontends: false` the dedicated node runs a single frontend.
 
 #### NGINX session affinity
 
@@ -125,12 +131,13 @@ can concentrate traffic on a single frontend.
 NGINX picks the frontend; the Dynamo router then sees each request's own session
 header. Set `nginx_tree_affinity: true` to forward a request that carries the
 parent header with the parent's ID as its session header, so the router handles
-a subagent's requests as part of its parent's session. Requests without the
-parent header pass unchanged, and the parent header is forwarded as sent (Dynamo
-ignores a parent ID equal to the session ID). Tree affinity requires
-`nginx_session_affinity_parent_header`, naming a header other than
-`nginx_session_affinity_header`, and applies wherever NGINX runs, with or
-without `nginx_session_affinity`.
+the request as part of its direct parent's session. Requests without the parent
+header pass unchanged, and the parent header is forwarded as sent: Dynamo drops a
+parent ID equal to the session ID
+([`lib/llm/src/protocols/agents.rs`](https://github.com/ai-dynamo/dynamo/blob/v1.7.1/lib/llm/src/protocols/agents.rs#L67-L71),
+Dynamo 1.7.1). Tree affinity requires `nginx_session_affinity_parent_header`,
+naming a header other than `nginx_session_affinity_header`, and applies wherever
+NGINX runs, with or without `nginx_session_affinity`.
 
 ```yaml
 frontend:
@@ -138,6 +145,23 @@ frontend:
   nginx_session_affinity_parent_header: X-Dynamo-Parent-Session-ID
   nginx_tree_affinity: true
 ```
+
+The rewrite is one level deep. If root `A` spawns `B` and `B` spawns `C`, `B`'s
+requests reach the router as session `A`, but `C`'s reach it as session `B`, an
+ID the router has not seen from `B` itself. To group a deeper tree under its
+root, have the client send the root's ID on every descendant in a header of its
+own (for example `X-Root-Session-ID`) and name that header in
+`nginx_session_affinity_parent_header`; NGINX then hashes and forwards the whole
+tree as session `A`, and `X-Dynamo-Parent-Session-ID` still reaches Dynamo with
+the direct parent.
+
+The router then treats a parent and its subagents as one session, also for
+per-session lifecycle and policy. With `X-Dynamo-Session-ID` as the session
+header, NGINX drops `X-Dynamo-Session-Final` from requests that carry the parent
+header, so a subagent's end-of-session hint does not end its parent's session.
+A router policy that keeps per-session state sees the merged session: Dynamo's
+ThunderAgent request classifier, for example, runs one request per session at a
+time, so concurrent subagents of one parent would wait for each other.
 
 #### NGINX listen backlog and request buffering
 

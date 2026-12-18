@@ -1263,13 +1263,20 @@
         },
         "enable_multiple_frontends": {
           "type": "boolean",
-          "description": "Launch router replicas across worker nodes when the job has multiple worker nodes. With ``placement.node: dedicated``, nginx and every Dynamo frontend replica run on the dedicated node instead, each replica on its own port. Set to ``False`` for one router.",
+          "description": "Launch router replicas across worker nodes when the job has multiple worker nodes. With ``placement.node: dedicated``, nginx and every Dynamo frontend replica run on the dedicated node instead, each replica on its own port, also when the job has one worker node. Set to ``False`` for one router.",
           "default": true
         },
         "num_additional_frontends": {
-          "type": "integer",
-          "description": "Maximum number of router replicas beyond the first (default: 9). On a dedicated frontend node it is the number of replicas beyond the first.",
-          "default": 9
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Router replicas beyond the first. Across worker nodes it is a maximum, also capped by the number of worker nodes other than the head (unset: 9). On a dedicated frontend node it is the number of replicas beyond the first (unset: 1, with a warning to set it).",
+          "default": null
         },
         "nginx_container": {
           "type": "string",
@@ -1305,7 +1312,7 @@
         },
         "nginx_tree_affinity": {
           "type": "boolean",
-          "description": "Forward a request that carries ``nginx_session_affinity_parent_header`` with that value as its ``nginx_session_affinity_header``, so the Dynamo router handles a subagent's requests as part of its parent's session (Dynamo ignores a parent ID equal to the session ID). Requests without the parent header pass unchanged. Requires ``nginx_session_affinity_parent_header``, naming another header; takes effect wherever NGINX runs, also in front of a single frontend. Off by default.",
+          "description": "Forward a request that carries ``nginx_session_affinity_parent_header`` with that value as its ``nginx_session_affinity_header``, so the Dynamo router handles it as part of its direct parent's session (Dynamo ignores a parent ID equal to the session ID). One level deep: for deeper trees, the parent header must carry the root's ID on every descendant. With ``X-Dynamo-Session-ID`` as the session header, ``X-Dynamo-Session-Final`` is dropped from those requests, so a subagent's end-of-session hint does not end its parent's session. Requests without the parent header pass unchanged. Requires ``nginx_session_affinity_parent_header``, naming another header; takes effect wherever NGINX runs, also in front of a single frontend. Off by default.",
           "default": false
         },
         "nginx_keepalive_timeout": {

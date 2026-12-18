@@ -5,21 +5,30 @@
 
 The unit tests pin the allocator's contract; the corpus test builds the process
 topology of every topology example under ``examples/`` and asserts that no two
-processes on a node share a port and that job-global kinds never repeat.
+processes on a node share a port and that job-global kinds never repeat. Router
+replicas that share a dedicated frontend node are checked against everything else
+launched on that node.
 """
 
+import copy
+import re
 from collections import Counter
 from pathlib import Path
+from typing import Any
 
 import pytest
+import yaml
 
+import srtctl.ports
 from srtctl.backends.sglang import SGLangBackend
 from srtctl.core.config import resolve_config_with_defaults
 from srtctl.core.schema import SrtConfig
 from srtctl.core.topology import NodePortAllocator, Process
+from srtctl.launch_plan import generate_launch_plan
 from srtctl.ports import (
     BOOTSTRAP_PORTS,
     DIST_INIT_PORTS,
+    FRONTEND_INTERNAL_PORT,
     FRONTEND_PUBLIC_PORT,
     HTTP_PORTS,
     KV_EVENTS_PORTS,
@@ -39,6 +48,8 @@ from srtctl.ports import (
     VLLM_SCAN_PORTS,
     PortKind,
 )
+from srtctl.services.exporters import DCGM_EXPORTER_PORT, NODE_EXPORTER_PORT, PROCESS_EXPORTER_PORT
+from tests.launch_snapshots import _CHECKOUT_DIRS, clean_checkout
 
 TOPOLOGY_EXAMPLE_DIRS = (
     "examples/atom",
@@ -245,3 +256,78 @@ def test_sglang_dp_workers_sharing_a_node_get_disjoint_kv_events_blocks(dp_args:
             bound[(process.node, process.kv_events_port + rank)] += 1
     duplicates = {key: count for key, count in bound.items() if count > 1}
     assert not duplicates, f"KV-event ports bound twice on one node: {duplicates}"
+
+
+DEDICATED_FRONTENDS_EXAMPLE = Path("examples/mocker/dynamo-dedicated-frontends.yaml")
+
+
+def _merged(recipe: dict[str, Any], overrides: dict[str, Any]) -> dict[str, Any]:
+    merged = copy.deepcopy(recipe)
+    for key, value in overrides.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _merged(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def _served_port(value: object) -> int | None:
+    """The port of a launch-plan ``ports`` entry the process serves (``"2379 (serves, etcd_client)"``)."""
+    match = re.match(r"(\d+) \(serves", str(value))
+    return int(match.group(1)) if match else None
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {},
+        {"roles": {"agg": {"nodes": 1, "workers": 1}}},
+        {
+            "frontend": {"num_additional_frontends": 41},
+            "services": [{"name": "etcd", "type": "etcd"}, {"name": "nats", "type": "nats"}],
+            "benchmark": {"placement": {"node": "dedicated"}},
+        },
+    ],
+    ids=["as-shipped", "one-worker-node", "42-replicas-beside-etcd-nats-and-client"],
+)
+def test_dedicated_frontend_replicas_bind_no_port_another_listener_on_their_node_uses(
+    overrides: dict[str, Any], tmp_path: Path
+):
+    """Replicas sharing the dedicated node take distinct ports that nothing else on it serves.
+
+    The launch plan lists every process srtctl starts with the ports it serves; nginx (its
+    listen port is in nginx.conf) and listeners started on their default port (NATS, the
+    exporters) are added from their constants, as is every other port srtctl assigns by default.
+    """
+    recipe = _merged(yaml.safe_load(DEDICATED_FRONTENDS_EXAMPLE.read_text()), overrides)
+    recipe_path = tmp_path / "recipe.yaml"
+    recipe_path.write_text(yaml.safe_dump(recipe))
+    source = tmp_path / "srt-slurm"
+    for name in _CHECKOUT_DIRS:
+        (source / name).mkdir(parents=True)
+    with clean_checkout():
+        processes = generate_launch_plan(recipe_path, srtctl_source=source)["processes"]
+
+    replicas = {key: process for key, process in processes.items() if key.startswith("frontend/")}
+    assert len(replicas) == recipe["frontend"]["num_additional_frontends"] + 1
+    (node,) = {process["node"] for process in replicas.values()}
+    assert processes["nginx/0/0"]["node"] == node
+    replica_ports = [_served_port(process["ports"]["flag:--http-port"]) for process in replicas.values()]
+    assert len(set(replica_ports)) == len(replica_ports), f"replicas share a port: {replica_ports}"
+
+    others = {
+        port
+        for key, process in processes.items()
+        if process["node"] == node and not key.startswith("frontend/")
+        for value in (process.get("ports") or {}).values()
+        if (port := _served_port(value)) is not None
+    }
+    assert others, "the dedicated node should run more than the frontends"
+    defaults = {
+        value
+        for name, value in vars(srtctl.ports).items()
+        if name.endswith(("_PORT", "_PORT_BASE")) and isinstance(value, int) and value != FRONTEND_INTERNAL_PORT
+    }
+    others |= defaults | {FRONTEND_PUBLIC_PORT, DCGM_EXPORTER_PORT, NODE_EXPORTER_PORT, PROCESS_EXPORTER_PORT}
+    collisions = set(replica_ports) & others
+    assert not collisions, f"replica ports collide with other listeners on {node}: {sorted(collisions)}"

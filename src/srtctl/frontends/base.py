@@ -17,9 +17,6 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeVar
 
-from srtctl.core.topology import NodePortAllocator
-from srtctl.ports import FRONTEND_REPLICA_PORTS
-
 if TYPE_CHECKING:
     from srtctl.backends.base import WorkerMode
     from srtctl.core.health import WorkerHealthResult
@@ -91,8 +88,8 @@ class Frontend(ABC):
 
     #: Several replicas can run on one node, each on its own port: the router's only
     #: fixed listener is its HTTP port, which ``start_frontends`` takes per replica from
-    #: ``replica_ports``. With ``placement.node: dedicated`` and ``enable_multiple_frontends``,
-    #: nginx and every replica then run on the dedicated node.
+    #: ``topology.frontend_ports``. With ``placement.node: dedicated`` and
+    #: ``enable_multiple_frontends``, nginx and every replica then run on the dedicated node.
     replicas_share_node: ClassVar[bool] = False
 
     #: The frontend dials each engine's native gRPC API itself (Dynamo ``--direct``).
@@ -307,16 +304,6 @@ def frontend_args_to_cli(args: dict[str, Any] | None) -> list[str]:
         elif value is not False and value is not None:
             result.extend([f"--{key}", str(value)])
     return result
-
-
-def replica_ports(topology: Any) -> list[int]:
-    """Port of each frontend replica, parallel to ``topology.frontend_nodes`` (a ``FrontendTopology``).
-
-    A replica alone on its node listens on ``topology.frontend_port``; replicas that share a node
-    take consecutive ports from it, allocated per node.
-    """
-    allocator = NodePortAllocator(bases={FRONTEND_REPLICA_PORTS.name: topology.frontend_port})
-    return [allocator.next(FRONTEND_REPLICA_PORTS, node) for node in topology.frontend_nodes]
 
 
 def numactl_prefix(config: Any, replica: int = 0) -> list[str]:

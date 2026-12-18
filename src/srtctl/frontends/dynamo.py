@@ -20,7 +20,7 @@ from srtctl.core.health import WorkerHealthResult, check_dynamo_health
 from srtctl.core.observability_nsys import wrap_observability_nsys
 from srtctl.core.schema import build_otel_env, container_creation_env
 from srtctl.core.slurm import start_srun_process
-from srtctl.frontends.base import logical_health_expectations, numactl_prefix, register_frontend, replica_ports
+from srtctl.frontends.base import logical_health_expectations, numactl_prefix, register_frontend
 from srtctl.frontends.dynamic_frontend import DynamicFrontend
 from srtctl.services.config import ServiceConfig
 from srtctl.services.implicit import (
@@ -154,6 +154,24 @@ class DynamoFrontend(DynamicFrontend):
     profiling_control_prefix: ClassVar[str] = "/engine/control"
     # Workers register over etcd (and NATS when a plane rides on it). ``--direct`` keeps discovery in-process.
     uses_discovery_plane: ClassVar[bool] = True
+
+    def validate(self, config: Any) -> None:
+        """Warn when replicas that share the dedicated node would each open the same extra listener."""
+        args = config.frontend.args or {}
+        kserve = any(
+            str(key).replace("_", "-") == "kserve-grpc-server" and value not in (False, None)
+            for key, value in args.items()
+        )
+        if (
+            kserve
+            and config.frontend.replicas_on_dedicated_node
+            and config.frontend.additional_frontends(dedicated_node=True) > 0
+        ):
+            logger.warning(
+                "frontend.args kserve-grpc-server: every Dynamo frontend replica on the dedicated node binds "
+                "the same --grpc-metrics-port (default 8788), so replicas sharing the node collide; run one "
+                "replica (num_additional_frontends: 0) or leave the KServe gRPC server off"
+            )
 
     def get_managed_frontend_args(
         self, config: Any, backend: Any, backend_processes: list["Process"], runtime: "RuntimeContext"
@@ -316,12 +334,11 @@ class DynamoFrontend(DynamicFrontend):
         if policy_container_path is not None:
             frontend_args["router-policy-config"] = policy_container_path
 
-        ports = replica_ports(topology)
-        for idx, node in enumerate(topology.frontend_nodes):
+        for idx, (node, port) in enumerate(zip(topology.frontend_nodes, topology.frontend_ports, strict=True)):
             logger.info("Starting dynamo frontend %d on %s", idx, node)
 
             frontend_log = runtime.log_dir / f"{node}_frontend_{idx}.out"
-            cmd = ["python3", "-m", "dynamo.frontend", f"--http-port={ports[idx]}"]
+            cmd = ["python3", "-m", "dynamo.frontend", f"--http-port={port}"]
             cmd.extend(self.get_managed_frontend_args(config, backend, backend_processes, runtime))
             cmd.extend(self.get_frontend_args_list(frontend_args))
 

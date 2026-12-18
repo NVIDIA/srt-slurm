@@ -3,11 +3,13 @@
 
 """Tests for frontend topology logic (nginx + multiple frontends)."""
 
+import logging
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
+from marshmallow import ValidationError
 
 from srtctl.cli.do_sweep import SweepOrchestrator
 from srtctl.cli.mixins.frontend_stage import FrontendTopology
@@ -19,13 +21,12 @@ from srtctl.core.schema import (
     RoleConfig,
     SrtConfig,
 )
-from srtctl.frontends.base import replica_ports
 
 
 def make_config(
     *,
     enable_multiple_frontends: bool = True,
-    num_additional_frontends: int = 9,
+    num_additional_frontends: int | None = None,
     frontend_type: str = "dynamo",
     nginx_raise_ulimit: bool = False,
     nginx_session_affinity: bool = False,
@@ -522,12 +523,46 @@ class TestDedicatedFrontendNode:
         assert topology.nginx_node == "fe0"
         assert topology.frontend_nodes == ["fe0", "fe0"]
         assert topology.public_port == 8000
-        assert replica_ports(topology) == [8180, 8181]
+        assert topology.frontend_ports == [8180, 8181]
 
     def test_num_additional_frontends_sets_the_replica_count(self):
-        topology = self.topology(make_config(placement=DEDICATED))
+        topology = self.topology(make_config(num_additional_frontends=9, placement=DEDICATED))
         assert topology.frontend_nodes == ["fe0"] * 10
-        assert replica_ports(topology) == list(range(8180, 8190))
+        assert topology.frontend_ports == list(range(8180, 8190))
+
+    def test_unset_count_starts_two_replicas_and_warns(self, caplog):
+        with caplog.at_level(logging.WARNING, logger="srtctl.core.schema"):
+            config = make_config(placement=DEDICATED)
+        assert "frontend.num_additional_frontends is not set: starting 2 router replicas" in caplog.text
+        assert self.topology(config).frontend_nodes == ["fe0", "fe0"]
+
+    @pytest.mark.parametrize("placement", [DEDICATED, PlacementConfig()], ids=["explicit", "worker-nodes"])
+    def test_no_count_warning_when_set_or_spread_over_worker_nodes(self, caplog, placement):
+        additional = 1 if placement.dedicated else None
+        with caplog.at_level(logging.WARNING, logger="srtctl.core.schema"):
+            make_config(num_additional_frontends=additional, placement=placement)
+        assert "num_additional_frontends" not in caplog.text
+
+    def test_negative_count_is_rejected(self):
+        with pytest.raises(ValidationError, match="num_additional_frontends must be 0 or more"):
+            make_config(num_additional_frontends=-1)
+
+    def test_replica_ports_stop_short_of_other_default_ports(self):
+        assert len(self.topology(make_config(num_additional_frontends=84, placement=DEDICATED)).frontend_ports) == 85
+        with pytest.raises(ValidationError, match=r"ports 8180-8265, which include 8265 \(RAY_DASHBOARD_PORT\)"):
+            make_config(num_additional_frontends=85, placement=DEDICATED)
+
+    @pytest.mark.parametrize("additional", [1, 0])
+    def test_kserve_grpc_server_on_shared_replicas_warns(self, caplog, additional):
+        with caplog.at_level(logging.WARNING, logger="srtctl.frontends.dynamo"):
+            make_config(num_additional_frontends=additional, placement=DEDICATED, args={"kserve-grpc-server": True})
+        assert ("--grpc-metrics-port" in caplog.text) == (additional > 0)
+
+    def test_one_worker_node_still_gets_nginx_and_replicas(self):
+        topology = self.topology(make_config(num_additional_frontends=1, placement=DEDICATED), ("node0",))
+        assert topology.nginx_node == "fe0"
+        assert topology.frontend_nodes == ["fe0", "fe0"]
+        assert topology.frontend_ports == [8180, 8181]
 
     def test_dynamo_direct_replicas_share_the_dedicated_node(self):
         config = make_config(frontend_type="dynamo-direct", num_additional_frontends=1, placement=DEDICATED)
@@ -538,7 +573,7 @@ class TestDedicatedFrontendNode:
         topology = self.topology(make_config(frontend_type=frontend_type, placement=DEDICATED))
         assert topology.nginx_node == "fe0"
         assert topology.frontend_nodes == ["node0", "node1"]
-        assert replica_ports(topology) == [8180, 8180]
+        assert topology.frontend_ports == [8180, 8180]
 
     def test_client_load_balancing_keeps_one_replica_per_worker_node(self):
         topology = self.topology(make_config(placement=DEDICATED, load_balancer="client"))
@@ -546,14 +581,21 @@ class TestDedicatedFrontendNode:
         assert topology.frontend_nodes == ["node0", "node1"]
 
     @pytest.mark.parametrize(
-        ("multiple", "workers"), [(False, ("node0", "node1")), (True, ("node0",))], ids=["disabled", "one-worker-node"]
+        ("frontend_type", "multiple", "workers"),
+        [("dynamo", False, ("node0", "node1")), ("sglang-router", True, ("node0",))],
+        ids=["disabled", "router-one-worker-node"],
     )
-    def test_single_frontend_stays_on_the_dedicated_node(self, multiple, workers):
-        config = make_config(enable_multiple_frontends=multiple, num_additional_frontends=1, placement=DEDICATED)
+    def test_single_frontend_stays_on_the_dedicated_node(self, frontend_type, multiple, workers):
+        config = make_config(
+            frontend_type=frontend_type,
+            enable_multiple_frontends=multiple,
+            num_additional_frontends=1,
+            placement=DEDICATED,
+        )
         topology = self.topology(config, workers)
         assert topology.nginx_node is None
         assert topology.frontend_nodes == ["fe0"]
-        assert replica_ports(topology) == [8000]
+        assert topology.frontend_ports == [8000]
 
     def test_nginx_proxies_each_replica_port(self):
         config = make_config(num_additional_frontends=1, placement=DEDICATED)
@@ -596,6 +638,44 @@ class TestDedicatedFrontendNode:
                 f"--http-port={port}",
             ]
 
+    @patch("srtctl.frontends.dynamo.start_srun_process")
+    @patch("srtctl.cli.mixins.frontend_stage.start_srun_process")
+    def test_tree_affinity_without_nginx_warns(self, mock_mixin_srun, mock_dynamo_srun, tmp_path, caplog):
+        mock_mixin_srun.return_value = MagicMock()
+        mock_dynamo_srun.return_value = MagicMock()
+        config = make_config(
+            nginx_session_affinity_parent_header="X-Dynamo-Parent-Session-ID", nginx_tree_affinity=True
+        )
+        runtime = make_runtime(["node0"], log_dir=tmp_path)
+        with caplog.at_level(logging.WARNING, logger="srtctl.cli.mixins.frontend_stage"):
+            processes = SweepOrchestrator(config=config, runtime=runtime).start_frontend(MagicMock())
+        assert [p.name for p in processes] == ["frontend_0"]
+        assert "frontend.nginx_tree_affinity has no effect" in caplog.text
+
+
+class TestFrontendPorts:
+    """``FrontendTopology.frontend_ports``: one port per frontend, computed once by the topology."""
+
+    def test_defaults_to_frontend_port_on_each_node(self):
+        topology = FrontendTopology(
+            nginx_node="node0", frontend_nodes=["node1", "node2"], frontend_port=8180, public_port=8000
+        )
+        assert topology.frontend_ports == [8180, 8180]
+
+    def test_frontends_sharing_a_node_need_ports(self):
+        with pytest.raises(ValueError, match="share a node need frontend_ports"):
+            FrontendTopology(nginx_node="fe0", frontend_nodes=["fe0", "fe0"], frontend_port=8180, public_port=8000)
+
+    def test_one_port_per_frontend(self):
+        with pytest.raises(ValueError, match="one port per entry"):
+            FrontendTopology(
+                nginx_node="fe0",
+                frontend_nodes=["fe0", "fe0"],
+                frontend_port=8180,
+                public_port=8000,
+                frontend_ports=[8180],
+            )
+
 
 class TestNginxOptions:
     """Tree affinity, listen backlog and request buffering in the generated nginx.conf."""
@@ -635,6 +715,14 @@ class TestNginxOptions:
             "    }"
         ) in nginx_config
         assert "proxy_set_header X-Dynamo-Session-ID $tree_session_id;" in nginx_config
+        # A subagent's end-of-session hint would name its parent's session: dropped when a parent is named.
+        assert (
+            "map $http_x_dynamo_parent_session_id $tree_session_final {\n"
+            '        default "";\n'
+            '        "" $http_x_dynamo_session_final;\n'
+            "    }"
+        ) in nginx_config
+        assert "proxy_set_header X-Dynamo-Session-Final $tree_session_final;" in nginx_config
         # Hashing still reads the client's own headers: parent first, then session, then request ID.
         assert "map $http_x_dynamo_parent_session_id $frontend_hash_key" in nginx_config
         assert "hash $frontend_hash_key consistent" in nginx_config
@@ -648,3 +736,5 @@ class TestNginxOptions:
         assert "map $http_x_parent $tree_session_id" in nginx_config
         assert "proxy_set_header X-Session $tree_session_id;" in nginx_config
         assert "hash $frontend_hash_key consistent" not in nginx_config
+        # Dynamo's end-of-session hint is only rewritten with Dynamo's own session header.
+        assert "Session-Final" not in nginx_config

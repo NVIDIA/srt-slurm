@@ -943,7 +943,7 @@ class TestNumaBind:
 
     def test_dynamo_frontend_prefixed_when_enabled(self):
         frontend = DynamoFrontend()
-        topology = SimpleNamespace(frontend_nodes=["node0"], frontend_port=8180)
+        topology = SimpleNamespace(frontend_nodes=["node0"], frontend_port=8180, frontend_ports=[8180])
         runtime = SimpleNamespace(
             log_dir=Path("/logs"),
             nodes=SimpleNamespace(infra="infra-node", het_group_for=lambda node: None),
@@ -983,7 +983,7 @@ def test_dynamo_frontend_is_a_named_step_with_a_drain_timeout():
     from srtctl.core.processes import FRONTEND_TERMINATE_TIMEOUT_SECONDS
 
     frontend = DynamoFrontend()
-    topology = SimpleNamespace(frontend_nodes=["node0"], frontend_port=8180)
+    topology = SimpleNamespace(frontend_nodes=["node0"], frontend_port=8180, frontend_ports=[8180])
     runtime = SimpleNamespace(
         log_dir=Path("/logs"),
         nodes=SimpleNamespace(infra="infra-node", het_group_for=lambda node: None),
@@ -1014,7 +1014,7 @@ def test_dynamo_frontend_is_a_named_step_with_a_drain_timeout():
 def _dynamo_frontend_call(*, dynamo_install: bool, event_plane: str | None = "zmq"):
     """Invoke DynamoFrontend.start_frontends with a minimal config; return the mock srun call."""
     frontend = DynamoFrontend()
-    topology = SimpleNamespace(frontend_nodes=["node0"], frontend_port=8180)
+    topology = SimpleNamespace(frontend_nodes=["node0"], frontend_port=8180, frontend_ports=[8180])
     runtime = SimpleNamespace(
         log_dir=Path("/logs"),
         nodes=SimpleNamespace(infra="infra-node", het_group_for=lambda node: None),
@@ -1078,7 +1078,7 @@ class TestDynamoFrontendEventPlane:
 def test_dynamo_frontend_materializes_inline_router_policy_config(tmp_path):
     """Inline policy config becomes a mounted YAML file and frontend CLI argument."""
     frontend = DynamoFrontend()
-    topology = SimpleNamespace(frontend_nodes=["node0"], frontend_port=8180)
+    topology = SimpleNamespace(frontend_nodes=["node0"], frontend_port=8180, frontend_ports=[8180])
     runtime = SimpleNamespace(
         log_dir=tmp_path,
         infra_node_ip="10.0.0.9",
@@ -1142,7 +1142,7 @@ def test_router_policy_config_path_resolution():
 def test_dynamo_frontend_passes_a_router_policy_config_path(tmp_path):
     """A path is passed to the frontend and no file is generated."""
     frontend = DynamoFrontend()
-    topology = SimpleNamespace(frontend_nodes=["node0"], frontend_port=8180)
+    topology = SimpleNamespace(frontend_nodes=["node0"], frontend_port=8180, frontend_ports=[8180])
     runtime = SimpleNamespace(
         log_dir=tmp_path,
         infra_node_ip="10.0.0.9",

@@ -1151,12 +1151,16 @@ class TestTachometerConfigGeneration:
 
     @patch("srtctl.core.telemetry.get_hostname_ip", return_value="10.0.0.9")
     def test_frontend_replicas_sharing_a_node_are_scraped_on_their_own_ports(self, _mock_get_hostname_ip):
-        """Replicas on a dedicated frontend node listen on consecutive ports; each gets its own target."""
+        """Replicas on a dedicated frontend node listen on their own ports; each gets its own target."""
         tachometer = TachometerConfig(enabled=True, default_exporters=False)
         runtime = MagicMock(job_id="12345", run_name="test_12345", network_interface="eth0")
         runtime.log_dir = Path("/runs/12345/logs")
         topology = FrontendTopology(
-            nginx_node="fe0", frontend_nodes=["fe0", "fe0"], frontend_port=8180, public_port=8000
+            nginx_node="fe0",
+            frontend_nodes=["fe0", "fe0"],
+            frontend_port=8180,
+            public_port=8000,
+            frontend_ports=[8180, 8181],
         )
 
         config_text = generate_tachometer_config(
