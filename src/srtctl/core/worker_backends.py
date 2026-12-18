@@ -31,11 +31,16 @@ def role_name(mode: str) -> str:
 
 
 def allocate_worker_endpoints(config: SrtConfig, nodes: Sequence[str]) -> list[Endpoint]:
-    """Allocate once for the job; retain the original engine packer without overrides."""
+    """Allocate once for the job; retain the original engine packer without overrides.
+
+    ``roles.decode.nodes: colocate`` is a topology decision, so the engine packer is told about it too.
+    """
     topology = config.topology
     allocate = config.backend.allocate_endpoints
     if config.has_role_backends:
         allocate = partial(allocate_endpoints, allow_prefill_decode_colocation=topology.colocated_decode)
+    elif topology.colocated_decode:
+        allocate = partial(allocate, allow_prefill_decode_colocation=True)
     return allocate(
         num_prefill=topology.num_prefill,
         num_decode=topology.num_decode,

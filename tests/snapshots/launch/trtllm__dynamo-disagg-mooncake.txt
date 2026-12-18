@@ -155,11 +155,11 @@ command: |
     
     '
 
-## decode_0_node-02
+## decode_0_node-01
 nodes: 1
 ntasks: 1
-nodelist: node-02
-output: <output>/logs/node-02_decode_w0.out
+nodelist: node-01
+output: <output>/logs/node-01_decode_w0.out
 container_image: trtllm
 container_mounts:
     <repo>/src/srtctl/benchmarks/scripts: /srtctl-benchmarks
@@ -167,7 +167,7 @@ container_mounts:
     <model>: /model
     <output>/logs: /logs
 env_to_set:
-    CUDA_VISIBLE_DEVICES: 0
+    CUDA_VISIBLE_DEVICES: 1
     DYN_LIFECYCLE_TRACE_ENABLED: 1
     DYN_LOG: info,dynamo_runtime::pipeline::network::ingress::push_handler=warn
     DYN_REQUEST_PLANE: tcp
@@ -232,7 +232,7 @@ command: |
         exit "${status}"
     }
     trap cleanup EXIT INT TERM
-    trtllm-llmapi-launch python3 -m tensorrt_llm.commands.serve /model --grpc --grpc-protocol openengine --host 127.0.0.1 --port 19001 --extra_llm_api_options /logs/trtllm_config_decode.yaml --served_model_name Qwen/Qwen3-0.6B --tensor_parallel_size 1 --openengine-enable-load-metrics --openengine-metrics-host 0.0.0.0 --openengine-metrics-port 6100 &
+    trtllm-llmapi-launch python3 -m tensorrt_llm.commands.serve /model --grpc --grpc-protocol openengine --host 127.0.0.1 --port 19001 --extra_llm_api_options /logs/trtllm_config_decode.yaml --served_model_name Qwen/Qwen3-0.6B --tensor_parallel_size 1 --openengine-enable-load-metrics --openengine-metrics-host 0.0.0.0 --openengine-metrics-port 6132 &
     ENGINE_PID=$!
     if [[ "${SLURM_PROCID:-0}" != "0" ]]; then
         set +e

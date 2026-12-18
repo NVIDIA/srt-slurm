@@ -26,9 +26,9 @@ bash_preamble: |
 command: |
     vllm serve /model --host 0.0.0.0 --port 6100 --device-ids 0 --gpu-memory-utilization 0.5 --grpc --kv-transfer-config '{"kv_connector": "NixlConnector", "kv_role": "kv_both"}' --max-model-len 4096 --served-model-name Qwen/Qwen3-0.6B --tensor-parallel-size 1
 
-## decode_0_node-02
-nodelist: node-02
-output: <output>/logs/node-02_decode_w0.out
+## decode_0_node-01
+nodelist: node-01
+output: <output>/logs/node-01_decode_w0.out
 container_image: vllm
 container_mounts:
     <repo>/src/srtctl/benchmarks/scripts: /srtctl-benchmarks
@@ -48,7 +48,7 @@ bash_preamble: |
     __FINGERPRINT_EOF__
     ) || true )
 command: |
-    vllm serve /model --host 0.0.0.0 --port 6100 --device-ids 0 --gpu-memory-utilization 0.5 --grpc --kv-transfer-config '{"kv_connector": "NixlConnector", "kv_role": "kv_both"}' --max-model-len 4096 --served-model-name Qwen/Qwen3-0.6B --tensor-parallel-size 1
+    vllm serve /model --host 0.0.0.0 --port 6132 --device-ids 1 --gpu-memory-utilization 0.5 --grpc --kv-transfer-config '{"kv_connector": "NixlConnector", "kv_role": "kv_both"}' --max-model-len 4096 --served-model-name Qwen/Qwen3-0.6B --tensor-parallel-size 1
 
 ## smg_0
 nodelist: node-01
@@ -60,7 +60,7 @@ container_mounts:
     <model>: /model
     <output>/logs: /logs
 command: |
-    smg launch --pd-disaggregation --prefill grpc://127.0.0.1:6100 --decode grpc://127.0.0.1:6100 --host 0.0.0.0 --port 8000 --prometheus-port 29000
+    smg launch --pd-disaggregation --prefill grpc://127.0.0.1:6100 --decode grpc://127.0.0.1:6132 --host 0.0.0.0 --port 8000 --prometheus-port 29000
 
 ## service_dcgm-exporter_node-01
 nodelist: node-01

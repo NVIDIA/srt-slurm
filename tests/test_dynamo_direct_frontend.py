@@ -63,7 +63,7 @@ def test_launch_plan_runs_bare_engines_and_a_direct_frontend() -> None:
     assert "ETCD_ENDPOINTS" not in frontend
 
     grpc_ports = []
-    for step, mode in (("prefill_0_node-01", "prefill"), ("decode_0_node-02", "decode")):
+    for step, mode in (("prefill_0_node-01", "prefill"), ("decode_0_node-01", "decode")):
         worker = _section(plan, step)
         command = next(line.strip() for line in worker.splitlines() if "sglang.launch_server" in line)
         assert command.startswith("python3 -m sglang.launch_server")
