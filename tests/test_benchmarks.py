@@ -745,8 +745,7 @@ class TestCustomBenchmarkRunner:
 
         assert env["SRT_PREFILL_ENDPOINTS"] == "ip-node-a:6100"
         assert env["SRT_DECODE_ENDPOINTS"] == "ip-node-c:6100"
-        # One URL per logical leader, aligned with SRT_*_ENDPOINTS: the native SGLang endpoint.
-        # Followers serve /metrics too under sidecars, but custom runners list leaders only.
+        # Pure-TP followers own no DP ranks, so custom runners advertise logical leaders only.
         assert env["AIPERF_SERVER_METRICS_URLS"] == ("http://ip-node-a:6100/metrics,http://ip-node-c:6100/metrics")
 
     def test_aggregated_worker_endpoint_uses_http_port_without_dynamo(self):

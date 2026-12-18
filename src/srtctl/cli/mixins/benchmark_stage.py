@@ -890,8 +890,9 @@ class BenchmarkStageMixin:
         In a Dynamo sidecar job, built-in runners get exactly what Tachometer
         scrapes (``sidecar_worker_metrics_targets``): each sidecar's runtime
         endpoint and each native engine's own Prometheus endpoint. Custom
-        runners keep one URL per logical leader, aligned with
-        ``SRT_*_ENDPOINTS`` (``sidecar_logical_worker_metrics_target``).
+        runners keep one URL per logical leader (aligned with
+        ``SRT_*_ENDPOINTS``) plus each DP-owning follower
+        (``sidecar_logical_worker_metrics_target``).
         """
         urls: list[str] = []
         frontend = self.frontend
@@ -910,12 +911,12 @@ class BenchmarkStageMixin:
             )
         )
         if self.config.dynamo.sidecar and logical_workers_only:
-            # One live URL per routable logical leader, in SRT_*_ENDPOINTS order;
-            # consumers such as drain detection read them positionally. Like the
-            # other sidecar URLs before it, this list is not gated on TRT-LLM's
-            # publish flags, which never reach a sidecar.
+            # One live URL per routable logical leader plus any follower that
+            # owns DP ranks of its own, matching the non-sidecar branch below.
+            # Not gated on TRT-LLM's publish flags, which never reach a sidecar.
             for process in self.backend_processes:
-                if frontend.worker_endpoint_port(process, self.config, self.runtime) is None:
+                routable = frontend.worker_endpoint_port(process, self.config, self.runtime) is not None
+                if not routable and not self._process_owns_dp_ranks(process):
                     continue
                 target = sidecar_logical_worker_metrics_target(process, self.backend_processes, backend, frontend)
                 if target is not None:
