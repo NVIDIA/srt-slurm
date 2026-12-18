@@ -304,6 +304,72 @@ class TestSessionWithAmdExporter:
         assert f"{Reason.GPU_INDEX_ORDER_MISMATCH} (device identity/topology)" in report.failures
         assert not [failure for failure in report.failures if "reason_codes mismatch" in failure]
 
+    @staticmethod
+    def _tamper(session, change):
+        manifest_path = session.power_dir / MANIFEST_FILENAME
+        manifest = json.loads(manifest_path.read_text())
+        change(manifest)
+        manifest_path.write_text(json.dumps(manifest))
+
+    @pytest.mark.parametrize(
+        ("change", "failure"),
+        [
+            (
+                lambda m: m["expected_devices"][0].update(device_ordinal=0),
+                "expected device node-a/0 (ordinal 0) disagrees with gpu_index_order, which places that ordinal at 2",
+            ),
+            (
+                lambda m: m["expected_devices"][0].pop("device_ordinal"),
+                "expected device node-a/0 has no device_ordinal on a node the index order read",
+            ),
+            (
+                lambda m: m["gpu_index_order"]["nodes"].update(
+                    {"node-a": m["gpu_index_order"]["nodes"]["node-a"][::-1]}
+                ),
+                "expected device node-a/0 (ordinal 1) disagrees with gpu_index_order, which places that ordinal at 3",
+            ),
+        ],
+        ids=["device-ordinal", "missing-ordinal", "reordered-record"],
+    )
+    def test_offline_validator_requires_planned_devices_to_agree_with_the_order(self, tmp_path, change, failure):
+        session = self._pci_bus_session(tmp_path, {index: f"SN{index}" for index in range(4)})
+        session.stop_and_finalize()
+        self._tamper(session, change)
+
+        report = validate_power_artifacts(power_dir=session.power_dir, result_root=tmp_path / "logs")
+
+        assert failure in report.failures
+
+    def test_offline_validator_rejects_a_runtime_order_record(self, tmp_path):
+        session = self._pci_bus_session(tmp_path, {index: f"SN{index}" for index in range(4)})
+        session.stop_and_finalize()
+        self._tamper(session, lambda m: m["gpu_index_order"].update(order="runtime"))
+
+        report = validate_power_artifacts(power_dir=session.power_dir, result_root=tmp_path / "logs")
+
+        assert any("gpu_index_order names no probed order" in failure for failure in report.failures)
+
+    def test_an_unread_node_needs_the_unknown_reason_on_record(self, tmp_path):
+        """A record with errors is gpu_index_order_unknown; dropping the reason from the manifest is caught offline."""
+        session = self._session(
+            tmp_path,
+            _amd_body(count=2),
+            gpu_index_order=GpuIndexOrder(order="pci_bus", errors={"node-a": "GPU index order probe exited 127"}),
+        )
+        outcome = session.stop_and_finalize()
+        assert Reason.GPU_INDEX_ORDER_UNKNOWN in outcome.reason_codes
+        self._tamper(
+            session,
+            lambda m: m.update(reason_codes=[r for r in m["reason_codes"] if r != Reason.GPU_INDEX_ORDER_UNKNOWN]),
+        )
+
+        report = validate_power_artifacts(power_dir=session.power_dir, result_root=tmp_path / "logs")
+
+        assert any(
+            "disk-derived reason_codes mismatch" in failure and Reason.GPU_INDEX_ORDER_UNKNOWN in failure
+            for failure in report.failures
+        )
+
     def test_offline_validator_accepts_the_recorded_metric_and_requires_one(self, tmp_path):
         session = self._session(tmp_path, _amd_body(count=2))
         session.stop_and_finalize()

@@ -44,8 +44,9 @@ def _write_gpu(kfd, pci, node, *, location_id, domain=0, serial=None, simd_count
         "drm_render_minor 128\n"
     )
     if serial is not None:
-        bdf = f"{domain:04x}:{location_id >> 8:02x}:{(location_id >> 3) & 0x1F:02x}.{location_id & 0x7:x}"
-        (pci / bdf).mkdir(parents=True)
+        # The PCI device is function 0: a partition's KFD node id lands in the function bits.
+        bdf = f"{domain:04x}:{location_id >> 8:02x}:{(location_id >> 3) & 0x1F:02x}.0"
+        (pci / bdf).mkdir(parents=True, exist_ok=True)
         (pci / bdf / "serial_number").write_text(f"{serial}\n")
 
 
@@ -76,12 +77,25 @@ class TestKfdProbeScript:
 
         assert json.loads(_run_probe(tmp_path).stdout) == [[0, bus << 8, f"69252601{bus:04d}"] for bus in buses]
 
-    def test_reads_the_serial_of_the_domain_and_function_the_node_names(self, tmp_path):
-        location_id = (0x05 << 8) | (1 << 3) | 2
+    def test_reads_the_serial_of_the_pci_device_in_the_nodes_domain(self, tmp_path):
+        location_id = (0x05 << 8) | (1 << 3)
         _write_gpu(tmp_path / "kfd", tmp_path / "pci", 1, location_id=location_id, domain=1, serial="SN-A")
 
-        assert (tmp_path / "pci" / "0001:05:01.2" / "serial_number").exists()
+        assert (tmp_path / "pci" / "0001:05:01.0" / "serial_number").exists()
         assert json.loads(_run_probe(tmp_path).stdout) == [[1, location_id, "SN-A"]]
+
+    def test_a_compute_partitioned_gpu_is_rejected(self, tmp_path):
+        """In CPX the kernel ORs each partition's node id into location_id; all of them are one PCI device."""
+        kfd, pci = tmp_path / "kfd", tmp_path / "pci"
+        _write_gpu(kfd, pci, 2, location_id=0x1500, serial="SN-15")
+        for partition in range(4):
+            _write_gpu(kfd, pci, 3 + partition, location_id=0x0500 | partition, serial="SN-05")
+
+        completed = _run_probe(tmp_path)
+
+        assert [row[1] for row in json.loads(completed.stdout)] == [0x1500, 0x0500, 0x0501, 0x0502, 0x0503]
+        with pytest.raises(ValueError, match=r"^PCI device 0000:05:00\.0 backs several KFD nodes: compute-partitioned"):
+            parse_order_probe(completed.stdout)
 
     def test_a_gpu_without_a_pci_serial_fails_the_probe(self, tmp_path):
         _write_gpu(tmp_path / "kfd", tmp_path / "pci", 1, location_id=0x0500)
@@ -126,7 +140,7 @@ class TestParseOrderProbe:
         [
             ("[]", "no KFD GPU nodes reported"),
             ('{"gpus": []}', "no KFD GPU nodes reported"),
-            ('[[0, 1280, "A"], [0, 1280, "B"]]', "two KFD GPU nodes share one PCI address"),
+            ('[[0, 1280, "A"], [0, 1280, "B"]]', "PCI device 0000:05:00.0 backs several KFD nodes"),
             ('[[0, "1280", "A"]]', "invalid KFD GPU row"),
             ('[[0, -1, "A"]]', "invalid KFD GPU row"),
             ('[[0, true, "A"]]', "invalid KFD GPU row"),
@@ -139,7 +153,7 @@ class TestParseOrderProbe:
         ids=[
             "empty",
             "object",
-            "duplicate-address",
+            "same-pci-device",
             "string-address",
             "negative",
             "bool",
@@ -233,8 +247,8 @@ class TestOrderAgainstSamples:
 
         assert devices.reason_codes == (Reason.GPU_INDEX_ORDER_MISMATCH,)
 
-    def test_an_unread_order_is_unknown_even_on_a_complete_node(self):
-        unread = GpuIndexOrder(order="pci_bus", error="GPU index order probe exited 127 on node-a")
+    def test_any_unread_node_makes_the_order_unknown(self):
+        unread = GpuIndexOrder(order="pci_bus", errors={"node-b": "GPU index order probe exited 127"})
 
         devices = validate_devices(self.PLAN, _observed("node-a", {0: "SN-A", 1: "SN-B"}), None, unread)
 
@@ -251,6 +265,7 @@ class TestOrderRecord:
         order = GpuIndexOrder(
             order="pci_bus",
             nodes={"node-b": (OrderedGpu(1, "B1"), OrderedGpu(0, "B0")), "node-a": (OrderedGpu(0, "A0"),)},
+            errors={"node-d": "GPU index order probe timed out after 60s", "node-c": "no KFD GPU nodes reported"},
         )
 
         payload = order.to_dict()
@@ -261,26 +276,65 @@ class TestOrderRecord:
                 "node-a": [{"exporter_index": 0, "identity": "A0"}],
                 "node-b": [{"exporter_index": 1, "identity": "B1"}, {"exporter_index": 0, "identity": "B0"}],
             },
-            "error": None,
+            "errors": {"node-c": "no KFD GPU nodes reported", "node-d": "GPU index order probe timed out after 60s"},
         }
         assert list(payload["nodes"]) == ["node-a", "node-b"]
+        assert list(payload["errors"]) == ["node-c", "node-d"]
         assert GpuIndexOrder.from_dict(json.loads(json.dumps(payload))) == order
 
     @pytest.mark.parametrize(
         "raw",
         [
             {"order": "pci_bus", "nodes": {}},
-            {"order": "", "nodes": {}, "error": None},
-            {"order": "pci_bus", "nodes": {"node-a": [{"exporter_index": -1, "identity": "A"}]}, "error": None},
-            {"order": "pci_bus", "nodes": {"node-a": [{"exporter_index": 0, "identity": ""}]}, "error": None},
-            {"order": "pci_bus", "nodes": {"node-a": [{"exporter_index": 0}]}, "error": None},
-            {"order": "pci_bus", "nodes": {}, "error": ""},
+            {"order": "runtime", "nodes": {}, "errors": {}},
+            {"order": "hip", "nodes": {}, "errors": {}},
+            {"order": "pci_bus", "nodes": {"node-a": [{"exporter_index": -1, "identity": "A"}]}, "errors": {}},
+            {"order": "pci_bus", "nodes": {"node-a": [{"exporter_index": 0, "identity": ""}]}, "errors": {}},
+            {"order": "pci_bus", "nodes": {"node-a": [{"exporter_index": 0}]}, "errors": {}},
+            {"order": "pci_bus", "nodes": {"node-a": []}, "errors": {}},
+            {
+                "order": "pci_bus",
+                "nodes": {"node-a": [{"exporter_index": 1, "identity": "A"}, {"exporter_index": 1, "identity": "B"}]},
+                "errors": {},
+            },
+            {"order": "pci_bus", "nodes": {}, "errors": {"node-a": ""}},
+            {
+                "order": "pci_bus",
+                "nodes": {"node-a": [{"exporter_index": 0, "identity": "A"}]},
+                "errors": {"node-a": "GPU index order probe exited 1"},
+            },
         ],
-        ids=["missing-error", "empty-order", "negative-index", "empty-identity", "missing-identity", "empty-error"],
+        ids=[
+            "missing-errors",
+            "runtime-order",
+            "unknown-order",
+            "negative-index",
+            "empty-identity",
+            "missing-identity",
+            "empty-node",
+            "not-a-permutation",
+            "empty-error",
+            "read-and-failed",
+        ],
     )
     def test_rejects_a_malformed_record(self, raw):
         with pytest.raises((TypeError, ValueError)):
             GpuIndexOrder.from_dict(raw)
+
+
+class TestDeviceOrdinal:
+    def test_only_translated_devices_carry_their_ordinal(self):
+        processes = [*THREE_DEP2_PREFILL, _worker("node-b", range(8), 0, mode="decode")]
+
+        devices = build_expected_devices(processes, {"node-a": MI355X_EXPORTER_INDEX})
+
+        assert {(d.hostname, d.gpu_index): d.device_ordinal for d in devices if d.hostname == "node-a"} == {
+            ("node-a", index): ordinal for ordinal, index in enumerate(MI355X_EXPORTER_INDEX[:6])
+        }
+        decode = [device for device in devices if device.hostname == "node-b"]
+        assert {device.device_ordinal for device in decode} == {None}
+        assert "device_ordinal" not in decode[0].to_dict()
+        assert devices[0].to_dict()["device_ordinal"] == 1
 
 
 def test_every_index_order_has_a_probe():

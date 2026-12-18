@@ -176,6 +176,7 @@ def validate_power_artifacts(
     observed = derive_observed_devices(rows)
     devices = validate_devices(expected_devices, observed, worker_identity, gpu_index_order)
     failures += [f"{reason} (device identity/topology)" for reason in devices.reason_codes]
+    failures += _check_gpu_index_order(expected_devices, gpu_index_order)
 
     artifact_errors: list[ArtifactError] = []
     validations = validate_expected_windows(
@@ -633,14 +634,42 @@ def _expected_devices(manifest: dict[str, Any]) -> list[ExpectedDevice]:
         if not isinstance(raw_assignments, list) or not raw_assignments:
             raise ValueError(f"assignments is not a non-empty list: {raw_assignments!r}")
         assignments = tuple(_parse_assignment(assignment) for assignment in raw_assignments)
+        ordinal = entry.get("device_ordinal")
         devices.append(
             ExpectedDevice(
                 hostname=_text(entry["hostname"], "hostname"),
                 gpu_index=_whole(entry["gpu_index"], "gpu_index", minimum=0),
                 assignments=assignments,
+                device_ordinal=None if ordinal is None else _whole(ordinal, "device_ordinal", minimum=0),
             )
         )
     return devices
+
+
+def _check_gpu_index_order(expected_devices: Sequence[ExpectedDevice], order: GpuIndexOrder | None) -> list[str]:
+    """The planned devices must be keyed exactly as the recorded index order places them.
+
+    The record is present only for a non-runtime order (``GpuIndexOrder.from_dict``
+    rejects ``runtime``). A device on a node the order read carries its
+    ``device_ordinal``, and that ordinal's recorded exporter index is the
+    device's ``gpu_index``; every other device keeps its ordinal as its index.
+    """
+    failures = []
+    read = {} if order is None else order.nodes
+    for device in expected_devices:
+        gpus = read.get(device.hostname)
+        where = f"{device.hostname}/{device.gpu_index}"
+        if gpus is None:
+            if device.device_ordinal is not None:
+                failures.append(f"expected device {where} has a device_ordinal but no index order read its node")
+        elif device.device_ordinal is None or device.device_ordinal >= len(gpus):
+            failures.append(f"expected device {where} has no device_ordinal on a node the index order read")
+        elif gpus[device.device_ordinal].exporter_index != device.gpu_index:
+            failures.append(
+                f"expected device {where} (ordinal {device.device_ordinal}) disagrees with gpu_index_order, "
+                f"which places that ordinal at {gpus[device.device_ordinal].exporter_index}"
+            )
+    return failures
 
 
 def _check_topology(

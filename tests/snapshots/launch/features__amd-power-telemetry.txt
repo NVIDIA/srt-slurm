@@ -160,7 +160,7 @@ command: |
         if props.get("simd_count", 0) == 0:
             continue
         domain, location = props["domain"], props["location_id"]
-        bdf = "%04x:%02x:%02x.%x" % (domain, location >> 8, (location >> 3) & 0x1F, location & 0x7)
+        bdf = "%04x:%02x:%02x.0" % (domain, location >> 8, (location >> 3) & 0x1F)
         with open(os.path.join(pci, bdf, "serial_number")) as handle:
             gpus.append([domain, location, handle.read().strip()])
     print(json.dumps(gpus))

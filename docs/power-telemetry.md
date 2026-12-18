@@ -178,19 +178,25 @@ order: a node with idle GPUs, or with GPUs split between workers. A node one
 worker fills is the same device set under any numbering and is not probed. The
 step reads each KFD GPU node's PCI address and that device's PCI
 `serial_number` (`/sys/class/kfd/kfd/topology/nodes/*/properties`,
-`/sys/bus/pci/devices/<bdf>/serial_number`). Every planned device is keyed by
-the PCI rank of its GPU, and `manifest.json` records each ordinal's exporter
-index and serial under `gpu_index_order`. The exporter always starts, so GPU
-samples and Tachometer do not depend on the probe.
+`/sys/bus/pci/devices/<bdf>/serial_number`). Every planned device on a node
+that was read is keyed by the PCI rank of its GPU and keeps its
+`device_ordinal` in `expected_devices`; `manifest.json` records each probed
+ordinal's exporter index and serial under `gpu_index_order.nodes`, and each node
+that could not be read under `gpu_index_order.errors`. All steps share one 60 s
+budget, and one failed node does not stop the others. The exporter always
+starts, so GPU samples and Tachometer do not depend on the probe.
+Compute-partitioned GPUs (DPX, CPX, ...) have several KFD nodes per PCI device;
+the probe rejects such a node, so run the GPUs unpartitioned (SPX).
 
 Publication checks the mapping against the samples. A sampled GPU whose
 `identity` differs from the serial the probe read for that index is
 `gpu_index_order_mismatch`, so `identity` must be the label that carries the PCI
-serial number (`serial_number` for rocm/device-metrics-exporter). An order that
-could not be read is `gpu_index_order_unknown`: a probe failed, ran past the one
-60 s budget all nodes share, or found fewer GPUs than planned. Under
-`telemetry.required` the preflight fails the job instead, before any server
-starts.
+serial number (`serial_number` for rocm/device-metrics-exporter). Any node in
+`gpu_index_order.errors` makes the run `gpu_index_order_unknown`: its probe
+failed or timed out, found no GPUs, found a partitioned GPU, or found fewer GPUs
+than planned. Under `telemetry.required` the preflight fails the job instead,
+before any server starts, naming every failed node. The offline validator also
+checks that every `device_ordinal` agrees with the recorded order.
 
 ### Example: a `kind: custom` exporter
 

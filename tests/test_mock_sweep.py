@@ -663,3 +663,91 @@ def test_trtllm_aggregate_runs_complete_sa_bench_lifecycle_without_router(tmp_pa
     assert not (output_dir / "logs" / "service_nats.out").exists()
     assert not (output_dir / "logs" / "ser.yaml").exists()
     assert not any((output_dir / "logs").glob("*_frontend_*.out"))
+
+
+def _pci_bus_power_config(*, required: bool) -> dict:
+    """Two 2-GPU workers on an 8-GPU node: the plan depends on how the exporter numbers GPUs."""
+    config = deepcopy(MINIMAL_CONFIG)
+    config["name"] = "mock-gpu-index-order"
+    config["roles"] = {"agg": {"nodes": 1, "workers": 2, "gpus": 2}}
+    config["benchmark"] = {"type": "custom", "command": "echo fake-benchmark", "concurrencies": [1]}
+    config["telemetry"] = {
+        "enabled": True,
+        "required": required,
+        "startup_timeout_seconds": 0.5,
+        "request_timeout_seconds": 0.1,
+        "dcgm_exporter": {
+            "container_image": "docker://rocm/device-metrics-exporter:v1.5.2",
+            "command": "/home/amd/tools/entrypoint.sh",
+            "port": 5000,
+            "kind": "custom",
+            "gpu_labels": {"index": "gpu_id", "identity": "serial_number", "index_order": "pci_bus"},
+            "gpu_metrics": {"power": {"metric": "gpu_power_usage", "scope": "amd"}},
+        },
+    }
+    return config
+
+
+def _run_pci_bus_sweep(tmp_path: Path, *, required: bool, probe) -> tuple[int, Path, list[dict]]:
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(yaml.safe_dump(_pci_bus_power_config(required=required)))
+    output_dir = tmp_path / "outputs" / "42050"
+    launches: list[dict] = []
+    exit_code = run_mock_sweep(
+        config_path=cfg,
+        output_dir=output_dir,
+        job_id="42050",
+        options=MockOptions(
+            child_duration_s=0.05, phase_pause_s=0.01, on_srun=launches.append, gpu_index_order_probe=probe
+        ),
+    )
+    return exit_code, output_dir / "logs", launches
+
+
+def _launched_from(launches: list[dict], module: str) -> list[dict]:
+    return [launch for launch in launches if launch["launched_from"] == f"srtctl.cli.mixins.{module}"]
+
+
+def test_mock_sweep_required_gpu_index_order_failure_stops_before_any_server(tmp_path: Path) -> None:
+    exit_code, log_dir, launches = _run_pci_bus_sweep(tmp_path, required=True, probe=lambda node: ("[]\n", 0))
+
+    assert exit_code == 1
+    first = json.loads((log_dir / "failures.jsonl").read_text().splitlines()[0])
+    assert first["code"] == "telemetry_required_failed"
+    assert first["error"] == "gpu_index_order: mock-node-01: no KFD GPU nodes reported"
+    assert first["cause"]["producer"] == "gpu_index_order"
+    probes = _launched_from(launches, "telemetry_stage")
+    assert [launch["step_name"] for launch in probes] == ["power_gpu_index_order_mock-node-01"]
+    assert _launched_from(launches, "worker_stage") == []
+    assert not (log_dir / "power").exists()
+
+
+def test_mock_sweep_best_effort_gpu_index_order_failure_still_samples_but_cannot_publish(tmp_path: Path) -> None:
+    exit_code, log_dir, launches = _run_pci_bus_sweep(tmp_path, required=False, probe=lambda node: ("", 1))
+
+    assert exit_code == 0
+    assert _launched_from(launches, "worker_stage"), "workers start after a best-effort probe failure"
+    exporters = [launch for launch in _launched_from(launches, "telemetry_stage") if not launch.get("step_name")]
+    assert [launch["container_image"] for launch in exporters] == ["docker://rocm/device-metrics-exporter:v1.5.2"]
+    manifest = json.loads((log_dir / "power" / "manifest.json").read_text())
+    assert manifest["gpu_index_order"] == {
+        "order": "pci_bus",
+        "nodes": {},
+        "errors": {"mock-node-01": "GPU index order probe exited 1"},
+    }
+    assert "gpu_index_order_unknown" in manifest["reason_codes"]
+    assert manifest["publication_valid"] is False
+
+
+def test_mock_sweep_signal_during_the_gpu_index_order_probe_leaves_no_power_dir(tmp_path: Path) -> None:
+    """The signal handler cleans up and exits; the probe runs before any power session exists."""
+
+    def interrupted(node: str) -> tuple[str, int]:
+        raise SystemExit(1)
+
+    with pytest.raises(SystemExit):
+        _run_pci_bus_sweep(tmp_path, required=True, probe=interrupted)
+
+    log_dir = tmp_path / "outputs" / "42050" / "logs"
+    assert not (log_dir / "power").exists()
+    assert not any(log_dir.glob("*_agg_w*.out")), "no worker started"

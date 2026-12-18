@@ -6,6 +6,7 @@
 import json
 import re
 import subprocess
+import threading
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -17,7 +18,7 @@ from marshmallow import ValidationError
 
 from srtctl.backends import SGLangBackend, TRTLLMBackend, VLLMBackend
 from srtctl.cli.mixins.frontend_stage import FrontendTopology
-from srtctl.cli.mixins.telemetry_stage import NodeProbe, TelemetryStageMixin
+from srtctl.cli.mixins.telemetry_stage import NodeProbe, NodeProbesStopped, TelemetryStageMixin
 from srtctl.contract.failures import FailureCode, SrtFailure
 from srtctl.core.power.contract import Reason
 from srtctl.core.power.device_order import GPU_INDEX_ORDER_STEP_PREFIX
@@ -1985,7 +1986,7 @@ AMD_PCI_BUS_EXPORTER = TelemetryExporterConfig(
 PREFILL_3XDEP2 = [_worker("node-a", (2 * k, 2 * k + 1), mode="prefill", index=k) for k in range(3)]
 DECODE_DEP8 = _worker("node-b", range(8), mode="decode")
 PROBE_FAILURES = [
-    ({"node-a": MI355X_PROBE_OUTPUT}, {"node-a": 127}, "GPU index order probe exited 127 on node-a"),
+    ({"node-a": MI355X_PROBE_OUTPUT}, {"node-a": 127}, "GPU index order probe exited 127"),
     ({"node-a": "[]\n"}, None, "no KFD GPU nodes reported"),
     ({"node-a": json.dumps([[0, 0x7500, "SN75"]])}, None, "node-a reports 1 GPUs; GPU 1 is planned"),
 ]
@@ -2069,8 +2070,52 @@ class TestGpuIndexOrderPreflight:
                     for index, bus in zip(MI355X_EXPORTER_INDEX, MI355X_KFD_BUSES, strict=True)
                 ]
             },
-            "error": None,
+            "errors": {},
         }
+        ordinals = {
+            device["gpu_index"]: device.get("device_ordinal")
+            for device in manifest["expected_devices"]
+            if device["hostname"] == "node-a"
+        }
+        assert [ordinals[index] for index in (0, 1, 2, 3, 4, 7)] == [1, 3, 2, 0, 5, 4]
+        assert not any("device_ordinal" in device for device in manifest["expected_devices"][6:])
+
+    def test_one_failed_node_keeps_the_others_order_and_every_error(self, tmp_path):
+        harness = _pci_bus_harness(
+            tmp_path,
+            [*PREFILL_3XDEP2, *[_worker(node, (0, 1), mode="prefill", index=3) for node in ("node-c", "node-d")]],
+            required=False,
+        )
+        outputs = {"node-a": MI355X_PROBE_OUTPUT, "node-c": "[]\n", "node-d": MI355X_PROBE_OUTPUT}
+
+        with patch(
+            "srtctl.cli.mixins.telemetry_stage.start_srun_process",
+            side_effect=_probe_srun(outputs, exit_codes={"node-d": 1}),
+        ) as srun:
+            harness.check_gpu_index_order(ProcessRegistry(job_id="12345"))
+
+        assert [name for name, _ in _launched(srun)] == [
+            f"power_gpu_index_order_{n}" for n in ("node-a", "node-c", "node-d")
+        ]
+        order = harness._gpu_index_order
+        assert order.exporter_index_by_ordinal == {"node-a": MI355X_EXPORTER_INDEX}
+        assert order.errors == {"node-c": "no KFD GPU nodes reported", "node-d": "GPU index order probe exited 1"}
+
+    def test_required_mode_names_every_failed_node(self, tmp_path):
+        harness = _pci_bus_harness(tmp_path, [_worker(node, (0, 1), mode="prefill") for node in ("node-a", "node-b")])
+
+        with (
+            patch(
+                "srtctl.cli.mixins.telemetry_stage.start_srun_process",
+                side_effect=_probe_srun({"node-a": "[]\n", "node-b": ""}, exit_codes={"node-b": 2}),
+            ),
+            pytest.raises(SrtFailure) as raised,
+        ):
+            harness.check_gpu_index_order(ProcessRegistry(job_id="12345"))
+
+        assert str(raised.value) == (
+            "gpu_index_order: node-a: no KFD GPU nodes reported; node-b: GPU index order probe exited 2"
+        )
 
     def test_a_node_one_worker_fills_is_not_probed(self, tmp_path):
         harness = _pci_bus_harness(tmp_path, [DECODE_DEP8])
@@ -2083,7 +2128,7 @@ class TestGpuIndexOrderPreflight:
 
         assert _launched(srun) == [(None, ["node-b"])]
         manifest = json.loads((tmp_path / "power" / "manifest.json").read_text())
-        assert manifest["gpu_index_order"] == {"order": "pci_bus", "nodes": {}, "error": None}
+        assert manifest["gpu_index_order"] == {"order": "pci_bus", "nodes": {}, "errors": {}}
 
     @pytest.mark.parametrize(("outputs", "exit_codes", "error"), PROBE_FAILURES, ids=PROBE_FAILURE_IDS)
     def test_required_mode_fails_the_preflight(self, tmp_path, outputs, exit_codes, error):
@@ -2094,7 +2139,7 @@ class TestGpuIndexOrderPreflight:
                 "srtctl.cli.mixins.telemetry_stage.start_srun_process",
                 side_effect=_probe_srun(outputs, exit_codes=exit_codes),
             ),
-            pytest.raises(SrtFailure, match=f"^gpu_index_order: {re.escape(error)}$") as raised,
+            pytest.raises(SrtFailure, match=f"^gpu_index_order: node-a: {re.escape(error)}$") as raised,
         ):
             harness.check_gpu_index_order(ProcessRegistry(job_id="12345"))
 
@@ -2118,7 +2163,7 @@ class TestGpuIndexOrderPreflight:
         assert outcome.publication_valid is False
         assert outcome.exit_nonzero is False
         manifest = json.loads((tmp_path / "power" / "manifest.json").read_text())
-        assert manifest["gpu_index_order"] == {"order": "pci_bus", "nodes": {}, "error": error}
+        assert manifest["gpu_index_order"] == {"order": "pci_bus", "nodes": {}, "errors": {"node-a": error}}
         report = validate_power_artifacts(power_dir=tmp_path / "power", result_root=tmp_path)
         assert f"{Reason.GPU_INDEX_ORDER_UNKNOWN} (device identity/topology)" in report.failures
 
@@ -2149,7 +2194,7 @@ class TestGpuIndexOrderPreflight:
         assert _launched(srun) == [(None, ["node-a"])]
         assert Reason.GPU_INDEX_ORDER_UNKNOWN in outcome.reason_codes
         manifest = json.loads((tmp_path / "power" / "manifest.json").read_text())
-        assert manifest["gpu_index_order"]["error"] == "the preflight did not read the GPU index order"
+        assert manifest["gpu_index_order"]["errors"] == {"node-a": "the preflight did not read the GPU index order"}
 
     @patch("srtctl.cli.mixins.telemetry_stage.start_srun_process")
     def test_a_runtime_order_exporter_runs_no_probe_and_records_no_order(self, mock_srun, tmp_path):
@@ -2185,62 +2230,89 @@ class TestNodeProbes:
             for node in ("node-a", "node-b")
         ]
 
-    def test_returns_each_node_step_log_within_one_shared_deadline(self, tmp_path):
-        timeouts = []
+    @staticmethod
+    def _hung():
+        child = MagicMock()
 
-        def waits(delay):
-            def wait(timeout):
-                timeouts.append(timeout)
-                time.sleep(delay)
-                return 0
+        def wait(timeout):
+            time.sleep(timeout)
+            raise subprocess.TimeoutExpired("probe", timeout)
 
-            return wait
+        child.wait.side_effect = wait
+        child.poll.return_value = None
+        return child
 
-        children = [MagicMock(), MagicMock()]
-        for child, delay in zip(children, (0.2, 0.0), strict=True):
-            child.wait.side_effect = waits(delay)
-            child.poll.return_value = 0
-        for probe in self._probes(tmp_path):
-            probe.log_path.write_text(f"{probe.hostname} answer\n")
-        harness = _power_harness(tmp_path, [])
-
-        with patch("srtctl.cli.mixins.telemetry_stage.start_srun_process", side_effect=children):
-            outputs = harness.run_node_probes(
-                ProcessRegistry(job_id="12345"), self._probes(tmp_path), what="test probe", timeout_seconds=5.0
-            )
-
-        assert outputs == {"node-a": "node-a answer\n", "node-b": "node-b answer\n"}
-        assert timeouts[0] <= 5.0
-        # The second probe gets what the first left of the same budget, not a fresh one.
-        assert timeouts[1] <= 5.0 - 0.2
-
-    @pytest.mark.parametrize(
-        ("first_wait", "message"),
-        [
-            ({"return_value": 1}, "^test probe exited 1 on node-a$"),
-            ({"side_effect": subprocess.TimeoutExpired("probe", 0)}, "^test probe timed out on node-a$"),
-        ],
-        ids=["failed", "timed-out"],
-    )
-    def test_a_failed_probe_terminates_every_probe_still_running(self, tmp_path, first_wait, message):
-        first = MagicMock()
-        first.wait.configure_mock(**first_wait)
-        first.poll.return_value = 1 if "return_value" in first_wait else None
-        second = MagicMock()
-        second.poll.return_value = None
+    def test_a_failed_probe_does_not_stop_the_others(self, tmp_path):
+        failed, answered = MagicMock(), MagicMock()
+        failed.wait.return_value = failed.poll.return_value = 1
+        answered.wait.return_value = answered.poll.return_value = 0
+        (tmp_path / "node-b.out").write_text("node-b answer\n")
         harness = _power_harness(tmp_path, [])
 
         with (
-            patch("srtctl.cli.mixins.telemetry_stage.start_srun_process", side_effect=[first, second]),
+            patch("srtctl.cli.mixins.telemetry_stage.start_srun_process", side_effect=[failed, answered]),
             patch.object(ManagedProcess, "terminate") as terminate,
-            pytest.raises(ValueError, match=message),
         ):
-            harness.run_node_probes(
+            outputs, errors = harness.run_node_probes(
                 ProcessRegistry(job_id="12345"), self._probes(tmp_path), what="test probe", timeout_seconds=60.0
             )
 
-        second.wait.assert_not_called()
-        assert terminate.call_count == (1 if "return_value" in first_wait else 2)
+        assert outputs == {"node-b": "node-b answer\n"}
+        assert errors == {"node-a": "test probe exited 1"}
+        terminate.assert_not_called()
+
+    def test_probes_share_one_deadline_and_late_ones_are_terminated(self, tmp_path):
+        harness = _power_harness(tmp_path, [])
+        started = time.monotonic()
+
+        with (
+            patch("srtctl.cli.mixins.telemetry_stage.start_srun_process", side_effect=[self._hung(), self._hung()]),
+            patch.object(ManagedProcess, "terminate") as terminate,
+        ):
+            outputs, errors = harness.run_node_probes(
+                ProcessRegistry(job_id="12345"), self._probes(tmp_path), what="test probe", timeout_seconds=1.0
+            )
+
+        # Two hung probes on one 1 s budget, not 1 s each.
+        assert time.monotonic() - started < 1.8
+        assert outputs == {}
+        assert errors == {node: "test probe timed out after 1s" for node in ("node-a", "node-b")}
+        assert terminate.call_count == 2
+
+    def test_a_stopping_job_ends_the_wait_and_terminates_every_probe(self, tmp_path):
+        stop_event = threading.Event()
+        threading.Timer(0.2, stop_event.set).start()
+        harness = _power_harness(tmp_path, [])
+        started = time.monotonic()
+
+        with (
+            patch("srtctl.cli.mixins.telemetry_stage.start_srun_process", side_effect=[self._hung(), self._hung()]),
+            patch.object(ManagedProcess, "terminate") as terminate,
+            pytest.raises(NodeProbesStopped),
+        ):
+            harness.run_node_probes(
+                ProcessRegistry(job_id="12345"),
+                self._probes(tmp_path),
+                what="test probe",
+                timeout_seconds=60.0,
+                stop_event=stop_event,
+            )
+
+        assert time.monotonic() - started < 2.0
+        assert terminate.call_count == 2
+
+    def test_a_stopping_job_leaves_the_order_unread_instead_of_failing_telemetry(self, tmp_path):
+        stop_event = threading.Event()
+        stop_event.set()
+        harness = _pci_bus_harness(tmp_path, [_worker("node-a", (0, 1), mode="prefill")])
+
+        with (
+            patch("srtctl.cli.mixins.telemetry_stage.start_srun_process", side_effect=[self._hung()]),
+            patch.object(ManagedProcess, "terminate"),
+        ):
+            harness.check_gpu_index_order(ProcessRegistry(job_id="12345"), stop_event)
+
+        assert harness._gpu_index_order.errors == {"node-a": "stopped before it was read"}
 
 
 class TestCpuPowerExporterLaunch:

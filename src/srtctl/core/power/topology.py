@@ -72,6 +72,9 @@ class ExpectedDevice:
     hostname: str
     gpu_index: int
     assignments: tuple[DeviceAssignment, ...]
+    # The device ordinal the workers address this GPU by, recorded only when
+    # ``gpu_index`` is a translated exporter index (``power.device_order``).
+    device_ordinal: int | None = None
 
     def __post_init__(self) -> None:
         if not self.assignments:
@@ -82,11 +85,15 @@ class ExpectedDevice:
         return (self.hostname, self.gpu_index)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "hostname": self.hostname,
             "gpu_index": self.gpu_index,
             "assignments": [assignment.to_dict() for assignment in self.assignments],
         }
+        # Only on translated devices, so runtime-order manifests stay byte-identical.
+        if self.device_ordinal is not None:
+            payload["device_ordinal"] = self.device_ordinal
+        return payload
 
 
 def build_expected_devices(
@@ -100,18 +107,23 @@ def build_expected_devices(
     the exporter index of each ordinal (``power.device_order``).
     """
     grouped: dict[DeviceKey, list[DeviceAssignment]] = {}
+    ordinals: dict[DeviceKey, int] = {}
     for process in processes:
         assignment = DeviceAssignment.from_process(process)
         order = None if exporter_index_by_ordinal is None else exporter_index_by_ordinal.get(process.node)
-        for gpu_index in sorted(process.gpu_indices):
+        for ordinal in sorted(process.gpu_indices):
+            key = (process.node, ordinal)
             if order is not None:
-                if not 0 <= gpu_index < len(order):
-                    raise ValueError(f"{process.node} reports {len(order)} GPUs; GPU {gpu_index} is planned")
-                gpu_index = order[gpu_index]
-            grouped.setdefault((process.node, gpu_index), []).append(assignment)
+                if not 0 <= ordinal < len(order):
+                    raise ValueError(f"{process.node} reports {len(order)} GPUs; GPU {ordinal} is planned")
+                key = (process.node, order[ordinal])
+                ordinals[key] = ordinal
+            grouped.setdefault(key, []).append(assignment)
 
     return [
-        ExpectedDevice(hostname=key[0], gpu_index=key[1], assignments=tuple(assignments))
+        ExpectedDevice(
+            hostname=key[0], gpu_index=key[1], assignments=tuple(assignments), device_ordinal=ordinals.get(key)
+        )
         for key, assignments in sorted(grouped.items())
     ]
 
@@ -252,8 +264,8 @@ def validate_devices(
 
 
 def _gpu_index_order_reasons(order: GpuIndexOrder, observed: Sequence[ObservedDevice]) -> tuple[str, ...]:
-    """Empty when the order was read and every sampled GPU it places carries the probed serial."""
-    if order.error is not None:
+    """Empty when every node's order was read and every sampled GPU it places carries the probed serial."""
+    if order.errors:
         return (Reason.GPU_INDEX_ORDER_UNKNOWN,)
     sampled = {device.key: device.gpu_uuids[0] for device in observed if len(device.gpu_uuids) == 1}
     for host, gpus in order.nodes.items():

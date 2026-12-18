@@ -71,6 +71,8 @@ class FakePopen:
         self.args = list(cmd)
         self._output = Path(output) if output else None
         self._duration = max(0.0, duration_s)
+        # What the child exits with once its duration is up.
+        self.planned_exit_code = 0
         self._start = time.monotonic()
         self._returncode: int | None = None
         self.stdout = None
@@ -97,10 +99,10 @@ class FakePopen:
     def _finalize(self) -> None:
         if self._returncode is not None:
             return
-        self._returncode = 0
+        self._returncode = self.planned_exit_code
         if self._output is not None:
             with self._output.open("a") as f:
-                f.write(f"[mock-srun pid={self.pid}] exit=0\n")
+                f.write(f"[mock-srun pid={self.pid}] exit={self.planned_exit_code}\n")
 
     def poll(self) -> int | None:
         if self._returncode is not None:
@@ -168,6 +170,9 @@ class MockOptions:
     serve_only: bool = False
     # Called with the orchestrator once it is built, before it runs.
     on_orchestrator: Callable[[SweepOrchestrator], None] | None = None
+    # Answers the GPU index order probe on a node: (step log text, exit code). Unset, it
+    # reports the node's GPUs already in PCI bus order and exits 0.
+    gpu_index_order_probe: Callable[[str], tuple[str, int]] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -258,18 +263,22 @@ def mock_infrastructure(*, options: MockOptions, output_dir: Path):
                 options.on_srun({**kwargs, "command": cmd, "launched_from": module})
             output = kwargs.get("output")
             duration_s = options.child_duration_s
+            exit_code = 0
             if output and (kwargs.get("step_name") or "").startswith(GPU_INDEX_ORDER_STEP_PREFIX):
-                # The KFD order probe answers at once, with GPUs already in PCI bus order,
-                # so planned GPUs keep their indices whatever the mock tick is.
+                # The KFD order probe answers at once, whatever the mock tick is; by default
+                # with GPUs already in PCI bus order, so planned GPUs keep their indices.
+                node = (kwargs.get("nodelist") or [""])[0]
+                if options.gpu_index_order_probe is not None:
+                    answer, exit_code = options.gpu_index_order_probe(node)
+                else:
+                    rows = [[0, bus << 8, f"MOCK-GPU-{bus}"] for bus in range(_MOCK_GPUS_PER_NODE)]
+                    answer = json.dumps(rows) + "\n"
                 Path(output).parent.mkdir(parents=True, exist_ok=True)
-                rows = [[0, bus << 8, f"MOCK-GPU-{bus}"] for bus in range(_MOCK_GPUS_PER_NODE)]
-                Path(output).write_text(json.dumps(rows) + "\n")
+                Path(output).write_text(answer)
                 duration_s = 0.0
-            return FakePopen(
-                cmd=cmd,
-                output=output,
-                duration_s=duration_s,
-            )
+            child = FakePopen(cmd=cmd, output=output, duration_s=duration_s)
+            child.planned_exit_code = exit_code
+            return child
 
         return f"{module}.start_srun_process", _fake_srun
 

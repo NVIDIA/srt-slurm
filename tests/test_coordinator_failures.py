@@ -242,7 +242,7 @@ def _sequential_start(tmp_path):
         (_clock_sync, "clock_sync_check: node0", FailureCode.TELEMETRY_REQUIRED_FAILED),
         (
             _gpu_index_order,
-            "gpu_index_order: GPU index order probe exited 127 on node1",
+            "gpu_index_order: node1: GPU index order probe exited 127",
             FailureCode.TELEMETRY_REQUIRED_FAILED,
         ),
         (_sequential_start, "did not become healthy", FailureCode.HEALTH_CHECK_TIMEOUT),

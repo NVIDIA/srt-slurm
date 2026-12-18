@@ -897,7 +897,7 @@ class SweepOrchestrator(
 
                 # Stage 0c: an exporter that numbers GPUs in PCI bus order needs each
                 # partly used node's KFD order before samples can be joined to the plan.
-                self.check_gpu_index_order(registry)
+                self.check_gpu_index_order(registry, stop_event)
 
             # Stage 1: the discovery plane (etcd, NATS) as services. Implied by the
             # dynamo frontend; static/direct frontends imply nothing here.

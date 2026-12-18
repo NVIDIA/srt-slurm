@@ -130,7 +130,9 @@ class BenchmarkStageMixin:
         """Backend worker processes."""
         raise NotImplementedError
 
-    def capture_power_worker_identity(self, registry: "ProcessRegistry") -> None:
+    def capture_power_worker_identity(
+        self, registry: "ProcessRegistry", stop_event: "threading.Event | None" = None
+    ) -> None:
         """Record the GPUs each worker holds for power telemetry (TelemetryStageMixin)."""
         raise NotImplementedError
 
@@ -455,7 +457,7 @@ class BenchmarkStageMixin:
 
         logger.info("Server is healthy")
         if self.config.telemetry.enabled and self.config.telemetry.dcgm_exporter is not None:
-            self.capture_power_worker_identity(registry)
+            self.capture_power_worker_identity(registry, stop_event)
         write_server_ready_marker(self.runtime.log_dir)
 
         # Identity verification: compare recipe identity against runtime fingerprints
