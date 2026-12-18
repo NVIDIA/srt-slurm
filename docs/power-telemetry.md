@@ -122,7 +122,7 @@ default). The cluster key `default_power_telemetry` decides:
 - `auto` (the default): the recipe's `resources.gpu_type`, else the cluster
   `default_gpu_type`, must be an NVIDIA type (`NVIDIA_GPU_TYPES` in
   `src/srtctl/core/config.py`: `a100`, `h100`, `h200`, `h20`, `b200`, `b300`, `gb200`,
-  `gb300`, `l4`, `l40s`, `rtx5090`, `rtx6000pro`, `vrnvl72`). Other or unset types get
+  `gb300`, `l4`, `l40s`, `rtx5090`, `rtx6000pro`, `vr200`, `vrnvl72`). Other or unset types get
   nothing, with an INFO line for an unrecognised type.
 - `enabled`: every recipe gets it, whatever its `gpu_type`.
 - `disabled`: no recipe gets it.

@@ -122,7 +122,9 @@ DECISION_LOGGER = "srtctl.core.power_default"
 
 
 class TestDetection:
-    @pytest.mark.parametrize("gpu_type", ["gb300", "gb200", "b200", "b300", "h100", "h200", "GB300", " h100 "])
+    @pytest.mark.parametrize(
+        "gpu_type", ["gb300", "gb200", "b200", "b300", "h100", "h200", "vr200", "GB300", " h100 ", "VR200"]
+    )
     def test_an_nvidia_gpu_type_without_telemetry_gets_the_default(self, gpu_type):
         resolved = resolve_config_with_defaults(_recipe(gpu_type), _cluster())
         assert resolved["telemetry"] == {

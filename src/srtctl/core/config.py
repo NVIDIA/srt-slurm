@@ -211,6 +211,7 @@ NVIDIA_GPU_TYPES: frozenset[str] = frozenset(
         "l40s",
         "rtx5090",
         "rtx6000pro",
+        "vr200",
         "vrnvl72",
     }
 )
