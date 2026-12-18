@@ -5048,12 +5048,14 @@ class TestDirectVllmMultiNode:
         The flag matters under DP: without it vLLM defaults to one API server per
         DP rank and then disables throughput/KV-cache stat logging.
         """
-        leader, worker = self._make_processes(["node0", "node1"])
+        from dataclasses import replace
         from pathlib import Path
         from unittest.mock import MagicMock, patch
 
         from srtctl.backends import VLLMBackend
 
+        # endpoints_to_processes allocates the DP RPC port of a pool that spans nodes.
+        leader, worker = (replace(process, dp_rpc_port=8400) for process in self._make_processes(["node0", "node1"]))
         backend = VLLMBackend(
             roles={
                 "agg": RoleConfig(
@@ -5087,6 +5089,8 @@ class TestDirectVllmMultiNode:
         assert leader_cmd[leader_cmd.index("--api-server-count") + 1] == "1"
         assert "--api-server-count" not in worker_cmd
         assert worker_cmd[worker_cmd.index("--data-parallel-size") + 1] == "16"
+        assert leader_cmd[leader_cmd.index("--data-parallel-rpc-port") + 1] == "8400"
+        assert worker_cmd[worker_cmd.index("--data-parallel-rpc-port") + 1] == "8400"
 
     def test_direct_vllm_single_node_keeps_api_server_count(self):
         """Single-node jobs have no headless rank, so the recipe value is untouched."""
