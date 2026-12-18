@@ -24,6 +24,12 @@ from srtctl.core.power.contract import (
     UtilizationMetric,
 )
 
+# Orders an exporter's ``gpu_index_label`` can number a node's GPUs in.
+# ``runtime``: the device ordinal srt-slurm allocates by (DCGM's ``gpu``).
+# ``pci_bus``: ascending PCI address (amd-smi, rocm/device-metrics-exporter ``gpu_id``).
+GPU_INDEX_ORDER_RUNTIME = "runtime"
+GPU_INDEX_ORDER_PCI_BUS = "pci_bus"
+
 # Power telemetry's DCGM template: 100ms NVML sampling is its purpose (dense power
 # curves inside sa-bench measurement windows). Never used for tachometer.
 DCGM_EXPORTER_COMMAND_TEMPLATE = "dcgm-exporter --collect-interval=100 --address :{port}"
@@ -34,7 +40,9 @@ class PowerMetricMapping:
     """One exporter's mapping onto the fixed GPU power artifact.
 
     ``gpu_index_label`` must carry the node-local device index srt-slurm
-    allocates by (the same index the worker sees in its visible-devices mask).
+    allocates by (the same index the worker sees in its visible-devices mask),
+    unless ``gpu_index_order`` says it numbers GPUs in another order that
+    srt-slurm translates the plan into (see ``power.device_order``).
     ``gpu_identity_label`` must be stable for one physical device across the run
     and distinct between devices; it fills the ``gpu_uuid`` column.
     ``instance_labels`` mark samples for logical sub-devices (MIG instances,
@@ -51,6 +59,7 @@ class PowerMetricMapping:
     utilization_metrics: tuple[UtilizationMetric, ...] = ()
     instance_labels: tuple[str, ...] = ()
     temperature_metric: str | None = None
+    gpu_index_order: str = GPU_INDEX_ORDER_RUNTIME
 
 
 DCGM_POWER_MAPPING = PowerMetricMapping(

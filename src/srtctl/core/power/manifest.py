@@ -17,6 +17,7 @@ from srtctl.core.power.contract import (
     SCHEMA_VERSION,
     dedupe,
 )
+from srtctl.core.power.device_order import GpuIndexOrder
 from srtctl.core.power.identity import WorkerIdentityProof
 from srtctl.core.power.mapping import DCGM_POWER_MAPPING, PowerMetricMapping
 from srtctl.core.power.samples import ObservedDevice
@@ -118,6 +119,8 @@ class PowerManifest:
     expected_devices: list[ExpectedDevice]
     expected_windows: list[ExpectedWindow]
     worker_identity_proof: WorkerIdentityProof | None = None
+    # Set only for an exporter whose index order is not the runtime's.
+    gpu_index_order: GpuIndexOrder | None = None
     producer_git_commit: str | None = None
     mapping: PowerMetricMapping = DCGM_POWER_MAPPING
     status: str = STATUS_STARTING
@@ -148,6 +151,13 @@ class PowerManifest:
         self._terminal_committed = True
 
     def to_dict(self) -> dict[str, Any]:
+        payload = self._to_dict()
+        # Omitted for the runtime order so those manifests stay byte-identical.
+        if self.gpu_index_order is not None:
+            payload["gpu_index_order"] = self.gpu_index_order.to_dict()
+        return payload
+
+    def _to_dict(self) -> dict[str, Any]:
         return {
             "schema_version": SCHEMA_VERSION,
             "producer": PRODUCER,

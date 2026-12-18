@@ -20,6 +20,7 @@ from marshmallow import ValidationError
 from srtctl.cli.mixins.telemetry_stage import TelemetryStageMixin, resolve_exporter_command
 from srtctl.core.config import resolve_config_with_defaults
 from srtctl.core.power.contract import MANIFEST_FILENAME, UTILIZATION_METRICS, Reason
+from srtctl.core.power.device_order import GpuIndexOrder
 from srtctl.core.power.manifest import DcgmExporterIdentity, ExpectedWindow, PowerManifest
 from srtctl.core.power.mapping import DCGM_EXPORTER_COMMAND_TEMPLATE, DCGM_POWER_MAPPING, TACHOMETER_SCRAPE
 from srtctl.core.power.parser import parse_power_scrape
@@ -206,7 +207,7 @@ class _FakeResponse:
 
 
 class TestSessionWithAmdExporter:
-    def _session(self, tmp_path, body):
+    def _session(self, tmp_path, body, *, expected_devices=None, gpu_index_order=None):
         settings = PowerSessionSettings(
             power_dir=tmp_path / "logs" / "power",
             log_dir=tmp_path / "logs",
@@ -224,10 +225,11 @@ class TestSessionWithAmdExporter:
         )
         session = PowerTelemetrySession(
             settings=settings,
-            expected_devices=build_expected_devices([_worker(gpus=range(2))]),
+            expected_devices=expected_devices or build_expected_devices([_worker(gpus=range(2))]),
             expected_windows=[ExpectedWindow("sa-bench", 4)],
             nodes=["node-a"],
             endpoints=[PowerEndpoint("node-a", "http://node-a:5000/metrics")],
+            gpu_index_order=gpu_index_order,
         )
         session.initialize()
         with patch("srtctl.core.power.session.requests.get", return_value=_FakeResponse(body)):
@@ -255,6 +257,30 @@ class TestSessionWithAmdExporter:
         outcome = session.stop_and_finalize()
         assert Reason.GPU_UUID_CHANGED in outcome.reason_codes
         assert outcome.publication_valid is False
+
+    def test_a_pci_bus_plan_joins_each_worker_to_the_serial_of_its_gpu(self, tmp_path):
+        """Ordinals 0-3 sit at gpu_id 2, 0, 3, 1: each worker is joined to the GPU it ran on."""
+        order = {"node-a": (2, 0, 3, 1)}
+        workers = [_worker(gpus=(0, 1), mode="prefill", index=0), _worker(gpus=(2, 3), mode="prefill", index=1)]
+        session = self._session(
+            tmp_path,
+            _amd_body(count=4),
+            expected_devices=build_expected_devices(workers, order),
+            gpu_index_order=GpuIndexOrder(order="pci_bus", exporter_index_by_ordinal=order),
+        )
+        outcome = session.stop_and_finalize()
+
+        manifest = json.loads((session.power_dir / MANIFEST_FILENAME).read_text())
+        serial = {d["gpu_index"]: d["gpu_uuids"][0] for d in manifest["observed_devices"]}
+        worker_serials = sorted(
+            (d["assignments"][0]["worker_index"], serial[d["gpu_index"]]) for d in manifest["expected_devices"]
+        )
+        assert worker_serials == [(0, "SN0"), (0, "SN2"), (1, "SN1"), (1, "SN3")]
+        assert manifest["gpu_index_order"]["exporter_index_by_ordinal"] == {"node-a": [2, 0, 3, 1]}
+        device_reasons = {Reason.UNEXPECTED_DEVICE, Reason.EXPECTED_DEVICE_MISSING, Reason.GPU_UUID_CHANGED}
+        assert not device_reasons & set(outcome.reason_codes)
+        report = validate_power_artifacts(power_dir=session.power_dir, result_root=tmp_path / "logs")
+        assert not [failure for failure in report.failures if "device identity/topology" in failure]
 
     def test_offline_validator_accepts_the_recorded_metric_and_requires_one(self, tmp_path):
         session = self._session(tmp_path, _amd_body(count=2))
@@ -302,6 +328,21 @@ class TestSchema:
         del fields["kind"]
         with pytest.raises(ValidationError, match="`gpu_labels` needs `kind: custom`"):
             TelemetryExporterConfig.Schema().load(fields)
+
+    def test_index_order_defaults_to_the_runtime_and_pci_bus_reaches_the_mapping(self):
+        assert AMD.gpu_index_order == DCGM_POWER_MAPPING.gpu_index_order == "runtime"
+        labels = {**AMD_GPU_CONFIG["gpu_labels"], "index_order": "pci_bus"}
+        exporter = TelemetryExporterConfig.Schema().load(
+            {**AMD_GPU_CONFIG, "container_image": AMD_IMAGE, "port": 5000, "command": "x", "gpu_labels": labels}
+        )
+        assert exporter.power_mapping.gpu_index_order == "pci_bus"
+
+    def test_an_unknown_index_order_is_rejected_at_load(self):
+        labels = {**AMD_GPU_CONFIG["gpu_labels"], "index_order": "hip"}
+        with pytest.raises(ValidationError, match="index_order"):
+            TelemetryExporterConfig.Schema().load(
+                {**AMD_GPU_CONFIG, "container_image": AMD_IMAGE, "port": 5000, "command": "x", "gpu_labels": labels}
+            )
 
     def test_unset_optional_metrics_leave_their_columns_empty(self):
         exporter = TelemetryExporterConfig.Schema().load(

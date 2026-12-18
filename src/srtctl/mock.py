@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 from srtctl.core.log_spool import redirect_output
+from srtctl.core.power.device_order import GPU_INDEX_ORDER_STEP_PREFIX
 from srtctl.core.slurm import AllocationShrink
 
 if TYPE_CHECKING:
@@ -137,6 +138,10 @@ class FakePopen:
 # ---------------------------------------------------------------------------
 # MockOptions and the fake srun factory.
 # ---------------------------------------------------------------------------
+
+
+# GPUs a mocked node reports to hardware probes; more than any recipe plans on one node.
+_MOCK_GPUS_PER_NODE = 64
 
 
 @dataclass
@@ -251,9 +256,14 @@ def mock_infrastructure(*, options: MockOptions, output_dir: Path):
                 kwargs = {**kwargs, "output": redirect_output(kwargs["output"])}
             if options.on_srun is not None:
                 options.on_srun({**kwargs, "command": cmd, "launched_from": module})
+            output = kwargs.get("output")
+            if output and (kwargs.get("step_name") or "").startswith(GPU_INDEX_ORDER_STEP_PREFIX):
+                # The KFD order probe sees GPUs already in PCI bus order, so planned GPUs keep their indices.
+                Path(output).parent.mkdir(parents=True, exist_ok=True)
+                Path(output).write_text(json.dumps([[0, bus << 8] for bus in range(_MOCK_GPUS_PER_NODE)]) + "\n")
             return FakePopen(
                 cmd=cmd,
-                output=kwargs.get("output"),
+                output=output,
                 duration_s=options.child_duration_s,
             )
 

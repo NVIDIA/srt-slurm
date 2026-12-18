@@ -138,6 +138,8 @@ class Reason:
     ENDPOINT_HTTP_ERROR = "endpoint_http_error"
     ENDPOINT_PARSE_ERROR = "endpoint_parse_error"
     ENDPOINT_RESOLUTION_FAILED = "endpoint_resolution_failed"
+    # A pci_bus exporter's index order could not be read, so no planned GPU has an exporter index.
+    GPU_INDEX_ORDER_UNKNOWN = "gpu_index_order_unknown"
     POWER_METRIC_MISSING = "power_metric_missing"
     DUPLICATE_POWER_METRIC = "duplicate_power_metric"
     SAMPLES_CSV_MISSING = "samples_csv_missing"
@@ -202,6 +204,7 @@ STARTUP_FAILURE_REASONS = (
     Reason.EXPORTER_STARTUP_TIMEOUT,
     Reason.EXPORTER_LAUNCH_FAILED,
     Reason.ENDPOINT_RESOLUTION_FAILED,
+    Reason.GPU_INDEX_ORDER_UNKNOWN,
 )
 
 

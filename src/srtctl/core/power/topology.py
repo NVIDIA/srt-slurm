@@ -88,12 +88,25 @@ class ExpectedDevice:
         }
 
 
-def build_expected_devices(processes: Sequence[Process]) -> list[ExpectedDevice]:
-    """Map every allocated backend process onto the GPUs it occupies."""
+def build_expected_devices(
+    processes: Sequence[Process],
+    exporter_index_by_ordinal: Mapping[str, Sequence[int]] | None = None,
+) -> list[ExpectedDevice]:
+    """Map every allocated backend process onto the GPUs it occupies.
+
+    Devices are keyed by the exporter's GPU index. That is the planned device
+    ordinal unless ``exporter_index_by_ordinal`` gives, per node, the exporter
+    index of each ordinal (``power.device_order``).
+    """
     grouped: dict[DeviceKey, list[DeviceAssignment]] = {}
     for process in processes:
         assignment = DeviceAssignment.from_process(process)
+        order = None if exporter_index_by_ordinal is None else exporter_index_by_ordinal[process.node]
         for gpu_index in sorted(process.gpu_indices):
+            if order is not None:
+                if not 0 <= gpu_index < len(order):
+                    raise ValueError(f"{process.node} reports {len(order)} GPUs; GPU {gpu_index} is planned")
+                gpu_index = order[gpu_index]
             grouped.setdefault((process.node, gpu_index), []).append(assignment)
 
     return [

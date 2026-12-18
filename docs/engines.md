@@ -27,6 +27,7 @@ default_gpu_exporter:
   gpu_labels:
     index: gpu_id
     identity: serial_number
+    index_order: pci_bus
   gpu_metrics:
     power:
       metric: gpu_power_usage

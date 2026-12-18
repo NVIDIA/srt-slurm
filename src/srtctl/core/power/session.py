@@ -36,6 +36,7 @@ from srtctl.core.power.contract import (
     dedupe,
     sha256_file,
 )
+from srtctl.core.power.device_order import GpuIndexOrder
 from srtctl.core.power.diagnostics import ScrapeDiagnostics
 from srtctl.core.power.identity import WorkerIdentityProof
 from srtctl.core.power.manifest import (
@@ -124,6 +125,7 @@ class PowerTelemetrySession:
         expected_windows: Sequence[ExpectedWindow],
         nodes: Sequence[str],
         endpoints: Sequence[PowerEndpoint] | None = None,
+        gpu_index_order: GpuIndexOrder | None = None,
     ):
         self._settings = settings
         self._nodes = list(nodes)
@@ -163,6 +165,7 @@ class PowerTelemetrySession:
             dcgm_exporter=_exporter_identity(settings),
             expected_devices=expected_device_list,
             expected_windows=list(expected_windows),
+            gpu_index_order=gpu_index_order,
         )
 
     @property

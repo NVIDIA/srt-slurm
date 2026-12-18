@@ -28,6 +28,7 @@ default_time_limit: "04:00:00"
 #   gpu_labels:
 #     index: gpu_id
 #     identity: serial_number
+#     index_order: pci_bus                      # gpu_id counts GPUs by PCI bus, not ROCm device order
 #   gpu_metrics:
 #     power:
 #       metric: gpu_power_usage

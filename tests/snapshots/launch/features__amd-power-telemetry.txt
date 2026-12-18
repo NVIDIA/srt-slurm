@@ -1,6 +1,6 @@
 # examples/features/amd-power-telemetry.yaml
 # exit_code: 0
-# srun calls: 10
+# srun calls: 11
 
 ## <unnamed>
 nodelist: node-01
@@ -206,6 +206,28 @@ srun_export_env:
 use_bash_wrapper: False
 command: |
     /bin/node_exporter --web.listen-address=:9101 --collector.disable-defaults --collector.cpu --collector.infiniband --collector.meminfo --collector.processes --collector.stat --collector.vmstat --collector.pressure --collector.meminfo_numa '--collector.vmstat.fields=^(oom_kill|pgpg|pswp|pgsteal|pg.*fault).*'
+
+## power_gpu_index_order_node-01
+nodelist: node-01
+output: <output>/logs/power/power_gpu_index_order_node-01.out
+use_bash_wrapper: False
+command: |
+    python3 -c 'import json, os, sys
+    
+    root = sys.argv[1] if len(sys.argv) > 1 else "/sys/class/kfd/kfd/topology/nodes"
+    addresses = []
+    for node in sorted((name for name in os.listdir(root) if name.isdigit()), key=int):
+        props = {}
+        with open(os.path.join(root, node, "properties")) as handle:
+            for line in handle:
+                parts = line.split()
+                if len(parts) == 2:
+                    props[parts[0]] = int(parts[1])
+        if props.get("simd_count", 0) == 0:
+            continue
+        addresses.append([props["domain"], props["location_id"]])
+    print(json.dumps(addresses))
+    '
 
 ## <unnamed>
 nodes: 3

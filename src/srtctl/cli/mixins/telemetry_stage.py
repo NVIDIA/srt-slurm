@@ -21,11 +21,22 @@ from srtctl.core.git_state import head_commit
 from srtctl.core.log_spool import live_path
 from srtctl.core.power.contract import Reason
 from srtctl.core.power.cpu_session import CpuPowerCollector, CpuPowerSessionSettings
+from srtctl.core.power.device_order import (
+    GPU_INDEX_ORDER_PROBES,
+    GPU_INDEX_ORDER_STEP_PREFIX,
+    GpuIndexOrder,
+    GpuIndexOrderProbe,
+)
 from srtctl.core.power.identity import WORKER_PROBE_SCRIPTS, WorkerGpuIdentity, WorkerIdentityProof, parse_node_probe
 from srtctl.core.power.manifest import ExpectedWindow
 from srtctl.core.power.mapping import DCGM_EXPORTER_COMMAND_TEMPLATE, TACHOMETER_SCRAPE
 from srtctl.core.power.session import PowerSessionSettings, PowerTelemetrySession
-from srtctl.core.power.topology import DeviceAssignment, build_expected_devices, build_pool_expected_devices
+from srtctl.core.power.topology import (
+    DeviceAssignment,
+    ExpectedDevice,
+    build_expected_devices,
+    build_pool_expected_devices,
+)
 from srtctl.core.processes import ManagedProcess, ProcessRegistry, list_step_ids
 from srtctl.core.schema import TelemetryExporterConfig
 from srtctl.core.slurm import start_srun_process
@@ -201,6 +212,7 @@ class TelemetryStageMixin:
         worker_nodes = self._telemetry_nodes()
         power_dir = self.runtime.log_dir / telemetry.storage_subdir
         command = resolve_exporter_command(exporter_config, DCGM_EXPORTER_COMMAND_TEMPLATE)
+        engine_devices, gpu_index_order = self.plan_engine_devices(registry, mapping.gpu_index_order, power_dir)
 
         session = PowerTelemetrySession(
             settings=PowerSessionSettings(
@@ -221,7 +233,7 @@ class TelemetryStageMixin:
                 mapping=mapping,
             ),
             expected_devices=[
-                *build_expected_devices(self.backend_processes),
+                *engine_devices,
                 *build_pool_expected_devices(self.runtime.nodes.pools, self.runtime.gpus_per_node),
             ],
             expected_windows=[
@@ -229,12 +241,17 @@ class TelemetryStageMixin:
                 for concurrency in self.config.benchmark.get_concurrency_list()
             ],
             nodes=worker_nodes,
+            gpu_index_order=gpu_index_order,
         )
         # NOTE: stored before initialize() so a raise mid-startup still leaves a finalizable session.
         self._power_session = session
         self._power_telemetry_ready = False
         session.record_clock_sync_failures(getattr(self, "_clock_sync_failures", ()))
         session.initialize()
+        if gpu_index_order is not None and gpu_index_order.error is not None:
+            # Every sample would be joined to a planned GPU by guess, so none is taken.
+            session.record_reason(Reason.GPU_INDEX_ORDER_UNKNOWN)
+            return session
         logger.info("Starting GPU power telemetry (%s, artifacts under %s)", mapping.power_metric, power_dir)
 
         def own(process: ManagedProcess) -> None:
@@ -262,6 +279,65 @@ class TelemetryStageMixin:
         else:
             logger.warning("Power collector did not reach readiness within %.1fs", telemetry.startup_timeout_seconds)
         return session
+
+    def plan_engine_devices(
+        self, registry: ProcessRegistry, index_order: str, power_dir: Path
+    ) -> tuple[list[ExpectedDevice], GpuIndexOrder | None]:
+        """The engine workers' GPUs keyed by exporter index, and how that order was read.
+
+        An exporter in the runtime's order needs nothing read. Any other order is
+        read from every engine worker node by that order's probe; a failure is
+        recorded on the returned order and the devices stay keyed by ordinal.
+        """
+        probe = GPU_INDEX_ORDER_PROBES.get(index_order)
+        if probe is None:
+            return build_expected_devices(self.backend_processes), None
+        try:
+            by_node = self.probe_gpu_index_order(registry, power_dir, probe)
+            devices = build_expected_devices(self.backend_processes, by_node)
+        except Exception as error:
+            logger.exception("GPU index order %s could not be read", index_order)
+            reason = str(error) or type(error).__name__
+            return build_expected_devices(self.backend_processes), GpuIndexOrder(order=index_order, error=reason)
+        logger.info("GPU index order %s: exporter index of each device ordinal %s", index_order, by_node)
+        return devices, GpuIndexOrder(order=index_order, exporter_index_by_ordinal=by_node)
+
+    def probe_gpu_index_order(
+        self, registry: ProcessRegistry, power_dir: Path, order_probe: GpuIndexOrderProbe
+    ) -> dict[str, tuple[int, ...]]:
+        """One bare-host probe per engine worker node, started together: each ordinal's exporter index."""
+        power_dir.mkdir(parents=True, exist_ok=True)
+        probes: list[tuple[str, ManagedProcess, Path]] = []
+        for hostname in sorted({process.node for process in self.backend_processes}):
+            step_name = f"{GPU_INDEX_ORDER_STEP_PREFIX}{hostname}"
+            log_path = power_dir / f"{step_name}.out"
+            child = start_srun_process(
+                command=["python3", "-c", order_probe.script],
+                nodelist=[hostname],
+                output=str(log_path),
+                container_image=None,
+                het_group=self.runtime.nodes.het_group_for(hostname),
+                srun_options=self.runtime.srun_options,
+                use_bash_wrapper=False,
+                step_name=step_name,
+            )
+            probe = ManagedProcess(
+                name=step_name, popen=child, node=hostname, log_file=log_path, step_name=step_name, critical=False
+            )
+            registry.add_process(probe)
+            probes.append((hostname, probe, log_path))
+
+        orders = {}
+        for hostname, probe, log_path in probes:
+            try:
+                exit_code = probe.popen.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                probe.terminate(timeout=5)
+                raise ValueError(f"GPU index order probe timed out on {hostname}") from None
+            if exit_code != 0:
+                raise ValueError(f"GPU index order probe exited {exit_code} on {hostname}")
+            orders[hostname] = order_probe.parse(live_path(log_path).read_text())
+        return orders
 
     def capture_power_worker_identity(self, registry: ProcessRegistry) -> None:
         """Record which GPU UUIDs each worker step holds, once the server is healthy.

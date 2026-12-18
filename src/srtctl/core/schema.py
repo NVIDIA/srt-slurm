@@ -1977,6 +1977,10 @@ class GpuLabelsConfig:
     identity: str
     # Labels marking logical sub-device samples (MIG instances, partitions); such samples are dropped.
     instance: list[str] = field(default_factory=list)
+    # How `index` numbers a node's GPUs: `runtime` (the device ordinal srt-slurm allocates by, as
+    # DCGM's `gpu` label does) or `pci_bus` (ascending PCI address, as rocm/device-metrics-exporter's
+    # `gpu_id` does). `pci_bus` reads each worker node's KFD topology to place planned ROCm devices.
+    index_order: Literal["runtime", "pci_bus"] = "runtime"
 
     Schema: ClassVar[type[Schema]] = Schema
 
@@ -2101,6 +2105,7 @@ class TelemetryExporterConfig:
             ),
             instance_labels=tuple(labels.instance),
             temperature_metric=metrics.temperature.metric if metrics.temperature is not None else None,
+            gpu_index_order=labels.index_order,
         )
 
 

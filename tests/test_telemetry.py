@@ -18,12 +18,16 @@ from srtctl.cli.mixins.frontend_stage import FrontendTopology
 from srtctl.cli.mixins.telemetry_stage import TelemetryStageMixin
 from srtctl.core.power.contract import Reason
 from srtctl.core.power.topology import build_expected_devices
+from srtctl.core.power.validate_artifacts import validate_power_artifacts
 from srtctl.core.processes import ProcessRegistry
 from srtctl.core.schema import (
     BenchmarkConfig,
     CpuPowerConfig,
     CpuPowerExporterConfig,
     FrontendConfig,
+    GpuLabelsConfig,
+    GpuMetricsConfig,
+    GpuPowerMetricConfig,
     ModelConfig,
     ObservabilityConfig,
     PlacementConfig,
@@ -1962,6 +1966,151 @@ class TestPoolExpectedDevices:
                 ],
             },
         ]
+
+
+# rocm/device-metrics-exporter numbers GPUs by PCI bus; KFD (HIP) order differs on MI355X.
+AMD_PCI_BUS_EXPORTER = TelemetryExporterConfig(
+    container_image="amd-exporter",
+    port=19500,
+    command="/home/amd/tools/entrypoint.sh",
+    kind="custom",
+    gpu_labels=GpuLabelsConfig(index="gpu_id", identity="serial_number", index_order="pci_bus"),
+    gpu_metrics=GpuMetricsConfig(power=GpuPowerMetricConfig(metric="gpu_power_usage", scope="amd")),
+)
+# PCI addresses of node-a's GPUs in KFD node order: ordinal k sits at exporter index (3, 0, 2, 1, 7, 4, 6, 5)[k].
+KFD_ADDRESSES = json.dumps([[0, bus << 8] for bus in (0x75, 0x05, 0x65, 0x15, 0xF5, 0x85, 0xE5, 0x95)])
+
+
+def _pci_bus_harness(tmp_path, processes, *, required=True):
+    harness = _power_harness(tmp_path, processes)
+    harness.config = _make_config(
+        telemetry=_dcgm_power(
+            startup_timeout_seconds=0.2,
+            request_timeout_seconds=0.1,
+            collector_join_timeout_seconds=3.0,
+            required=required,
+            dcgm_exporter=AMD_PCI_BUS_EXPORTER,
+        ),
+        benchmark=_sa_bench(),
+    )
+    return harness
+
+
+def _srun_with_order_probe(outputs, *, exit_code=0):
+    """Order probes write ``outputs[node]`` and exit with ``exit_code``; the exporter keeps running."""
+
+    def srun(**kwargs):
+        if not (kwargs.get("step_name") or "").startswith("power_gpu_index_order_"):
+            return _running_exporter()
+        Path(kwargs["output"]).write_text(outputs[kwargs["nodelist"][0]])
+        probe = MagicMock()
+        probe.wait.return_value = exit_code
+        probe.poll.return_value = exit_code
+        return probe
+
+    return srun
+
+
+class TestGpuIndexOrderProbe:
+    """A pci_bus exporter's indices are read per engine node before sampling, never assumed."""
+
+    def test_planned_ordinals_are_keyed_by_the_exporter_index_of_their_gpu(self, tmp_path):
+        processes = [
+            _worker("node-a", (0, 1), mode="prefill", index=0),
+            _worker("node-a", (2, 3), mode="prefill", index=1),
+            _worker("node-a", (4, 5), mode="prefill", index=2),
+            _worker("node-b", range(8), mode="decode"),
+        ]
+        harness = _pci_bus_harness(tmp_path, processes)
+        identity = json.dumps([[0, bus << 8] for bus in range(8)])
+
+        with patch(
+            "srtctl.cli.mixins.telemetry_stage.start_srun_process",
+            side_effect=_srun_with_order_probe({"node-a": KFD_ADDRESSES, "node-b": identity}),
+        ) as srun:
+            session = harness.start_power_telemetry(ProcessRegistry(job_id="12345"))
+        session.stop_and_finalize()
+
+        probes = [call.kwargs for call in srun.call_args_list if call.kwargs.get("step_name")]
+        assert [(probe["nodelist"], probe["container_image"]) for probe in probes] == [
+            (["node-a"], None),
+            (["node-b"], None),
+        ]
+        manifest = json.loads((tmp_path / "power" / "manifest.json").read_text())
+        planned = [
+            (device["hostname"], device["gpu_index"], device["assignments"][0]["worker_index"])
+            for device in manifest["expected_devices"]
+            if device["hostname"] == "node-a"
+        ]
+        # Ordinal 5 (worker 2) is exporter GPU 4, and exporter GPU 5 is no worker's.
+        assert planned == [
+            ("node-a", 0, 0),
+            ("node-a", 1, 1),
+            ("node-a", 2, 1),
+            ("node-a", 3, 0),
+            ("node-a", 4, 2),
+            ("node-a", 7, 2),
+        ]
+        assert manifest["gpu_index_order"] == {
+            "order": "pci_bus",
+            "exporter_index_by_ordinal": {"node-a": [3, 0, 2, 1, 7, 4, 6, 5], "node-b": list(range(8))},
+            "error": None,
+        }
+
+    @pytest.mark.parametrize(
+        ("output", "exit_code", "error"),
+        [
+            (KFD_ADDRESSES, 1, "GPU index order probe exited 1 on node-a"),
+            ("[]\n", 0, "no KFD GPU nodes reported"),
+            (json.dumps([[0, 0x7500]]), 0, "node-a reports 1 GPUs; GPU 1 is planned"),
+        ],
+        ids=["probe-failed", "no-kfd-gpus", "fewer-gpus-than-planned"],
+    )
+    def test_an_unreadable_order_samples_nothing_and_blocks_publication(self, tmp_path, output, exit_code, error):
+        harness = _pci_bus_harness(tmp_path, [_worker("node-a", (0, 1))])
+
+        with patch(
+            "srtctl.cli.mixins.telemetry_stage.start_srun_process",
+            side_effect=_srun_with_order_probe({"node-a": output}, exit_code=exit_code),
+        ) as srun:
+            session = harness.start_power_telemetry(ProcessRegistry(job_id="12345"))
+        outcome = session.stop_and_finalize()
+
+        assert [call.kwargs.get("step_name") for call in srun.call_args_list] == ["power_gpu_index_order_node-a"]
+        assert harness.power_telemetry_blocks_benchmark() is True
+        assert Reason.GPU_INDEX_ORDER_UNKNOWN in outcome.reason_codes
+        assert outcome.status == "failed"
+        assert outcome.publication_valid is False
+        manifest = json.loads((tmp_path / "power" / "manifest.json").read_text())
+        assert manifest["gpu_index_order"] == {"order": "pci_bus", "exporter_index_by_ordinal": {}, "error": error}
+        report = validate_power_artifacts(power_dir=tmp_path / "power", result_root=tmp_path)
+        assert report.ok is False
+
+    def test_best_effort_mode_keeps_the_benchmark_running(self, tmp_path):
+        harness = _pci_bus_harness(tmp_path, [_worker("node-a", (0, 1))], required=False)
+
+        with patch(
+            "srtctl.cli.mixins.telemetry_stage.start_srun_process",
+            side_effect=_srun_with_order_probe({"node-a": ""}, exit_code=1),
+        ):
+            session = harness.start_power_telemetry(ProcessRegistry(job_id="12345"))
+        outcome = session.stop_and_finalize()
+
+        assert harness.power_telemetry_blocks_benchmark() is False
+        assert outcome.publication_valid is False
+        assert outcome.exit_nonzero is False
+
+    @patch("srtctl.cli.mixins.telemetry_stage.start_srun_process")
+    def test_a_runtime_order_exporter_runs_no_probe_and_records_no_order(self, mock_srun, tmp_path):
+        mock_srun.return_value = _running_exporter()
+        harness = _power_harness(tmp_path, [_worker("node-a", (0, 1))])
+
+        session = harness.start_power_telemetry(ProcessRegistry(job_id="12345"))
+        session.stop_and_finalize()
+
+        assert mock_srun.call_count == 1
+        assert mock_srun.call_args.kwargs.get("step_name") is None
+        assert "gpu_index_order" not in json.loads((tmp_path / "power" / "manifest.json").read_text())
 
 
 class TestCpuPowerExporterLaunch:

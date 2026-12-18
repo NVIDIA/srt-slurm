@@ -46,6 +46,8 @@ telemetry:
     gpu_labels:
       index: gpu_id
       identity: serial_number
+      # gpu_id numbers GPUs by PCI bus; ROCm device ordinals follow KFD order.
+      index_order: pci_bus
     gpu_metrics:
       power:
         metric: gpu_power_usage
