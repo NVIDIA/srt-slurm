@@ -247,10 +247,22 @@ def decided_telemetry_block(
         **copy.deepcopy(NVIDIA_POWER_DEFAULT),
         **tuning,
         "enabled": telemetry.enabled,
-        "dcgm_exporter": None if exporter is None else TelemetryExporterConfig.Schema().dump(exporter),
-        "cpu_power_exporter": None if cpu_exporter is None else CpuPowerExporterConfig.Schema().dump(cpu_exporter),
+        "dcgm_exporter": None if exporter is None else _set_fields(TelemetryExporterConfig.Schema().dump(exporter)),
+        "cpu_power_exporter": (
+            None if cpu_exporter is None else _set_fields(CpuPowerExporterConfig.Schema().dump(cpu_exporter))
+        ),
         "origin": TELEMETRY_ORIGIN_NVIDIA_DEFAULT,
     }
+
+
+def _set_fields(exporter: Mapping[str, Any]) -> dict[str, Any]:
+    """An exporter dump without its unset fields.
+
+    Every optional exporter field defaults to ``None``, so leaving it out loads the same exporter;
+    written out it would be a blank ``command:`` line in the runtime config. A dropped leg is a
+    whole exporter set to null, which ``runtime_config_text`` still writes explicitly.
+    """
+    return {key: value for key, value in exporter.items() if value is not None}
 
 
 def runtime_config_text(recipe_text: str, config: SrtConfig, decision: PowerDefaultDecision) -> str:

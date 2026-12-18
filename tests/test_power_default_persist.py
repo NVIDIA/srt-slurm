@@ -182,6 +182,9 @@ def _assert_job_keeps_the_decision(
         for key in ("dcgm_exporter", "cpu_power_exporter"):
             if block[key] is None:
                 assert f"\n  {key}: null\n" in text, text  # spelled out, not an empty `key:`
+            else:
+                # Only the exporter's set fields: no blank `command:` / `binary:` lines.
+                assert None not in block[key].values(), block[key]
     else:
         assert block == {"enabled": False}
 
