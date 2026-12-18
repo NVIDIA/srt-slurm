@@ -485,7 +485,7 @@ class ProcessRegistry:
         with self._lock:
             return len(self._failed_processes) > 0
 
-    def cleanup(self) -> None:
+    def cleanup(self) -> bool:
         """Stop every registered process: SIGTERM to a whole tier at once, wait, escalate, next tier.
 
         Within a tier the signal goes out in reverse registration order without
@@ -495,6 +495,7 @@ class ProcessRegistry:
         and a tier is fully stopped before the next is signalled, so nothing is
         left deregistering from a plane that has already gone away.
         """
+        clean = True
         with self._lock:
             running = [proc for proc in self._processes.values() if proc.is_running]
             logger.info("Cleaning up %d processes (%d running)...", len(self._processes), len(running))
@@ -506,12 +507,15 @@ class ProcessRegistry:
                     try:
                         proc.request_stop(step_ids)
                     except Exception as e:  # noqa: BLE001
+                        clean = False
                         logger.warning("Failed to signal %s: %s", proc.name, e)
                 for proc in group:
                     try:
                         proc.await_stop()
                     except Exception as e:  # noqa: BLE001
+                        clean = False
                         logger.warning("Failed to stop %s: %s", proc.name, e)
+            return clean and not any(proc.is_running for proc in running)
 
     def print_failure_details(self, tail_lines: int = 50) -> None:
         """Print detailed failure information including log tails.

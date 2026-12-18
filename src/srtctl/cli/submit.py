@@ -1076,6 +1076,10 @@ def validate_setup(srtctl_source: Path, config: SrtConfig | None = None) -> None
         )
 
 
+def _tasks_per_node(config: SrtConfig) -> int:
+    return config.resources.gpus_per_node if config.backend.get_srun_config().launch_per_endpoint else 1
+
+
 def generate_minimal_sbatch_script(
     config: SrtConfig,
     config_path: Path,
@@ -1084,6 +1088,7 @@ def generate_minimal_sbatch_script(
     runtime_config_filename: str = "config.yaml",
     serve_only: bool = False,
     staged_config_dir: Path | None = None,
+    shared_allocation: bool = False,
 ) -> str:
     """Generate minimal sbatch script that calls the Python orchestrator.
 
@@ -1161,6 +1166,10 @@ def generate_minimal_sbatch_script(
         job_name=job_name,
         total_nodes=total_nodes,
         het_components=het_components,
+        tasks_per_node=_tasks_per_node(config),
+        shared_render=shlex.quote(str(staged_config_dir.resolve()))
+        if shared_allocation and staged_config_dir
+        else None,
         gpus_per_node=config.resources.gpus_per_node,
         backend_type=config.backend_type,
         account=config.slurm.account or os.environ.get("SLURM_ACCOUNT", "default"),
@@ -1329,6 +1338,87 @@ def _write_launch_plan(
         console.print(f"[yellow]⚠ {LAUNCH_PLAN_FILENAME} not written:[/] {exc}")
 
 
+def _job_metadata(
+    config: SrtConfig, job_id: str | None, *, serve_only: bool = False, tags: list[str] | None = None
+) -> dict[str, Any]:
+    metadata: dict[str, Any] = {
+        "version": "2.0",
+        "orchestrator": True,
+        "job_id": job_id,
+        "job_name": get_job_name(config),
+        "generated_at": datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+        # Model info
+        "model": {
+            "path": config.model.path,
+            "container": config.model.container,
+            "precision": config.model.precision,
+        },
+        # Resource allocation
+        "resources": {
+            "gpu_type": config.resources.gpu_type,
+            "gpus_per_node": config.resources.gpus_per_node,
+            "prefill_nodes": config.topology.prefill_nodes,
+            "decode_nodes": config.topology.decode_nodes,
+            "agg_nodes": config.topology.agg_nodes,
+            "prefill_workers": config.topology.num_prefill,
+            "decode_workers": config.topology.num_decode,
+            "agg_workers": config.topology.num_agg,
+            "gpus_per_prefill": config.topology.gpus_per_prefill,
+            "gpus_per_decode": config.topology.gpus_per_decode,
+            "gpus_per_agg": config.topology.gpus_per_agg,
+        },
+        # Backend and frontend
+        "backend_type": config.backend_type,
+        "frontend_type": config.frontend.type,
+        # Benchmark config
+        "benchmark": {
+            "type": config.benchmark.type,
+            "isl": config.benchmark.isl,
+            "osl": config.benchmark.osl,
+        },
+    }
+    if serve_only:
+        metadata["serve_only"] = True
+    if tags:
+        metadata["tags"] = tags
+    if config.setup_script:
+        metadata["setup_script"] = config.setup_script
+
+    return metadata
+
+
+def _shared_allocation(config: SrtConfig) -> dict[str, Any]:
+    """Export the homogeneous header requirements for an external allocation owner."""
+    cluster = load_cluster_config()
+    if cluster is None or not get_launcher().supports_shared_allocation or render_placement(config)["heterogeneous"]:
+        raise ValueError("--shared-allocation requires a valid cluster config and a homogeneous Slurm job")
+    if cluster.get("release_nodes_before_postprocess") or config.host_setup.commands or config.host_setup.teardown:
+        raise ValueError("Shared jobs cannot release nodes early or change host state with host_setup")
+    if config.reuse_container or any(
+        "container-name" in options
+        for options in (config.srun_options, *(r.srun_options for r in config.roles.values()))
+    ):
+        raise ValueError("Disable reuse_container and named containers for shared jobs")
+    reporting = config.reporting
+    if cluster.get("reporting") or (reporting and (reporting.s3 or reporting.status or reporting.ai_analysis)):
+        raise ValueError("Disable cluster reporting, status, S3 and analysis for shared jobs")
+    if config.output.spool_dir:
+        raise ValueError("Shared jobs require distinct log directories without output.spool_dir")
+    if config.environment.keys() & {"SRTSLURM_CONFIG", "SRTCTL_OUTPUT_DIR", "SRTCTL_SOURCE_DIR", "SLURM_JOB_ID"}:
+        raise ValueError("Shared jobs cannot override the cluster, output, source or job identity")
+    return {
+        "account": config.slurm.account,
+        "partition": config.slurm.partition,
+        "time_limit": config.slurm.time_limit,
+        "ntasks_per_node": _tasks_per_node(config),
+        "gpus_per_node": config.resources.gpus_per_node,
+        "request_gpus": cluster["use_gpus_per_node_directive"],
+        "exclusive": cluster["use_exclusive_sbatch_directive"],
+        "segment": cluster["use_segment_sbatch_directive"],
+        "directives": config.sbatch_directives,
+    }
+
+
 def _render_to_dir(
     render_dir: Path,
     script_content: str,
@@ -1339,6 +1429,7 @@ def _render_to_dir(
     runtime_config_text: str | None,
     srtctl_source: Path,
     serve_only: bool = False,
+    shared_allocation: bool = False,
 ) -> str:
     """Write the sbatch script, the recipe(s) it stages, and its launch plan into render_dir.
 
@@ -1361,6 +1452,14 @@ def _render_to_dir(
     script_path.write_text(script_content)
     script_path.chmod(0o755)
     placement = {**render_placement(config), "script": str(script_path.resolve())}
+    if shared_allocation:
+        placement.update(
+            schema_version=2,
+            allocation=_shared_allocation(config),
+            metadata=_job_metadata(config, None),
+            concurrencies=config.benchmark.get_concurrency_list(),
+            srtctl_source=str(srtctl_source.resolve()),
+        )
     (render_dir / "render.json").write_text(json.dumps(placement, indent=2) + "\n")
     _write_launch_plan(
         render_dir,
@@ -1387,6 +1486,7 @@ def submit_with_orchestrator(
     runtime_config_text: str | None = None,
     serve_only: bool = False,
     render_dir: Path | None = None,
+    shared_allocation: bool = False,
 ) -> str | None:
     """Submit job using the new Python orchestrator.
 
@@ -1415,6 +1515,8 @@ def submit_with_orchestrator(
         None for dry_run.
     """
 
+    if shared_allocation and (render_dir is None or serve_only or source_config_path or setup_script):
+        raise ValueError("Shared allocation requires a plain rendered benchmark recipe")
     if config is None:
         config = load_config(config_path)
     # An invalid srtslurm.yaml port_bases stops dry-run and apply here, not the job after it has queued.
@@ -1437,6 +1539,7 @@ def submit_with_orchestrator(
             runtime_config_filename=runtime_config_filename,
             serve_only=serve_only,
             staged_config_dir=render_dir,
+            shared_allocation=shared_allocation,
         )
 
     # Identity validation (inline, <1s) — runs for both dry-run and submit
@@ -1492,6 +1595,7 @@ def submit_with_orchestrator(
             runtime_config_text=resolved_runtime_config_text,
             srtctl_source=srtctl_source,
             serve_only=serve_only,
+            shared_allocation=shared_allocation,
         )
 
     # Write script to temp file
@@ -1537,49 +1641,7 @@ def submit_with_orchestrator(
         if git_sources:
             write_git_state_snapshot(job_output_dir / GIT_STATE_FILENAME, git_sources)
 
-        # Build comprehensive job metadata
-        metadata: dict[str, Any] = {
-            "version": "2.0",
-            "orchestrator": True,
-            "job_id": job_id,
-            "job_name": job_name,
-            "generated_at": datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
-            # Model info
-            "model": {
-                "path": config.model.path,
-                "container": config.model.container,
-                "precision": config.model.precision,
-            },
-            # Resource allocation
-            "resources": {
-                "gpu_type": config.resources.gpu_type,
-                "gpus_per_node": config.resources.gpus_per_node,
-                "prefill_nodes": config.topology.prefill_nodes,
-                "decode_nodes": config.topology.decode_nodes,
-                "agg_nodes": config.topology.agg_nodes,
-                "prefill_workers": config.topology.num_prefill,
-                "decode_workers": config.topology.num_decode,
-                "agg_workers": config.topology.num_agg,
-                "gpus_per_prefill": config.topology.gpus_per_prefill,
-                "gpus_per_decode": config.topology.gpus_per_decode,
-                "gpus_per_agg": config.topology.gpus_per_agg,
-            },
-            # Backend and frontend
-            "backend_type": config.backend_type,
-            "frontend_type": config.frontend.type,
-            # Benchmark config
-            "benchmark": {
-                "type": config.benchmark.type,
-                "isl": config.benchmark.isl,
-                "osl": config.benchmark.osl,
-            },
-        }
-        if serve_only:
-            metadata["serve_only"] = True
-        if tags:
-            metadata["tags"] = tags
-        if config.setup_script:
-            metadata["setup_script"] = config.setup_script
+        metadata = _job_metadata(config, job_id, serve_only=serve_only, tags=tags)
 
         with (
             reraise_as(FailureCode.METADATA_WRITE_FAILED, OSError),
@@ -1656,6 +1718,7 @@ def submit_single(
     enforce_preflight: bool = True,
     serve_only: bool = False,
     render_dir: Path | None = None,
+    shared_allocation: bool = False,
 ) -> str | None:
     """Submit a single job from YAML config.
 
@@ -1709,6 +1772,7 @@ def submit_single(
         runtime_config_text=runtime_config_text,
         serve_only=serve_only,
         render_dir=render_dir,
+        shared_allocation=shared_allocation,
     )
 
 
@@ -2010,7 +2074,9 @@ def is_override_config(config_path: Path) -> bool:
 
 
 @contextlib.contextmanager
-def materialize_config_path(config_path: Path, overrides: Sequence[Any] = (), *, pin_sources: bool = False):
+def materialize_config_path(
+    config_path: Path, overrides: Sequence[Any] = (), *, pin_sources: bool = False, strict_sources: bool = False
+):
     """Stage stdin-backed, --set/--unset-modified, or source-pinned configs to a temporary YAML file.
 
     Overrides are applied to the raw document (comments preserved) before any
@@ -2054,7 +2120,7 @@ def materialize_config_path(config_path: Path, overrides: Sequence[Any] = (), *,
         if pin_sources and "source" in payload:
             from srtctl.core.source import pin_source_revs
 
-            pinned = pin_source_revs(document)
+            pinned = pin_source_revs(document, strict=strict_sources)
             for entry in pinned:
                 logger.info("Pinned source: %s", entry)
             _pinned_sources.extend(pinned)
@@ -2498,6 +2564,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     add_common_args(render_parser)
     render_parser.add_argument("--to", type=Path, required=True, dest="render_dir", help="Directory to render into")
+    render_parser.add_argument(
+        "--shared-allocation",
+        action="store_true",
+        help="Export resolved Slurm requirements and require verified cleanup inside an inherited allocation",
+    )
     render_parser.add_argument("--setup-script", type=str, help="Custom setup script in configs/")
     render_parser.add_argument(
         "--serve-only",
@@ -2782,6 +2853,7 @@ def _run():
     render_dir: Path | None = getattr(args, "render_dir", None)
     mock_mode = bool(getattr(args, "mock_mode", False))
     serve_only = bool(getattr(args, "serve_only", False))
+    shared_allocation = bool(getattr(args, "shared_allocation", False))
 
     # Always rebind the module console on each invocation so json-mode prose
     # goes to stderr and non-json prose returns to stdout. Save the original
@@ -2999,9 +3071,19 @@ def _run():
         with (
             contextlib.nullcontext() if config_path.is_dir() else _report.item(recipe_path=str(config_path)),
             materialize_config_path(
-                config_path, overrides, pin_sources=args.command == "apply"
+                config_path,
+                overrides,
+                pin_sources=args.command == "apply" or shared_allocation,
+                strict_sources=shared_allocation,
             ) as effective_config_path,
         ):
+            if shared_allocation and (
+                serve_only
+                or selector
+                or args.setup_script
+                or (effective_config_path.is_file() and is_override_config(effective_config_path))
+            ):
+                raise InvocationError("--shared-allocation requires a concrete benchmark recipe without CLI setup")
             if not effective_config_path.exists():
                 raise InvocationError(f"Config not found: {config_path}")
 
@@ -3133,6 +3215,7 @@ def _run():
                         enforce_preflight=enforce_preflight,
                         serve_only=serve_only,
                         render_dir=render_dir,
+                        shared_allocation=shared_allocation,
                     )
         # Mock-mode post-submit: spawn the detached orchestrator worker so the
         # real SweepOrchestrator runs against the output_dir that submit just
