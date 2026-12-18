@@ -151,14 +151,7 @@ class PowerManifest:
         self._terminal_committed = True
 
     def to_dict(self) -> dict[str, Any]:
-        payload = self._to_dict()
-        # Omitted for the runtime order so those manifests stay byte-identical.
-        if self.gpu_index_order is not None:
-            payload["gpu_index_order"] = self.gpu_index_order.to_dict()
-        return payload
-
-    def _to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema_version": SCHEMA_VERSION,
             "producer": PRODUCER,
             "producer_version": PRODUCER_VERSION,
@@ -198,3 +191,7 @@ class PowerManifest:
             "clock_sync_failures": list(self.clock_sync_failures),
             "reason_codes": list(dedupe(self.reason_codes)),
         }
+        # Omitted for a runtime-order exporter so those manifests stay byte-identical.
+        if self.gpu_index_order is not None:
+            payload["gpu_index_order"] = self.gpu_index_order.to_dict()
+        return payload

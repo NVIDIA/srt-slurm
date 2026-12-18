@@ -148,23 +148,13 @@ gpu_metrics:
     metric: gpu_junction_temperature
 ```
 
-- `gpu_labels.index` must carry the node-local GPU index srt-slurm allocates by;
-  `identity` must be stable per physical GPU (it fills `gpu_uuid`); samples
-  carrying an `instance` label (MIG instances, partitions) are dropped.
-- `gpu_labels.index_order` says how `index` numbers a node's GPUs. `runtime`
-  (the default, DCGM's `gpu`) is the device ordinal srt-slurm allocates by: the
-  `--device-ids` value and the visible-devices mask index. `pci_bus` is
-  ascending PCI address, which is how amd-smi and rocm/device-metrics-exporter
-  number `gpu_id`. ROCm numbers devices in KFD topology order, which can differ:
-  on one MI355X node, ROCm device 0 was `gpu_id` 3. With `pci_bus`, srt-slurm
-  runs `power_gpu_index_order_<node>` on every engine worker node before the
-  exporter starts. That bare-host step reads the PCI address of each KFD GPU node
-  (`/sys/class/kfd/kfd/topology/nodes/*/properties`), and every planned device is
-  keyed by its exporter index. `manifest.json` records the mapping under
-  `gpu_index_order`. If a node cannot be read, no exporter is launched and the run
-  records `gpu_index_order_unknown`, so samples are never joined to the wrong
-  GPU: required telemetry fails startup, and best-effort telemetry publishes no
-  power.
+- `gpu_labels.index` must carry the node-local GPU index srt-slurm allocates by,
+  or number GPUs in the order `index_order` names; `identity` must be stable per
+  physical GPU (it fills `gpu_uuid`); samples carrying an `instance` label (MIG
+  instances, partitions) are dropped.
+- `gpu_labels.index_order` says how `index` numbers a node's GPUs: `runtime`
+  (the default, DCGM's `gpu`) or `pci_bus`; see
+  [GPU index order](#gpu-index-order).
 - `gpu_metrics.power` is required and `scope` is recorded as `power_scope`.
   `gpu_util` (percent), `sm_active` (DCGM's SM-active fraction, 0-1; map only a
   metric with that meaning and range) and `temperature` (Celsius) are optional; their
@@ -173,6 +163,34 @@ gpu_metrics:
 The artifact layout is identical for every exporter. `manifest.json` records
 `source_metric`, `power_scope`, `utilization_metrics` and `temperature_metric`, so a consumer can tell
 the measurement boundaries apart without the config.
+
+### GPU index order
+
+`runtime` is the device ordinal srt-slurm allocates by: the `--device-ids` value
+and the visible-devices mask index. `pci_bus` is ascending PCI address, which is
+how amd-smi and rocm/device-metrics-exporter number `gpu_id`. ROCm numbers
+devices in KFD topology order, which can differ: on one MI355X node, ROCm device
+0 was `gpu_id` 3. Set `index_order: pci_bus` for that exporter.
+
+With `pci_bus`, the preflight (before any server starts) runs a bare-host step,
+`power_gpu_index_order_<node>`, on each engine node whose plan depends on the
+order: a node with idle GPUs, or with GPUs split between workers. A node one
+worker fills is the same device set under any numbering and is not probed. The
+step reads each KFD GPU node's PCI address and that device's PCI
+`serial_number` (`/sys/class/kfd/kfd/topology/nodes/*/properties`,
+`/sys/bus/pci/devices/<bdf>/serial_number`). Every planned device is keyed by
+the PCI rank of its GPU, and `manifest.json` records each ordinal's exporter
+index and serial under `gpu_index_order`. The exporter always starts, so GPU
+samples and Tachometer do not depend on the probe.
+
+Publication checks the mapping against the samples. A sampled GPU whose
+`identity` differs from the serial the probe read for that index is
+`gpu_index_order_mismatch`, so `identity` must be the label that carries the PCI
+serial number (`serial_number` for rocm/device-metrics-exporter). An order that
+could not be read is `gpu_index_order_unknown`: a probe failed, ran past the one
+60 s budget all nodes share, or found fewer GPUs than planned. Under
+`telemetry.required` the preflight fails the job instead, before any server
+starts.
 
 ### Example: a `kind: custom` exporter
 

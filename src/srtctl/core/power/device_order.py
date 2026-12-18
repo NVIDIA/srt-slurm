@@ -9,119 +9,166 @@ which need not be PCI bus order. ``rocm/device-metrics-exporter`` labels
 ``gpu_id`` in amd-smi order, which is PCI bus order. On a node where the two
 orders differ, ordinal ``k`` and ``gpu_id`` ``k`` are different GPUs.
 
-A ``pci_bus`` exporter (``gpu_labels.index_order``) therefore gets one bare-host
-probe per engine worker node before sampling starts. The probe reads the PCI
-address of every KFD GPU node in node order, and the planned ordinals become
-the exporter indices of those addresses. Sources (pinned):
+For a ``pci_bus`` exporter (``gpu_labels.index_order``) the preflight runs one
+bare-host probe on every engine worker node whose plan depends on the order.
+The probe reads each KFD GPU node's PCI address and serial number in node
+order. Planned ordinals are keyed by the PCI rank of their GPU, and the
+finalizer checks every sampled GPU's identity label against the probed serial
+(``topology.validate_devices``). Sources, at the versions the pinned exporter
+v1.5.2 (ROCm 10.0) ships:
 
 - ROCr surfaces a GPU agent for every KFD node with ``NumFComputeCores != 0``,
   in node order, and an integer ``ROCR_VISIBLE_DEVICES`` entry is that ordinal
-  (``kfdIdx``): https://github.com/ROCm/rocm-systems/blob/1b5dd734b42147cf3cf748b762f95f3f37086791/projects/rocr-runtime/runtime/hsa-runtime/core/runtime/amd_topology.cpp#L415-L446
-- libhsakmt reads ``NumFComputeCores`` from the ``simd_count`` property:
-  https://github.com/ROCm/rocm-systems/blob/1b5dd734b42147cf3cf748b762f95f3f37086791/projects/rocr-runtime/libhsakmt/src/topology.c#L886-L887
+  (``kfdIdx``): https://github.com/ROCm/rocm-systems/blob/6b0e43f341195e203754e08f850e437ff2fc09f9/projects/rocr-runtime/runtime/hsa-runtime/core/runtime/amd_topology.cpp#L402-L441
+- libhsakmt reads ``NumFComputeCores`` from ``simd_count``, and skips a node
+  whose render device it may not open (EPERM):
+  https://github.com/ROCm/rocm-systems/blob/6b0e43f341195e203754e08f850e437ff2fc09f9/projects/rocr-runtime/libhsakmt/src/topology.c#L1182-L1183
+  https://github.com/ROCm/rocm-systems/blob/6b0e43f341195e203754e08f850e437ff2fc09f9/projects/rocr-runtime/libhsakmt/src/topology.c#L830-L836
 - The kernel writes ``location_id`` as ``pci_dev_id()`` (bus << 8 | devfn) and
   ``domain`` as the PCI domain:
   https://github.com/torvalds/linux/blob/05441d697f7f9a927264f4058cbbc6a03dfcac9d/drivers/gpu/drm/amd/amdkfd/kfd_topology.c#L2111-L2115
-- amd-smi's device list is sorted by that BDF:
-  https://github.com/ROCm/rocm-systems/blob/1b5dd734b42147cf3cf748b762f95f3f37086791/projects/rocm-smi-lib/src/rocm_smi_main.cc#L322-L344
+- amd-smi's copy of rocm_smi sorts its devices by BDF:
+  https://github.com/ROCm/rocm-systems/blob/6b0e43f341195e203754e08f850e437ff2fc09f9/projects/amdsmi/rocm_smi/src/rocm_smi_main.cc#L304-L329
+- gpu-agent numbers GPUs in amd-smi processor order, and the exporter's
+  ``gpu_id`` is that index:
+  https://github.com/ROCm/gpu-agent/blob/9cee401919f8f25f7465d778fb0e4274408dc438/sw/nic/gpuagent/api/smi/amdsmi/smi_api.cc#L2127-L2165
+  https://github.com/ROCm/gpu-agent/blob/9cee401919f8f25f7465d778fb0e4274408dc438/sw/nic/gpuagent/api/gpu.cc#L185-L187
+  https://github.com/ROCm/device-metrics-exporter/blob/f41fc780b879f968368e20bb32618caf77a030ec/pkg/amdgpu/gpuagent/gpuagent_gpu_metrics.go#L1834-L1839
 """
 
 from __future__ import annotations
 
-import json
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from srtctl.core.power.identity import last_json_line
 from srtctl.core.power.mapping import GPU_INDEX_ORDER_PCI_BUS
 
 # The probe's srun step is named this prefix plus the node it reads.
 GPU_INDEX_ORDER_STEP_PREFIX = "power_gpu_index_order_"
+# One budget for every node's probe together; a probe reads a few sysfs files.
+GPU_INDEX_ORDER_TIMEOUT_SECONDS = 60.0
 
-# One JSON line: ``[[domain, location_id], ...]`` for every KFD GPU node in node
-# order. The optional argument replaces the sysfs root so tests can run it on a tree.
-# Runs on the bare host, so it stays Python 3.7 compatible. KFD refuses to show a
-# GPU node the step's device cgroup denies (EPERM), and libhsakmt then hides that
-# GPU from ROCm, so an unreadable node fails the probe instead of being skipped.
+# One JSON line: ``[[domain, location_id, serial_number], ...]`` for every KFD GPU
+# node in node order. Optional arguments replace the KFD and PCI sysfs roots so
+# tests can run it on a tree. Runs on the bare host, so it stays Python 3.7
+# compatible. KFD refuses to show a GPU node the step's device cgroup denies
+# (EPERM), and libhsakmt then hides that GPU from ROCm, so an unreadable node
+# fails the probe instead of being skipped.
 KFD_PCI_ORDER_SCRIPT = """import json, os, sys
 
-root = sys.argv[1] if len(sys.argv) > 1 else "/sys/class/kfd/kfd/topology/nodes"
-addresses = []
-for node in sorted((name for name in os.listdir(root) if name.isdigit()), key=int):
+nodes = sys.argv[1] if len(sys.argv) > 1 else "/sys/class/kfd/kfd/topology/nodes"
+pci = sys.argv[2] if len(sys.argv) > 2 else "/sys/bus/pci/devices"
+gpus = []
+for node in sorted((name for name in os.listdir(nodes) if name.isdigit()), key=int):
     props = {}
-    with open(os.path.join(root, node, "properties")) as handle:
+    with open(os.path.join(nodes, node, "properties")) as handle:
         for line in handle:
             parts = line.split()
             if len(parts) == 2:
                 props[parts[0]] = int(parts[1])
     if props.get("simd_count", 0) == 0:
         continue
-    addresses.append([props["domain"], props["location_id"]])
-print(json.dumps(addresses))
+    domain, location = props["domain"], props["location_id"]
+    bdf = "%04x:%02x:%02x.%x" % (domain, location >> 8, (location >> 3) & 0x1F, location & 0x7)
+    with open(os.path.join(pci, bdf, "serial_number")) as handle:
+        gpus.append([domain, location, handle.read().strip()])
+print(json.dumps(gpus))
 """
 
-
-def parse_pci_order(raw_output: str) -> tuple[int, ...]:
-    """The exporter index of each device ordinal, from one node's probe output.
-
-    Entry ``k`` is the rank of ordinal ``k``'s PCI address among the node's GPUs.
-    The answer is the last line holding a JSON list, so launcher lines around it are ignored.
-    """
-    for line in reversed(raw_output.splitlines()):
-        try:
-            addresses = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(addresses, list):
-            break
-    else:
-        raise ValueError("the probe printed no KFD GPU address list")
-    if not addresses:
-        raise ValueError("no KFD GPU nodes reported")
-    keys = []
-    for address in addresses:
-        if (
-            not isinstance(address, list)
-            or len(address) != 2
-            or not all(isinstance(part, int) and not isinstance(part, bool) and part >= 0 for part in address)
-        ):
-            raise ValueError(f"invalid KFD GPU address: {address!r}")
-        keys.append((address[0], address[1]))
-    if len(set(keys)) != len(keys):
-        raise ValueError("two KFD GPU nodes share one PCI address")
-    by_address = sorted(range(len(keys)), key=lambda ordinal: keys[ordinal])
-    rank = {ordinal: position for position, ordinal in enumerate(by_address)}
-    return tuple(rank[ordinal] for ordinal in range(len(keys)))
+# Keyed by ``gpu_labels.index_order``; every script prints the rows ``parse_order_probe``
+# reads. The ``runtime`` order needs no probe; ``test_every_index_order_has_a_probe`` pins this.
+GPU_INDEX_ORDER_SCRIPTS: dict[str, str] = {GPU_INDEX_ORDER_PCI_BUS: KFD_PCI_ORDER_SCRIPT}
 
 
 @dataclass(frozen=True)
-class GpuIndexOrderProbe:
-    """A bare-host script, and the parser turning its output into each ordinal's exporter index."""
+class OrderedGpu:
+    """One device ordinal's GPU: its exporter index and the PCI serial number the probe read."""
 
-    script: str
-    parse: Callable[[str], tuple[int, ...]]
+    exporter_index: int
+    identity: str
 
 
-# Keyed by ``gpu_labels.index_order``; the default ``runtime`` order needs no probe.
-GPU_INDEX_ORDER_PROBES: dict[str, GpuIndexOrderProbe] = {
-    GPU_INDEX_ORDER_PCI_BUS: GpuIndexOrderProbe(script=KFD_PCI_ORDER_SCRIPT, parse=parse_pci_order),
-}
+def parse_order_probe(raw_output: str) -> tuple[OrderedGpu, ...]:
+    """Each device ordinal's GPU, from one node's probe output.
+
+    Entry ``k`` is ordinal ``k``; its exporter index is the rank of its PCI
+    address among the node's GPUs.
+    """
+    rows = last_json_line(raw_output)
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("no KFD GPU nodes reported")
+    addresses = []
+    serials = []
+    for row in rows:
+        if (
+            not isinstance(row, list)
+            or len(row) != 3
+            or not all(isinstance(part, int) and not isinstance(part, bool) and part >= 0 for part in row[:2])
+            or not _is_identity(row[2])
+        ):
+            raise ValueError(f"invalid KFD GPU row: {row!r}")
+        addresses.append((row[0], row[1]))
+        serials.append(row[2])
+    rank = {address: position for position, address in enumerate(sorted(addresses))}
+    if len(rank) != len(addresses):
+        raise ValueError("two KFD GPU nodes share one PCI address")
+    return tuple(OrderedGpu(rank[address], serial) for address, serial in zip(addresses, serials, strict=True))
 
 
 @dataclass(frozen=True)
 class GpuIndexOrder:
-    """How planned device ordinals were placed at exporter indices, or why they could not be."""
+    """Where each probed node's device ordinals sit in the exporter, or why that could not be read."""
 
     order: str
-    # Per probed node: entry ``k`` is the exporter index of device ordinal ``k``.
-    exporter_index_by_ordinal: dict[str, tuple[int, ...]] = field(default_factory=dict)
+    # Per probed node: entry ``k`` is device ordinal ``k``'s GPU.
+    nodes: dict[str, tuple[OrderedGpu, ...]] = field(default_factory=dict)
     error: str | None = None
+
+    @property
+    def exporter_index_by_ordinal(self) -> dict[str, tuple[int, ...]]:
+        return {host: tuple(gpu.exporter_index for gpu in gpus) for host, gpus in self.nodes.items()}
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "order": self.order,
-            "exporter_index_by_ordinal": {
-                host: list(indices) for host, indices in sorted(self.exporter_index_by_ordinal.items())
+            "nodes": {
+                host: [{"exporter_index": gpu.exporter_index, "identity": gpu.identity} for gpu in gpus]
+                for host, gpus in sorted(self.nodes.items())
             },
             "error": self.error,
         }
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> GpuIndexOrder:
+        """The manifest record back, or ``ValueError``/``TypeError`` when it is malformed."""
+        if not isinstance(raw, dict) or set(raw) != {"order", "nodes", "error"}:
+            raise ValueError(f"gpu_index_order has invalid fields: {raw!r}")
+        order, nodes, error = raw["order"], raw["nodes"], raw["error"]
+        if not isinstance(order, str) or not order or not isinstance(nodes, dict):
+            raise TypeError(f"gpu_index_order is malformed: {raw!r}")
+        if error is not None and not (isinstance(error, str) and error):
+            raise TypeError(f"gpu_index_order error is not a non-empty string: {error!r}")
+        parsed = {}
+        for host, gpus in nodes.items():
+            if not isinstance(host, str) or not host or not isinstance(gpus, list):
+                raise TypeError(f"gpu_index_order node is malformed: {host!r}")
+            entries = []
+            for gpu in gpus:
+                if not isinstance(gpu, dict) or set(gpu) != {"exporter_index", "identity"}:
+                    raise ValueError(f"gpu_index_order GPU has invalid fields: {gpu!r}")
+                index = gpu["exporter_index"]
+                if (
+                    not isinstance(index, int)
+                    or isinstance(index, bool)
+                    or index < 0
+                    or not _is_identity(gpu["identity"])
+                ):
+                    raise ValueError(f"gpu_index_order GPU is malformed: {gpu!r}")
+                entries.append(OrderedGpu(index, gpu["identity"]))
+            parsed[host] = tuple(entries)
+        return cls(order=order, nodes=parsed, error=error)
+
+
+def _is_identity(value: Any) -> bool:
+    return isinstance(value, str) and bool(value) and not any(c.isspace() for c in value)

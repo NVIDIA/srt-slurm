@@ -14,6 +14,7 @@ from srtctl.core.power.samples import ObservedDevice
 from srtctl.core.topology import Process
 
 if TYPE_CHECKING:
+    from srtctl.core.power.device_order import GpuIndexOrder
     from srtctl.core.power.identity import WorkerIdentityProof
 
 DeviceKey = tuple[str, int]
@@ -95,13 +96,13 @@ def build_expected_devices(
     """Map every allocated backend process onto the GPUs it occupies.
 
     Devices are keyed by the exporter's GPU index. That is the planned device
-    ordinal unless ``exporter_index_by_ordinal`` gives, per node, the exporter
-    index of each ordinal (``power.device_order``).
+    ordinal, except on a node ``exporter_index_by_ordinal`` lists: there it is
+    the exporter index of each ordinal (``power.device_order``).
     """
     grouped: dict[DeviceKey, list[DeviceAssignment]] = {}
     for process in processes:
         assignment = DeviceAssignment.from_process(process)
-        order = None if exporter_index_by_ordinal is None else exporter_index_by_ordinal[process.node]
+        order = None if exporter_index_by_ordinal is None else exporter_index_by_ordinal.get(process.node)
         for gpu_index in sorted(process.gpu_indices):
             if order is not None:
                 if not 0 <= gpu_index < len(order):
@@ -113,6 +114,22 @@ def build_expected_devices(
         ExpectedDevice(hostname=key[0], gpu_index=key[1], assignments=tuple(assignments))
         for key, assignments in sorted(grouped.items())
     ]
+
+
+def order_dependent_nodes(processes: Sequence[Process], gpus_per_node: int) -> list[str]:
+    """Engine nodes whose expected devices change with how the exporter numbers GPUs.
+
+    A node one assignment fills is the same device set, with the same role, under
+    every numbering. A node with idle GPUs, or with GPUs split between
+    assignments, is not.
+    """
+    ordinals: dict[str, set[int]] = {}
+    assignments: dict[str, set[DeviceAssignment]] = {}
+    for process in processes:
+        ordinals.setdefault(process.node, set()).update(process.gpu_indices)
+        assignments.setdefault(process.node, set()).add(DeviceAssignment.from_process(process))
+    whole = set(range(gpus_per_node))
+    return sorted(node for node in ordinals if len(assignments[node]) > 1 or ordinals[node] != whole)
 
 
 def build_pool_expected_devices(pools: Mapping[str, Sequence[str]], gpus_per_node: int) -> list[ExpectedDevice]:
@@ -182,6 +199,7 @@ def validate_devices(
     expected: Sequence[ExpectedDevice],
     observed: Sequence[ObservedDevice],
     worker_identity: WorkerIdentityProof | None = None,
+    gpu_index_order: GpuIndexOrder | None = None,
 ) -> DeviceValidation:
     """Require every expected device with a stable identity.
 
@@ -192,7 +210,9 @@ def validate_devices(
     uses; those are excused only when ``worker_identity`` shows every worker
     holding exactly the UUIDs the exporter reported at its planned indices,
     because the plan's CUDA numbering and the exporter's numbering are joined
-    on index alone.
+    on index alone. ``gpu_index_order`` places planned ordinals for an exporter
+    that numbers GPUs in another order; an unread order, or a sampled GPU whose
+    identity is not the serial the probe read at that index, blocks publication.
     """
     reasons: list[str] = []
 
@@ -220,12 +240,29 @@ def validate_devices(
         if len(set(uuids)) != len(uuids):
             reasons.append(Reason.GPU_UUID_CHANGED)
 
+    if gpu_index_order is not None:
+        reasons.extend(_gpu_index_order_reasons(gpu_index_order, observed))
+
     _, role_conflicts = resolve_roles(expected)
     _, group_conflicts = resolve_het_groups(expected)
     reasons.extend(role_conflicts)
     reasons.extend(group_conflicts)
 
     return DeviceValidation(valid=not reasons, reason_codes=dedupe(reasons))
+
+
+def _gpu_index_order_reasons(order: GpuIndexOrder, observed: Sequence[ObservedDevice]) -> tuple[str, ...]:
+    """Empty when the order was read and every sampled GPU it places carries the probed serial."""
+    if order.error is not None:
+        return (Reason.GPU_INDEX_ORDER_UNKNOWN,)
+    sampled = {device.key: device.gpu_uuids[0] for device in observed if len(device.gpu_uuids) == 1}
+    for host, gpus in order.nodes.items():
+        for gpu in gpus:
+            identity = sampled.get((host, gpu.exporter_index))
+            # An unsampled planned device is already reported by the device checks.
+            if identity is not None and identity != gpu.identity:
+                return (Reason.GPU_INDEX_ORDER_MISMATCH,)
+    return ()
 
 
 def _worker_identity_reasons(

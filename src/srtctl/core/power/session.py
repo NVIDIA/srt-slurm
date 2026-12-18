@@ -569,7 +569,12 @@ class PowerTelemetrySession:
         except OSError:
             self.record_reason(Reason.SAMPLES_DIGEST_UNAVAILABLE)
         observed = derive_observed_devices(rows)
-        devices = validate_devices(self._manifest.expected_devices, observed, self._manifest.worker_identity_proof)
+        devices = validate_devices(
+            self._manifest.expected_devices,
+            observed,
+            self._manifest.worker_identity_proof,
+            self._manifest.gpu_index_order,
+        )
 
         with self._state_lock:
             reasons = [*self._reasons, *sample_reasons, *devices.reason_codes]

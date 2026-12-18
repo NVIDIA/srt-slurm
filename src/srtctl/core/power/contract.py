@@ -138,8 +138,6 @@ class Reason:
     ENDPOINT_HTTP_ERROR = "endpoint_http_error"
     ENDPOINT_PARSE_ERROR = "endpoint_parse_error"
     ENDPOINT_RESOLUTION_FAILED = "endpoint_resolution_failed"
-    # A pci_bus exporter's index order could not be read, so no planned GPU has an exporter index.
-    GPU_INDEX_ORDER_UNKNOWN = "gpu_index_order_unknown"
     POWER_METRIC_MISSING = "power_metric_missing"
     DUPLICATE_POWER_METRIC = "duplicate_power_metric"
     SAMPLES_CSV_MISSING = "samples_csv_missing"
@@ -152,6 +150,10 @@ class Reason:
     INVALID_POWER_VALUE = "invalid_power_value"
     WORKER_IDENTITY_INVALID = "worker_identity_invalid"
     WORKER_GPU_UUID_MISMATCH = "worker_gpu_uuid_mismatch"
+    # A node whose plan depends on a non-runtime index order could not be probed.
+    GPU_INDEX_ORDER_UNKNOWN = "gpu_index_order_unknown"
+    # A sampled GPU's identity differs from the serial the order probe read for that index.
+    GPU_INDEX_ORDER_MISMATCH = "gpu_index_order_mismatch"
     UNEXPECTED_DEVICE = "unexpected_device"
     EXPECTED_DEVICE_MISSING = "expected_device_missing"
     GPU_UUID_CHANGED = "gpu_uuid_changed"
@@ -204,7 +206,6 @@ STARTUP_FAILURE_REASONS = (
     Reason.EXPORTER_STARTUP_TIMEOUT,
     Reason.EXPORTER_LAUNCH_FAILED,
     Reason.ENDPOINT_RESOLUTION_FAILED,
-    Reason.GPU_INDEX_ORDER_UNKNOWN,
 )
 
 

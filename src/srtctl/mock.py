@@ -257,14 +257,18 @@ def mock_infrastructure(*, options: MockOptions, output_dir: Path):
             if options.on_srun is not None:
                 options.on_srun({**kwargs, "command": cmd, "launched_from": module})
             output = kwargs.get("output")
+            duration_s = options.child_duration_s
             if output and (kwargs.get("step_name") or "").startswith(GPU_INDEX_ORDER_STEP_PREFIX):
-                # The KFD order probe sees GPUs already in PCI bus order, so planned GPUs keep their indices.
+                # The KFD order probe answers at once, with GPUs already in PCI bus order,
+                # so planned GPUs keep their indices whatever the mock tick is.
                 Path(output).parent.mkdir(parents=True, exist_ok=True)
-                Path(output).write_text(json.dumps([[0, bus << 8] for bus in range(_MOCK_GPUS_PER_NODE)]) + "\n")
+                rows = [[0, bus << 8, f"MOCK-GPU-{bus}"] for bus in range(_MOCK_GPUS_PER_NODE)]
+                Path(output).write_text(json.dumps(rows) + "\n")
+                duration_s = 0.0
             return FakePopen(
                 cmd=cmd,
                 output=output,
-                duration_s=options.child_duration_s,
+                duration_s=duration_s,
             )
 
         return f"{module}.start_srun_process", _fake_srun

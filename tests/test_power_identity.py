@@ -45,6 +45,11 @@ class TestParseNodeProbe:
             "12345.0": (GPU_A, GPU_B)
         }
 
+    def test_reads_the_answer_above_a_trailing_launcher_line(self) -> None:
+        raw = json.dumps({"steps": {"12345.0": STEP_0}, "compute_apps": COMPUTE_APPS}) + "\nsrun: step 4242.9 done\n"
+
+        assert parse_node_probe(raw) == {"12345.0": (GPU_A, GPU_B)}
+
     def test_heterogeneous_step_uses_component_job_id_in_listpids(self) -> None:
         listed = """PID      JOBID    STEPID  LOCALID GLOBALID
 24101    12346    0       0       0

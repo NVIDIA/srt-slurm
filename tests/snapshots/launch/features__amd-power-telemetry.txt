@@ -140,6 +140,32 @@ command: |
     print("maxerror %dus status 0x%x" % (tx.maxerror, tx.status))
     '"'"' 2>&1); then echo "$(hostname): kernel adjtimex maxerror below 16s ($adjtimex)"; exit 0; fi; { echo "$(hostname): system clock is not NTP-synchronised"; echo "timedatectl: $timedatectl"; echo "chronyc: $chronyc"; echo "ntpq: $ntpq"; echo "adjtimex: $adjtimex"; } >&2; exit 1'
 
+## power_gpu_index_order_node-01
+nodelist: node-01
+output: <output>/logs/power_gpu_index_order_node-01.out
+use_bash_wrapper: False
+command: |
+    python3 -c 'import json, os, sys
+    
+    nodes = sys.argv[1] if len(sys.argv) > 1 else "/sys/class/kfd/kfd/topology/nodes"
+    pci = sys.argv[2] if len(sys.argv) > 2 else "/sys/bus/pci/devices"
+    gpus = []
+    for node in sorted((name for name in os.listdir(nodes) if name.isdigit()), key=int):
+        props = {}
+        with open(os.path.join(nodes, node, "properties")) as handle:
+            for line in handle:
+                parts = line.split()
+                if len(parts) == 2:
+                    props[parts[0]] = int(parts[1])
+        if props.get("simd_count", 0) == 0:
+            continue
+        domain, location = props["domain"], props["location_id"]
+        bdf = "%04x:%02x:%02x.%x" % (domain, location >> 8, (location >> 3) & 0x1F, location & 0x7)
+        with open(os.path.join(pci, bdf, "serial_number")) as handle:
+            gpus.append([domain, location, handle.read().strip()])
+    print(json.dumps(gpus))
+    '
+
 ## agg_0_node-01
 nodelist: node-01
 output: <output>/logs/node-01_agg_w0.out
@@ -206,28 +232,6 @@ srun_export_env:
 use_bash_wrapper: False
 command: |
     /bin/node_exporter --web.listen-address=:9101 --collector.disable-defaults --collector.cpu --collector.infiniband --collector.meminfo --collector.processes --collector.stat --collector.vmstat --collector.pressure --collector.meminfo_numa '--collector.vmstat.fields=^(oom_kill|pgpg|pswp|pgsteal|pg.*fault).*'
-
-## power_gpu_index_order_node-01
-nodelist: node-01
-output: <output>/logs/power/power_gpu_index_order_node-01.out
-use_bash_wrapper: False
-command: |
-    python3 -c 'import json, os, sys
-    
-    root = sys.argv[1] if len(sys.argv) > 1 else "/sys/class/kfd/kfd/topology/nodes"
-    addresses = []
-    for node in sorted((name for name in os.listdir(root) if name.isdigit()), key=int):
-        props = {}
-        with open(os.path.join(root, node, "properties")) as handle:
-            for line in handle:
-                parts = line.split()
-                if len(parts) == 2:
-                    props[parts[0]] = int(parts[1])
-        if props.get("simd_count", 0) == 0:
-            continue
-        addresses.append([props["domain"], props["location_id"]])
-    print(json.dumps(addresses))
-    '
 
 ## <unnamed>
 nodes: 3

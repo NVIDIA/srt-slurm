@@ -698,10 +698,10 @@ The labels that identify a GPU in every sample of a GPU exporter's scrape.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `index` | str | required | Label carrying the node-local GPU index srt-slurm allocates by. |
+| `index` | str | required | Label carrying the node-local GPU index: the device ordinal srt-slurm allocates by, or as `index_order` says. |
 | `identity` | str | required | Label that is stable for one physical GPU across the run; recorded as `gpu_uuid`. |
 | `instance` | list[str] | `[]` | Labels marking logical sub-device samples (MIG instances, partitions); such samples are dropped. |
-| `index_order` | one of `'runtime'`, `'pci_bus'` | `'runtime'` | How `index` numbers a node's GPUs: `runtime` (the device ordinal srt-slurm allocates by, as DCGM's `gpu` label does) or `pci_bus` (ascending PCI address, as rocm/device-metrics-exporter's `gpu_id` does). `pci_bus` reads each worker node's KFD topology to place planned ROCm devices. |
+| `index_order` | one of `'runtime'`, `'pci_bus'` | `'runtime'` | How `index` numbers a node's GPUs: `runtime` (the device ordinal srt-slurm allocates by, as DCGM's `gpu` label does) or `pci_bus` (ascending PCI address, as rocm/device-metrics-exporter's `gpu_id` does). `pci_bus` reads the KFD topology of each worker node whose plan depends on the order, and checks each GPU's PCI serial number against `identity`. |
 
 ### GpuMetricsConfig
 

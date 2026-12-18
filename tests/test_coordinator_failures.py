@@ -22,6 +22,9 @@ from srtctl.core.processes import ManagedProcess, ProcessRegistry
 from srtctl.core.runtime import Nodes, RuntimeContext
 from srtctl.core.schema import (
     BenchmarkConfig,
+    GpuLabelsConfig,
+    GpuMetricsConfig,
+    GpuPowerMetricConfig,
     HostSetupConfig,
     ModelConfig,
     ResourceConfig,
@@ -49,8 +52,7 @@ def _config(**fields) -> SrtConfig:
         name="coordinator-failures",
         model=ModelConfig(path="/models/test", container="test.sqsh", precision="fp8"),
         resources=ResourceConfig(gpu_type="gb200", gpus_per_node=4),
-        roles={"prefill": RoleConfig(nodes=1), "decode": RoleConfig(nodes=1)},
-        **fields,
+        **{"roles": {"prefill": RoleConfig(nodes=1), "decode": RoleConfig(nodes=1)}, **fields},
     )
 
 
@@ -186,12 +188,16 @@ def test_eval_only_health_timeout_records_health_check_timeout(tmp_path):
     assert _codes(tmp_path) == ["health_check_timeout"]
 
 
-def _srun_exits(returncode: int):
+def _srun_exits_proc(returncode: int) -> MagicMock:
     proc = MagicMock()
     proc.wait.return_value = returncode
     proc.returncode = returncode
     proc.poll.return_value = None
-    return patch("srtctl.cli.do_sweep.start_srun_process", return_value=proc)
+    return proc
+
+
+def _srun_exits(returncode: int):
+    return patch("srtctl.cli.do_sweep.start_srun_process", return_value=_srun_exits_proc(returncode))
 
 
 def _host_setup(tmp_path):
@@ -207,6 +213,23 @@ def _clock_sync(tmp_path):
         _orchestrator(tmp_path, _config(telemetry=telemetry))._check_clock_sync()
 
 
+def _gpu_index_order(tmp_path):
+    exporter = TelemetryExporterConfig(
+        container_image="amd-exporter",
+        port=19500,
+        command="/home/amd/tools/entrypoint.sh",
+        kind="custom",
+        gpu_labels=GpuLabelsConfig(index="gpu_id", identity="serial_number", index_order="pci_bus"),
+        gpu_metrics=GpuMetricsConfig(power=GpuPowerMetricConfig(metric="gpu_power_usage", scope="amd")),
+    )
+    telemetry = TelemetryConfig(enabled=True, dcgm_exporter=exporter, required=True)
+    # Two 2-GPU prefill workers share a 4-GPU node, so its plan depends on the exporter's order.
+    roles = {"prefill": RoleConfig(nodes=1, workers=2, gpus=2), "decode": RoleConfig(nodes=1)}
+    orchestrator = _orchestrator(tmp_path, _config(telemetry=telemetry, roles=roles))
+    with patch("srtctl.cli.mixins.telemetry_stage.start_srun_process", return_value=_srun_exits_proc(127)):
+        orchestrator.check_gpu_index_order(ProcessRegistry("12345"))
+
+
 def _sequential_start(tmp_path):
     with patch("srtctl.cli.mixins.worker_stage.wait_for_health", return_value=False):
         _orchestrator(tmp_path)._wait_for_worker_ready(SimpleNamespace(node="node1", sys_port=8081))
@@ -217,9 +240,14 @@ def _sequential_start(tmp_path):
     [
         (_host_setup, "host_setup failed on", FailureCode.INFRA_SERVICE_FAILED),
         (_clock_sync, "clock_sync_check: node0", FailureCode.TELEMETRY_REQUIRED_FAILED),
+        (
+            _gpu_index_order,
+            "gpu_index_order: GPU index order probe exited 127 on node1",
+            FailureCode.TELEMETRY_REQUIRED_FAILED,
+        ),
         (_sequential_start, "did not become healthy", FailureCode.HEALTH_CHECK_TIMEOUT),
     ],
-    ids=["host_setup", "clock_sync", "sequential_start"],
+    ids=["host_setup", "clock_sync", "gpu_index_order", "sequential_start"],
 )
 def test_raise_site_codes(tmp_path, site, match, code):
     with pytest.raises(RuntimeError, match=match) as raised:

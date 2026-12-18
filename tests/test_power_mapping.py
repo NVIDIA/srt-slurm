@@ -20,7 +20,7 @@ from marshmallow import ValidationError
 from srtctl.cli.mixins.telemetry_stage import TelemetryStageMixin, resolve_exporter_command
 from srtctl.core.config import resolve_config_with_defaults
 from srtctl.core.power.contract import MANIFEST_FILENAME, UTILIZATION_METRICS, Reason
-from srtctl.core.power.device_order import GpuIndexOrder
+from srtctl.core.power.device_order import GpuIndexOrder, OrderedGpu
 from srtctl.core.power.manifest import DcgmExporterIdentity, ExpectedWindow, PowerManifest
 from srtctl.core.power.mapping import DCGM_EXPORTER_COMMAND_TEMPLATE, DCGM_POWER_MAPPING, TACHOMETER_SCRAPE
 from srtctl.core.power.parser import parse_power_scrape
@@ -258,16 +258,22 @@ class TestSessionWithAmdExporter:
         assert Reason.GPU_UUID_CHANGED in outcome.reason_codes
         assert outcome.publication_valid is False
 
-    def test_a_pci_bus_plan_joins_each_worker_to_the_serial_of_its_gpu(self, tmp_path):
-        """Ordinals 0-3 sit at gpu_id 2, 0, 3, 1: each worker is joined to the GPU it ran on."""
-        order = {"node-a": (2, 0, 3, 1)}
+    def _pci_bus_session(self, tmp_path, probed_serials):
+        """Ordinals 0-3 sit at gpu_id 2, 0, 3, 1; the probe read ``probed_serials`` at those indices."""
+        order = GpuIndexOrder(
+            order="pci_bus",
+            nodes={"node-a": tuple(OrderedGpu(index, probed_serials[index]) for index in (2, 0, 3, 1))},
+        )
         workers = [_worker(gpus=(0, 1), mode="prefill", index=0), _worker(gpus=(2, 3), mode="prefill", index=1)]
-        session = self._session(
+        return self._session(
             tmp_path,
             _amd_body(count=4),
-            expected_devices=build_expected_devices(workers, order),
-            gpu_index_order=GpuIndexOrder(order="pci_bus", exporter_index_by_ordinal=order),
+            expected_devices=build_expected_devices(workers, order.exporter_index_by_ordinal),
+            gpu_index_order=order,
         )
+
+    def test_a_pci_bus_plan_joins_each_worker_to_the_serial_of_its_gpu(self, tmp_path):
+        session = self._pci_bus_session(tmp_path, {index: f"SN{index}" for index in range(4)})
         outcome = session.stop_and_finalize()
 
         manifest = json.loads((session.power_dir / MANIFEST_FILENAME).read_text())
@@ -276,11 +282,27 @@ class TestSessionWithAmdExporter:
             (d["assignments"][0]["worker_index"], serial[d["gpu_index"]]) for d in manifest["expected_devices"]
         )
         assert worker_serials == [(0, "SN0"), (0, "SN2"), (1, "SN1"), (1, "SN3")]
-        assert manifest["gpu_index_order"]["exporter_index_by_ordinal"] == {"node-a": [2, 0, 3, 1]}
-        device_reasons = {Reason.UNEXPECTED_DEVICE, Reason.EXPECTED_DEVICE_MISSING, Reason.GPU_UUID_CHANGED}
+        device_reasons = {
+            Reason.UNEXPECTED_DEVICE,
+            Reason.EXPECTED_DEVICE_MISSING,
+            Reason.GPU_UUID_CHANGED,
+            Reason.GPU_INDEX_ORDER_MISMATCH,
+            Reason.GPU_INDEX_ORDER_UNKNOWN,
+        }
         assert not device_reasons & set(outcome.reason_codes)
         report = validate_power_artifacts(power_dir=session.power_dir, result_root=tmp_path / "logs")
         assert not [failure for failure in report.failures if "device identity/topology" in failure]
+
+    def test_a_serial_the_probe_did_not_read_at_that_index_blocks_publication_offline_too(self, tmp_path):
+        """An exporter that numbered GPUs differently would put another GPU's serial at a planned index."""
+        session = self._pci_bus_session(tmp_path, {0: "SN0", 1: "SN1", 2: "SN3", 3: "SN2"})
+        outcome = session.stop_and_finalize()
+
+        assert Reason.GPU_INDEX_ORDER_MISMATCH in outcome.reason_codes
+        assert outcome.publication_valid is False
+        report = validate_power_artifacts(power_dir=session.power_dir, result_root=tmp_path / "logs")
+        assert f"{Reason.GPU_INDEX_ORDER_MISMATCH} (device identity/topology)" in report.failures
+        assert not [failure for failure in report.failures if "reason_codes mismatch" in failure]
 
     def test_offline_validator_accepts_the_recorded_metric_and_requires_one(self, tmp_path):
         session = self._session(tmp_path, _amd_body(count=2))

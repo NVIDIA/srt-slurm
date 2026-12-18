@@ -15,6 +15,7 @@ interpret the watts.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
 
 from srtctl.core.power.contract import (
     POWER_METRIC,
@@ -27,8 +28,10 @@ from srtctl.core.power.contract import (
 # Orders an exporter's ``gpu_index_label`` can number a node's GPUs in.
 # ``runtime``: the device ordinal srt-slurm allocates by (DCGM's ``gpu``).
 # ``pci_bus``: ascending PCI address (amd-smi, rocm/device-metrics-exporter ``gpu_id``).
-GPU_INDEX_ORDER_RUNTIME = "runtime"
-GPU_INDEX_ORDER_PCI_BUS = "pci_bus"
+# Every order but ``runtime`` needs a probe row in ``device_order.GPU_INDEX_ORDER_SCRIPTS``.
+GpuIndexOrderName = Literal["runtime", "pci_bus"]
+GPU_INDEX_ORDER_RUNTIME: GpuIndexOrderName = "runtime"
+GPU_INDEX_ORDER_PCI_BUS: GpuIndexOrderName = "pci_bus"
 
 # Power telemetry's DCGM template: 100ms NVML sampling is its purpose (dense power
 # curves inside sa-bench measurement windows). Never used for tachometer.
@@ -59,7 +62,7 @@ class PowerMetricMapping:
     utilization_metrics: tuple[UtilizationMetric, ...] = ()
     instance_labels: tuple[str, ...] = ()
     temperature_metric: str | None = None
-    gpu_index_order: str = GPU_INDEX_ORDER_RUNTIME
+    gpu_index_order: GpuIndexOrderName = GPU_INDEX_ORDER_RUNTIME
 
 
 DCGM_POWER_MAPPING = PowerMetricMapping(

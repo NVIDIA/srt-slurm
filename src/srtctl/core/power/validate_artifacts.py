@@ -36,6 +36,7 @@ from srtctl.core.power.contract import (
     is_finite_number,
     sha256_file,
 )
+from srtctl.core.power.device_order import GpuIndexOrder
 from srtctl.core.power.identity import WorkerGpuIdentity, WorkerIdentityProof, is_gpu_uuid
 from srtctl.core.power.manifest import STATUS_COMPLETE, ArtifactError, ExpectedWindow, WindowValidation
 from srtctl.core.power.samples import ObservedDevice, SampleRow, derive_observed_devices, read_samples
@@ -59,6 +60,8 @@ _DISK_DERIVED_REASON_CODES = frozenset(
         Reason.TIMESTAMP_NON_MONOTONIC,
         Reason.WORKER_IDENTITY_INVALID,
         Reason.WORKER_GPU_UUID_MISMATCH,
+        Reason.GPU_INDEX_ORDER_UNKNOWN,
+        Reason.GPU_INDEX_ORDER_MISMATCH,
         Reason.UNEXPECTED_DEVICE,
         Reason.EXPECTED_DEVICE_MISSING,
         Reason.GPU_UUID_CHANGED,
@@ -89,7 +92,6 @@ _RUNTIME_ONLY_REASON_CODES = frozenset(
         Reason.ENDPOINT_HTTP_ERROR,
         Reason.ENDPOINT_PARSE_ERROR,
         Reason.ENDPOINT_RESOLUTION_FAILED,
-        Reason.GPU_INDEX_ORDER_UNKNOWN,
         Reason.POWER_METRIC_MISSING,
         Reason.DUPLICATE_POWER_METRIC,
         Reason.GPU_INDEX_MISSING,
@@ -109,7 +111,6 @@ _UNRECOVERABLE_STARTUP_REASON_CODES = frozenset(
     {
         Reason.EXPORTER_LAUNCH_FAILED,
         Reason.ENDPOINT_RESOLUTION_FAILED,
-        Reason.GPU_INDEX_ORDER_UNKNOWN,
     }
 )
 
@@ -159,6 +160,7 @@ def validate_power_artifacts(
         expected_devices = _expected_devices(manifest)
         expected_windows = _expected_windows(manifest)
         worker_identity = _worker_identity(manifest)
+        gpu_index_order = _gpu_index_order(manifest)
     except (AttributeError, KeyError, TypeError, ValueError) as exc:
         failures.append(f"manifest malformed: {exc!r}")
         return ArtifactReport(
@@ -172,7 +174,7 @@ def validate_power_artifacts(
     failures += _check_sample_lifecycle(manifest, rows)
 
     observed = derive_observed_devices(rows)
-    devices = validate_devices(expected_devices, observed, worker_identity)
+    devices = validate_devices(expected_devices, observed, worker_identity, gpu_index_order)
     failures += [f"{reason} (device identity/topology)" for reason in devices.reason_codes]
 
     artifact_errors: list[ArtifactError] = []
@@ -571,6 +573,12 @@ def _expected_windows(manifest: dict[str, Any]) -> list[ExpectedWindow]:
         )
         for entry in entries
     ]
+
+
+def _gpu_index_order(manifest: dict[str, Any]) -> GpuIndexOrder | None:
+    """The index order probe's record; absent for a runtime-order exporter and in older packages."""
+    raw = manifest.get("gpu_index_order")
+    return None if raw is None else GpuIndexOrder.from_dict(raw)
 
 
 def _worker_identity(manifest: dict[str, Any]) -> WorkerIdentityProof | None:

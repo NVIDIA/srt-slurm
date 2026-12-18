@@ -73,7 +73,7 @@ from srtctl.core.power.contract import (
     UTILIZATION_METRICS,
     UtilizationMetric,
 )
-from srtctl.core.power.mapping import DCGM_POWER_MAPPING, PowerMetricMapping
+from srtctl.core.power.mapping import DCGM_POWER_MAPPING, GpuIndexOrderName, PowerMetricMapping
 from srtctl.core.roles import COLOCATE, PER_ROLE_ENGINE_KEYS, ROLE_NAMES, ROLE_TO_MODE
 from srtctl.core.source import DynamoSourceConfig, is_commit_sha
 from srtctl.ports import DYNAMO_SIDECAR_GRPC_PORT
@@ -1971,7 +1971,7 @@ class ProfilingConfig:
 class GpuLabelsConfig:
     """The labels that identify a GPU in every sample of a GPU exporter's scrape."""
 
-    # Label carrying the node-local GPU index srt-slurm allocates by.
+    # Label carrying the node-local GPU index: the device ordinal srt-slurm allocates by, or as `index_order` says.
     index: str
     # Label that is stable for one physical GPU across the run; recorded as `gpu_uuid`.
     identity: str
@@ -1979,8 +1979,9 @@ class GpuLabelsConfig:
     instance: list[str] = field(default_factory=list)
     # How `index` numbers a node's GPUs: `runtime` (the device ordinal srt-slurm allocates by, as
     # DCGM's `gpu` label does) or `pci_bus` (ascending PCI address, as rocm/device-metrics-exporter's
-    # `gpu_id` does). `pci_bus` reads each worker node's KFD topology to place planned ROCm devices.
-    index_order: Literal["runtime", "pci_bus"] = "runtime"
+    # `gpu_id` does). `pci_bus` reads the KFD topology of each worker node whose plan depends on the
+    # order, and checks each GPU's PCI serial number against `identity`.
+    index_order: GpuIndexOrderName = "runtime"
 
     Schema: ClassVar[type[Schema]] = Schema
 

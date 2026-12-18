@@ -71,18 +71,34 @@ print(json.dumps({"steps": steps, "compute_apps": apps.stdout}))
 WORKER_PROBE_SCRIPTS: dict[str, str] = {"dcgm": NVIDIA_PROBE_SCRIPT}
 
 
-def parse_node_probe(raw_output: str) -> dict[str, tuple[str, ...]]:
-    """``{step id: UUIDs its processes hold}`` from one node's probe output.
+def last_json_line(raw_output: str) -> Any:
+    """A bare-host probe's answer: the last line of its step log that parses as JSON.
 
-    The JSON is the probe's last line, so stderr noise or an appended earlier
-    run above it is ignored. A step whose processes hold no GPU cannot be
+    Every probe prints its answer as one JSON line. srun and pyxis lines around
+    it, and an earlier run appended above it, are ignored; a probe that printed
+    no JSON raises ``ValueError``. A probe that crashed exits non-zero, which its
+    caller rejects before reading the log.
+    """
+    for line in reversed(raw_output.splitlines()):
+        if not line.strip():
+            continue
+        try:
+            return json.loads(line)
+        except ValueError:
+            continue
+    raise ValueError("the probe printed no JSON line")
+
+
+def parse_node_probe(raw_output: str) -> dict[str, tuple[str, ...]]:
+    """``{step id: UUIDs its processes hold}`` from one node's probe output (``last_json_line``).
+
+    A step whose processes hold no GPU cannot be
     attributed, and neither can any step on a node running MPS, where clients
     hide behind the MPS server's PID. The listpids JOBID column is not compared
     with the step id: for a heterogeneous job ``squeue`` names a step
     ``<leader>+<offset>.<step>`` while ``scontrol`` prints the component's job id.
     """
-    lines = [line for line in raw_output.splitlines() if line.strip()]
-    payload = json.loads(lines[-1] if lines else "")
+    payload = last_json_line(raw_output)
     if not isinstance(payload, dict) or set(payload) != {"steps", "compute_apps"}:
         raise ValueError("invalid worker probe output")
     steps, apps = payload["steps"], payload["compute_apps"]

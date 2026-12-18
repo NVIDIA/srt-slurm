@@ -885,13 +885,19 @@ class SweepOrchestrator(
             # before anything containerized so workers see the prepared node.
             with self.events.stage(
                 EventStage.PREFLIGHT,
-                when=self._host_setup_has_work() or self._clock_sync_enabled(),
+                when=self._host_setup_has_work()
+                or self._clock_sync_enabled()
+                or self.gpu_index_order_to_read() is not None,
             ):
                 self._run_host_setup()
 
                 # Stage 0b: power runs compare clocks across nodes; refuse to spend
                 # GPU time if any node is not NTP-synchronised.
                 self._check_clock_sync()
+
+                # Stage 0c: an exporter that numbers GPUs in PCI bus order needs each
+                # partly used node's KFD order before samples can be joined to the plan.
+                self.check_gpu_index_order(registry)
 
             # Stage 1: the discovery plane (etcd, NATS) as services. Implied by the
             # dynamo frontend; static/direct frontends imply nothing here.
