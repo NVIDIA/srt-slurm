@@ -1,0 +1,466 @@
+# MuseSpark Open NVFP4 on GB300, Dynamo TRT-LLM Python workers, source point GC31X.
+# Replicated from NVIDIA/InferenceMAX PR #2018 @ 44d8ed20821887d157381c7ba9d9451fa722d0e0.
+# Source selector: override_gc31x_4p4d_dwdp4_tep8b31_c630.
+# Engine, routing and service settings are preserved; benchmark installs the client and runs aiperf directly.
+# CI golden AL 4.05 corresponds to TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=3.05.
+# Runtime pin, required path substitutions and bundled inputs are documented in README.md.
+
+schema: 2
+name: musespark-gb300-disagg-4xdwdp4-4xtep8-shared-ep32-b31-c630
+model:
+  path: __MODEL_MUSESPARK_OPEN_NVFP4__
+  container: __TRTLLM_IMAGE__
+  precision: fp4
+slurm:
+  account: restricted
+  partition: batch_2
+  time_limit: 04:00:00
+resources:
+  gpu_type: gb300
+  gpus_per_node: 4
+container_mounts:
+  __HF_HUB_CACHE__: /hf_hub_cache
+  __MUSESPARK_SOL_DIR__: /musespark-sol
+dynamo:
+  install: true
+  source:
+    wheel: 1.8.0.dev20261119
+  request_plane: tcp
+identity:
+  frameworks:
+    tensorrt_llm: 1.4.0a0 (ftp/tekit feat/musespark-open-agentx @ 9c12864ed9)
+    dynamo: 1.8.0.dev20261119
+environment:
+  HF_HUB_OFFLINE: '1'
+  HF_HUB_CACHE: /hf_hub_cache
+  DYN_TOKEN_IDS_AS_BYTES: '1'
+  DYN_REQUEST_PLANE_CODEC: msgpack
+  DYN_LIFECYCLE_TRACE_ENABLED: '0'
+  OTEL_EXPORT_ENABLED: '0'
+  PIP_CONFIG_FILE: /dev/null
+  PIP_INDEX_URL: https://pypi.org/simple
+  PIP_EXTRA_INDEX_URL: https://pypi.nvidia.com
+health_check:
+  max_attempts: 1440
+  interval_seconds: 5
+  extra_fatal_log_patterns:
+  - Hang detected after \d+ seconds
+  - Fatal error detected, initiating shutdown
+srun_options:
+  container-workdir: /musespark-sol
+engine:
+  type: trtllm
+  served_model_name: meta-models/Muse-Spark-Open-816B-A42B-NVFP4
+  publish_metrics: true
+  numa_cpu_bind: true
+  numa_memory_bind: local
+frontend:
+  type: dynamo
+  enable_multiple_frontends: false
+  placement:
+    node: head
+  args:
+    router-mode: kv
+  env:
+    ETCD_LEASE_TTL: '120'
+    DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS: '3600'
+    DYN_TOKENIZER: fastokens
+    DYN_TOKENIZER_CACHE_BYTES: '8589934592'
+    DYN_REQUEST_PLANE: tcp
+    DYN_FRONTEND_ENABLE_KV_EVENTS: '0'
+roles:
+  prefill:
+    env:
+      PYTHONNOUSERSITE: '1'
+      TQDM_DISABLE: '1'
+      HF_HUB_OFFLINE: '1'
+      TRANSFORMERS_OFFLINE: '1'
+      DYN_CUSTOM_JINJA_TEMPLATE: /model/chat_template.jinja
+      DYN_ROUTER_MODE: kv
+      DYN_ROUTER_LOAD_AWARE: '1'
+      DYN_ENGINE_CONV_AFFINITY: '1'
+      CUDA_CACHE_MAXSIZE: '4294967296'
+      CUDA_DEVICE_MAX_CONNECTIONS: '32'
+      CUDA_DEVICE_MAX_COPY_CONNECTIONS: '32'
+      CUDA_MODULE_LOADING: EAGER
+      CUDA_SCALE_LAUNCH_QUEUES: 4x
+      ENROOT_ALLOW_DEV: 'yes'
+      GLOG_logtostderr: '1'
+      LD_PRELOAD: /usr/lib/aarch64-linux-gnu/libtcmalloc_minimal.so.4
+      MIMALLOC_ARENA_RESERVE: '0'
+      MPI_UCX_TLS: rc,ud,sm,self
+      NCCL_CUMEM_ENABLE: '1'
+      NCCL_GRAPH_MIXING_SUPPORT: '0'
+      NCCL_MNNVL_ENABLE: '1'
+      OMPI_MCA_coll: ^ucc,hcoll
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONUNBUFFERED: '1'
+      PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+      TCMALLOC_LARGE_ALLOC_REPORT_THRESHOLD: '1099511627776'
+      TLLM_AUTOTUNER_CACHE_PATH: /logs/autotuner/seed/dwdp-autotuner-r{dwdp_rank}.json
+      TLLM_LOG_DIR: /logs/trtllm_logs
+      TLLM_LOG_LEVEL: INFO
+      TLLM_NUMA_AWARE_WORKER_AFFINITY: '1'
+      TRTLLM_CUTEDSL_FC1_EARLY_ACC_RELEASE: '1'
+      TRTLLM_DFLASH_WINDOWED_CTX_ARENA: '1'
+      TRTLLM_DISAGG_SHARED_DRAFT_KV: '1'
+      TRTLLM_ENABLE_PDL: '1'
+      TRTLLM_SKIP_KV_CACHE_ESTIMATION: '1'
+      TRTLLM_WORKER_DISABLE_GC: '1'
+      UCX_CUDA_IPC_ENABLE_MNNVL: y
+      UCX_RNDV_SCHEME: put_zcopy
+      UCX_RNDV_THRESH: '8388608'
+      WITH_NVIDIA_PEERMEM: '0'
+      TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS: '3.05'
+    nodes: 4
+    workers: 16
+    gpus: 1
+    args:
+      allreduce_strategy: NCCL
+      attn_backend: TRTLLM
+      cuda_graph_config: null
+      custom_tokenizer: musespark_open
+      disable_mm_encoder: true
+      disable_overlap_scheduler: false
+      enable_attention_dp: false
+      enable_chunked_prefill: true
+      enable_iter_perf_stats: true
+      enable_iter_req_stats: false
+      enable_tokenization_cache: true
+      iter_stats_max_iterations: 10000
+      kv_cache_config:
+        use_kv_cache_manager_v2: true
+        block_reuse_config:
+          policy: all_reusable
+          swa_endpoint_rewind_tokens: 1024
+        dtype: fp8
+        enable_block_reuse: true
+        enable_partial_reuse: false
+        free_gpu_memory_fraction: 0.82
+        host_cache_size: 0
+        tokens_per_block: 32
+        pool_ratio:
+        - 0.2
+        - 0.8
+        max_util_for_resume: 0.97
+      max_batch_size: 16
+      max_num_tokens: 16384
+      max_seq_len: 1048576
+      max_stats_len: 10000
+      moe_config:
+        backend: CUTEDSL
+      moe_expert_parallel_size: 1
+      perf_metrics_max_requests: 100000
+      perf_metrics_output_dir: /logs/perf_metrics/ctx
+      pipeline_parallel_size: 1
+      print_iter_log: true
+      request_stats_max_iterations: 10000
+      return_perf_metrics: true
+      tensor_parallel_size: 1
+      trust_remote_code: true
+      num_postprocess_workers: 2
+      scheduler_config:
+        capacity_scheduler_policy: MAX_UTILIZATION
+      stream_interval: 20
+      backend: pytorch
+      modeling_v2: require
+      speculative_config:
+        decoding_type: DFlash
+        max_draft_len: 7
+        speculative_model: /hf_hub_cache/models--RadixArk--Muse-Spark-Open-DFlash2/snapshots/46c90f412549c472941a68382d91a99e5e6372a0
+        attention_backend: TRTLLM
+        use_rejection_sampling: false
+      cache_transceiver_config:
+        backend: NIXL
+        transceiver_runtime: PYTHON
+        kv_cache_bounce_size_mb: 4096
+        kv_transfer_timeout_ms: 600000
+        max_tokens_in_buffer: 1048576
+        agent_bounce_buffer_enable: true
+        agent_bounce_params:
+          max_chunk_size: 64MiB
+          max_inflight_chunks_per_request: 8
+          min_descriptor_count: 64
+      iter_perf_stats_interval: 40
+      dwdp_config:
+        dwdp_size: 4
+        num_groups: 4
+        num_experts_per_worker: 64
+        num_prefetch_experts: 64
+        contention_opt: true
+        num_prefetch_slots: 3
+        num_copy_streams: 6
+        num_dense_slots: 3
+      context_only: true
+      kv_hooks_config:
+        hooks: atrium
+        settings:
+          role: ctx
+          service: /logs/atrium.addr
+          stage_gib: '16.6'
+          host_numa_reserve_gib: 73,71
+          host_numa_reserve_gib_worker: 73,71
+          host_win_frac: '0.20'
+          cgroup_margin_gib: '16'
+          node_procs: '4'
+          drop_cache_paths: /model
+          metrics: '2'
+          metrics_dir: /logs/atrium_metrics
+  decode:
+    env:
+      PYTHONNOUSERSITE: '1'
+      TQDM_DISABLE: '1'
+      HF_HUB_OFFLINE: '1'
+      TRANSFORMERS_OFFLINE: '1'
+      DYN_CUSTOM_JINJA_TEMPLATE: /model/chat_template.jinja
+      DYN_ROUTER_MODE: least-loaded
+      CUDA_CACHE_MAXSIZE: '4294967296'
+      ENROOT_ALLOW_DEV: 'yes'
+      MIMALLOC_ARENA_RESERVE: '0'
+      MPI_UCX_TLS: rc,ud,sm,self
+      MUSESPARK_OPEN_TEP8_SHARED_EP_DIR: /logs/shared_ep
+      MUSESPARK_OPEN_TEP8_SHARED_EP_GROUPS: '4'
+      NCCL_CUMEM_ENABLE: '1'
+      NCCL_GRAPH_MIXING_SUPPORT: '0'
+      NCCL_MNNVL_ENABLE: '1'
+      OMPI_MCA_coll: ^ucc,hcoll
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      TLLM_AUTOTUNER_CACHE_PATH: /logs/autotuner/GC31X/gen-autotuner-tep8-gen-b31-sep.json
+      TLLM_LOG_DIR: /logs/trtllm_logs
+      TLLM_LOG_LEVEL: INFO
+      TLLM_NUMA_AWARE_WORKER_AFFINITY: '1'
+      TRTLLM_DFLASH_WINDOWED_CTX_ARENA: '1'
+      TRTLLM_DISAGG_SHARED_DRAFT_KV: '1'
+      TRTLLM_ENABLE_PDL: '1'
+      TRTLLM_LOW_M_GEMM_BACKEND: auto
+      TRTLLM_SERVER_DISABLE_GC: '1'
+      TRTLLM_SKIP_KV_CACHE_ESTIMATION: '1'
+      TRTLLM_WORKER_DISABLE_GC: '1'
+      TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS: '3.05'
+    nodes: 8
+    workers: 4
+    gpus: 8
+    args:
+      allreduce_strategy: NCCL
+      attn_backend: TRTLLM
+      cache_transceiver_config:
+        backend: NIXL
+        transceiver_runtime: PYTHON
+        kv_cache_bounce_size_mb: 1024
+        kv_transfer_timeout_ms: 600000
+        max_tokens_in_buffer: 1048576
+        agent_bounce_buffer_enable: true
+        agent_bounce_params:
+          max_chunk_size: 64MiB
+          max_inflight_chunks_per_request: '8'
+          min_descriptor_count: '64'
+      cuda_graph_config:
+        enable_padding: true
+        max_batch_size: 31
+        batch_sizes:
+        - 1
+        - 2
+        - 3
+        - 4
+        - 5
+        - 6
+        - 7
+        - 8
+        - 9
+        - 10
+        - 11
+        - 12
+        - 13
+        - 14
+        - 15
+        - 16
+        - 17
+        - 18
+        - 19
+        - 20
+        - 21
+        - 22
+        - 23
+        - 24
+        - 25
+        - 26
+        - 27
+        - 28
+        - 29
+        - 30
+        - 31
+      custom_tokenizer: musespark_open
+      disable_mm_encoder: true
+      enable_attention_dp: false
+      kv_cache_config:
+        dtype: fp8
+        enable_block_reuse: false
+        enable_partial_reuse: false
+        free_gpu_memory_fraction: 0.8
+        host_cache_size: 0
+        pool_ratio:
+        - 0.05
+        - 0.95
+        tokens_per_block: 32
+        use_kv_cache_manager_v2: true
+        max_gpu_total_bytes: 42949672960
+      max_batch_size: 31
+      max_num_tokens: 256
+      max_seq_len: 1048576
+      modeling_v2: require
+      moe_config:
+        backend: TRTLLM
+        max_num_tokens: 512
+      moe_expert_parallel_size: 8
+      num_postprocess_workers: 8
+      pipeline_parallel_size: 1
+      print_iter_log: true
+      scheduler_config:
+        capacity_scheduler_policy: MAX_UTILIZATION
+      speculative_config:
+        attention_backend: TRTLLM
+        decoding_type: DFlash
+        use_rejection_sampling: true
+        max_draft_len: 7
+        speculative_model: /hf_hub_cache/models--RadixArk--Muse-Spark-Open-DFlash2/snapshots/46c90f412549c472941a68382d91a99e5e6372a0
+      stream_interval: 20
+      tensor_parallel_size: 8
+      trust_remote_code: true
+      enable_iter_perf_stats: true
+      iter_perf_stats_interval: 40
+      return_perf_metrics: true
+      perf_metrics_max_requests: 100000
+      perf_metrics_output_dir: /logs/perf_metrics/gen
+benchmark:
+  placement:
+    node: head
+  env:
+    SERVED_MODEL_NAME: meta-models/Muse-Spark-Open-816B-A42B-NVFP4
+    TOKENIZER: /model
+    AIPERF_REQUIRED_SERVER_METRIC_PREFIX: trtllm_kv_cache_utilization
+    AIPERF_HTTP_TCP_USER_TIMEOUT: '900000'
+    AIPERF_DYNAMO_SESSION_TIMEOUT_SECONDS: '14400'
+    AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID: 'true'
+    WEKA_LOADER_OVERRIDE: semianalysis_cc_traces_weka_062126
+    KV_OFFLOAD_DRAM_SIZE: 6318GiB
+    CONC: '630'
+    DURATION: '3600'
+    OUTPUT_ARTIFACT_DIR: /logs/agentic/aiperf_artifacts
+  colocate_with_frontend: true
+  type: custom
+  command: |
+    set -euo pipefail
+    HOST="${SRT_FRONTEND_HOST:-localhost}"
+    PORT="${SRT_FRONTEND_PORT:-8000}"
+    # Isolate client dependency pins from the colocated frontend and workers.
+    VENV="${TMPDIR:-/tmp}/agentx-client-${SLURM_JOB_ID:-$$}"
+    python3 -m venv --system-site-packages "$VENV"
+    PIP="$VENV/bin/pip"
+    "$PIP" install --quiet --force-reinstall --no-deps "agentx-harness==1.0.14"
+    "$PIP" install --quiet cyclopts "ruamel.yaml" msgspec orjson kaleido dash dash-bootstrap-components \
+        textual starlette-compress setproctitle jmespath aiofiles ffmpeg-python \
+        pydantic-settings prometheus_client fastapi soundfile plotly seaborn tiktoken \
+        tqdm "uvicorn[standard]" uvloop crick zstandard
+    "$PIP" install --quiet -U "datasets>=4.7.0"
+    "$PIP" install --quiet 'transformers==5.8.1'
+    "$PIP" install --quiet --force-reinstall --no-deps "pydantic==2.12.5" "pydantic-core==2.41.5"
+    "$VENV/bin/python" -c 'import aiperf; print("aiperf", aiperf.__version__)'
+    mkdir -p "$OUTPUT_ARTIFACT_DIR"
+    # srtctl injects one metrics URL per logical worker, including every prefill worker.
+    IFS=',' read -r -a METRICS_URLS <<< "${AIPERF_SERVER_METRICS_URLS:?worker metrics URLs are required}"
+    # The upstream client selects scenario agentx; spell it out when invoking aiperf directly.
+    "$VENV/bin/aiperf" profile \
+        --scenario agentx \
+        --model "$SERVED_MODEL_NAME" \
+        --tokenizer "$TOKENIZER" \
+        --tokenizer-trust-remote-code \
+        --url "http://$HOST:$PORT" \
+        --public-dataset "$WEKA_LOADER_OVERRIDE" \
+        --benchmark-duration "$DURATION" \
+        --concurrency "$CONC" \
+        --server-metrics "${METRICS_URLS[@]}" \
+        --output-artifact-dir "$OUTPUT_ARTIFACT_DIR" \
+        --ui simple
+services:
+- name: otel-collector
+  type: otel-collector
+  enabled: false
+- name: autotuner-seeds
+  type: generic
+  placement:
+    node: head
+  start: before_workers
+  critical: false
+  command:
+  - bash
+  - -c
+  - set -e; S=/musespark-sol/gb300-sol-autotuner; cd "$S"; sha256sum -c --quiet SHA256SUMS; mkdir -p /logs/autotuner; cp -r
+    seed GC31X /logs/autotuner/; echo autotuner-seeds-ready; exec sleep infinity
+  readiness:
+    log:
+      pattern: autotuner-seeds-ready
+    timeout_seconds: 300
+- name: atrium-directory
+  type: generic
+  placement:
+    node: decode
+  start: before_workers
+  critical: true
+  env:
+    PYTHONUNBUFFERED: '1'
+  preamble: 'if [ "{node}" != "{pool_node}" ]; then echo "atrium-directory: placeholder on {node}" >&2; exec python3 -c ''import
+    socket, time; s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("0.0.0.0", 8790));
+    s.listen(64); time.sleep(10 ** 9)''; fi; rm -f /logs/atrium.addr'
+  command:
+  - bash
+  - -c
+  - trtllm-atrium prebuild; exec taskset -c 132-143 trtllm-atrium service --bind tcp://0.0.0.0:8790 --address-file /logs/atrium.addr
+    --expect 32 --policy lru --log-s 30 --rewind-tokens 1024 --stats-file /logs/atrium_stats.jsonl --set green=watermark --set
+    fork_snapshots=0 --set gen_rest_reserve=9900654592 --set strict_room=1 --set gen_watermarks=0.15,0.20 --set ctx_pool=1
+    --set ctx_pool_reserve=0.05 --set dedupe=0 --set ctx_hold=1 --set ctx_pool_room=1 --expect-timeout-s 3600 --gen none
+  readiness:
+    port: 8790
+    timeout_seconds: 600
+- name: atrium-hostd
+  type: generic
+  placement:
+    node: decode
+  start: after_frontend
+  env:
+    HEAD_NODE_IP: '{pool_ip}'
+    PYTHONUNBUFFERED: '1'
+  command:
+  - bash
+  - -c
+  - for n in 0 1; do trtllm-atrium hostd --numa $n --service /logs/atrium.addr --set cgroup_margin_gib=16 --set drop_cache_paths=/model:/hf_hub_cache/models--RadixArk--Muse-Spark-Open-DFlash2/snapshots/46c90f412549c472941a68382d91a99e5e6372a0
+    --set hostd_allow_empty=1 --set hostd_drop_cache=1 --set host_numa_reserve_gib=80 --set host_numa_reserve_gib_worker=40
+    & done; wait
+- name: atrium-hostd-gate
+  type: generic
+  placement:
+    node: head
+  start: after_frontend
+  critical: false
+  command:
+  - bash
+  - -c
+  - for i in $(seq 1 720); do if [ "$(cat /logs/service_atrium-directory_*.out 2> /dev/null | grep -c 'host daemons on node')"
+    -ge 8 ]; then echo atrium-hostd-gate-open; exec sleep infinity; fi; sleep 5; done; echo 'atrium directory has no host
+    daemons on 8 nodes after 3600 s'; exit 7
+  readiness:
+    log:
+      pattern: atrium-hostd-gate-open
+    timeout_seconds: 3700
+    interval_seconds: 10
+observability:
+  enabled: false
+  enable_otel: false
+  tachometer:
+    enabled: false
+sbatch_directives:
+  exclusive: ''
+  mem: '0'
+  no-requeue: ''

@@ -1,0 +1,439 @@
+{
+  "metadata": {
+    "lib_version": "1.4.0a0",
+    "creation_timestamp": 1796073648.1197443,
+    "device_name": "NVIDIA GB300",
+    "device_capability": [
+      10,
+      3
+    ]
+  },
+  "shared": {},
+  "rank_0": {
+    "('trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell', 'Sm100BlockScaledContiguousGatherGroupedGemmActFusionRunner', '(256, 8, 256, 0, 128, 16, <ActivationType.Swiglu: 5>, inf, False, None, None, False)', ((-1, 2048), (256, 8192, 2048), (-1, 256), (256, 8192, 256), (256,), (-1,), (-1,), (1024,), (1,), (), (256,)))": {
+      "runner_id": 0,
+      "tactic": "((128, 128), (1, 1), False)",
+      "min_time": 0.028988799452781676
+    },
+    "('trtllm::cute_dsl_nvfp4_grouped_gemm_blackwell', 'Sm100BlockScaledContiguousGroupedGemmRunner', '(256, 8, 256, 0, 128, torch.bfloat16, 16, False)', ((1024, 2048), (256, 4096, 2048), (-1,), (256, 4096, 256), (256,), (-1,), (1,)))": {
+      "runner_id": 0,
+      "tactic": "((128, 128), (1, 2))",
+      "min_time": 0.011683200299739838
+    },
+    "('trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell', 'Sm100BlockScaledContiguousGatherGroupedGemmActFusionRunner', '(256, 8, 256, 0, 256, 16, <ActivationType.Swiglu: 5>, inf, False, None, None, False)', ((-1, 2048), (256, 8192, 2048), (-1, 256), (256, 8192, 256), (256,), (-1,), (-1,), (2048,), (1,), (), (256,)))": {
+      "runner_id": 0,
+      "tactic": "((256, 128), (2, 1), False)",
+      "min_time": 0.03196159899234772
+    },
+    "('trtllm::cute_dsl_nvfp4_grouped_gemm_blackwell', 'Sm100BlockScaledContiguousGroupedGemmRunner', '(256, 8, 256, 0, 256, torch.bfloat16, 16, False)', ((2048, 2048), (256, 4096, 2048), (-1,), (256, 4096, 256), (256,), (-1,), (1,)))": {
+      "runner_id": 0,
+      "tactic": "((256, 256), (2, 2))",
+      "min_time": 0.017113600671291352
+    },
+    "('CuteDslFusedMoE::run_moe_nvfp4', 'CuteDslFusedMoENvfp4Runner', '(256, 8, 256, 0, False, False, torch.bfloat16, 16)', ((1, 2048), (-1, 8), (-1, 8), (-1, 256), (-1, 4096), (0,)))": {
+      "runner_id": 0,
+      "tactic": "128",
+      "min_time": 0.04875519871711731
+    },
+    "('trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell', 'Sm100BlockScaledContiguousGatherGroupedGemmActFusionRunner', '(256, 8, 256, 0, 128, 16, <ActivationType.Swiglu: 5>, inf, False, None, None, False)', ((-1, 2048), (256, 8192, 2048), (-1, 256), (256, 8192, 256), (256,), (-1,), (-1,), (2048,), (1,), (), (256,)))": {
+      "runner_id": 0,
+      "tactic": "((128, 128), (1, 1), False)",
+      "min_time": 0.049779200553894044
+    },
+    "('trtllm::cute_dsl_nvfp4_grouped_gemm_blackwell', 'Sm100BlockScaledContiguousGroupedGemmRunner', '(256, 8, 256, 0, 128, torch.bfloat16, 16, False)', ((2048, 2048), (256, 4096, 2048), (-1,), (256, 4096, 256), (256,), (-1,), (1,)))": {
+      "runner_id": 0,
+      "tactic": "((128, 128), (1, 1))",
+      "min_time": 0.031040000915527343
+    },
+    "('trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell', 'Sm100BlockScaledContiguousGatherGroupedGemmActFusionRunner', '(256, 8, 256, 0, 256, 16, <ActivationType.Swiglu: 5>, inf, False, None, None, False)', ((-1, 2048), (256, 8192, 2048), (-1, 256), (256, 8192, 256), (256,), (-1,), (-1,), (4096,), (1,), (), (256,)))": {
+      "runner_id": 0,
+      "tactic": "((256, 128), (2, 1), False)",
+      "min_time": 0.05756480097770691
+    },
+    "('trtllm::cute_dsl_nvfp4_grouped_gemm_blackwell', 'Sm100BlockScaledContiguousGroupedGemmRunner', '(256, 8, 256, 0, 256, torch.bfloat16, 16, False)', ((4096, 2048), (256, 4096, 2048), (-1,), (256, 4096, 256), (256,), (-1,), (1,)))": {
+      "runner_id": 0,
+      "tactic": "((256, 128), (2, 1))",
+      "min_time": 0.03544000089168549
+    },
+    "('CuteDslFusedMoE::run_moe_nvfp4', 'CuteDslFusedMoENvfp4Runner', '(256, 8, 256, 0, False, False, torch.bfloat16, 16)', ((2, 2048), (-1, 8), (-1, 8), (-1, 256), (-1, 4096), (0,)))": {
+      "runner_id": 0,
+      "tactic": "128",
+      "min_time": 0.08326399922370911
+    },
+    "('trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell', 'Sm100BlockScaledContiguousGatherGroupedGemmActFusionRunner', '(256, 8, 256, 0, 128, 16, <ActivationType.Swiglu: 5>, inf, False, None, None, False)', ((-1, 2048), (256, 8192, 2048), (-1, 256), (256, 8192, 256), (256,), (-1,), (-1,), (4096,), (1,), (), (256,)))": {
+      "runner_id": 0,
+      "tactic": "((128, 128), (1, 1), False)",
+      "min_time": 0.09463040232658386
+    },
+    "('trtllm::cute_dsl_nvfp4_grouped_gemm_blackwell', 'Sm100BlockScaledContiguousGroupedGemmRunner', '(256, 8, 256, 0, 128, torch.bfloat16, 16, False)', ((4096, 2048), (256, 4096, 2048), (-1,), (256, 4096, 256), (256,), (-1,), (1,)))": {
+      "runner_id": 0,
+      "tactic": "((128, 128), (1, 1))",
+      "min_time": 0.05438399910926819
+    },
+    "('trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell', 'Sm100BlockScaledContiguousGatherGroupedGemmActFusionRunner', '(256, 8, 256, 0, 256, 16, <ActivationType.Swiglu: 5>, inf, False, None, None, False)', ((-1, 2048), (256, 8192, 2048), (-1, 256), (256, 8192, 256), (256,), (-1,), (-1,), (8192,), (1,), (), (256,)))": {
+      "runner_id": 0,
+      "tactic": "((256, 128), (2, 1), False)",
+      "min_time": 0.10702400207519532
+    },
+    "('trtllm::cute_dsl_nvfp4_grouped_gemm_blackwell', 'Sm100BlockScaledContiguousGroupedGemmRunner', '(256, 8, 256, 0, 256, torch.bfloat16, 16, False)', ((8192, 2048), (256, 4096, 2048), (-1,), (256, 4096, 256), (256,), (-1,), (1,)))": {
+      "runner_id": 0,
+      "tactic": "((256, 256), (2, 1))",
+      "min_time": 0.0627839982509613
+    },
+    "('CuteDslFusedMoE::run_moe_nvfp4', 'CuteDslFusedMoENvfp4Runner', '(256, 8, 256, 0, False, False, torch.bfloat16, 16)', ((4, 2048), (-1, 8), (-1, 8), (-1, 256), (-1, 4096), (0,)))": {
+      "runner_id": 0,
+      "tactic": "128",
+      "min_time": 0.1518720030784607
+    },
+    "('trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell', 'Sm100BlockScaledContiguousGatherGroupedGemmActFusionRunner', '(256, 8, 256, 0, 128, 16, <ActivationType.Swiglu: 5>, inf, False, None, None, False)', ((-1, 2048), (256, 8192, 2048), (-1, 256), (256, 8192, 256), (256,), (-1,), (-1,), (8192,), (1,), (), (256,)))": {
+      "runner_id": 0,
+      "tactic": "((128, 128), (1, 1), False)",
+      "min_time": 0.18310400247573852
+    },
+    "('trtllm::cute_dsl_nvfp4_grouped_gemm_blackwell', 'Sm100BlockScaledContiguousGroupedGemmRunner', '(256, 8, 256, 0, 128, torch.bfloat16, 16, False)', ((8192, 2048), (256, 4096, 2048), (-1,), (256, 4096, 256), (256,), (-1,), (1,)))": {
+      "runner_id": 0,
+      "tactic": "((128, 128), (1, 1))",
+      "min_time": 0.10497280359268188
+    },
+    "('trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell', 'Sm100BlockScaledContiguousGatherGroupedGemmActFusionRunner', '(256, 8, 256, 0, 256, 16, <ActivationType.Swiglu: 5>, inf, False, None, None, False)', ((-1, 2048), (256, 8192, 2048), (-1, 256), (256, 8192, 256), (256,), (-1,), (-1,), (16384,), (1,), (), (256,)))": {
+      "runner_id": 0,
+      "tactic": "((256, 256), (2, 1), False)",
+      "min_time": 0.2048095941543579
+    },
+    "('trtllm::cute_dsl_nvfp4_grouped_gemm_blackwell', 'Sm100BlockScaledContiguousGroupedGemmRunner', '(256, 8, 256, 0, 256, torch.bfloat16, 16, False)', ((16384, 2048), (256, 4096, 2048), (-1,), (256, 4096, 256), (256,), (-1,), (1,)))": {
+      "runner_id": 0,
+      "tactic": "((256, 256), (2, 1))",
+      "min_time": 0.11971520185470581
+    },
+    "('CuteDslFusedMoE::run_moe_nvfp4', 'CuteDslFusedMoENvfp4Runner', '(256, 8, 256, 0, False, False, torch.bfloat16, 16)', ((8, 2048), (-1, 8), (-1, 8), (-1, 256), (-1, 4096), (0,)))": {
+      "runner_id": 0,
+      "tactic": "128",
+      "min_time": 0.290009593963623
+    },
+    "('trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell', 'Sm100BlockScaledContiguousGatherGroupedGemmActFusionRunner', '(256, 8, 256, 0, 128, 16, <ActivationType.Swiglu: 5>, inf, False, None, None, False)', ((-1, 2048), (256, 8192, 2048), (-1, 256), (256, 8192, 256), (256,), (-1,), (-1,), (16384,), (1,), (), (256,)))": {
+      "runner_id": 0,
+      "tactic": "((128, 128), (1, 1), False)",
+      "min_time": 0.3594367980957031
+    },
+    "('trtllm::cute_dsl_nvfp4_grouped_gemm_blackwell', 'Sm100BlockScaledContiguousGroupedGemmRunner', '(256, 8, 256, 0, 128, torch.bfloat16, 16, False)', ((16384, 2048), (256, 4096, 2048), (-1,), (256, 4096, 256), (256,), (-1,), (1,)))": {
+      "runner_id": 0,
+      "tactic": "((128, 128), (1, 1))",
+      "min_time": 0.2029695987701416
+    },
+    "('trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell', 'Sm100BlockScaledContiguousGatherGroupedGemmActFusionRunner', '(256, 8, 256, 0, 256, 16, <ActivationType.Swiglu: 5>, inf, False, None, None, False)', ((-1, 2048), (256, 8192, 2048), (-1, 256), (256, 8192, 256), (256,), (-1,), (-1,), (32768,), (1,), (), (256,)))": {
+      "runner_id": 0,
+      "tactic": "((256, 256), (2, 1), False)",
+      "min_time": 0.40101118087768556
+    },
+    "('trtllm::cute_dsl_nvfp4_grouped_gemm_blackwell', 'Sm100BlockScaledContiguousGroupedGemmRunner', '(256, 8, 256, 0, 256, torch.bfloat16, 16, False)', ((32768, 2048), (256, 4096, 2048), (-1,), (256, 4096, 256), (256,), (-1,), (1,)))": {
+      "runner_id": 0,
+      "tactic": "((256, 256), (2, 1))",
+      "min_time": 0.22999999523162842
+    },
+    "('CuteDslFusedMoE::run_moe_nvfp4', 'CuteDslFusedMoENvfp4Runner', '(256, 8, 256, 0, False, False, torch.bfloat16, 16)', ((16, 2048), (-1, 8), (-1, 8), (-1, 256), (-1, 4096), (0,)))": {
+      "runner_id": 0,
+      "tactic": "128",
+      "min_time": 0.565772819519043
+    },
+    "('trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell', 'Sm100BlockScaledContiguousGatherGroupedGemmActFusionRunner', '(256, 8, 256, 0, 128, 16, <ActivationType.Swiglu: 5>, inf, False, None, None, False)', ((-1, 2048), (256, 8192, 2048), (-1, 256), (256, 8192, 256), (256,), (-1,), (-1,), (32768,), (1,), (), (256,)))": {
+      "runner_id": 0,
+      "tactic": "((128, 128), (1, 1), False)",
+      "min_time": 0.7192575931549072
+    },
+    "('trtllm::cute_dsl_nvfp4_grouped_gemm_blackwell', 'Sm100BlockScaledContiguousGroupedGemmRunner', '(256, 8, 256, 0, 128, torch.bfloat16, 16, False)', ((32768, 2048), (256, 4096, 2048), (-1,), (256, 4096, 256), (256,), (-1,), (1,)))": {
+      "runner_id": 0,
+      "tactic": "((128, 128), (1, 1))",
+      "min_time": 0.4026495933532715
+    },
+    "('trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell', 'Sm100BlockScaledContiguousGatherGroupedGemmActFusionRunner', '(256, 8, 256, 0, 256, 16, <ActivationType.Swiglu: 5>, inf, False, None, None, False)', ((-1, 2048), (256, 8192, 2048), (-1, 256), (256, 8192, 256), (256,), (-1,), (-1,), (65536,), (1,), (), (256,)))": {
+      "runner_id": 0,
+      "tactic": "((256, 256), (2, 1), False)",
+      "min_time": 0.7956575870513916
+    },
+    "('trtllm::cute_dsl_nvfp4_grouped_gemm_blackwell', 'Sm100BlockScaledContiguousGroupedGemmRunner', '(256, 8, 256, 0, 256, torch.bfloat16, 16, False)', ((65536, 2048), (256, 4096, 2048), (-1,), (256, 4096, 256), (256,), (-1,), (1,)))": {
+      "runner_id": 0,
+      "tactic": "((256, 256), (2, 1))",
+      "min_time": 0.453542423248291
+    },
+    "('CuteDslFusedMoE::run_moe_nvfp4', 'CuteDslFusedMoENvfp4Runner', '(256, 8, 256, 0, False, False, torch.bfloat16, 16)', ((32, 2048), (-1, 8), (-1, 8), (-1, 256), (-1, 4096), (0,)))": {
+      "runner_id": 0,
+      "tactic": "128",
+      "min_time": 1.125599980354309
+    },
+    "('trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell', 'Sm100BlockScaledContiguousGatherGroupedGemmActFusionRunner', '(256, 8, 256, 0, 128, 16, <ActivationType.Swiglu: 5>, inf, False, None, None, False)', ((-1, 2048), (256, 8192, 2048), (-1, 256), (256, 8192, 256), (256,), (-1,), (-1,), (33024,), (1,), (), (256,)))": {
+      "runner_id": 0,
+      "tactic": "((128, 128), (1, 1), False)",
+      "min_time": 0.7176320075988769
+    },
+    "('trtllm::cute_dsl_nvfp4_grouped_gemm_blackwell', 'Sm100BlockScaledContiguousGroupedGemmRunner', '(256, 8, 256, 0, 128, torch.bfloat16, 16, False)', ((33024, 2048), (256, 4096, 2048), (-1,), (256, 4096, 256), (256,), (-1,), (1,)))": {
+      "runner_id": 0,
+      "tactic": "((128, 128), (1, 2))",
+      "min_time": 0.4028575897216797
+    },
+    "('trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell', 'Sm100BlockScaledContiguousGatherGroupedGemmActFusionRunner', '(256, 8, 256, 0, 256, 16, <ActivationType.Swiglu: 5>, inf, False, None, None, False)', ((-1, 2048), (256, 8192, 2048), (-1, 256), (256, 8192, 256), (256,), (-1,), (-1,), (65792,), (1,), (), (256,)))": {
+      "runner_id": 0,
+      "tactic": "((256, 256), (2, 1), False)",
+      "min_time": 0.7948448181152343
+    },
+    "('trtllm::cute_dsl_nvfp4_grouped_gemm_blackwell', 'Sm100BlockScaledContiguousGroupedGemmRunner', '(256, 8, 256, 0, 256, torch.bfloat16, 16, False)', ((65792, 2048), (256, 4096, 2048), (-1,), (256, 4096, 256), (256,), (-1,), (1,)))": {
+      "runner_id": 0,
+      "tactic": "((256, 256), (2, 1))",
+      "min_time": 0.45497918128967285
+    },
+    "('CuteDslFusedMoE::run_moe_nvfp4', 'CuteDslFusedMoENvfp4Runner', '(256, 8, 256, 0, False, False, torch.bfloat16, 16)', ((64, 2048), (-1, 8), (-1, 8), (-1, 256), (-1, 4096), (0,)))": {
+      "runner_id": 0,
+      "tactic": "128",
+      "min_time": 1.1263359785079956
+    },
+    "('trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell', 'Sm100BlockScaledContiguousGatherGroupedGemmActFusionRunner', '(256, 8, 256, 0, 128, 16, <ActivationType.Swiglu: 5>, inf, False, None, None, False)', ((-1, 2048), (256, 8192, 2048), (-1, 256), (256, 8192, 256), (256,), (-1,), (-1,), (33536,), (1,), (), (256,)))": {
+      "runner_id": 0,
+      "tactic": "((128, 128), (1, 1), False)",
+      "min_time": 0.7188576221466064
+    },
+    "('trtllm::cute_dsl_nvfp4_grouped_gemm_blackwell', 'Sm100BlockScaledContiguousGroupedGemmRunner', '(256, 8, 256, 0, 128, torch.bfloat16, 16, False)', ((33536, 2048), (256, 4096, 2048), (-1,), (256, 4096, 256), (256,), (-1,), (1,)))": {
+      "runner_id": 0,
+      "tactic": "((128, 128), (1, 2))",
+      "min_time": 0.40346560478210447
+    },
+    "('trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell', 'Sm100BlockScaledContiguousGatherGroupedGemmActFusionRunner', '(256, 8, 256, 0, 256, 16, <ActivationType.Swiglu: 5>, inf, False, None, None, False)', ((-1, 2048), (256, 8192, 2048), (-1, 256), (256, 8192, 256), (256,), (-1,), (-1,), (66304,), (1,), (), (256,)))": {
+      "runner_id": 0,
+      "tactic": "((256, 256), (2, 1), False)",
+      "min_time": 0.7950431823730468
+    },
+    "('trtllm::cute_dsl_nvfp4_grouped_gemm_blackwell', 'Sm100BlockScaledContiguousGroupedGemmRunner', '(256, 8, 256, 0, 256, torch.bfloat16, 16, False)', ((66304, 2048), (256, 4096, 2048), (-1,), (256, 4096, 256), (256,), (-1,), (1,)))": {
+      "runner_id": 0,
+      "tactic": "((256, 256), (2, 1))",
+      "min_time": 0.45456957817077637
+    },
+    "('CuteDslFusedMoE::run_moe_nvfp4', 'CuteDslFusedMoENvfp4Runner', '(256, 8, 256, 0, False, False, torch.bfloat16, 16)', ((128, 2048), (-1, 8), (-1, 8), (-1, 256), (-1, 4096), (0,)))": {
+      "runner_id": 0,
+      "tactic": "128",
+      "min_time": 1.1300640106201172
+    },
+    "('trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell', 'Sm100BlockScaledContiguousGatherGroupedGemmActFusionRunner', '(256, 8, 256, 0, 128, 16, <ActivationType.Swiglu: 5>, inf, False, None, None, False)', ((-1, 2048), (256, 8192, 2048), (-1, 256), (256, 8192, 256), (256,), (-1,), (-1,), (34560,), (1,), (), (256,)))": {
+      "runner_id": 0,
+      "tactic": "((128, 128), (1, 1), False)",
+      "min_time": 0.7194752216339111
+    },
+    "('trtllm::cute_dsl_nvfp4_grouped_gemm_blackwell', 'Sm100BlockScaledContiguousGroupedGemmRunner', '(256, 8, 256, 0, 128, torch.bfloat16, 16, False)', ((34560, 2048), (256, 4096, 2048), (-1,), (256, 4096, 256), (256,), (-1,), (1,)))": {
+      "runner_id": 0,
+      "tactic": "((128, 128), (1, 1))",
+      "min_time": 0.403059196472168
+    },
+    "('trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell', 'Sm100BlockScaledContiguousGatherGroupedGemmActFusionRunner', '(256, 8, 256, 0, 256, 16, <ActivationType.Swiglu: 5>, inf, False, None, None, False)', ((-1, 2048), (256, 8192, 2048), (-1, 256), (256, 8192, 256), (256,), (-1,), (-1,), (67328,), (1,), (), (256,)))": {
+      "runner_id": 0,
+      "tactic": "((256, 256), (2, 1), False)",
+      "min_time": 0.7966815948486328
+    },
+    "('trtllm::cute_dsl_nvfp4_grouped_gemm_blackwell', 'Sm100BlockScaledContiguousGroupedGemmRunner', '(256, 8, 256, 0, 256, torch.bfloat16, 16, False)', ((67328, 2048), (256, 4096, 2048), (-1,), (256, 4096, 256), (256,), (-1,), (1,)))": {
+      "runner_id": 0,
+      "tactic": "((256, 256), (2, 1))",
+      "min_time": 0.4557951927185059
+    },
+    "('CuteDslFusedMoE::run_moe_nvfp4', 'CuteDslFusedMoENvfp4Runner', '(256, 8, 256, 0, False, False, torch.bfloat16, 16)', ((256, 2048), (-1, 8), (-1, 8), (-1, 256), (-1, 4096), (0,)))": {
+      "runner_id": 0,
+      "tactic": "128",
+      "min_time": 1.1300640106201172
+    },
+    "('trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell', 'Sm100BlockScaledContiguousGatherGroupedGemmActFusionRunner', '(256, 8, 256, 0, 128, 16, <ActivationType.Swiglu: 5>, inf, False, None, None, False)', ((-1, 2048), (256, 8192, 2048), (-1, 256), (256, 8192, 256), (256,), (-1,), (-1,), (36608,), (1,), (), (256,)))": {
+      "runner_id": 0,
+      "tactic": "((128, 128), (1, 1), False)",
+      "min_time": 0.7235712051391602
+    },
+    "('trtllm::cute_dsl_nvfp4_grouped_gemm_blackwell', 'Sm100BlockScaledContiguousGroupedGemmRunner', '(256, 8, 256, 0, 128, torch.bfloat16, 16, False)', ((36608, 2048), (256, 4096, 2048), (-1,), (256, 4096, 256), (256,), (-1,), (1,)))": {
+      "runner_id": 0,
+      "tactic": "((128, 128), (1, 2))",
+      "min_time": 0.4032639980316162
+    },
+    "('trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell', 'Sm100BlockScaledContiguousGatherGroupedGemmActFusionRunner', '(256, 8, 256, 0, 256, 16, <ActivationType.Swiglu: 5>, inf, False, None, None, False)', ((-1, 2048), (256, 8192, 2048), (-1, 256), (256, 8192, 256), (256,), (-1,), (-1,), (69376,), (1,), (), (256,)))": {
+      "runner_id": 0,
+      "tactic": "((256, 256), (2, 1), False)",
+      "min_time": 0.8015999794006348
+    },
+    "('trtllm::cute_dsl_nvfp4_grouped_gemm_blackwell', 'Sm100BlockScaledContiguousGroupedGemmRunner', '(256, 8, 256, 0, 256, torch.bfloat16, 16, False)', ((69376, 2048), (256, 4096, 2048), (-1,), (256, 4096, 256), (256,), (-1,), (1,)))": {
+      "runner_id": 0,
+      "tactic": "((256, 256), (2, 1))",
+      "min_time": 0.4551839828491211
+    },
+    "('CuteDslFusedMoE::run_moe_nvfp4', 'CuteDslFusedMoENvfp4Runner', '(256, 8, 256, 0, False, False, torch.bfloat16, 16)', ((512, 2048), (-1, 8), (-1, 8), (-1, 256), (-1, 4096), (0,)))": {
+      "runner_id": 0,
+      "tactic": "128",
+      "min_time": 1.1356960535049438
+    },
+    "('trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell', 'Sm100BlockScaledContiguousGatherGroupedGemmActFusionRunner', '(256, 8, 256, 0, 128, 16, <ActivationType.Swiglu: 5>, inf, False, None, None, False)', ((-1, 2048), (256, 8192, 2048), (-1, 256), (256, 8192, 256), (256,), (-1,), (-1,), (40704,), (1,), (), (256,)))": {
+      "runner_id": 0,
+      "tactic": "((128, 128), (1, 1), False)",
+      "min_time": 0.7288928031921387
+    },
+    "('trtllm::cute_dsl_nvfp4_grouped_gemm_blackwell', 'Sm100BlockScaledContiguousGroupedGemmRunner', '(256, 8, 256, 0, 128, torch.bfloat16, 16, False)', ((40704, 2048), (256, 4096, 2048), (-1,), (256, 4096, 256), (256,), (-1,), (1,)))": {
+      "runner_id": 0,
+      "tactic": "((128, 128), (1, 2))",
+      "min_time": 0.402236795425415
+    },
+    "('trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell', 'Sm100BlockScaledContiguousGatherGroupedGemmActFusionRunner', '(256, 8, 256, 0, 256, 16, <ActivationType.Swiglu: 5>, inf, False, None, None, False)', ((-1, 2048), (256, 8192, 2048), (-1, 256), (256, 8192, 256), (256,), (-1,), (-1,), (73472,), (1,), (), (256,)))": {
+      "runner_id": 0,
+      "tactic": "((256, 256), (2, 1), False)",
+      "min_time": 0.8071264266967774
+    },
+    "('trtllm::cute_dsl_nvfp4_grouped_gemm_blackwell', 'Sm100BlockScaledContiguousGroupedGemmRunner', '(256, 8, 256, 0, 256, torch.bfloat16, 16, False)', ((73472, 2048), (256, 4096, 2048), (-1,), (256, 4096, 256), (256,), (-1,), (1,)))": {
+      "runner_id": 0,
+      "tactic": "((256, 256), (2, 1))",
+      "min_time": 0.4543615818023682
+    },
+    "('CuteDslFusedMoE::run_moe_nvfp4', 'CuteDslFusedMoENvfp4Runner', '(256, 8, 256, 0, False, False, torch.bfloat16, 16)', ((1024, 2048), (-1, 8), (-1, 8), (-1, 256), (-1, 4096), (0,)))": {
+      "runner_id": 0,
+      "tactic": "128",
+      "min_time": 1.1474560499191284
+    },
+    "('trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell', 'Sm100BlockScaledContiguousGatherGroupedGemmActFusionRunner', '(256, 8, 256, 0, 128, 16, <ActivationType.Swiglu: 5>, inf, False, None, None, False)', ((-1, 2048), (256, 8192, 2048), (-1, 256), (256, 8192, 256), (256,), (-1,), (-1,), (48896,), (1,), (), (256,)))": {
+      "runner_id": 0,
+      "tactic": "((128, 128), (1, 1), False)",
+      "min_time": 0.7090303897857666
+    },
+    "('trtllm::cute_dsl_nvfp4_grouped_gemm_blackwell', 'Sm100BlockScaledContiguousGroupedGemmRunner', '(256, 8, 256, 0, 128, torch.bfloat16, 16, False)', ((48896, 2048), (256, 4096, 2048), (-1,), (256, 4096, 256), (256,), (-1,), (1,)))": {
+      "runner_id": 0,
+      "tactic": "((128, 128), (1, 2))",
+      "min_time": 0.40285439491271974
+    },
+    "('trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell', 'Sm100BlockScaledContiguousGatherGroupedGemmActFusionRunner', '(256, 8, 256, 0, 256, 16, <ActivationType.Swiglu: 5>, inf, False, None, None, False)', ((-1, 2048), (256, 8192, 2048), (-1, 256), (256, 8192, 256), (256,), (-1,), (-1,), (81664,), (1,), (), (256,)))": {
+      "runner_id": 0,
+      "tactic": "((256, 256), (2, 1), False)",
+      "min_time": 0.8085663795471192
+    },
+    "('trtllm::cute_dsl_nvfp4_grouped_gemm_blackwell', 'Sm100BlockScaledContiguousGroupedGemmRunner', '(256, 8, 256, 0, 256, torch.bfloat16, 16, False)', ((81664, 2048), (256, 4096, 2048), (-1,), (256, 4096, 256), (256,), (-1,), (1,)))": {
+      "runner_id": 0,
+      "tactic": "((256, 256), (2, 1))",
+      "min_time": 0.45456638336181643
+    },
+    "('CuteDslFusedMoE::run_moe_nvfp4', 'CuteDslFusedMoENvfp4Runner', '(256, 8, 256, 0, False, False, torch.bfloat16, 16)', ((2048, 2048), (-1, 8), (-1, 8), (-1, 256), (-1, 4096), (0,)))": {
+      "runner_id": 0,
+      "tactic": "128",
+      "min_time": 1.1208159923553467
+    },
+    "('trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell', 'Sm100BlockScaledContiguousGatherGroupedGemmActFusionRunner', '(256, 8, 256, 0, 128, 16, <ActivationType.Swiglu: 5>, inf, False, None, None, False)', ((-1, 2048), (256, 8192, 2048), (-1, 256), (256, 8192, 256), (256,), (-1,), (-1,), (65280,), (1,), (), (256,)))": {
+      "runner_id": 0,
+      "tactic": "((128, 256), (1, 1), False)",
+      "min_time": 0.7880832195281983
+    },
+    "('trtllm::cute_dsl_nvfp4_grouped_gemm_blackwell', 'Sm100BlockScaledContiguousGroupedGemmRunner', '(256, 8, 256, 0, 128, torch.bfloat16, 16, False)', ((65280, 2048), (256, 4096, 2048), (-1,), (256, 4096, 256), (256,), (-1,), (1,)))": {
+      "runner_id": 0,
+      "tactic": "((128, 128), (1, 1))",
+      "min_time": 0.462553596496582
+    },
+    "('trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell', 'Sm100BlockScaledContiguousGatherGroupedGemmActFusionRunner', '(256, 8, 256, 0, 256, 16, <ActivationType.Swiglu: 5>, inf, False, None, None, False)', ((-1, 2048), (256, 8192, 2048), (-1, 256), (256, 8192, 256), (256,), (-1,), (-1,), (98048,), (1,), (), (256,)))": {
+      "runner_id": 0,
+      "tactic": "((256, 256), (2, 1), False)",
+      "min_time": 0.7991392135620117
+    },
+    "('trtllm::cute_dsl_nvfp4_grouped_gemm_blackwell', 'Sm100BlockScaledContiguousGroupedGemmRunner', '(256, 8, 256, 0, 256, torch.bfloat16, 16, False)', ((98048, 2048), (256, 4096, 2048), (-1,), (256, 4096, 256), (256,), (-1,), (1,)))": {
+      "runner_id": 0,
+      "tactic": "((256, 256), (2, 1))",
+      "min_time": 0.4543615818023682
+    },
+    "('CuteDslFusedMoE::run_moe_nvfp4', 'CuteDslFusedMoENvfp4Runner', '(256, 8, 256, 0, False, False, torch.bfloat16, 16)', ((4096, 2048), (-1, 8), (-1, 8), (-1, 256), (-1, 4096), (0,)))": {
+      "runner_id": 0,
+      "tactic": "128",
+      "min_time": 1.1981439590454102
+    },
+    "('trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell', 'Sm100BlockScaledContiguousGatherGroupedGemmActFusionRunner', '(256, 8, 256, 0, 128, 16, <ActivationType.Swiglu: 5>, inf, False, None, None, False)', ((-1, 2048), (256, 8192, 2048), (-1, 256), (256, 8192, 256), (256,), (-1,), (-1,), (98048,), (1,), (), (256,)))": {
+      "runner_id": 0,
+      "tactic": "((128, 256), (1, 1), False)",
+      "min_time": 1.0076639652252197
+    },
+    "('trtllm::cute_dsl_nvfp4_grouped_gemm_blackwell', 'Sm100BlockScaledContiguousGroupedGemmRunner', '(256, 8, 256, 0, 128, torch.bfloat16, 16, False)', ((98048, 2048), (256, 4096, 2048), (-1,), (256, 4096, 256), (256,), (-1,), (1,)))": {
+      "runner_id": 0,
+      "tactic": "((128, 256), (1, 1))",
+      "min_time": 0.6120543956756592
+    },
+    "('trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell', 'Sm100BlockScaledContiguousGatherGroupedGemmActFusionRunner', '(256, 8, 256, 0, 256, 16, <ActivationType.Swiglu: 5>, inf, False, None, None, False)', ((-1, 2048), (256, 8192, 2048), (-1, 256), (256, 8192, 256), (256,), (-1,), (-1,), (130816,), (1,), (), (256,)))": {
+      "runner_id": 0,
+      "tactic": "((256, 256), (2, 1), False)",
+      "min_time": 1.423408031463623
+    },
+    "('trtllm::cute_dsl_nvfp4_grouped_gemm_blackwell', 'Sm100BlockScaledContiguousGroupedGemmRunner', '(256, 8, 256, 0, 256, torch.bfloat16, 16, False)', ((130816, 2048), (256, 4096, 2048), (-1,), (256, 4096, 256), (256,), (-1,), (1,)))": {
+      "runner_id": 0,
+      "tactic": "((256, 256), (2, 1))",
+      "min_time": 0.6811776161193848
+    },
+    "('CuteDslFusedMoE::run_moe_nvfp4', 'CuteDslFusedMoENvfp4Runner', '(256, 8, 256, 0, False, False, torch.bfloat16, 16)', ((8192, 2048), (-1, 8), (-1, 8), (-1, 256), (-1, 4096), (0,)))": {
+      "runner_id": 0,
+      "tactic": "256",
+      "min_time": 1.2882399559020996
+    },
+    "('trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell', 'Sm100BlockScaledContiguousGatherGroupedGemmActFusionRunner', '(256, 8, 256, 0, 128, 16, <ActivationType.Swiglu: 5>, inf, False, None, None, False)', ((-1, 2048), (256, 8192, 2048), (-1, 256), (256, 8192, 256), (256,), (-1,), (-1,), (163584,), (1,), (), (256,)))": {
+      "runner_id": 0,
+      "tactic": "((128, 256), (1, 1), False)",
+      "min_time": 1.7133760452270508
+    },
+    "('trtllm::cute_dsl_nvfp4_grouped_gemm_blackwell', 'Sm100BlockScaledContiguousGroupedGemmRunner', '(256, 8, 256, 0, 128, torch.bfloat16, 16, False)', ((163584, 2048), (256, 4096, 2048), (-1,), (256, 4096, 256), (256,), (-1,), (1,)))": {
+      "runner_id": 0,
+      "tactic": "((128, 256), (1, 1))",
+      "min_time": 0.9716863632202148
+    },
+    "('trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell', 'Sm100BlockScaledContiguousGatherGroupedGemmActFusionRunner', '(256, 8, 256, 0, 256, 16, <ActivationType.Swiglu: 5>, inf, False, None, None, False)', ((-1, 2048), (256, 8192, 2048), (-1, 256), (256, 8192, 256), (256,), (-1,), (-1,), (196352,), (1,), (), (256,)))": {
+      "runner_id": 0,
+      "tactic": "((256, 256), (2, 1), False)",
+      "min_time": 1.9948159456253052
+    },
+    "('trtllm::cute_dsl_nvfp4_grouped_gemm_blackwell', 'Sm100BlockScaledContiguousGroupedGemmRunner', '(256, 8, 256, 0, 256, torch.bfloat16, 16, False)', ((196352, 2048), (256, 4096, 2048), (-1,), (256, 4096, 256), (256,), (-1,), (1,)))": {
+      "runner_id": 0,
+      "tactic": "((256, 256), (2, 1))",
+      "min_time": 0.9542816162109375
+    },
+    "('CuteDslFusedMoE::run_moe_nvfp4', 'CuteDslFusedMoENvfp4Runner', '(256, 8, 256, 0, False, False, torch.bfloat16, 16)', ((16384, 2048), (-1, 8), (-1, 8), (-1, 256), (-1, 4096), (0,)))": {
+      "runner_id": 0,
+      "tactic": "256",
+      "min_time": 2.1834399700164795
+    },
+    "('trtllm::low_m_bf16_gemm', '_SplitKGemmRunner', '(False, True)', ((1, 8192), (8192, 202048)))": {
+      "runner_id": 1,
+      "tactic": "(128, 16, 1, 6)",
+      "min_time": 3.228480100631714
+    },
+    "('trtllm::low_m_bf16_gemm', '_CuBLASGemmRunner', \"('cublas', False)\", ((2, 8192), (8192, 202048)))": {
+      "runner_id": 0,
+      "tactic": "('cublas',)",
+      "min_time": 3.176255941390991
+    },
+    "('trtllm::low_m_bf16_gemm', '_CuBLASGemmRunner', \"('cublas', False)\", ((3, 8192), (8192, 202048)))": {
+      "runner_id": 0,
+      "tactic": "('cublas',)",
+      "min_time": 3.171135902404785
+    },
+    "('trtllm::low_m_bf16_gemm', '_CuBLASGemmRunner', \"('cublas', False)\", ((4, 8192), (8192, 202048)))": {
+      "runner_id": 0,
+      "tactic": "('cublas',)",
+      "min_time": 3.1721599102020264
+    },
+    "('trtllm::low_m_bf16_gemm', '_CuBLASGemmRunner', \"('cublas', False)\", ((5, 8192), (8192, 202048)))": {
+      "runner_id": 0,
+      "tactic": "('cublas',)",
+      "min_time": 3.1721599102020264
+    },
+    "('trtllm::low_m_bf16_gemm', '_CuBLASGemmRunner', \"('cublas', False)\", ((6, 8192), (8192, 202048)))": {
+      "runner_id": 0,
+      "tactic": "('cublas',)",
+      "min_time": 3.171135902404785
+    },
+    "('trtllm::low_m_bf16_gemm', '_CuBLASGemmRunner', \"('cublas', False)\", ((7, 8192), (8192, 202048)))": {
+      "runner_id": 0,
+      "tactic": "('cublas',)",
+      "min_time": 3.170111894607544
+    },
+    "('trtllm::low_m_bf16_gemm', '_CuBLASGemmRunner', \"('cublas', False)\", ((8, 8192), (8192, 202048)))": {
+      "runner_id": 0,
+      "tactic": "('cublas',)",
+      "min_time": 3.1721599102020264
+    },
+    "('trtllm::low_m_bf16_gemm', '_CuBLASGemmRunner', \"('cublas', False)\", ((16, 8192), (8192, 202048)))": {
+      "runner_id": 0,
+      "tactic": "('cublas',)",
+      "min_time": 3.1721599102020264
+    },
+    "('trtllm::low_m_bf16_gemm', '_CuBLASGemmRunner', \"('cublas', False)\", ((32, 8192), (8192, 202048)))": {
+      "runner_id": 0,
+      "tactic": "('cublas',)",
+      "min_time": 3.1731998920440674
+    }
+  }
+}
