@@ -122,6 +122,7 @@ Render the exact sbatch script `srtctl apply` would submit, plus the staged reci
 | `--set KEY=VALUE` |  | Override a recipe value by dotted path before validation (repeatable), e.g. --set health_check.max_attempts=720 or --set 'roles.prefill.args.dist-timeout=1800'. Values parse as YAML scalars or lists; mappings stay literal strings. On override files the value is written into base and every variant. |
 | `--unset KEY` |  | Remove a recipe key by dotted path before validation (repeatable), e.g. --unset health_check |
 | `--to RENDER_DIR` | required | Directory to render into |
+| `--shared-allocation` |  | Export resolved Slurm requirements and require verified cleanup inside an inherited allocation |
 | `--setup-script SETUP_SCRIPT` |  | Custom setup script in configs/ |
 | `--serve-only` |  | Render a serve-only job: deploy the endpoint and keep serving until the job is cancelled. |
 | `--no-preflight` |  | Skip the pre-render model.path / model.container / telemetry filesystem checks. |

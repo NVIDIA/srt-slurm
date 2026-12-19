@@ -94,6 +94,7 @@ class Launcher(ABC):
     """How and where the orchestrator's processes run."""
 
     name: ClassVar[str]
+    supports_shared_allocation: ClassVar[bool] = False
 
     def build_task_command(self, spec: LaunchSpec) -> list[str]:
         """The command the task runs: the bash wrapper around ``spec.command``, or the command itself.
@@ -203,6 +204,7 @@ class SlurmLauncher(Launcher):
     """Processes are Slurm steps (``srun``) inside an ``sbatch`` allocation."""
 
     name = "slurm"
+    supports_shared_allocation = True
 
     def launch(self, spec: LaunchSpec) -> subprocess.Popen:
         srun_cmd = ["srun"]
