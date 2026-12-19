@@ -27,6 +27,11 @@ from srtctl.core.power.contract import (
 # Power telemetry's DCGM template: 100ms NVML sampling is its purpose (dense power
 # curves inside sa-bench measurement windows). Never used for tachometer.
 DCGM_EXPORTER_COMMAND_TEMPLATE = "dcgm-exporter --collect-interval=100 --address :{port}"
+# NVSwitch template: switches are visible only to the host's root hostengine, and no stock
+# counters file lists fields 705-707, so the repo's `configs/` file (mounted at /configs) does.
+NVSWITCH_EXPORTER_COMMAND_TEMPLATE = (
+    "dcgm-exporter --collect-interval=1000 --address :{port} -r localhost:5555 -f /configs/dcgm-counters-nvswitch.csv"
+)
 
 
 @dataclass(frozen=True)

@@ -744,6 +744,8 @@ class ClusterConfig:
     port_bases: dict[str, int] | None = None
     # Recipe exporter settings win. Explicit null disables the GPU default only.
     default_gpu_exporter: "TelemetryExporterConfig | None" = field(default_factory=lambda: DEFAULT_DCGM_EXPORTER)
+    # NVSwitch power exporter for recipes that enable telemetry without `telemetry.nvswitch_exporter`.
+    default_nvswitch_exporter: "TelemetryExporterConfig | None" = None
     # Emit `#SBATCH --gpus-per-node`. Set false on clusters that reject or ignore it.
     use_gpus_per_node_directive: bool = True
     # Emit `#SBATCH --segment` so the allocation stays inside one topology segment (NVL72 domain).
@@ -2467,6 +2469,9 @@ class TelemetryConfig:
     cpu_power_exporter: CpuPowerExporterConfig | None = None
     # In-job CPU power collector on each node, independent of `cpu_power_exporter`.
     cpu_power: CpuPowerConfig = field(default_factory=CpuPowerConfig)
+    # DCGM exporter for NVSwitch rail power (fields 705-707), apart from `dcgm_exporter` so a
+    # host hostengine restart loses only switch rows. Unset inherits the cluster default.
+    nvswitch_exporter: TelemetryExporterConfig | None = None
 
     Schema: ClassVar[type[Schema]] = Schema
 
@@ -4853,13 +4858,33 @@ class SrtConfig:
         exporter = self.telemetry.cpu_power_exporter
         if exporter is None:
             return
-        if not 1 <= exporter.port <= 65535:
-            raise ValidationError("telemetry.cpu_power_exporter.port must be in 1..65535")
         sources = get_args(CpuPowerExporterSource)
         if exporter.source not in sources:
             raise ValidationError(f"telemetry.cpu_power_exporter.source must be one of: {', '.join(sources)}")
+        self._validate_worker_exporter_port("telemetry.cpu_power_exporter", exporter.port)
 
-        neighbours = [("telemetry.dcgm_exporter", self.telemetry.dcgm_exporter)]
+    def _validate_nvswitch_exporter(self) -> None:
+        exporter = self.telemetry.nvswitch_exporter
+        if exporter is None:
+            return
+        if not exporter.container_image and not exporter.binary:
+            raise ValidationError("telemetry.nvswitch_exporter.container_image must be non-empty")
+        if exporter.kind != "dcgm" or exporter.gpu_metrics is not None:
+            raise ValidationError(
+                "telemetry.nvswitch_exporter does not read `kind`, `gpu_labels` or `gpu_metrics`; "
+                "it records DCGM NVSwitch fields only"
+            )
+        self._validate_worker_exporter_port("telemetry.nvswitch_exporter", exporter.port)
+
+    def _validate_worker_exporter_port(self, name: str, port: int) -> None:
+        """A best-effort exporter's port must be free on every worker node."""
+        if not 1 <= port <= 65535:
+            raise ValidationError(f"{name}.port must be in 1..65535")
+        neighbours = [
+            ("telemetry.dcgm_exporter", self.telemetry.dcgm_exporter),
+            ("telemetry.cpu_power_exporter", self.telemetry.cpu_power_exporter),
+            ("telemetry.nvswitch_exporter", self.telemetry.nvswitch_exporter),
+        ]
         if self.observability.tachometer_enabled:
             tachometer = self.observability.tachometer
             # Compare against the *resolved* exporters: with no explicit block the
@@ -4868,17 +4893,15 @@ class SrtConfig:
                 ("observability.tachometer.dcgm_exporter", tachometer.resolved_dcgm_exporter),
                 ("observability.tachometer.node_exporter", tachometer.resolved_node_exporter),
             ]
-        for name, neighbour_exporter in neighbours:
-            if neighbour_exporter is not None and neighbour_exporter.port == exporter.port:
+        for neighbour_name, neighbour_exporter in neighbours:
+            if neighbour_name != name and neighbour_exporter is not None and neighbour_exporter.port == port:
                 raise ValidationError(
-                    f"telemetry.cpu_power_exporter.port={exporter.port} collides with "
-                    f"{name}.port; both run on every worker node"
+                    f"{name}.port={port} collides with {neighbour_name}.port; both run on every worker node"
                 )
 
-        if exporter.port in self._dynamo_system_ports():
+        if port in self._dynamo_system_ports():
             raise ValidationError(
-                f"telemetry.cpu_power_exporter.port={exporter.port} collides with a Dynamo system port "
-                "assigned to a backend process on a worker node"
+                f"{name}.port={port} collides with a Dynamo system port assigned to a backend process on a worker node"
             )
 
     def _validate_cpu_power(self) -> None:
@@ -5011,6 +5034,7 @@ class SrtConfig:
             )
         self._validate_collector_budget()
         self._validate_cpu_power_exporter()
+        self._validate_nvswitch_exporter()
 
     @classmethod
     def from_yaml(cls, yaml_path: Path) -> "SrtConfig":

@@ -1010,6 +1010,20 @@ class TestDryRunExecutionExtensions:
         assert "cpu_power_exporter" in output
         assert "9405" in output
 
+    def test_nvswitch_exporter_details_shown(self, capsys):
+        config = _make_config(
+            {
+                "benchmark": {"type": "sa-bench", "isl": 8192, "osl": 1024, "concurrencies": [4]},
+                "telemetry": {
+                    "enabled": True,
+                    "dcgm_exporter": {"container_image": "dcgm-exporter", "port": 9401},
+                    "nvswitch_exporter": {"container_image": "switch-exporter", "port": 9402},
+                },
+            }
+        )
+        show_config_details(config)
+        assert "switch-exporter (port 9402)" in capsys.readouterr().out
+
     def test_cpu_power_exporter_details_hidden_when_telemetry_disabled(self, capsys):
         """A cpu_power_exporter block that will never actually launch must not be displayed."""
         config = _make_config(

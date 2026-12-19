@@ -954,6 +954,7 @@ class SweepOrchestrator(
                 else:
                     self.start_power_telemetry(registry)
                     self.start_cpu_power_telemetry(registry)
+                    self.start_nvswitch_power_telemetry(registry)
                     self.start_cpu_power_host_telemetry(registry)
                     self.start_incremental_power_report()
 
@@ -1028,6 +1029,7 @@ class SweepOrchestrator(
             run_exit_code = exit_code
             exit_code = self.finalize_power_telemetry(exit_code, interrupted=stop_event.is_set())
             exit_code = self.finalize_cpu_power_telemetry(exit_code, interrupted=stop_event.is_set())
+            self.finalize_nvswitch_power_telemetry()
             exit_code = self.finalize_cpu_power_host_telemetry(exit_code, interrupted=stop_event.is_set())
             if run_exit_code == 0 and exit_code != 0 and not self.failures.written:
                 self.failures.write(

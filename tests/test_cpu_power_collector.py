@@ -58,7 +58,7 @@ class FakeCpuExporter:
         self.thread.join(timeout=5)
 
 
-@patch("srtctl.core.power.cpu_session.get_hostname_ip", return_value="127.0.0.1")
+@patch("srtctl.core.power.scrape_collector.get_hostname_ip", return_value="127.0.0.1")
 def test_collector_writes_rows_from_a_reachable_node(_mock_ip, tmp_path):
     exporter = FakeCpuExporter(_dcgm_body())
     try:
@@ -93,7 +93,7 @@ def test_collector_writes_rows_from_a_reachable_node(_mock_ip, tmp_path):
     assert manifest["nodes"]["node-a"]["error_count"] == 0
 
 
-@patch("srtctl.core.power.cpu_session.get_hostname_ip", return_value="127.0.0.1")
+@patch("srtctl.core.power.scrape_collector.get_hostname_ip", return_value="127.0.0.1")
 def test_collector_tolerates_an_unreachable_node(_mock_ip, tmp_path):
     settings = CpuPowerSessionSettings(
         power_dir=tmp_path / "cpu",
@@ -116,7 +116,7 @@ def test_collector_tolerates_an_unreachable_node(_mock_ip, tmp_path):
     assert rows == ()
 
 
-@patch("srtctl.core.power.cpu_session.get_hostname_ip", return_value=None)
+@patch("srtctl.core.power.scrape_collector.get_hostname_ip", return_value=None)
 def test_collector_tolerates_endpoint_resolution_failure(_mock_ip, tmp_path):
     settings = CpuPowerSessionSettings(
         power_dir=tmp_path / "cpu",

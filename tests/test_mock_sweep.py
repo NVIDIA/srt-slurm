@@ -11,8 +11,10 @@ and produces the expected artifact set that external harnesses observe.
 
 from __future__ import annotations
 
+import importlib
 import json
 import logging
+import pkgutil
 from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
@@ -20,8 +22,11 @@ from unittest.mock import patch
 import pytest
 import yaml
 
+import srtctl
 from srtctl.cli.do_sweep import SweepOrchestrator
-from srtctl.mock import MockOptions, run_mock_sweep
+from srtctl.core import slurm
+from srtctl.core.power.nvswitch_session import NvSwitchPowerCollector
+from srtctl.mock import MockOptions, mock_infrastructure, run_mock_sweep
 
 MINIMAL_CONFIG = {
     "schema": 2,
@@ -663,3 +668,44 @@ def test_trtllm_aggregate_runs_complete_sa_bench_lifecycle_without_router(tmp_pa
     assert not (output_dir / "logs" / "service_nats.out").exists()
     assert not (output_dir / "logs" / "ser.yaml").exists()
     assert not any((output_dir / "logs").glob("*_frontend_*.out"))
+
+
+def test_the_mock_resolves_hosts_in_every_module_that_imports_the_resolver(tmp_path: Path) -> None:
+    """A module missing from the mock's patch list resolves worker hosts through a real srun."""
+    modules = [
+        importlib.import_module(info.name)
+        for info in pkgutil.walk_packages(srtctl.__path__, "srtctl.")
+        if not info.ispkg
+    ]
+    real_resolver = slurm.get_hostname_ip
+    with mock_infrastructure(options=MockOptions(), output_dir=tmp_path):
+        unpatched = [module.__name__ for module in modules if module.__dict__.get("get_hostname_ip") is real_resolver]
+    assert unpatched == []
+
+
+def test_the_sweep_launches_and_stops_the_switch_exporter(tmp_path: Path) -> None:
+    config = deepcopy(MINIMAL_CONFIG)
+    config["benchmark"]["concurrencies"] = [1]
+    config["telemetry"] = {
+        "enabled": True,
+        "required": False,
+        "startup_timeout_seconds": 1,
+        "dcgm_exporter": {"container_image": "dcgm-exporter", "port": 9401},
+        "nvswitch_exporter": {"container_image": "dcgm-exporter", "port": 9402},
+    }
+    config_path = tmp_path / "recipe.yaml"
+    config_path.write_text(yaml.safe_dump(config))
+    output_dir = tmp_path / "outputs" / "42061"
+
+    finalize = NvSwitchPowerCollector.stop_and_finalize
+    with patch.object(NvSwitchPowerCollector, "stop_and_finalize", autospec=True, side_effect=finalize) as stop:
+        exit_code = run_mock_sweep(
+            config_path=config_path,
+            output_dir=output_dir,
+            job_id="42061",
+            options=MockOptions(child_duration_s=0.15, phase_pause_s=0.05),
+        )
+
+    assert exit_code == 0
+    assert (output_dir / "logs" / "telemetry_nvswitch_exporter.out").is_file()
+    stop.assert_called_once()
