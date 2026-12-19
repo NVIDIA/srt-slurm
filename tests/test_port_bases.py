@@ -29,6 +29,7 @@ from srtctl.core.topology import NodePortAllocator
 from srtctl.ports import (
     CONFIGURABLE_PORT_KINDS,
     DP_RPC_PORTS,
+    FRONTEND_REPLICA_PORTS,
     KV_EVENTS_PORTS,
     SIDECAR_GRPC_PORTS,
     SYS_PORTS,
@@ -44,6 +45,7 @@ NOT_CONFIGURABLE = {
     SYS_PORTS.name: "a recipe validator recomputes the system ports from the default base",
     DP_RPC_PORTS.name: "a vLLM DP worker whose topology allocates no RPC port falls back to the constant",
     SIDECAR_GRPC_PORTS.name: "dynamo.sidecar_port sets it",
+    FRONTEND_REPLICA_PORTS.name: "the frontend topology allocates it, from FRONTEND_INTERNAL_PORT",
 }
 
 

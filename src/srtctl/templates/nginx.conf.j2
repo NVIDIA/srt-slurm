@@ -15,6 +15,26 @@ http {
     # is never the bottleneck and is never more permissive than the backend.
     client_max_body_size 45m;
     access_log off;
+{%- if nginx_tree_affinity %}
+{%- set _tree_parent = "$http_" ~ (nginx_session_affinity_parent_header | lower | replace("-", "_")) %}
+{%- set _tree_session = "$http_" ~ (nginx_session_affinity_header | lower | replace("-", "_")) %}
+
+    # Session-tree affinity: forward a request that names a parent session with
+    # the parent's ID as its session ID, so the router keeps it in that session.
+    map {{ _tree_parent }} $tree_session_id {
+        default {{ _tree_parent }};
+        "" {{ _tree_session }};
+    }
+{%- if (nginx_session_affinity_header | lower) == "x-dynamo-session-id" %}
+
+    # A subagent's end-of-session hint would now name its parent's session, so it
+    # is dropped from requests that name a parent (an empty value sends no header).
+    map {{ _tree_parent }} $tree_session_final {
+        default "";
+        "" $http_x_dynamo_session_final;
+    }
+{%- endif %}
+{%- endif %}
 {% if nginx_session_affinity %}
     # Keep a Dynamo session on one frontend. Anonymous requests use NGINX's
     # generated request ID so an empty session header cannot pin all traffic.
@@ -49,7 +69,7 @@ http {
         hash $frontend_hash_key consistent;
 {% endif %}
         {% for frontend_host in frontend_hosts %}
-        server {{ frontend_host }}:{{ backend_port }};
+        server {{ frontend_host }}:{{ backend_ports[loop.index0] }};
         {% endfor %}
         # Reuse upstream connections instead of a fresh TCP handshake per request.
         keepalive 512;
@@ -58,13 +78,19 @@ http {
 
     # The main server block that listens for incoming traffic.
     server {
-        listen {{ listen_port }}; # Public-facing port for incoming HTTP requests.
+        listen {{ listen_port }}{% if nginx_listen_backlog %} backlog={{ nginx_listen_backlog }}{% endif %}; # Public-facing port for incoming HTTP requests.
 
         location / {
             # Pass the request to the upstream group defined above.
             proxy_pass http://backend_servers;
 
             proxy_buffering off;
+{%- if not nginx_request_buffering %}
+            # Stream each request body to the frontend as it arrives instead of
+            # reading all of it first (to a temporary file above the buffer size).
+            proxy_request_buffering off;
+            client_body_buffer_size 4m;
+{%- endif %}
             proxy_read_timeout 24h;
             proxy_send_timeout 24h;
 
@@ -72,6 +98,12 @@ http {
             # talks HTTP/1.0 to the backend and opens a new connection per request.
             proxy_http_version 1.1;
             proxy_set_header Connection "";
+{%- if nginx_tree_affinity %}
+            proxy_set_header {{ nginx_session_affinity_header }} $tree_session_id;
+{%- if (nginx_session_affinity_header | lower) == "x-dynamo-session-id" %}
+            proxy_set_header X-Dynamo-Session-Final $tree_session_final;
+{%- endif %}
+{%- endif %}
         }
     }
 }

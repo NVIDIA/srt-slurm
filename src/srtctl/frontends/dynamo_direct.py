@@ -42,6 +42,7 @@ class DynamoDirectFrontend(DynamoFrontend):
     uses_discovery_plane: ClassVar[bool] = False
 
     def validate(self, config: Any) -> None:
+        super().validate(config)
         conflicts = sorted(frontend_arg_names(config.frontend.args).intersection(_MANAGED_ARGS))
         if conflicts:
             raise ValueError(f"frontend.type: dynamo-direct manages frontend.args: {', '.join(conflicts)}")

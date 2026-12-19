@@ -3070,6 +3070,12 @@ class DynamoConfig:
     Schema: ClassVar[type[Schema]] = Schema
 
 
+# Router replicas beyond the first when frontend.num_additional_frontends is unset: at most
+# this many across the worker nodes, and exactly this many on a dedicated frontend node.
+WORKER_NODES_ADDITIONAL_FRONTENDS = 9
+DEDICATED_NODE_ADDITIONAL_FRONTENDS = 1
+
+
 @dataclass(frozen=True)
 class FrontendConfig:
     """Frontend/router configuration.
@@ -3088,8 +3094,14 @@ class FrontendConfig:
             roles). Pre-2.0 recipes spelled the router "sglang"; ``srtctl migrate``
             rewrites that to "sglang-router".
         enable_multiple_frontends: Launch router replicas across worker nodes when
-            the job has multiple worker nodes. Set to ``False`` for one router.
-        num_additional_frontends: Maximum number of router replicas beyond the first (default: 9).
+            the job has multiple worker nodes. With ``placement.node: dedicated``, nginx
+            and every Dynamo frontend replica run on the dedicated node instead, each
+            replica on its own port, also when the job has one worker node. Set to
+            ``False`` for one router.
+        num_additional_frontends: Router replicas beyond the first. Across worker nodes it is a
+            maximum, also capped by the number of worker nodes other than the head (unset: 9). On a
+            dedicated frontend node it is the number of replicas beyond the first (unset: 1, with
+            a warning to set it).
         load_balancer: ``nginx`` (default) proxies traffic to router replicas.
             ``client`` exposes the routers directly and sets ``SRT_FRONTEND_URLS``
             to comma-separated HTTP base URLs in the benchmark step.
@@ -3106,6 +3118,13 @@ class FrontendConfig:
             recorded think-time of an agentic replay; the client's next write on
             that pooled socket then fails with "broken pipe" / "server
             disconnected" and nothing is logged server-side.
+        nginx_listen_backlog: ``backlog`` of NGINX's public listen socket, for bursts of
+            new connections such as many clients connecting at once. None (default) keeps
+            NGINX's default (511 on Linux); the kernel caps it at ``net.core.somaxconn``.
+        nginx_request_buffering: Read each request body completely before proxying it
+            (NGINX's default). ``False`` streams bodies to the frontend as they arrive
+            (``proxy_request_buffering off`` with a 4 MiB ``client_body_buffer_size``), so
+            large prompts are not first written to a temporary file.
         nginx_session_affinity_header: Session header for NGINX affinity (default
             ``X-Dynamo-Session-ID``). Use ``X-Correlation-ID`` if the client sends
             session IDs there. Both header names allow only ASCII letters, digits and hyphens.
@@ -3113,6 +3132,17 @@ class FrontendConfig:
             ``X-Dynamo-Parent-Session-ID``. Its value must match the parent's session
             ID in the same ID space. Direct parent IDs only group one level.
             A shared root ID pins the whole tree to one frontend and can skew load.
+        nginx_tree_affinity: Forward a request that carries
+            ``nginx_session_affinity_parent_header`` with that value as its
+            ``nginx_session_affinity_header``, so the Dynamo router handles it as part of
+            its direct parent's session (Dynamo ignores a parent ID equal to the session
+            ID). One level deep: for deeper trees, the parent header must carry the root's
+            ID on every descendant. With ``X-Dynamo-Session-ID`` as the session header,
+            ``X-Dynamo-Session-Final`` is dropped from those requests, so a subagent's
+            end-of-session hint does not end its parent's session. Requests without the
+            parent header pass unchanged. Requires ``nginx_session_affinity_parent_header``,
+            naming another header; takes effect wherever NGINX runs, also in front of a
+            single frontend. Off by default.
         router_policy_config: Dynamo's ``--router-policy-config`` document, as a path or
             inline. A string is a path to the YAML file: relative to srtctl's
             ``configs/`` directory (mounted at ``/configs``), or an absolute path
@@ -3132,27 +3162,33 @@ class FrontendConfig:
         env: Environment variables for frontend processes
         container_image: Optional router-specific image. Static routers use the
             model/backend image when omitted.
-        numa_bind: Prefix the frontend process command with
-            ``numactl --cpunodebind=0 --membind=0``. Off by default. Has no
+        numa_bind: ``True`` prefixes the frontend process command with
+            ``numactl --cpunodebind=0 --membind=0``. A list of NUMA node IDs spreads
+            the replicas that share a node over them: replica ``i`` on a node binds
+            its CPUs and memory to entry ``i`` modulo the list's length (``[0, 1]``
+            alternates two sockets). Off by default. Has no
             effect on direct frontends (``sglang``, ``vllm``, aggregate
             ``trtllm_serve``) that launch no separate frontend process.
     """
 
     type: str = "dynamo"
     enable_multiple_frontends: bool = True
-    num_additional_frontends: int = 9
+    num_additional_frontends: int | None = None
     nginx_container: str = "nginx:1.27.4"
     nginx_raise_ulimit: bool = False
     nginx_session_affinity: bool = False
     nginx_session_affinity_header: str = "X-Dynamo-Session-ID"
     nginx_session_affinity_parent_header: str | None = None
+    nginx_tree_affinity: bool = False
     nginx_keepalive_timeout: str = "600s"
+    nginx_listen_backlog: int | None = None
+    nginx_request_buffering: bool = True
     router_policy_config: dict[str, Any] | str | None = None
     epp_config: dict[str, Any] | None = None
     args: dict[str, Any] | None = None
     env: dict[str, str] | None = None
     container_image: str | None = None
-    numa_bind: bool = False
+    numa_bind: bool | list[int] = False
     # trtllm_serve orchestrator (ser.yaml) options; ignored by other frontends.
     ctx_router: dict[str, Any] | None = None  # context_servers.router, e.g. {type: conversation}
     gen_router: dict[str, Any] | None = None  # generation_servers.router
@@ -3167,6 +3203,25 @@ class FrontendConfig:
     @property
     def client_side_load_balancing(self) -> bool:
         return self.load_balancer == "client"
+
+    @property
+    def replicas_on_dedicated_node(self) -> bool:
+        """Whether nginx and every router replica run on the dedicated frontend node."""
+        from srtctl.frontends import FRONTEND_NONE, get_frontend
+
+        return (
+            self.placement.dedicated
+            and self.enable_multiple_frontends
+            and not self.client_side_load_balancing
+            and self.type != FRONTEND_NONE
+            and get_frontend(self.type).replicas_share_node
+        )
+
+    def additional_frontends(self, *, dedicated_node: bool) -> int:
+        """``num_additional_frontends``, or its default where the replicas run."""
+        if self.num_additional_frontends is not None:
+            return self.num_additional_frontends
+        return DEDICATED_NODE_ADDITIONAL_FRONTENDS if dedicated_node else WORKER_NODES_ADDITIONAL_FRONTENDS
 
     Schema: ClassVar[builtins.type[Schema]] = Schema
 
@@ -4115,6 +4170,13 @@ class SrtConfig:
             raise ValidationError(
                 "frontend.router_policy_config requires a Dynamo frontend (frontend.type: dynamo or dynamo-direct)"
             )
+        numa_bind = self.frontend.numa_bind
+        if isinstance(numa_bind, list) and (not numa_bind or any(node < 0 for node in numa_bind)):
+            raise ValidationError("frontend.numa_bind must be true, false, or a non-empty list of NUMA node IDs")
+        if self.frontend.nginx_listen_backlog is not None and self.frontend.nginx_listen_backlog < 1:
+            raise ValidationError("frontend.nginx_listen_backlog must be a positive integer")
+        if self.frontend.num_additional_frontends is not None and self.frontend.num_additional_frontends < 0:
+            raise ValidationError("frontend.num_additional_frontends must be 0 or more")
         if frontend is None:
             if self.frontend.client_side_load_balancing:
                 raise ValidationError("frontend.load_balancer: client requires a serving frontend")
@@ -4131,6 +4193,8 @@ class SrtConfig:
             frontend.validate(self)
         except ValueError as exc:
             raise ValidationError(str(exc)) from exc
+        if self.frontend.replicas_on_dedicated_node:
+            self._validate_dedicated_frontend_replicas()
         parent_header = self.frontend.nginx_session_affinity_parent_header
         for name, value in (
             ("nginx_session_affinity_header", self.frontend.nginx_session_affinity_header),
@@ -4138,6 +4202,14 @@ class SrtConfig:
         ):
             if value is not None and not re.fullmatch(r"[A-Za-z0-9-]+", value):
                 raise ValidationError(f"frontend.{name} must contain only ASCII letters, digits and hyphens")
+        tree_affinity = self.frontend.nginx_tree_affinity
+        if tree_affinity and (
+            parent_header is None or parent_header.lower() == self.frontend.nginx_session_affinity_header.lower()
+        ):
+            raise ValidationError(
+                "frontend.nginx_tree_affinity requires frontend.nginx_session_affinity_parent_header, "
+                "naming a header other than frontend.nginx_session_affinity_header"
+            )
         if self.frontend.client_side_load_balancing:
             ignored = [
                 f"frontend.{item.name}"
@@ -4146,12 +4218,38 @@ class SrtConfig:
             ]
             if ignored:
                 logger.warning("frontend.load_balancer: client ignores %s", ", ".join(ignored))
-        elif parent_header is not None and not (
-            self.frontend.nginx_session_affinity and self.frontend.enable_multiple_frontends
+        elif tree_affinity and not self.frontend.enable_multiple_frontends:
+            logger.warning("frontend.nginx_tree_affinity is ignored unless frontend.enable_multiple_frontends is true")
+        elif (
+            parent_header is not None
+            and not tree_affinity
+            and not (self.frontend.nginx_session_affinity and self.frontend.enable_multiple_frontends)
         ):
             logger.warning(
                 "frontend.nginx_session_affinity_parent_header is ignored unless "
                 "frontend.nginx_session_affinity and frontend.enable_multiple_frontends are both true"
+            )
+
+    def _validate_dedicated_frontend_replicas(self) -> None:
+        """Replicas sharing the dedicated frontend node: warn on an implicit count, keep their ports clear."""
+        from srtctl.core.topology import NodePortAllocator
+        from srtctl.ports import FRONTEND_INTERNAL_PORT, FRONTEND_REPLICA_PORTS, assigned_ports
+
+        count = self.frontend.additional_frontends(dedicated_node=True) + 1
+        if self.frontend.num_additional_frontends is None:
+            logger.warning(
+                "frontend.num_additional_frontends is not set: starting %d router replicas on the dedicated "
+                "frontend node. Set it to choose the count",
+                count,
+            )
+        allocator = NodePortAllocator()
+        ports = [allocator.next(FRONTEND_REPLICA_PORTS, "frontend") for _ in range(count)]
+        owners = assigned_ports()
+        taken = [f"{port} ({owners[port]})" for port in ports if port in owners and port != FRONTEND_INTERNAL_PORT]
+        if taken:
+            raise ValidationError(
+                f"frontend.num_additional_frontends: {count} replicas on the dedicated frontend node would listen on "
+                f"ports {ports[0]}-{ports[-1]}, which include {', '.join(taken)}; use fewer replicas"
             )
 
     def _validate_het_jobs(self):

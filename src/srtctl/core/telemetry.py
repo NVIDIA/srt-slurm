@@ -261,10 +261,15 @@ def generate_tachometer_config(
     # SGLang or aggregate trtllm-serve) has no separate process either: the endpoint
     # is the aggregate leader's node, which may differ from the configured frontend node.
     frontend_nodes: list[str] = []
+    frontend_ports: list[int] = []
     if frontend is not None:
-        frontend_nodes = frontend.direct_endpoint_nodes(processes) or list(frontend_topology.frontend_nodes)
+        frontend_nodes = frontend.direct_endpoint_nodes(processes)
+        frontend_ports = [frontend_topology.frontend_port] * len(frontend_nodes)
+        if not frontend_nodes:
+            frontend_nodes = list(frontend_topology.frontend_nodes)
+            frontend_ports = list(frontend_topology.frontend_ports)
 
-    for frontend_index, node in enumerate(frontend_nodes):
+    for frontend_index, (node, port) in enumerate(zip(frontend_nodes, frontend_ports, strict=True)):
         node_ip = get_hostname_ip(node, runtime.network_interface)
         node_metadata = {
             "frontend_index": str(frontend_index),
@@ -274,7 +279,7 @@ def generate_tachometer_config(
         endpoints.append(
             TelemetryEndpoint(
                 name=f"frontend{frontend_index}",
-                url=f"http://{url_host(node_ip)}:{frontend_metrics_port or frontend_topology.frontend_port}{metrics_path}",
+                url=f"http://{url_host(node_ip)}:{frontend_metrics_port or port}{metrics_path}",
                 collect_interval_ms=tachometer.collect_interval_ms,
                 filter="frontend",
                 node_metadata=node_metadata,
