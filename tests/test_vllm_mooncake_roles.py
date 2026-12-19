@@ -174,3 +174,15 @@ def test_invalid_role_mooncake_store_config_fails_at_load(tmp_path: Path, mutate
     mutate(recipe)
     with pytest.raises(ValidationError, match=message):
         _load(recipe, tmp_path)
+
+
+def test_store_connector_without_a_master_is_rejected(tmp_path: Path) -> None:
+    """MooncakeStoreConnector reads MOONCAKE_CONFIG_PATH; without the master srtslurm writes no such file."""
+    recipe = _recipe()
+    recipe["services"] = [service for service in recipe["services"] if service["type"] != "mooncake-master"]
+    for role in recipe["roles"].values():
+        role.pop("mooncake_store_config", None)
+    with pytest.raises(ValidationError, match="MooncakeStoreConnector, which needs a Mooncake master"):
+        _load(recipe, tmp_path)
+    recipe["environment"] = {**recipe.get("environment", {}), "MOONCAKE_CONFIG_PATH": "/configs/store.json"}
+    assert _load(recipe, tmp_path).backend.mooncake_kv_store is None
