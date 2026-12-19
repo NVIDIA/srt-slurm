@@ -919,6 +919,36 @@
           ],
           "description": "GPU power telemetry: per-GPU metrics to record; unset means DCGM.",
           "default": null
+        },
+        "gpu_extra_metrics": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "GPU power telemetry: per-GPU metrics to copy into `extra-metrics.csv`; unset means DCGM's for `kind: dcgm`.",
+          "default": null
+        },
+        "gpu_extra_labels": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "GPU power telemetry: power-sample labels to copy into `extra-metrics.csv`; unset means DCGM's for `kind: dcgm`.",
+          "default": null
         }
       },
       "description": "Configuration for a metrics exporter deployed on worker nodes.",

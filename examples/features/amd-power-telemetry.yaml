@@ -54,6 +54,8 @@ telemetry:
         metric: gpu_gfx_activity
       temperature:
         metric: gpu_junction_temperature
+    # Copied as served into power/extra-metrics.csv.
+    gpu_extra_metrics: [gpu_energy_consumed]
 
 benchmark:
   type: sa-bench
