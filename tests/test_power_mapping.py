@@ -11,6 +11,7 @@ exercises every place that used to hard-code a DCGM metric or label.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -19,7 +20,12 @@ from marshmallow import ValidationError
 
 from srtctl.cli.mixins.telemetry_stage import TelemetryStageMixin, resolve_exporter_command
 from srtctl.core.config import resolve_config_with_defaults
-from srtctl.core.power.contract import MANIFEST_FILENAME, UTILIZATION_METRICS, Reason
+from srtctl.core.power.contract import (
+    EXTRA_METRICS_FILENAME,
+    MANIFEST_FILENAME,
+    UTILIZATION_METRICS,
+    Reason,
+)
 from srtctl.core.power.manifest import DcgmExporterIdentity, ExpectedWindow, PowerManifest
 from srtctl.core.power.mapping import DCGM_EXPORTER_COMMAND_TEMPLATE, DCGM_POWER_MAPPING, TACHOMETER_SCRAPE
 from srtctl.core.power.parser import parse_power_scrape
@@ -588,3 +594,122 @@ class TestTemperature:
         assert AMD.temperature_metric is None
         body = _amd_body(count=1) + 'gpu_junction_temperature{gpu_id="0",serial_number="SN0"} 61.0\n'
         assert [r.temperature_c for r in parse_power_scrape(body, AMD).readings] == [None]
+
+
+ENERGY = "DCGM_FI_DEV_TOTAL_ENERGY_CONSUMPTION"
+LIMIT = "DCGM_FI_DEV_POWER_MGMT_LIMIT"
+DRIVER = "DCGM_FI_DRIVER_VERSION"
+DCGM_EXPORTER = {"container_image": "dcgm-exporter", "port": 9401}
+DCGM_EXTRAS = TelemetryExporterConfig(
+    **DCGM_EXPORTER, gpu_extra_metrics=[ENERGY, LIMIT], gpu_extra_labels=[DRIVER]
+).power_mapping
+
+
+def _dcgm_line(metric, index, value, driver="580.126.20"):
+    return f'{metric}{{gpu="{index}",UUID="GPU-{index}",{DRIVER}="{driver}"}} {value}\n'
+
+
+POWER_TWO_GPUS = "".join(_dcgm_line("DCGM_FI_DEV_POWER_USAGE", index, 400.0 + index) for index in range(2))
+
+
+class TestExtraMetrics:
+    @pytest.mark.parametrize(
+        ("riders", "gpu0"),
+        [
+            # LIMIT is not served: its cell stays empty.
+            (_dcgm_line(ENERGY, 0, 5e9), (5e9, None, "580.126.20")),
+            # prometheus_client renames a counter's samples `<name>_total`.
+            (f"# TYPE {ENERGY} counter\n" + _dcgm_line(ENERGY, 0, 5e9), (5e9, None, "580.126.20")),
+            (
+                _dcgm_line(ENERGY, 0, 5e9) + _dcgm_line(ENERGY, 0, 6e9) + _dcgm_line(ENERGY, 0, 7e9),
+                (None, None, "580.126.20"),
+            ),
+            (_dcgm_line(ENERGY, 0, "NaN"), (None, None, "580.126.20")),
+            # A rejected power sample's labels are not the GPU's.
+            (_dcgm_line("DCGM_FI_DEV_POWER_USAGE", 0, "NaN", driver="stale"), (None, None, "580.126.20")),
+            # A MIG instance's sample is not the whole GPU's.
+            (f'{ENERGY}{{gpu="0",UUID="GPU-0",GPU_I_ID="1",{DRIVER}="580.126.20"}} 9e9\n', (None, None, "580.126.20")),
+        ],
+        ids=["served", "counter", "repeated", "non-finite", "rejected-power-sample", "instance"],
+    )
+    def test_extra_cells(self, riders, gpu0):
+        readings = parse_power_scrape(POWER_TWO_GPUS + riders, DCGM_EXTRAS).readings
+
+        assert [reading.power_w for reading in readings] == [400.0, 401.0]
+        assert readings[0].extra_cells == gpu0
+
+    def test_unset_means_dcgm_extras_for_dcgm_and_none_for_custom_and_empty_means_none(self):
+        dcgm = TelemetryExporterConfig.Schema().load(DCGM_EXPORTER).power_mapping
+        emptied = (
+            TelemetryExporterConfig.Schema()
+            .load({**DCGM_EXPORTER, "gpu_extra_metrics": [], "gpu_extra_labels": []})
+            .power_mapping
+        )
+
+        assert (dcgm.extra_metrics, dcgm.extra_labels) == ((ENERGY,), (DRIVER,))
+        assert (AMD.extra_metrics, AMD.extra_labels) == ((), ())
+        assert (emptied.extra_metrics, emptied.extra_labels) == ((), ())
+
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            {"gpu_extra_metrics": [ENERGY, ENERGY]},
+            {"gpu_extra_labels": ["hostname"]},
+            {"gpu_extra_labels": [""]},
+            # The parser routes each metric one way, so this extra would empty `gpu_util_pct`.
+            {"gpu_extra_metrics": ["DCGM_FI_DEV_GPU_UTIL"]},
+        ],
+        ids=["duplicate", "key-column", "empty", "samples-csv-metric"],
+    )
+    def test_invalid_extra_names_are_rejected(self, fields):
+        with pytest.raises(ValidationError, match="gpu_extra_metrics"):
+            TelemetryExporterConfig.Schema().load({**DCGM_EXPORTER, **fields})
+
+    def test_extras_land_in_their_own_file_and_change_nothing_published(self, tmp_path):
+        body = POWER_TWO_GPUS + _dcgm_line(ENERGY, 0, 5e9) + _dcgm_line(ENERGY, 1, 7e9) + _dcgm_line(LIMIT, 1, 300)
+        published = []
+        for name, mapping in (
+            ("plain", replace(DCGM_EXTRAS, extra_metrics=(), extra_labels=())),
+            ("extended", DCGM_EXTRAS),
+        ):
+            settings = PowerSessionSettings(
+                power_dir=tmp_path / name / "power",
+                log_dir=tmp_path / name,
+                job_id="12345",
+                run_name="recipe_12345",
+                sample_interval_seconds=0.05,
+                startup_timeout_seconds=2.0,
+                request_timeout_seconds=0.5,
+                collector_join_timeout_seconds=5.0,
+                required=True,
+                exporter_port=9401,
+                exporter_image="dcgm-exporter",
+                exporter_command="dcgm-exporter",
+                mapping=mapping,
+            )
+            session = PowerTelemetrySession(
+                settings=settings,
+                expected_devices=build_expected_devices([_worker(gpus=range(2))]),
+                expected_windows=[ExpectedWindow("sa-bench", 4)],
+                nodes=["node-a"],
+                endpoints=[PowerEndpoint("node-a", "http://node-a:9401/metrics")],
+            )
+            session.initialize()
+            with patch("srtctl.core.power.session.requests.get", return_value=_FakeResponse(body)):
+                assert session.collect_once() == 2
+            outcome = session.stop_and_finalize()
+            manifest = json.loads(session.manifest_path.read_text())
+            for clocked in ("started_at_unix", "stopped_at_unix", "samples_sha256", "max_scrape_duration_seconds"):
+                manifest.pop(clocked)
+            manifest["observed_devices"] = [(d["hostname"], d["gpu_index"]) for d in manifest["observed_devices"]]
+            samples = [line.split(",", 2)[::2] for line in session.samples_path.read_text().splitlines()]
+            published.append((outcome, manifest, samples))
+
+        assert published[1] == published[0]
+        assert not (tmp_path / "plain" / "power" / EXTRA_METRICS_FILENAME).exists()
+        timestamp = session.samples_path.read_text().splitlines()[1].split(",")[1]
+        assert (session.power_dir / EXTRA_METRICS_FILENAME).read_text().splitlines() == [
+            f"schema_version,timestamp_unix,scrape_seq,hostname,gpu_index,gpu_uuid,{ENERGY},{LIMIT},{DRIVER}",
+            f"1,{timestamp},0,node-a,0,GPU-0,5000000000.0,,580.126.20",
+            f"1,{timestamp},0,node-a,1,GPU-1,7000000000.0,300.0,580.126.20",
+        ]

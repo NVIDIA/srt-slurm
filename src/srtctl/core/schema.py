@@ -67,6 +67,7 @@ from srtctl.core.formatting import (
 # Leaf modules (stdlib and prometheus-free imports), so these cannot cycle back into schema.
 from srtctl.core.power.contract import (
     CONTAINER_LOG_DIR,
+    EXTRA_METRICS_KEY_COLUMNS,
     GPU_UTIL_METRIC,
     SM_ACTIVE_METRIC,
     TEMPERATURE_METRIC,
@@ -2071,6 +2072,10 @@ class TelemetryExporterConfig:
     gpu_labels: GpuLabelsConfig | None = None
     # GPU power telemetry: per-GPU metrics to record; unset means DCGM.
     gpu_metrics: GpuMetricsConfig | None = None
+    # GPU power telemetry: per-GPU metrics to copy into `extra-metrics.csv`; unset means DCGM's for `kind: dcgm`.
+    gpu_extra_metrics: list[str] | None = None
+    # GPU power telemetry: power-sample labels to copy into `extra-metrics.csv`; unset means DCGM's for `kind: dcgm`.
+    gpu_extra_labels: list[str] | None = None
 
     Schema: ClassVar[type[Schema]] = Schema
 
@@ -2081,6 +2086,17 @@ class TelemetryExporterConfig:
             (self.command is None and self.binary is None) or self.gpu_labels is None or self.gpu_metrics is None
         ):
             raise ValidationError("a `kind: custom` GPU exporter needs `command`, `gpu_labels` and `gpu_metrics`")
+        mapping = self.power_mapping
+        extra_columns = [*EXTRA_METRICS_KEY_COLUMNS, *mapping.extra_metrics, *mapping.extra_labels]
+        if "" in extra_columns or len(set(extra_columns)) != len(extra_columns):
+            raise ValidationError(
+                "`gpu_extra_metrics` and `gpu_extra_labels` name `extra-metrics.csv` columns; each name must be "
+                f"non-empty, unique and none of {', '.join(EXTRA_METRICS_KEY_COLUMNS)}"
+            )
+        recorded = {mapping.power_metric, mapping.temperature_metric, *(m.metric for m in mapping.utilization_metrics)}
+        if overlap := sorted(set(mapping.extra_metrics).intersection(recorded)):
+            source = "`gpu_extra_metrics`" if self.gpu_extra_metrics is not None else "the `kind: dcgm` default extras"
+            raise ValidationError(f"{source} name {', '.join(overlap)}, which `samples.csv` already records")
 
     @property
     def power_mapping(self) -> PowerMetricMapping:
@@ -2101,7 +2117,15 @@ class TelemetryExporterConfig:
             ),
             instance_labels=tuple(labels.instance),
             temperature_metric=metrics.temperature.metric if metrics.temperature is not None else None,
+            extra_metrics=self._extras(self.gpu_extra_metrics, DCGM_POWER_MAPPING.extra_metrics),
+            extra_labels=self._extras(self.gpu_extra_labels, DCGM_POWER_MAPPING.extra_labels),
         )
+
+    def _extras(self, configured: list[str] | None, dcgm_default: tuple[str, ...]) -> tuple[str, ...]:
+        """The configured names, else DCGM's for `kind: dcgm` and none for `kind: custom`."""
+        if configured is not None:
+            return tuple(configured)
+        return dcgm_default if self.kind == "dcgm" else ()
 
 
 # Built-in exporter defaults (sweep path only; the --bash lifecycle keys on the

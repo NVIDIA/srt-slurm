@@ -6,6 +6,8 @@
 The mapping's power metric is mandatory and decides which GPUs produce a
 reading. The mapping's temperature and utilization metrics are optional riders: they attach to a
 GPU's power reading when present and valid, and are dropped silently otherwise.
+The mapping's extra metrics and labels ride the same way, as cells that never
+change a reading or a reason code.
 Device identity comes from the mapping's index and identity labels; any
 exporter hostname label is deliberately ignored because the collector already
 knows which allocated node it polled. Samples carrying one of the mapping's
@@ -33,6 +35,8 @@ class PowerReading:
     gpu_util_pct: float | None = None
     sm_active: float | None = None
     temperature_c: float | None = None
+    # One cell per ``mapping.extra_metrics``, then one per ``mapping.extra_labels``; empty when it names none.
+    extra_cells: tuple[float | str | None, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -55,7 +59,7 @@ def parse_power_scrape(text: str, mapping: PowerMetricMapping = DCGM_POWER_MAPPI
     except Exception:  # noqa: BLE001
         return ParsedScrape(reason_codes=(Reason.ENDPOINT_PARSE_ERROR,))
 
-    power_by_index: dict[int, tuple[str, float]] = {}
+    power_by_index: dict[int, tuple[str, float, dict[str, str]]] = {}
     duplicated_power: set[int] = set()
     saw_power_sample = False
     utilization_by_metric = {metric.metric: metric for metric in mapping.utilization_metrics}
@@ -64,6 +68,9 @@ def parse_power_scrape(text: str, mapping: PowerMetricMapping = DCGM_POWER_MAPPI
     # column -> gpu_index -> value; a duplicate poisons that (column, gpu) pair.
     utilization: dict[str, dict[int, float]] = {metric.column: {} for metric in mapping.utilization_metrics}
     duplicated_utilization: dict[str, set[int]] = {metric.column: set() for metric in mapping.utilization_metrics}
+    extra_columns = {metric: column for column, metric in enumerate(mapping.extra_metrics)}
+    # (gpu_index, gpu_uuid, column) -> value; None when served non-finite or more than once.
+    extra_values: dict[tuple[int, str, int], float | None] = {}
 
     for family in families:
         for sample in family.samples:
@@ -73,6 +80,13 @@ def parse_power_scrape(text: str, mapping: PowerMetricMapping = DCGM_POWER_MAPPI
                 continue
             if mapping.temperature_metric is not None and sample.name == mapping.temperature_metric:
                 _collect_temperature(sample.labels, sample.value, temperatures, duplicated_temperatures, mapping)
+                continue
+            column = extra_columns.get(sample.name)
+            if column is None and family.type == "counter":
+                # prometheus_client names a counter's samples `<name>_total` even when served as `<name>`.
+                column = extra_columns.get(sample.name.removesuffix("_total"))
+            if column is not None:
+                _collect_extra(sample.labels, sample.value, column, extra_values, mapping)
                 continue
             spec = utilization_by_metric.get(sample.name)
             if spec is None:
@@ -96,7 +110,7 @@ def parse_power_scrape(text: str, mapping: PowerMetricMapping = DCGM_POWER_MAPPI
 
     readings = []
     for gpu_index in sorted(power_by_index):
-        gpu_uuid, power_w = power_by_index[gpu_index]
+        gpu_uuid, power_w, power_labels = power_by_index[gpu_index]
         extras = {
             column: values[gpu_index]
             for column, values in utilization.items()
@@ -104,8 +118,19 @@ def parse_power_scrape(text: str, mapping: PowerMetricMapping = DCGM_POWER_MAPPI
         }
         key = (gpu_index, gpu_uuid)
         temperature = temperatures.get(key) if key not in duplicated_temperatures else None
+        extra_cells = (
+            *(extra_values.get((*key, column)) for column in range(len(mapping.extra_metrics))),
+            *(power_labels.get(label) or None for label in mapping.extra_labels),
+        )
         readings.append(
-            PowerReading(gpu_index=gpu_index, gpu_uuid=gpu_uuid, power_w=power_w, temperature_c=temperature, **extras)
+            PowerReading(
+                gpu_index=gpu_index,
+                gpu_uuid=gpu_uuid,
+                power_w=power_w,
+                temperature_c=temperature,
+                extra_cells=extra_cells,
+                **extras,
+            )
         )
     return ParsedScrape(readings=tuple(readings), reason_codes=dedupe(reasons))
 
@@ -113,7 +138,7 @@ def parse_power_scrape(text: str, mapping: PowerMetricMapping = DCGM_POWER_MAPPI
 def _collect_power(
     labels: dict[str, str],
     value: float,
-    by_index: dict[int, tuple[str, float]],
+    by_index: dict[int, tuple[str, float, dict[str, str]]],
     duplicated: set[int],
     reasons: list[str],
     mapping: PowerMetricMapping,
@@ -139,7 +164,7 @@ def _collect_power(
     if gpu_index in by_index:
         duplicated.add(gpu_index)
         return
-    by_index[gpu_index] = (gpu_uuid, value)
+    by_index[gpu_index] = (gpu_uuid, value, labels)
 
 
 def _collect_utilization(
@@ -171,16 +196,37 @@ def _collect_temperature(
     duplicated: set[tuple[int, str]],
     mapping: PowerMetricMapping,
 ) -> None:
-    if any(labels.get(label) for label in mapping.instance_labels):
+    key = _gpu_key(labels, mapping)
+    if key is None or not is_valid_temperature_c(value):
         return
-    gpu_index = _parse_index(labels.get(mapping.gpu_index_label))
-    gpu_uuid = (labels.get(mapping.gpu_identity_label) or "").strip()
-    if gpu_index is None or not gpu_uuid or not is_valid_temperature_c(value):
-        return
-    key = (gpu_index, gpu_uuid)
     if key in temperatures:
         duplicated.add(key)
     temperatures[key] = value
+
+
+def _collect_extra(
+    labels: dict[str, str],
+    value: float,
+    column: int,
+    values: dict[tuple[int, str, int], float | None],
+    mapping: PowerMetricMapping,
+) -> None:
+    gpu_key = _gpu_key(labels, mapping)
+    if gpu_key is not None:
+        key = (*gpu_key, column)
+        # float(): prometheus_client >= 0.22 parses `300` as an int, older versions as a float.
+        values[key] = float(value) if key not in values and math.isfinite(value) else None
+
+
+def _gpu_key(labels: dict[str, str], mapping: PowerMetricMapping) -> tuple[int, str] | None:
+    """``(gpu_index, gpu_uuid)`` of a whole-GPU sample; None for an instance or an unidentified sample."""
+    if any(labels.get(label) for label in mapping.instance_labels):
+        return None
+    gpu_index = _parse_index(labels.get(mapping.gpu_index_label))
+    gpu_uuid = (labels.get(mapping.gpu_identity_label) or "").strip()
+    if gpu_index is None or not gpu_uuid:
+        return None
+    return (gpu_index, gpu_uuid)
 
 
 def _parse_index(raw: str | None) -> int | None:

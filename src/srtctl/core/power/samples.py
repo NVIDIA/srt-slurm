@@ -18,6 +18,8 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from srtctl.core.power.contract import (
+    EXTRA_METRICS_KEY_COLUMNS,
+    EXTRA_METRICS_SCHEMA_VERSION,
     SAMPLES_HEADER,
     SAMPLES_HEADER_V1,
     SAMPLES_HEADER_V2,
@@ -29,6 +31,7 @@ from srtctl.core.power.contract import (
     dedupe,
     is_valid_temperature_c,
 )
+from srtctl.core.power.diagnostics import BackgroundFileWriter
 
 
 @dataclass(frozen=True)
@@ -49,6 +52,8 @@ class SampleRow:
     sm_active: float | None = None
     temperature_c: float | None = None
     schema_version: int = SAMPLES_SCHEMA_VERSION
+    # Written to ``extra-metrics.csv``, never ``samples.csv``.
+    extra_cells: tuple[float | str | None, ...] = ()
 
     @property
     def key(self) -> tuple[int, str, int]:
@@ -71,6 +76,33 @@ class SampleRow:
 
 def _optional_cell(value: float | None) -> str:
     return "" if value is None else repr(value)
+
+
+class ExtraMetricsWriter(BackgroundFileWriter[list[SampleRow]]):
+    """``extra-metrics.csv``, one scrape cycle's rows per record."""
+
+    _record_unit = "scrape cycles"
+
+    def __init__(self, path: Path, columns: Sequence[str]):
+        self._header = (*EXTRA_METRICS_KEY_COLUMNS, *columns)
+        super().__init__(path, "PowerExtraMetrics")
+
+    def _begin(self, handle: TextIO) -> None:
+        csv.writer(handle).writerow(self._header)
+
+    def _write(self, handle: TextIO, record: list[SampleRow]) -> None:
+        csv.writer(handle).writerows(
+            [
+                EXTRA_METRICS_SCHEMA_VERSION,
+                repr(row.timestamp_unix),
+                row.scrape_seq,
+                row.hostname,
+                row.gpu_index,
+                row.gpu_uuid,
+                *(cell if isinstance(cell, str) else _optional_cell(cell) for cell in row.extra_cells),
+            ]
+            for row in record
+        )
 
 
 @dataclass(frozen=True)
@@ -256,6 +288,7 @@ def _parse_row(raw: list[str], expected_version: int) -> SampleRow | None:
         power_w=power_w,
         schema_version=schema_version,
         temperature_c=temperature,
+        extra_cells=(),  # extra-metrics.csv is never read back
         **utilization,
     )
 

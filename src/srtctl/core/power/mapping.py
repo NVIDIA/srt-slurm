@@ -17,6 +17,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from srtctl.core.power.contract import (
+    DCGM_EXTRA_LABELS,
+    DCGM_EXTRA_METRICS,
     POWER_METRIC,
     POWER_SCOPE,
     TEMPERATURE_METRIC,
@@ -42,6 +44,7 @@ class PowerMetricMapping:
     with ``mig_instance_unsupported``. ``utilization_metrics`` fill contract
     columns with the contract's unit and range. ``temperature_metric``, when
     set, fills the optional ``temperature_c`` column in Celsius.
+    ``extra_metrics`` and ``extra_labels`` are copied as served into ``extra-metrics.csv`` only.
     """
 
     power_metric: str
@@ -51,6 +54,8 @@ class PowerMetricMapping:
     utilization_metrics: tuple[UtilizationMetric, ...] = ()
     instance_labels: tuple[str, ...] = ()
     temperature_metric: str | None = None
+    extra_metrics: tuple[str, ...] = ()
+    extra_labels: tuple[str, ...] = ()
 
 
 DCGM_POWER_MAPPING = PowerMetricMapping(
@@ -61,6 +66,8 @@ DCGM_POWER_MAPPING = PowerMetricMapping(
     utilization_metrics=UTILIZATION_METRICS,
     instance_labels=("GPU_I_ID", "GPU_I_PROFILE"),
     temperature_metric=TEMPERATURE_METRIC,
+    extra_metrics=DCGM_EXTRA_METRICS,
+    extra_labels=DCGM_EXTRA_LABELS,
 )
 
 
