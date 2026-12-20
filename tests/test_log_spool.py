@@ -152,6 +152,7 @@ class TestCopy:
                 if copy.exists() and copy.read_text() == "live\n":
                     break
                 spool._stop.wait(0.01)
+            assert copy.exists(), "the copy thread never created w.out"
             assert copy.read_text() == "live\n"
         finally:
             spool.close()
