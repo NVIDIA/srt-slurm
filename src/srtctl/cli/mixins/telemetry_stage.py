@@ -23,7 +23,13 @@ from srtctl.core.power.contract import Reason
 from srtctl.core.power.cpu_session import CpuPowerCollector, CpuPowerSessionSettings
 from srtctl.core.power.identity import WORKER_PROBE_SCRIPTS, WorkerGpuIdentity, WorkerIdentityProof, parse_node_probe
 from srtctl.core.power.manifest import ExpectedWindow
-from srtctl.core.power.mapping import DCGM_EXPORTER_COMMAND_TEMPLATE, TACHOMETER_SCRAPE
+from srtctl.core.power.mapping import (
+    DCGM_EXPORTER_COMMAND_TEMPLATE,
+    NVSWITCH_EXPORTER_COMMAND_TEMPLATE,
+    TACHOMETER_SCRAPE,
+)
+from srtctl.core.power.nvswitch_session import NvSwitchPowerCollector
+from srtctl.core.power.scrape_collector import ScrapeSettings
 from srtctl.core.power.session import PowerSessionSettings, PowerTelemetrySession
 from srtctl.core.power.topology import DeviceAssignment, build_expected_devices, build_pool_expected_devices
 from srtctl.core.processes import ManagedProcess, ProcessRegistry, list_step_ids
@@ -359,6 +365,43 @@ class TelemetryStageMixin:
                 )
         return tuple(identities)
 
+    def start_nvswitch_power_telemetry(self, registry: ProcessRegistry) -> NvSwitchPowerCollector | None:
+        """Launch the NVSwitch exporter on each worker node and start its collector; never raises."""
+        telemetry = self.config.telemetry
+        exporter_config = telemetry.nvswitch_exporter
+        if not telemetry.enabled or exporter_config is None:
+            return None
+        worker_nodes = self._telemetry_nodes()
+        collector = NvSwitchPowerCollector(
+            settings=ScrapeSettings(
+                power_dir=self.runtime.log_dir / telemetry.storage_subdir,
+                sample_interval_seconds=telemetry.collect_interval_ms / 1000.0,
+                request_timeout_seconds=telemetry.request_timeout_seconds,
+                collector_join_timeout_seconds=telemetry.resolved_collector_join_timeout_seconds,
+                exporter_port=exporter_config.port,
+                network_interface=self.runtime.network_interface,
+            ),
+            nodes=worker_nodes,
+        )
+        self._nvswitch_power_collector = collector
+        try:
+            self._start_exporter_container(
+                exporter_config=exporter_config,
+                name="telemetry_nvswitch_exporter",
+                nodelist=worker_nodes,
+                log_file=self.runtime.log_dir / "telemetry_nvswitch_exporter.out",
+                default_command_template=NVSWITCH_EXPORTER_COMMAND_TEMPLATE,
+                use_bash_wrapper=False,  # distroless exporter images have no shell
+                critical=False,
+                on_started=registry.add_process,
+            )
+        except Exception:
+            logger.exception("NVSwitch power exporter launch failed")
+            return collector
+        collector.start()
+        logger.info("NVSwitch power telemetry started (%s)", collector.samples_path)
+        return collector
+
     def start_cpu_power_telemetry(self, registry: ProcessRegistry) -> CpuPowerCollector | None:
         """Launch cpu-power-exporter on each worker node and start the head-node collector.
 
@@ -437,7 +480,6 @@ class TelemetryStageMixin:
                     critical=False,
                 )
                 registry.add_process(process)
-                collector.add_exporter(process)
         except Exception:
             logger.exception("CPU power exporter launch failed")
             return collector
@@ -611,6 +653,15 @@ class TelemetryStageMixin:
         except Exception:
             logger.exception("CPU power telemetry finalization failed")
         return exit_code
+
+    def finalize_nvswitch_power_telemetry(self) -> None:
+        """Stop the NVSwitch collector; switch power never changes the exit code."""
+        collector = getattr(self, "_nvswitch_power_collector", None)
+        if collector is not None:
+            try:
+                collector.stop_and_finalize()
+            except Exception:
+                logger.exception("NVSwitch power telemetry finalization failed")
 
     def finalize_cpu_power_host_telemetry(self, exit_code: int, *, interrupted: bool = False) -> int:
         """Stop host collectors, aggregate node CSVs, and apply required-mode policy."""

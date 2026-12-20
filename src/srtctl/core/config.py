@@ -306,6 +306,14 @@ def resolve_config_with_defaults(user_config: dict[str, Any], cluster_config: di
     ):
         telemetry["dcgm_exporter"] = copy.deepcopy(cluster_gpu_exporter)
         logger.debug("Applied cluster default_gpu_exporter to telemetry.dcgm_exporter")
+    cluster_nvswitch_exporter = cluster_config.get("default_nvswitch_exporter")
+    if (
+        isinstance(telemetry, dict)
+        and telemetry.get("enabled")
+        and isinstance(cluster_nvswitch_exporter, dict)
+        and "nvswitch_exporter" not in telemetry
+    ):
+        telemetry["nvswitch_exporter"] = copy.deepcopy(cluster_nvswitch_exporter)
 
     # Resolve every container alias in one pass (model.container,
     # frontend.container_image / nginx_container, benchmark.container_image,

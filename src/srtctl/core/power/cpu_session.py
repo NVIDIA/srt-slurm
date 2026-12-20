@@ -19,33 +19,15 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-import requests
-
 from srtctl.core.power.contract import CPU_MANIFEST_FILENAME, CPU_SAMPLES_FILENAME, atomic_write_json
 from srtctl.core.power.cpu_parser import parse_cpu_scrape
 from srtctl.core.power.cpu_samples import CpuSampleRow, CpuSampleWriter
-from srtctl.core.power.session import _run_daemon_workers
-from srtctl.core.processes import ManagedProcess
-from srtctl.core.slurm import get_hostname_ip
+from srtctl.core.power.scrape_collector import ScrapeCollector, ScrapeSettings
 
 logger = logging.getLogger(__name__)
 
 
-@dataclass(frozen=True)
-class CpuPowerEndpoint:
-    hostname: str
-    url: str
-
-
-@dataclass(frozen=True)
-class CpuPowerSessionSettings:
-    power_dir: Path
-    sample_interval_seconds: float
-    request_timeout_seconds: float
-    collector_join_timeout_seconds: float
-    exporter_port: int
-    network_interface: str | None = None
-    producer_git_commit: str | None = None
+CpuPowerSessionSettings = ScrapeSettings
 
 
 @dataclass
@@ -55,20 +37,16 @@ class _NodeStats:
     error_count: int = 0
 
 
-class CpuPowerCollector:
+class CpuPowerCollector(ScrapeCollector):
     """Best-effort head-node collector for ``cpu-power-exporter``."""
 
+    label = "CPU power"
+
     def __init__(self, *, settings: CpuPowerSessionSettings, nodes: Sequence[str]):
-        self._settings = settings
-        self._nodes = list(nodes)
-        self._endpoints: list[CpuPowerEndpoint] = []
+        super().__init__(settings=settings, nodes=nodes)
         self._writer_lock = threading.Lock()
         self._stats_lock = threading.Lock()
-        self._exporters_lock = threading.Lock()
-        self._stop = threading.Event()
-        self._thread: threading.Thread | None = None
         self._writer: CpuSampleWriter | None = None
-        self._exporters: list[ManagedProcess] = []
         self._started_at_unix: float | None = None
         self._stats: dict[str, _NodeStats] = {node: _NodeStats() for node in self._nodes}
 
@@ -80,60 +58,35 @@ class CpuPowerCollector:
     def manifest_path(self) -> Path:
         return self._settings.power_dir / CPU_MANIFEST_FILENAME
 
-    def add_exporter(self, process: ManagedProcess) -> None:
-        """Track an exporter process the registry already owns (unused by finalize; kept for parity/logging)."""
-        with self._exporters_lock:
-            self._exporters.append(process)
-
     def start(self) -> None:
-        """Resolve endpoints, open the writer, and start the collector thread."""
+        """Open the writer, resolve endpoints, and start the collector thread."""
         try:
             self._writer = CpuSampleWriter(self.samples_path)
         except OSError:
             logger.exception("Failed to open cpu/samples.csv writer; CPU power collection disabled")
             return
-
-        for node in self._nodes:
-            try:
-                ip = get_hostname_ip(node, self._settings.network_interface)
-            except Exception:
-                logger.warning("CPU power endpoint resolution failed for %s", node, exc_info=True)
-                continue
-            if not ip:
-                continue
-            self._endpoints.append(
-                CpuPowerEndpoint(hostname=node, url=f"http://{ip}:{self._settings.exporter_port}/metrics")
-            )
-
         self._started_at_unix = time.time()
-        self._thread = threading.Thread(target=self._run, name="CpuPowerCollector", daemon=True)
-        self._thread.start()
+        super().start()
 
-    def _run(self) -> None:
-        interval = self._settings.sample_interval_seconds
-        next_cycle = time.monotonic()
-        while not self._stop.is_set():
-            try:
-                self._collect_once()
-            except Exception:
-                logger.exception("CPU power collector cycle failed; continuing")
-            next_cycle += interval
-            self._stop.wait(max(0.0, next_cycle - time.monotonic()))
+    def _parse(self, hostname: str, timestamp_unix: float, body: str) -> tuple[str, list[CpuSampleRow]]:
+        scrape = parse_cpu_scrape(body)
+        if not scrape.readings:
+            return "unknown", []
+        rows = [
+            CpuSampleRow(
+                timestamp_unix=timestamp_unix,
+                hostname=hostname,
+                sample=sample,
+                total_power_w=scrape.total_power_w,
+            )
+            for sample in scrape.sockets
+        ]
+        return scrape.mode, rows
 
-    def _collect_once(self) -> None:
-        endpoints = list(self._endpoints)
-        if not endpoints:
-            return
-        deadline = time.monotonic() + 2 * self._settings.request_timeout_seconds + 1.0
-        results, failures = _run_daemon_workers(
-            [(f"CpuPowerScrape-{endpoint.hostname}", self._poll, endpoint) for endpoint in endpoints],
-            deadline=deadline,
-        )
-        for failure in failures:
-            logger.warning("CPU power scrape worker raised: %s", failure)
-
+    def _record(self, results: list[tuple[str, tuple[str, list[CpuSampleRow]] | None]]) -> None:
         rows: list[CpuSampleRow] = []
-        for hostname, mode, node_rows in results:
+        for hostname, parsed in results:
+            mode, node_rows = parsed or ("unknown", [])
             rows.extend(node_rows)
             with self._stats_lock:
                 stats = self._stats.setdefault(hostname, _NodeStats())
@@ -148,43 +101,9 @@ class CpuPowerCollector:
                 self._writer.append(rows)
                 self._writer.flush()
 
-    def _poll(self, endpoint: CpuPowerEndpoint) -> tuple[str, str, list[CpuSampleRow]]:
-        try:
-            response = requests.get(endpoint.url, timeout=self._settings.request_timeout_seconds)
-            response.raise_for_status()
-            body = response.text
-        except requests.RequestException as exc:
-            logger.debug("CPU power scrape failed for %s: %s", endpoint.hostname, exc)
-            return endpoint.hostname, "unknown", []
-
-        timestamp_unix = time.time()
-        scrape = parse_cpu_scrape(body)
-        if not scrape.readings:
-            return endpoint.hostname, "unknown", []
-
-        rows = [
-            CpuSampleRow(
-                timestamp_unix=timestamp_unix,
-                hostname=endpoint.hostname,
-                sample=sample,
-                total_power_w=scrape.total_power_w,
-            )
-            for sample in scrape.sockets
-        ]
-        return endpoint.hostname, scrape.mode, rows
-
     def stop_and_finalize(self) -> None:
         """Stop the collector, close the writer, and write the provenance manifest."""
-        self._stop.set()
-        thread = self._thread
-        if thread is not None:
-            thread.join(timeout=self._settings.collector_join_timeout_seconds)
-            if thread.is_alive():
-                logger.warning(
-                    "CPU power collector thread did not stop within %.1fs",
-                    self._settings.collector_join_timeout_seconds,
-                )
-
+        self._stop_thread()
         with self._writer_lock:
             if self._writer is not None:
                 try:

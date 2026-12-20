@@ -1778,6 +1778,19 @@ class TestDcgmPowerExporterLaunch:
         session.stop_and_finalize()
 
     @patch("srtctl.cli.mixins.telemetry_stage.start_srun_process")
+    def test_an_exited_gpu_exporter_invalidates_power(self, mock_srun, tmp_path):
+        proc = MagicMock()
+        proc.poll.return_value = 1
+        proc.returncode = 1
+        mock_srun.return_value = proc
+        harness = _power_harness(tmp_path, [_worker("node-a", range(4))])
+
+        session = harness.start_power_telemetry(ProcessRegistry(job_id="12345"))
+        outcome = session.stop_and_finalize()
+
+        assert "exporter_exited" in [str(getattr(r, "value", r)) for r in outcome.reason_codes]
+
+    @patch("srtctl.cli.mixins.telemetry_stage.start_srun_process")
     def test_manifest_records_the_command_that_actually_ran(self, mock_srun, tmp_path):
         """A custom exporter command must not be misreported as the default."""
         mock_srun.return_value = _running_exporter()
@@ -1985,6 +1998,65 @@ class TestPoolExpectedDevices:
                 ],
             },
         ]
+
+
+class TestNvSwitchExporterLaunch:
+    @patch("srtctl.core.power.scrape_collector.get_hostname_ip", return_value=None)
+    @patch("srtctl.cli.mixins.telemetry_stage.start_srun_process")
+    def test_the_switch_exporter_is_its_own_non_critical_step(self, mock_srun, _resolve, tmp_path):
+        mock_srun.return_value = _running_exporter()
+        harness = _power_harness(tmp_path, [_worker("node-a", range(4))])
+        harness.config = _make_config(
+            telemetry=_dcgm_power(
+                request_timeout_seconds=0.1,
+                collector_join_timeout_seconds=3.0,
+                nvswitch_exporter=TelemetryExporterConfig(container_image="dcgm", port=9402),
+            ),
+            benchmark=_sa_bench(),
+        )
+        registry = ProcessRegistry(job_id="12345")
+
+        collector = harness.start_nvswitch_power_telemetry(registry)
+        assert collector is not None
+        collector.stop_and_finalize()
+
+        # The host's root hostengine, the switch fields, and a sampling rate near the scrape rate.
+        assert mock_srun.call_args.kwargs["command"] == [
+            "dcgm-exporter",
+            "--collect-interval=1000",
+            "--address",
+            ":9402",
+            "-r",
+            "localhost:5555",
+            "-f",
+            "/configs/dcgm-counters-nvswitch.csv",
+        ]
+        assert registry.get_all_processes()["telemetry_nvswitch_exporter"].critical is False
+
+    @patch("srtctl.core.power.scrape_collector.get_hostname_ip", return_value="127.0.0.1")
+    @patch("srtctl.cli.mixins.telemetry_stage.start_srun_process", side_effect=RuntimeError("srun launch failed"))
+    def test_a_failed_launch_is_named_at_finalize_not_blamed_on_the_address(self, _srun, resolve, tmp_path, caplog):
+        import logging
+
+        harness = _power_harness(tmp_path, [_worker("node-a", range(4)), _worker("node-b", range(4), index=1)])
+        harness.config = _make_config(
+            telemetry=_dcgm_power(
+                request_timeout_seconds=0.1,
+                collector_join_timeout_seconds=3.0,
+                nvswitch_exporter=TelemetryExporterConfig(container_image="dcgm", port=9402),
+            ),
+            benchmark=_sa_bench(),
+        )
+
+        with caplog.at_level(logging.INFO):
+            harness.start_nvswitch_power_telemetry(ProcessRegistry(job_id="12345"))
+            harness.finalize_nvswitch_power_telemetry()
+
+        resolve.assert_not_called()
+        assert "NVSwitch power exporter launch failed" in caplog.text
+        for node in ("node-a", "node-b"):
+            assert f"NVSwitch power on {node}: no rows, collection never started" in caplog.text
+        assert "did not resolve" not in caplog.text
 
 
 class TestCpuPowerExporterLaunch:

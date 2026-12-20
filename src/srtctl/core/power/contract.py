@@ -59,6 +59,7 @@ UTILIZATION_METRICS: tuple[UtilizationMetric, ...] = (
 
 MANIFEST_FILENAME = "manifest.json"
 SAMPLES_FILENAME = "samples.csv"
+NVSWITCH_SAMPLES_FILENAME = "nvswitch_samples.csv"
 WINDOWS_DIRNAME = "windows"
 # Outside the publication contract; header is these key columns, then the extra metric and label names.
 EXTRA_METRICS_FILENAME = "extra-metrics.csv"

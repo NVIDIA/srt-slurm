@@ -912,6 +912,14 @@ def show_config_details(config: SrtConfig) -> None:
                 details.add_row("telemetry", "dcgm_exporter", f"{exporter.container_image} (port {exporter.port})")
                 details.add_row("telemetry", "power_metric", exporter.power_mapping.power_metric)
 
+            switch_exporter = config.telemetry.nvswitch_exporter
+            if switch_exporter is not None:
+                details.add_row(
+                    "telemetry",
+                    "nvswitch_exporter",
+                    f"{switch_exporter.container_image} (port {switch_exporter.port})",
+                )
+
             cpu_exporter = config.telemetry.cpu_power_exporter
             if cpu_exporter is not None:
                 details.add_row(

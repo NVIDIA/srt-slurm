@@ -240,6 +240,7 @@ For any `kind: custom` exporter:
 ├── manifest.json
 ├── samples.csv
 ├── extra-metrics.csv   # unless the exporter block keeps no extra metrics or labels
+├── nvswitch_samples.csv   # only when a scrape carried NVSwitch power
 └── windows/
     └── <benchmark-result-stem>.json
 ```
@@ -272,6 +273,25 @@ and blocks publication even on a fully used node. When the probe cannot run
 (other exporter kinds, MPS, no Slurm step listing) the manifest records why, a fully
 used node publishes as before, and a partly used node stays `unexpected_device`
 with `worker_identity_invalid`.
+
+`nvswitch_samples.csv` holds DCGM NVSwitch rail power (fields 705-707) from `telemetry.nvswitch_exporter` (unset inherits the cluster's `default_nvswitch_exporter`), one row per switch per scrape:
+
+- Header `schema_version,timestamp_unix,scrape_seq,hostname,switch,gpu_model,vdd_w,dvdd_w,hvdd_w` (version 1); an unreported or 0 W rail is blank. `scrape_seq` counts this collector's cycles and does not match `scrape_seq` in `samples.csv`; align the two files by `hostname` and nearest `timestamp_unix`.
+- `gpu_model` tells NVLink 4 switches (sum VDD, DVDD and HVDD) from NVLink 5 switches (VDD alone).
+- With `command` unset the exporter runs `dcgm-exporter --collect-interval=1000 --address :{port} -r localhost:5555 -f /configs/dcgm-counters-nvswitch.csv`:
+  - `-r localhost:5555` reads the host's hostengine, because only a root hostengine sees switches. Losing it stops only these rows, never GPU power.
+  - [`configs/dcgm-counters-nvswitch.csv`](https://github.com/NVIDIA/srt-slurm/blob/main/configs/dcgm-counters-nvswitch.csv) lists fields 705-707, which no stock counters file has, plus one GPU field to carry `modelName`. The repo's `configs/` is mounted at `/configs` in every exporter container; a host-native exporter (`binary`) gets no mount, so it must set `command` with a host path to this file.
+  - `--collect-interval=1000` matches the default `telemetry.collect_interval_ms`; the exporter otherwise samples every 30 s and consecutive rows repeat one reading.
+- `switch` is the exporter's `nvswitch` label, which depends on the dcgm-exporter version:
+  - up to 4.4.1-4.5.2 (including the default GPU exporter 3.3.9-3.6.1): the bare entity id, `0`, `1` ([pipeline.go](https://github.com/NVIDIA/dcgm-exporter/blob/3.3.9-3.6.1/pkg/dcgmexporter/pipeline.go#L312-L317));
+  - 4.4.1-4.6.0 through 4.5.3-4.8.2: `nvswitch0` for every switch ([gpu_collector.go](https://github.com/NVIDIA/dcgm-exporter/blob/4.5.3-4.8.2/internal/pkg/collector/gpu_collector.go#L180)), recorded as `nvswitch0#<n>` in the exporter's switch order ([gpu_collector.go](https://github.com/NVIDIA/dcgm-exporter/blob/4.5.3-4.8.2/internal/pkg/collector/gpu_collector.go#L91)):
+    - a scrape with fewer repeats than an earlier one records no rows for that host;
+    - limit: until a scrape reports every switch, rows can name the wrong switch, and one where two rails each miss a different switch writes a row mixing both;
+  - 4.6.0-4.8.3 is not supported: with two or more switches its renderer rejects the repeated label set and every scrape returns HTTP 500 ([render_metrics.go](https://github.com/NVIDIA/dcgm-exporter/blob/4.6.0-4.8.3/internal/pkg/rendermetrics/render_metrics.go#L180-L183));
+  - 4.8.4 and later: `nvswitch<entity id>`, unique ([gpu_collector.go](https://github.com/NVIDIA/dcgm-exporter/blob/4.8.4/internal/pkg/collector/gpu_collector.go#L750-L755)).
+- Fields 705-707 are defined in [dcgm_fields.h](https://github.com/NVIDIA/DCGM/blob/v4.6.1/dcgmlib/dcgm_fields.h#L1972-L1985). On NVLink 5, DCGM maps only VDD, to the NVSDM platform power counter ([DcgmNvsdmManager.cpp](https://github.com/NVIDIA/DCGM/blob/v4.6.1/modules/nvswitch/DcgmNvsdmManager.cpp#L151-L165)). The NvSwitch module needs a root nv-hostengine ([DCGM modularity](https://docs.nvidia.com/datacenter/dcgm/latest/user-guide/dcgm-modularity.html)).
+- At finalize, the log names each node's rows written, failed scrapes, and scrapes without switch rows, so a wrong port, missing fields or an unsupported exporter shows up there. A node with no rows says instead whether its address did not resolve or collection never started because the exporter launch failed.
+- The file is outside `samples_sha256` and the validator.
 
 `manifest.json` records producer identity (version, git commit, exporter image
 and its SHA-256), the power metric and scope, the sample interval, expected and observed device sets, the

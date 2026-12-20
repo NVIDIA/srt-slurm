@@ -59,7 +59,7 @@ the DCGM leg on `TelemetryConfig`; there is no separate CPU-specific set.
 Config lives in `CpuPowerExporterConfig` (`src/srtctl/core/schema.py`), nested
 under `TelemetryConfig.cpu_power_exporter`. Port-collision validation
 (against `dcgm_exporter`, `observability.tachometer`'s exporters, and any
-Dynamo system port) happens in `SrtConfig._validate_cpu_power_exporter`.
+Dynamo system port) happens in `SrtConfig._validate_worker_exporter_port`.
 
 ## How It Starts
 
