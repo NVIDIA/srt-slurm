@@ -201,7 +201,7 @@ def _manifest(session):
 
 
 class TestScrapeDiagnostics:
-    def test_queue_overflow_is_bounded_and_reported(self, tmp_path, monkeypatch):
+    def test_queue_overflow_is_bounded_and_reported(self, tmp_path, monkeypatch, caplog):
         monkeypatch.setattr("srtctl.core.power.diagnostics._MAX_PENDING_RECORDS", 2)
         entered, release = threading.Event(), threading.Event()
         real_open = Path.open
@@ -227,6 +227,7 @@ class TestScrapeDiagnostics:
         records = [json.loads(line) for line in path.read_text().splitlines()]
         assert [record["scrape_seq"] for record in records[:-1]] == [0, 1]
         assert records[-1] == {"event": "diagnostic_summary", "dropped_records": 8}
+        assert "timings.jsonl fell behind: 8 records dropped, 2 still queued at close" in caplog.text
 
     def test_write_wait_and_schedule_lag_have_separate_monotonic_timings(self, tmp_path):
         session = _session(tmp_path, [], windows=[])
@@ -1272,6 +1273,7 @@ class TestRequiredReadinessGate:
             patch.object(SweepOrchestrator, "start_tachometer", return_value=[]) as start_tachometer,
             patch.object(SweepOrchestrator, "start_power_telemetry") as start_power,
             patch.object(SweepOrchestrator, "run_benchmark") as run_benchmark,
+            patch.object(SweepOrchestrator, "_wait_for_eval_ready", return_value=True),
             patch.object(SweepOrchestrator, "_run_post_eval", return_value=0),
             patch.object(SweepOrchestrator, "start_all_workers", return_value={}),
             patch.object(SweepOrchestrator, "start_frontend", return_value=[]),

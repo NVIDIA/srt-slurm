@@ -652,9 +652,38 @@
           ],
           "description": "Structured failure records written by the in-job coordinator. Unset uses the defaults.",
           "default": null
+        },
+        "events": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReportingEventsConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Runtime events written by the in-job coordinator. Unset uses the defaults.",
+          "default": null
         }
       },
       "description": "Reporting configuration for status updates, AI analysis, and log exports."
+    },
+    "ReportingEventsConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "file": {
+          "type": "boolean",
+          "description": "Append runtime events to `<job output dir>/logs/events.jsonl`.",
+          "default": true
+        },
+        "stdout": {
+          "type": "boolean",
+          "description": "Also print each event to the sweep log as a line starting with `SRT_EVENT `.",
+          "default": false
+        }
+      },
+      "description": "Where the coordinator writes runtime events."
     },
     "ReportingFailuresConfig": {
       "type": "object",
@@ -901,6 +930,36 @@
             }
           ],
           "description": "GPU power telemetry: per-GPU metrics to record; unset means DCGM.",
+          "default": null
+        },
+        "gpu_extra_metrics": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "GPU power telemetry: per-GPU metrics to copy into `extra-metrics.csv`; unset means DCGM's for `kind: dcgm`.",
+          "default": null
+        },
+        "gpu_extra_labels": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "GPU power telemetry: power-sample labels to copy into `extra-metrics.csv`; unset means DCGM's for `kind: dcgm`.",
           "default": null
         }
       },

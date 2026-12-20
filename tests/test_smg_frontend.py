@@ -22,6 +22,7 @@ from tests.launch_snapshots import EXAMPLES_DIR, render_launch_plan
 
 def _config(args: dict | None = None) -> SimpleNamespace:
     return SimpleNamespace(
+        setup_script=None,
         frontend=SimpleNamespace(type="smg", args=args, env=None, numa_bind=False, container_image="smg"),
         health_check=None,
     )

@@ -25,6 +25,7 @@ from srtctl.frontends import (
     list_frontend_types,
     register_frontend,
 )
+from srtctl.frontends.base import numactl_prefix
 
 # ============================================================================
 # get_frontend() Tests
@@ -288,70 +289,37 @@ class TestFrontendProperties:
         frontend = VLLMFrontend()
         assert frontend.type == "vllm"
 
-    def test_dynamo_health_endpoint(self):
-        """DynamoFrontend uses /health endpoint."""
-        frontend = DynamoFrontend()
-        assert frontend.health_endpoint == "/health"
-
     @staticmethod
-    def _probe_dynamo(bodies: dict[str, tuple[int, dict]]) -> tuple[list[str], WorkerHealthResult]:
-        """Probe a fake Dynamo frontend for 1P + 1D; ``bodies`` maps each path to its status and JSON body."""
-        requested: list[str] = []
-
-        def get(url: str, timeout: float) -> SimpleNamespace:
-            path = url.removeprefix("http://node0:8000")
-            requested.append(path)
-            status, body = bodies[path]
-            return SimpleNamespace(status_code=status, json=lambda: body)
-
-        with patch("srtctl.frontends.dynamo.requests.get", side_effect=get):
+    def _probe_dynamo(body: dict, status: int = 200) -> WorkerHealthResult:
+        with patch("srtctl.core.health.requests.get") as get:
+            get.return_value.status_code = status
+            get.return_value.json.return_value = body
             result = DynamoFrontend().probe_ready("node0", 8000, 1, 1, None)
-        return requested, result
+            get.assert_called_once_with("http://node0:8000/health?instances=true", timeout=5.0)
+        return result
 
     _DYNAMO_INSTANCES: ClassVar[list[dict[str, str]]] = [
         {"component": "prefill", "endpoint": "generate"},
         {"component": "tensorrt_llm", "endpoint": "generate"},
     ]
 
-    def test_dynamo_probe_reads_instances_from_listing_health(self):
-        """A frontend that lists instances in /health (before ai-dynamo/dynamo#16454) gets one request."""
-        requested, result = self._probe_dynamo({"/health": (200, {"instances": self._DYNAMO_INSTANCES})})
-        assert requested == ["/health"]
-        assert result.ready
-
-    def test_dynamo_probe_asks_for_instances_when_health_is_status_only(self):
-        """A status-only /health (ai-dynamo/dynamo#16454) falls back to /health?instances=true."""
-        requested, result = self._probe_dynamo(
-            {
-                "/health": (200, {"status": "healthy", "stage": "ready"}),
-                "/health?instances=true": (
-                    200,
-                    {"status": "healthy", "stage": "ready", "instances": self._DYNAMO_INSTANCES},
-                ),
-            }
-        )
-        assert requested == ["/health", "/health?instances=true"]
+    def test_dynamo_probe_counts_instances(self):
+        result = self._probe_dynamo({"instances": self._DYNAMO_INSTANCES})
         assert result.ready
         assert result.prefill_ready == 1 and result.decode_ready == 1
 
-    def test_dynamo_probe_counts_partial_registration_from_fallback(self):
-        """The fallback listing is counted like /health: a missing decode keeps the job waiting."""
-        requested, result = self._probe_dynamo(
-            {
-                "/health": (200, {"status": "healthy", "stage": "ready"}),
-                "/health?instances=true": (200, {"instances": self._DYNAMO_INSTANCES[:1]}),
-            }
-        )
-        assert requested == ["/health", "/health?instances=true"]
+    def test_dynamo_probe_counts_partial_registration(self):
+        result = self._probe_dynamo({"instances": self._DYNAMO_INSTANCES[:1]})
         assert not result.ready
         assert "Have 1 prefills and 0 decodes" in result.message
 
-    def test_dynamo_probe_not_ready_without_fallback_on_http_error(self):
-        """A non-200 /health is not ready and skips the instance listing."""
-        requested, result = self._probe_dynamo({"/health": (503, {"status": "unhealthy"})})
-        assert requested == ["/health"]
+    def test_dynamo_probe_requires_instances_even_when_healthy(self):
+        assert not self._probe_dynamo({"status": "healthy", "stage": "ready"}).ready
+
+    def test_dynamo_probe_not_ready_on_http_error(self):
+        result = self._probe_dynamo({"status": "unhealthy"}, status=503)
         assert not result.ready
-        assert "/health returned HTTP 503" in result.message
+        assert "/health?instances=true returned HTTP 503" in result.message
 
     def test_sglang_health_endpoint(self):
         """SGLangFrontend uses /workers endpoint."""
@@ -911,6 +879,18 @@ class TestFrontendEnvHandling:
 class TestNumaBind:
     """frontend.numa_bind prefixes the frontend process command with numactl."""
 
+    @pytest.mark.parametrize(
+        ("numa_bind", "replica", "node"),
+        [(True, 0, 0), (True, 3, 0), ([0, 1], 0, 0), ([0, 1], 1, 1), ([0, 1], 2, 0), ([2, 3], 1, 3), ([1], 5, 1)],
+    )
+    def test_numactl_prefix_picks_the_replica_node(self, numa_bind, replica, node):
+        config = SimpleNamespace(frontend=SimpleNamespace(numa_bind=numa_bind))
+        assert numactl_prefix(config, replica=replica) == ["numactl", f"--cpunodebind={node}", f"--membind={node}"]
+
+    @pytest.mark.parametrize("numa_bind", [False, None])
+    def test_numactl_prefix_empty_when_off(self, numa_bind):
+        assert numactl_prefix(SimpleNamespace(frontend=SimpleNamespace(numa_bind=numa_bind)), replica=1) == []
+
     @patch("srtctl.frontends.sglang.start_srun_process")
     @patch("srtctl.frontends.sglang.get_hostname_ip")
     def test_static_router_prefixed_when_enabled(self, mock_get_ip, mock_srun):
@@ -963,7 +943,7 @@ class TestNumaBind:
 
     def test_dynamo_frontend_prefixed_when_enabled(self):
         frontend = DynamoFrontend()
-        topology = SimpleNamespace(frontend_nodes=["node0"], frontend_port=8180)
+        topology = SimpleNamespace(frontend_nodes=["node0"], frontend_port=8180, frontend_ports=[8180])
         runtime = SimpleNamespace(
             log_dir=Path("/logs"),
             nodes=SimpleNamespace(infra="infra-node", het_group_for=lambda node: None),
@@ -1003,7 +983,7 @@ def test_dynamo_frontend_is_a_named_step_with_a_drain_timeout():
     from srtctl.core.processes import FRONTEND_TERMINATE_TIMEOUT_SECONDS
 
     frontend = DynamoFrontend()
-    topology = SimpleNamespace(frontend_nodes=["node0"], frontend_port=8180)
+    topology = SimpleNamespace(frontend_nodes=["node0"], frontend_port=8180, frontend_ports=[8180])
     runtime = SimpleNamespace(
         log_dir=Path("/logs"),
         nodes=SimpleNamespace(infra="infra-node", het_group_for=lambda node: None),
@@ -1034,7 +1014,7 @@ def test_dynamo_frontend_is_a_named_step_with_a_drain_timeout():
 def _dynamo_frontend_call(*, dynamo_install: bool, event_plane: str | None = "zmq"):
     """Invoke DynamoFrontend.start_frontends with a minimal config; return the mock srun call."""
     frontend = DynamoFrontend()
-    topology = SimpleNamespace(frontend_nodes=["node0"], frontend_port=8180)
+    topology = SimpleNamespace(frontend_nodes=["node0"], frontend_port=8180, frontend_ports=[8180])
     runtime = SimpleNamespace(
         log_dir=Path("/logs"),
         nodes=SimpleNamespace(infra="infra-node", het_group_for=lambda node: None),
@@ -1098,7 +1078,7 @@ class TestDynamoFrontendEventPlane:
 def test_dynamo_frontend_materializes_inline_router_policy_config(tmp_path):
     """Inline policy config becomes a mounted YAML file and frontend CLI argument."""
     frontend = DynamoFrontend()
-    topology = SimpleNamespace(frontend_nodes=["node0"], frontend_port=8180)
+    topology = SimpleNamespace(frontend_nodes=["node0"], frontend_port=8180, frontend_ports=[8180])
     runtime = SimpleNamespace(
         log_dir=tmp_path,
         infra_node_ip="10.0.0.9",
@@ -1162,7 +1142,7 @@ def test_router_policy_config_path_resolution():
 def test_dynamo_frontend_passes_a_router_policy_config_path(tmp_path):
     """A path is passed to the frontend and no file is generated."""
     frontend = DynamoFrontend()
-    topology = SimpleNamespace(frontend_nodes=["node0"], frontend_port=8180)
+    topology = SimpleNamespace(frontend_nodes=["node0"], frontend_port=8180, frontend_ports=[8180])
     runtime = SimpleNamespace(
         log_dir=tmp_path,
         infra_node_ip="10.0.0.9",

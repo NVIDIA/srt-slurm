@@ -1,0 +1,62 @@
+# Two Dynamo frontends and NGINX on a dedicated node, each frontend bound to its
+# own NUMA node, in front of two mocker workers. A subagent request (parent header
+# set) reaches the Dynamo router as its parent's session. Mocker needs only a
+# tokenizer. See examples/README.md for aliases.
+schema: 2
+name: qwen3-0.6b-mocker-dedicated-frontends
+
+slurm:
+  time_limit: "00:15:00"
+
+model:
+  path: qwen3-0.6b
+  container: sglang
+  precision: bf16
+
+resources:
+  gpu_type: h100
+  gpus_per_node: 8
+
+dynamo:
+  source:
+    pypi: "1.7.1"
+
+frontend:
+  type: dynamo
+  placement:
+    node: dedicated
+  enable_multiple_frontends: true
+  num_additional_frontends: 1
+  numa_bind: [0, 1]
+  nginx_session_affinity: true
+  nginx_session_affinity_header: X-Dynamo-Session-ID
+  nginx_session_affinity_parent_header: X-Dynamo-Parent-Session-ID
+  nginx_tree_affinity: true
+  nginx_listen_backlog: 4096
+  nginx_request_buffering: false
+
+engine:
+  type: mocker
+  engine_type: vllm
+  speedup_ratio: 100
+
+roles:
+  agg:
+    nodes: 2
+    workers: 2
+
+benchmark:
+  type: custom
+  command: |
+    python3 -c '
+    import json, os, urllib.request
+    url = "http://{}:{}/v1".format(os.environ["SRT_FRONTEND_HOST"], os.environ["SRT_FRONTEND_PORT"])
+    model = json.load(urllib.request.urlopen(url + "/models"))["data"][0]["id"]
+    body = json.dumps(dict(model=model, prompt="Hello", max_tokens=4)).encode()
+    for session in ("parent", "child"):
+        headers = {"Content-Type": "application/json", "X-Dynamo-Session-ID": session}
+        if session == "child":
+            headers["X-Dynamo-Parent-Session-ID"] = "parent"
+        request = urllib.request.Request(url + "/completions", body, headers)
+        print(json.load(urllib.request.urlopen(request)))
+    '

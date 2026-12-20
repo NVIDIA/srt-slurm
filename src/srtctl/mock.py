@@ -360,6 +360,9 @@ def mock_infrastructure(*, options: MockOptions, output_dir: Path):
         ("srtctl.cli.do_sweep.wait_for_port", _fake_wait_for_port),
         ("srtctl.core.health.wait_for_model", _fake_wait_for_model),
         ("srtctl.cli.mixins.benchmark_stage.wait_for_model", _fake_wait_for_model),
+        # Fake srun children exit 0 as soon as they have written their banner, long before
+        # the readiness wait; a real worker that did that would end the wait as a failure.
+        ("srtctl.core.processes.ProcessRegistry.early_exits", lambda _self: []),
         ("srtctl.core.health.wait_for_http_endpoints", _fake_wait_for_port),
         ("srtctl.frontends.static_router.wait_for_http_endpoints", _fake_wait_for_port),
         ("srtctl.frontends.static_router.wait_for_port", _fake_wait_for_port),
@@ -521,6 +524,7 @@ def run_mock_sweep(
     """
     from srtctl.cli.do_sweep import SweepOrchestrator
     from srtctl.core.config import load_config
+    from srtctl.core.event_log import EventLog
     from srtctl.core.failure_log import FailureLog
     from srtctl.core.runtime import RuntimeContext
 
@@ -545,8 +549,10 @@ def run_mock_sweep(
                 )
             failures = FailureLog(log_dir, slurm_job_id=job_id, restart_count=0)
             failures.configure(config.reporting)
+            events = EventLog(failures)
+            events.configure(config.reporting)
             orchestrator = SweepOrchestrator(
-                config=config, runtime=runtime, serve_only=opts.serve_only, failures=failures
+                config=config, runtime=runtime, serve_only=opts.serve_only, failures=failures, events=events
             )
             if opts.on_orchestrator is not None:
                 opts.on_orchestrator(orchestrator)

@@ -185,6 +185,49 @@ class TestLocalDockerCommand:
         assert f"-v {plain}:/logs" in joined
         assert cmd[-1] == f"ln -sfnT {os.path.realpath(snapshot)} /model && exec serve /model"
 
+    def test_mount_options_stay_on_the_mount_not_on_the_linked_path(self, docker, cluster, tmp_path):
+        """``/draft:ro`` is the path ``/draft`` mounted read-only, not a path named ``/draft:ro``."""
+        cluster(launcher="docker")
+        hub = tmp_path / "hub"
+        for name in ("a", "b"):
+            snapshot = hub / f"models--org--{name}" / "snapshots" / "rev"
+            snapshot.mkdir(parents=True)
+            (hub / f"models--org--{name}" / "blobs").mkdir()
+            (hub / f"models--org--{name}" / "blobs" / "abc").write_text("weights")
+            (snapshot / "model.safetensors").symlink_to("../../blobs/abc")
+        a, b = (hub / f"models--org--{name}" / "snapshots" / "rev" for name in ("a", "b"))
+        spec = LaunchSpec(command=["serve"], container_image="img:1", container_mounts={a: Path("/drafts/a:ro")})
+        cmd = docker.docker_command(spec, "c")
+        root = os.path.realpath(hub / "models--org--a")
+        assert f"-v {root}:{root}:ro" in " ".join(cmd)
+        assert cmd[-1] == f"mkdir -p /drafts && ln -sfnT {os.path.realpath(a)} /drafts/a && exec serve"
+
+        # One root serving a read-only and a writable mount stays writable.
+        (b / "sibling").symlink_to("../../../models--org--a/blobs/abc")
+        both = LaunchSpec(
+            command=["serve"], container_image="img:1", container_mounts={a: Path("/a:ro"), b: Path("/b")}
+        )
+        joined = " ".join(docker.docker_command(both, "c"))
+        real_hub = os.path.realpath(hub)
+        assert f"-v {real_hub}:{real_hub} " in joined and f"-v {root}:{root}:ro" in joined
+
+    def test_a_root_the_image_provides_is_never_mounted_over_it(self, docker, cluster, tmp_path, monkeypatch):
+        """A host library directory links into its parent; mounting that parent at its own
+        path would put the host's /usr over the container's."""
+        cluster(launcher="docker")
+        usr = tmp_path / "usr"
+        libs = usr / "lib" / "x86_64-linux-gnu"
+        libs.mkdir(parents=True)
+        (usr / "share").mkdir()
+        (usr / "share" / "data").write_text("x")
+        (libs / "data").symlink_to("../../share/data")
+        monkeypatch.setattr(type(docker), "_SYSTEM_TREES", (os.path.realpath(usr),))
+        spec = LaunchSpec(command=["true"], container_image="img:1", container_mounts={libs: Path("/host-usr-lib:ro")})
+        cmd = docker.docker_command(spec, "c")
+        assert f"-v {libs}:/host-usr-lib:ro" in " ".join(cmd)
+        assert f"{os.path.realpath(usr)}:{os.path.realpath(usr)}" not in " ".join(cmd)
+        assert cmd[-1] == "exec true"
+
     def test_plain_directory_mounts_are_untouched(self, docker, cluster, tmp_path):
         cluster(launcher="docker")
         data = tmp_path / "data"

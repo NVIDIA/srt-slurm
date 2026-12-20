@@ -128,6 +128,7 @@ def test_client_frontend_load_balancing_warns_about_nginx_settings(caplog):
     nginx_options = {
         "nginx_session_affinity": True,
         "nginx_session_affinity_header": "X-Correlation-ID",
+        "nginx_session_affinity_parent_header": "X-Dynamo-Parent-Session-ID",
         "nginx_raise_ulimit": True,
         "nginx_container": "custom-nginx:1.0",
         "nginx_keepalive_timeout": "30s",
@@ -136,6 +137,77 @@ def test_client_frontend_load_balancing_warns_about_nginx_settings(caplog):
 
     warning = next(message for message in caplog.messages if message.startswith("frontend.load_balancer: client"))
     assert all(f"frontend.{option}" in warning for option in nginx_options)
+
+
+@pytest.mark.parametrize("field", ["nginx_session_affinity_header", "nginx_session_affinity_parent_header"])
+@pytest.mark.parametrize("value", ["", "   ", " X-Parent ", "X Session", "X_Parent", "X:Parent", "X-Å", "X-ID\n"])
+def test_nginx_affinity_rejects_invalid_header(field, value):
+    from marshmallow import ValidationError
+
+    with pytest.raises(ValidationError, match=rf"frontend\.{field}"):
+        _make_config({"frontend": {field: value}})
+
+
+@pytest.mark.parametrize("affinity,multiple", [(False, True), (True, False), (False, False), (True, True)])
+def test_nginx_parent_header_warning(caplog, affinity, multiple):
+    _make_config(
+        {
+            "frontend": {
+                "nginx_session_affinity": affinity,
+                "enable_multiple_frontends": multiple,
+                "nginx_session_affinity_parent_header": "X-Parent-42",
+            }
+        }
+    )
+    warnings = [msg for msg in caplog.messages if "nginx_session_affinity_parent_header" in msg]
+    assert len(warnings) == (0 if affinity and multiple else 1)
+
+
+@pytest.mark.parametrize("parent_header", [None, "X-Dynamo-Session-ID", "x-dynamo-session-id"])
+def test_nginx_tree_affinity_needs_a_distinct_parent_header(parent_header):
+    from marshmallow import ValidationError
+
+    frontend = {"nginx_tree_affinity": True, "nginx_session_affinity_parent_header": parent_header}
+    with pytest.raises(ValidationError, match=r"frontend\.nginx_tree_affinity requires"):
+        _make_config({"frontend": frontend})
+
+
+@pytest.mark.parametrize("affinity", [False, True])
+@pytest.mark.parametrize("multiple", [False, True])
+def test_nginx_tree_affinity_warns_only_without_nginx(caplog, affinity, multiple):
+    frontend = {
+        "nginx_tree_affinity": True,
+        "nginx_session_affinity": affinity,
+        "enable_multiple_frontends": multiple,
+        "nginx_session_affinity_parent_header": "X-Dynamo-Parent-Session-ID",
+    }
+    config = _make_config({"frontend": frontend})
+    assert config.frontend.nginx_tree_affinity is True
+    tree_warnings = [msg for msg in caplog.messages if "nginx_tree_affinity is ignored" in msg]
+    assert len(tree_warnings) == (0 if multiple else 1)
+    # Tree affinity uses the parent header even without hashing, so #723's warning stays quiet.
+    assert not [msg for msg in caplog.messages if "nginx_session_affinity_parent_header is ignored" in msg]
+
+
+@pytest.mark.parametrize("backlog", [0, -1])
+def test_nginx_listen_backlog_must_be_positive(backlog):
+    from marshmallow import ValidationError
+
+    with pytest.raises(ValidationError, match=r"frontend\.nginx_listen_backlog must be a positive integer"):
+        _make_config({"frontend": {"nginx_listen_backlog": backlog}})
+
+
+@pytest.mark.parametrize(("numa_bind", "loaded"), [(True, True), (False, False), ([0, 1], [0, 1]), ([3], [3])])
+def test_frontend_numa_bind_accepts_bool_or_node_list(numa_bind, loaded):
+    assert _make_config({"frontend": {"numa_bind": numa_bind}}).frontend.numa_bind == loaded
+
+
+@pytest.mark.parametrize("numa_bind", [[], [0, -1]])
+def test_frontend_numa_bind_rejects_empty_or_negative_list(numa_bind):
+    from marshmallow import ValidationError
+
+    with pytest.raises(ValidationError, match=r"frontend\.numa_bind must be"):
+        _make_config({"frontend": {"numa_bind": numa_bind}})
 
 
 # "release ... post-process" on one logical line, or the srtslurm.yaml key itself.
@@ -756,6 +828,16 @@ class TestDryRunSrunOptions:
 
 class TestDryRunExecutionExtensions:
     """Test custom benchmark and telemetry details display."""
+
+    @pytest.mark.parametrize("tables,display", [(None, "disabled"), ("", "all tables"), ("^StringIds$", "^StringIds$")])
+    def test_nsys_extract_preview(self, capsys, tables, display):
+        config = _make_config(
+            {"profiling": {"type": "nsys-time", "delay_secs": 0, "duration_secs": 5, "nsys_extract_tables": tables}}
+        )
+        show_config_details(config)
+        output = capsys.readouterr().out
+        assert any("nsys_extract_tables" in line and display in line for line in output.splitlines())
+        assert ("nsys_extract_output_file" in output) == (tables is not None)
 
     def test_nsys_profiling_details_shown(self, capsys):
         config = _make_config(

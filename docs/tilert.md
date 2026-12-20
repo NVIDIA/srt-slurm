@@ -64,7 +64,10 @@ KV state and cannot serve aggregate requests through this adapter.
 
 srtctl sets the decode HTTP/control ports and `--engine tilert`; other options
 come from `roles.decode.args`. Workers must pass `/health` before the router
-starts. TileRT decode has no `/metrics`, so only prefill metrics are scraped.
+starts. Prefill and decode metrics are scraped at `/metrics`. TileRT first serves
+the decode route in 0.2.3.post1, which has no `pd_router` and cannot run behind
+this frontend. The releases this frontend can launch, including the 0.1.6 ROCm
+image in the example, answer 404 on the decode and AIPerf skips the endpoint.
 
 The [role-engine restrictions](topology.md#roles) also apply.
 

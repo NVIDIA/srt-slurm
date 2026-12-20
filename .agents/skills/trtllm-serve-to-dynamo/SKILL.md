@@ -138,9 +138,16 @@ sidecars; for a Python worker, remove `sidecar: true` from every role.
    nothing else. Move `roles.<role>.extra_args` to Dynamo env: srtctl drops
    them on Dynamo workers.
 3. **Routing.** Translate the orchestrator's `router` blocks to frontend
-   settings with [mapping.md § Routing](references/mapping.md#routing). The
-   orchestrator's server-only keys have no Dynamo equivalent. List them in the
-   port report rather than inventing a substitute.
+   settings with [mapping.md § Routing](references/mapping.md#routing). Inspect
+   `use_tokens` as well as the router type: `load_balancing` with it false or
+   omitted maps to `least-loaded`; for token-weighted prefill, use `kv` routing
+   with load-aware selection and prefill-token tracking enabled. Token-weighted
+   decode has no verified equivalent. Do not add session affinity unless the
+   source pins conversations. Python workers can
+   advertise routing per role; sidecars need frontend policy for different
+   prefill and decode selection. The orchestrator's server-only keys have no
+   Dynamo equivalent. List them in the port report rather than inventing a
+   substitute.
 4. **Environment.** Copy worker env unchanged. Leave the orchestrator's
    `frontend.env` behind; it never reached the engines. Add the Dynamo env from
    [mapping.md § Environment](references/mapping.md#environment).

@@ -201,30 +201,45 @@ class DockerLauncher(Launcher):
         directory the launcher mounts the common root of the directory and its link
         targets at its own host path and creates the recipe's container path as a
         symlink to the directory, so the relative links resolve exactly as on the host.
+
+        A container path may carry mount options (``/model:ro``). They belong to the
+        bind mount, not to the path: the symlink is created at the path alone, and the
+        root is mounted read-only when every mount that needs it asked for that.
         """
         mounts: list[tuple[str, str]] = []
         pre_commands: list[str] = []
-        roots: set[str] = set()
+        roots: dict[str, int] = {}  # root -> its index in mounts
+        writable_roots: set[str] = set()
         for host, container in (spec.container_mounts or {}).items():
             root = self._escape_root(Path(host))
             if root is None:
                 mounts.append((str(host), str(container)))
                 continue
+            target, _, options = str(container).partition(":")
             if root not in roots:
-                roots.add(root)
+                roots[root] = len(mounts)
                 mounts.append((root, root))
-            parent = os.path.dirname(str(container))
+            if "ro" not in options.split(","):
+                writable_roots.add(root)
+            parent = os.path.dirname(target)
             if parent not in ("", "/"):
                 pre_commands.append(f"mkdir -p {shlex.quote(parent)}")
-            pre_commands.append(f"ln -sfnT {shlex.quote(os.path.realpath(host))} {shlex.quote(str(container))}")
+            pre_commands.append(f"ln -sfnT {shlex.quote(os.path.realpath(host))} {shlex.quote(target)}")
             logger.info(
                 "Mount %s -> %s holds symlinks into %s; mounting that root and linking %s inside the container",
                 host,
                 container,
                 root,
-                container,
+                target,
             )
+        for root, index in roots.items():
+            if root not in writable_roots:
+                mounts[index] = (root, f"{root}:ro")
         return mounts, pre_commands
+
+    # Trees every image brings itself. A root in one of them is never mounted at its own
+    # path: the host's files would replace the container's (its Python, its libraries).
+    _SYSTEM_TREES: tuple[str, ...] = ("/usr", "/lib", "/lib32", "/lib64", "/libx32", "/bin", "/sbin", "/etc")
 
     def _escape_root(self, host: Path) -> str | None:
         """The directory that holds ``host`` and every target its symlinks escape to; None when nothing escapes."""
@@ -245,13 +260,18 @@ class DockerLauncher(Launcher):
                         targets.add(target)
         return self._common_root(base, targets)
 
-    @staticmethod
-    def _common_root(base: str, targets: set[str]) -> str | None:
+    @classmethod
+    def _common_root(cls, base: str, targets: set[str]) -> str | None:
         if not targets:
             return None
         root = os.path.commonpath([base, *targets])
         if root == "/":
             logger.warning("Symlinks under %s point all over the filesystem; mounting it as is", base)
+            return None
+        if any(root == tree or root.startswith(tree + "/") for tree in cls._SYSTEM_TREES):
+            logger.warning(
+                "Symlinks under %s lead into %s, which the image provides itself; mounting it as is", base, root
+            )
             return None
         return root
 

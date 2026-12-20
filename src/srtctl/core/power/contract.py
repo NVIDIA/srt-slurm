@@ -61,6 +61,20 @@ MANIFEST_FILENAME = "manifest.json"
 SAMPLES_FILENAME = "samples.csv"
 NVSWITCH_SAMPLES_FILENAME = "nvswitch_samples.csv"
 WINDOWS_DIRNAME = "windows"
+# Outside the publication contract; header is these key columns, then the extra metric and label names.
+EXTRA_METRICS_FILENAME = "extra-metrics.csv"
+EXTRA_METRICS_SCHEMA_VERSION = 1
+EXTRA_METRICS_KEY_COLUMNS = (
+    "schema_version",
+    "timestamp_unix",
+    "scrape_seq",
+    "hostname",
+    "gpu_index",
+    "gpu_uuid",
+)
+# `kind: dcgm` defaults: extras that dcgm-exporter's image `default-counters.csv` enables.
+DCGM_EXTRA_METRICS = ("DCGM_FI_DEV_TOTAL_ENERGY_CONSUMPTION",)
+DCGM_EXTRA_LABELS = ("DCGM_FI_DRIVER_VERSION",)
 
 SAMPLES_HEADER_V1 = (
     "schema_version",

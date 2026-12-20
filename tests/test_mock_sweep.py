@@ -115,14 +115,14 @@ def test_frontend_load_balancing_and_benchmark_targets(
         probes.append((host, port, timeout))
         return host != "node2" or last_replica_ready
 
-    def check_readiness(orchestrator, stop_event):
+    def check_readiness(orchestrator, stop_event, registry=None):
         with (
             patch("srtctl.cli.mixins.benchmark_stage.wait_for_model", side_effect=probe),
             patch("srtctl.cli.mixins.benchmark_stage.time") as clock,
         ):
             # The first readiness probe uses up the shared time budget.
             clock.monotonic.side_effect = [0.0, 6.01, 6.02]
-            return wait_for_service_ready(orchestrator, stop_event)
+            return wait_for_service_ready(orchestrator, stop_event, registry)
 
     nodes = tuple(f"node{i}" for i in range(worker_count))
     ips = {node: f"10.0.0.{i + 1}" for i, node in enumerate(nodes)}

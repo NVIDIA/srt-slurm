@@ -15,8 +15,9 @@ from itertools import pairwise
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from srtctl.backends.tokenspeed import TokenSpeedBackend
+from srtctl.core.launcher import setup_script_preamble
 from srtctl.frontends.base import register_frontend
-from srtctl.frontends.static_router import StaticRouterFrontend, setup_script_preamble
+from srtctl.frontends.static_router import StaticRouterFrontend
 from srtctl.ports import SMG_METRICS_PORT
 
 if TYPE_CHECKING:

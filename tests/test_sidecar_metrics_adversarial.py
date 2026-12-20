@@ -397,20 +397,26 @@ def test_aiperf_runners_advertise_live_tachometer_worker_urls(shape) -> None:
     assert len(blocks) == len(result.tachometer_workers())
     # Built-in runners get the whole Tachometer list, sorted.
     assert result.aiperf_builtin == sorted(blocks)
-    # Custom runners keep one URL per logical leader, position by position with
-    # SRT_*_ENDPOINTS (consumers drain on it), and every URL is a live scrape target.
-    assert len(result.aiperf_custom) == len(result.logical_endpoints) > 0
+    # Custom runners get one URL per logical leader plus every DP-owning follower,
+    # in topology order, and every URL is a live scrape target.
+    expected = [p for p in result.processes if p.is_leader or result.backend.owns_dp_ranks(p)]
+    assert len(result.aiperf_custom) == len(expected) > 0
     engine_workers = {
         (b["metadata"]["worker_role"], b["metadata"]["worker_index"], b["metadata"]["worker_process"])
         for b in blocks.values()
         if b["name"].endswith("_engine")
     }
-    for url, (mode, host, _port) in zip(result.aiperf_custom, result.logical_endpoints, strict=True):
+    for url, process in zip(result.aiperf_custom, expected, strict=True):
         block = blocks[url]
         metadata = block["metadata"]
-        assert metadata["worker_role"] == mode and _node_ip(metadata["hostname"]) == host
+        assert metadata == {
+            "hostname": process.node,
+            "worker_index": str(process.endpoint_index),
+            "worker_process": str(process.node_rank),
+            "worker_role": process.endpoint_mode,
+        }
         worker = (metadata["worker_role"], metadata["worker_index"], metadata["worker_process"])
-        # The native engine's endpoint wins wherever the leader's engine serves one.
+        # The native engine's endpoint wins wherever the process's engine serves one.
         assert block["name"].endswith("_engine") or worker not in engine_workers
 
 
@@ -687,9 +693,9 @@ def test_sidecar_binary_does_not_change_targets() -> None:
     ],
 )
 def test_custom_runner_urls_keep_the_pre_sidecar_metrics_contract(recipe: str) -> None:
-    """Custom benchmarks drain on one URL per logical worker, positionally aligned with SRT_*_ENDPOINTS."""
+    """Custom benchmarks get every logical leader plus DP-owning followers, matching non-sidecar custom jobs."""
 
-    def inspect(orchestrator: Any) -> tuple[list[str], list[tuple[str, str, int]], list[Process], Any]:
+    def inspect(orchestrator: Any) -> tuple[list[str], list[tuple[str, str, int]], list[Process], list[Process], Any]:
         def ip(node: str, *args: Any, **kwargs: Any) -> str:
             return _node_ip(node)
 
@@ -701,18 +707,26 @@ def test_custom_runner_urls_keep_the_pre_sidecar_metrics_contract(recipe: str) -
             for process in orchestrator.backend_processes
             if orchestrator.frontend.worker_endpoint_port(process, orchestrator.config, orchestrator.runtime)
         ]
-        return env["AIPERF_SERVER_METRICS_URLS"].split(","), logical, leaders, orchestrator.config.backend
+        scraped = [
+            process
+            for process in orchestrator.backend_processes
+            if orchestrator.frontend.worker_endpoint_port(process, orchestrator.config, orchestrator.runtime)
+            or orchestrator.config.backend.owns_dp_ranks(process)
+        ]
+        return env["AIPERF_SERVER_METRICS_URLS"].split(","), logical, leaders, scraped, orchestrator.config.backend
 
-    custom, logical, leaders, backend = with_orchestrator(EXAMPLES_DIR / recipe, NODES, inspect)
+    custom, logical, leaders, scraped, backend = with_orchestrator(EXAMPLES_DIR / recipe, NODES, inspect)
 
-    assert len(custom) == len(logical) == len(leaders) > 0
+    assert len(logical) == len(leaders) > 0
+    assert len(custom) == len(scraped) >= len(leaders)
     if isinstance(backend, TRTLLMBackend):
         # The pre-feature URL named the endpoint port, where TRT-LLM's gRPC server serves nothing;
         # the same position now names the leader's live sidecar runtime endpoint.
         assert custom == [f"http://{_node_ip(p.node)}:{p.sys_port}/metrics" for p in leaders]
     else:
-        # Exactly what 0324b429 advertised: http://<leader>:<SRT_*_ENDPOINTS port>/metrics.
-        assert custom == [f"http://{host}:{port}/metrics" for _, host, port in logical]
+        assert custom == [f"http://{_node_ip(p.node)}:{p.http_port}/metrics" for p in scraped]
+        if "multinode-dp" in recipe or "multinode-disagg-dp" in recipe:
+            assert len(custom) > len(logical)
 
 
 def test_tachometer_disabled_still_advertises_sidecar_urls_to_aiperf() -> None:
@@ -841,7 +855,7 @@ def test_non_sidecar_sglang_followers_keep_their_unallocated_http_port_and_targe
     with patch("srtctl.core.telemetry.get_hostname_ip", lambda node, *_: f"ip-{node}"):
         text = generate_tachometer_config(
             processes=processes,
-            frontend_topology=type("T", (), {"frontend_nodes": [], "frontend_port": 8000})(),
+            frontend_topology=type("T", (), {"frontend_nodes": [], "frontend_port": 8000, "frontend_ports": []})(),
             runtime=runtime,
             tachometer=TachometerConfig(),
         )

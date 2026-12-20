@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, cast
 
 from srtctl.backends.base import WorkerMode
 from srtctl.backends.trtllm import TRTLLMBackend
+from srtctl.contract.events import EventStage
 from srtctl.contract.failures import Cause, FailureCode, SrtFailure
 from srtctl.core.fingerprint import format_identity_verification, verify_identity
 from srtctl.core.health import wait_for_model
@@ -53,6 +54,7 @@ if TYPE_CHECKING:
     from srtctl.cli.mixins.frontend_stage import FrontendTopology
     from srtctl.cli.mixins.telemetry_stage import TelemetryStageMixin
     from srtctl.cli.mixins.worker_stage import WorkerStageMixin
+    from srtctl.core.event_log import EventLog
     from srtctl.core.failure_log import FailureLog
     from srtctl.core.processes import ManagedProcess, ProcessRegistry
     from srtctl.core.runtime import RuntimeContext
@@ -116,6 +118,7 @@ class BenchmarkStageMixin:
     benchmark_child_reaped: bool | None = None
     benchmark_child_allows_window_mutation: bool | None = None
     failures: "FailureLog"
+    events: "EventLog"
 
     @property
     def endpoints(self) -> list["Endpoint"]:
@@ -306,9 +309,28 @@ class BenchmarkStageMixin:
 
         return list(dict.fromkeys(endpoints))
 
-    def _wait_for_service_ready(self, stop_event: threading.Event) -> bool:
-        """Wait for frontend counts and any adapter-specific backend barrier."""
+    def _wait_for_service_ready(self, stop_event: threading.Event, registry: "ProcessRegistry | None" = None) -> bool:
+        """Wait for frontend counts and any adapter-specific backend barrier.
+
+        With ``registry``, the wait ends as soon as a critical process has exited,
+        whatever its exit code: a worker that died while loading never becomes
+        healthy, and the process monitor does not act on a clean exit, so without
+        this the run sat out the whole ``health_check`` budget.
+        """
         from srtctl.core import health as health_utils
+
+        def exited_before_ready() -> str | None:
+            if registry is None:
+                return None
+            exits = registry.early_exits()
+            if not exits:
+                return None
+            for name, code in exits:
+                registry.record_failure(name, f"exited with code {code} before the server became healthy")
+            return (
+                ", ".join(f"{name} exited with code {code}" for name, code in exits)
+                + " before the server became healthy"
+            )
 
         if self.config.frontend.type == "none":
             # Services-only job: every service already passed its readiness probe in
@@ -335,6 +357,7 @@ class BenchmarkStageMixin:
                 frontend_type=self.config.frontend.type,
                 stop_event=stop_event,
                 config=self.config,
+                abort_when=exited_before_ready,
             ):
                 return False
             # Give each remaining replica time for its first probe.
@@ -419,14 +442,16 @@ class BenchmarkStageMixin:
         serve_only = bool(getattr(self, "serve_only", False))
         logger.info("Waiting for workers to be ready...")
 
-        if not self._wait_for_service_ready(stop_event):
-            message = "Server did not become healthy"
-            logger.error(message)
-            self.failures.write_unless_process_failed(SrtFailure(FailureCode.HEALTH_CHECK_TIMEOUT, message))
-            if reporter:
-                stage = JobStage.FRONTEND if serve_only else JobStage.BENCHMARK
-                reporter.report(JobStatus.FAILED, stage, "Workers failed health check")
-            return 1
+        with self.events.stage(EventStage.READINESS) as readiness:
+            if not self._wait_for_service_ready(stop_event, registry):
+                message = "Server did not become healthy"
+                logger.error(message)
+                self.failures.write_unless_process_failed(SrtFailure(FailureCode.HEALTH_CHECK_TIMEOUT, message))
+                if reporter:
+                    stage = JobStage.FRONTEND if serve_only else JobStage.BENCHMARK
+                    reporter.report(JobStatus.FAILED, stage, "Workers failed health check")
+                readiness.failed = True
+                return 1
 
         logger.info("Server is healthy")
         if self.config.telemetry.enabled and self.config.telemetry.dcgm_exporter is not None:
@@ -481,94 +506,104 @@ class BenchmarkStageMixin:
             if not terminal:
                 logger.info("Press Ctrl+C to stop the job")
 
-            while not stop_event.is_set():
-                if terminal and all(not proc.is_running for proc in terminal):
-                    exit_code = max((proc.exit_code or 0) for proc in terminal)
-                    process_failed = exit_code != 0 and self.failures.flush_process_failures()
-                    for proc in terminal:
-                        message = f"Terminal service step {proc.name} exited with code {proc.exit_code}"
-                        logger.info(message)
-                        if proc.exit_code and not process_failed:
-                            cause = Cause(producer=proc.name, return_code=proc.exit_code)
-                            self.failures.write(SrtFailure(FailureCode.BENCHMARK_FAILED, message, cause=cause))
-                    if exit_code:
-                        logger.error("Terminal service(s) failed; job exit code %d", exit_code)
-                    else:
-                        logger.info("Terminal service(s) finished")
-                    return exit_code
-                if registry.check_failures():
+            with self.events.stage(EventStage.BENCHMARK, when=bool(terminal)) as benchmark:
+                while not stop_event.is_set():
+                    if terminal and all(not proc.is_running for proc in terminal):
+                        exit_code = max((proc.exit_code or 0) for proc in terminal)
+                        process_failed = exit_code != 0 and self.failures.flush_process_failures()
+                        for proc in terminal:
+                            message = f"Terminal service step {proc.name} exited with code {proc.exit_code}"
+                            logger.info(message)
+                            if proc.exit_code and not process_failed:
+                                cause = Cause(producer=proc.name, return_code=proc.exit_code)
+                                self.failures.write(SrtFailure(FailureCode.BENCHMARK_FAILED, message, cause=cause))
+                        if exit_code:
+                            logger.error("Terminal service(s) failed; job exit code %d", exit_code)
+                        else:
+                            logger.info("Terminal service(s) finished")
+                        benchmark.failed = exit_code != 0
+                        return exit_code
+                    if registry.check_failures():
+                        logger.error("Worker failure detected while serving")
+                        self.failures.flush_process_failures()
+                        benchmark.failed = True
+                        return 1
+                    time.sleep(MANUAL_POLL_SECONDS)
+                # The process monitor ticks faster than this loop and sets stop_event
+                # itself when a critical process dies; a stop that follows such a
+                # failure is a failed run, not a clean shutdown.
+                # Read the recorded failures rather than scanning again: by now the
+                # monitor's cleanup has SIGTERMed everything else too.
+                if registry.has_failures:
                     logger.error("Worker failure detected while serving")
                     self.failures.flush_process_failures()
+                    benchmark.failed = True
                     return 1
-                time.sleep(MANUAL_POLL_SECONDS)
-            # The process monitor ticks faster than this loop and sets stop_event
-            # itself when a critical process dies; a stop that follows such a
-            # failure is a failed run, not a clean shutdown.
-            # Read the recorded failures rather than scanning again: by now the
-            # monitor's cleanup has SIGTERMed everything else too.
-            if registry.has_failures:
-                logger.error("Worker failure detected while serving")
-                self.failures.flush_process_failures()
+                return 0
+
+        with self.events.stage(EventStage.BENCHMARK) as benchmark:
+            logger.info("Starting benchmark")
+            if reporter:
+                reporter.report(JobStatus.BENCHMARK, JobStage.BENCHMARK, "Running benchmark")
+
+            # Get the appropriate benchmark runner
+            from srtctl.benchmarks import get_runner
+
+            try:
+                runner = get_runner(benchmark_type)
+            except ValueError as e:
+                logger.error("%s", e)
+                self.failures.write(SrtFailure(FailureCode.RECIPE_INVALID, str(e)))
+                benchmark.failed = True
                 return 1
-            return 0
 
-        logger.info("Starting benchmark")
-        if reporter:
-            reporter.report(JobStatus.BENCHMARK, JobStage.BENCHMARK, "Running benchmark")
+            # Validate config
+            errors = runner.validate_config(self.config)
+            if errors:
+                for error in errors:
+                    logger.error("Config error: %s", error)
+                self.failures.write(SrtFailure(FailureCode.RECIPE_INVALID, "; ".join(errors)))
+                benchmark.failed = True
+                return 1
 
-        # Get the appropriate benchmark runner
-        from srtctl.benchmarks import get_runner
+            logger.info("Running %s benchmark", runner.name)
 
-        try:
-            runner = get_runner(benchmark_type)
-        except ValueError as e:
-            logger.error("%s", e)
-            self.failures.write(SrtFailure(FailureCode.RECIPE_INVALID, str(e)))
-            return 1
+            # Tachometer scrapes the load window only, the same window the
+            # benchmark client's own AIPERF polling covers. Starting it with the
+            # other telemetry (before the health gate) recorded minutes of
+            # dead-endpoint noise while workers loaded; stopping it with the
+            # registry's hard teardown SIGKILLed the scraper mid-write and
+            # stranded the whole capture in the arrow WAL (hecate job 487539).
+            # The finally attempts a flush when the benchmark script returns or
+            # raises. Signal/monitor cleanup can terminate registered processes
+            # earlier using its existing budget. Both hooks live on
+            # TelemetryStageMixin (same orchestrator object).
+            start_tachometer = getattr(self, "start_tachometer", None)
+            tachometer_procs = start_tachometer() if start_tachometer is not None else []
+            for proc in tachometer_procs:
+                registry.add_process(proc)
 
-        # Validate config
-        errors = runner.validate_config(self.config)
-        if errors:
-            for error in errors:
-                logger.error("Config error: %s", error)
-            self.failures.write(SrtFailure(FailureCode.RECIPE_INVALID, "; ".join(errors)))
-            return 1
+            # Run the benchmark script (and optional concurrent chaos timeline)
+            benchmark_log = self.runtime.log_dir / "benchmark.out"
+            chaos_runner = self._start_chaos_runner(registry, stop_event, supervisor)
+            try:
+                exit_code = self._run_benchmark_script(runner, benchmark_log, stop_event)
+            finally:
+                if chaos_runner is not None:
+                    chaos_runner.stop()
+                if tachometer_procs:
+                    cast("TelemetryStageMixin", self).stop_tachometer(tachometer_procs)
 
-        logger.info("Running %s benchmark", runner.name)
-
-        # Tachometer scrapes the load window only, the same window the
-        # benchmark client's own AIPERF polling covers. Starting it with the
-        # other telemetry (before the health gate) recorded minutes of
-        # dead-endpoint noise while workers loaded; stopping it with the
-        # registry's hard teardown SIGKILLed the scraper mid-write and
-        # stranded the whole capture in the arrow WAL (hecate job 487539).
-        # The finally attempts a flush when the benchmark script returns or
-        # raises. Signal/monitor cleanup can terminate registered processes
-        # earlier using its existing budget. Both hooks live on
-        # TelemetryStageMixin (same orchestrator object).
-        start_tachometer = getattr(self, "start_tachometer", None)
-        tachometer_procs = start_tachometer() if start_tachometer is not None else []
-        for proc in tachometer_procs:
-            registry.add_process(proc)
-
-        # Run the benchmark script (and optional concurrent chaos timeline)
-        benchmark_log = self.runtime.log_dir / "benchmark.out"
-        chaos_runner = self._start_chaos_runner(registry, stop_event, supervisor)
-        try:
-            exit_code = self._run_benchmark_script(runner, benchmark_log, stop_event)
-        finally:
-            if chaos_runner is not None:
-                chaos_runner.stop()
-            if tachometer_procs:
-                cast("TelemetryStageMixin", self).stop_tachometer(tachometer_procs)
-
-        if exit_code != 0:
-            message = f"Benchmark failed with exit code {exit_code}"
-            logger.error(message)
-            cause = Cause(producer="benchmark", return_code=exit_code)
-            self.failures.write_unless_process_failed(SrtFailure(FailureCode.BENCHMARK_FAILED, message, cause=cause))
-        else:
-            logger.info("Benchmark completed successfully")
+            if exit_code != 0:
+                message = f"Benchmark failed with exit code {exit_code}"
+                logger.error(message)
+                cause = Cause(producer="benchmark", return_code=exit_code)
+                self.failures.write_unless_process_failed(
+                    SrtFailure(FailureCode.BENCHMARK_FAILED, message, cause=cause)
+                )
+            else:
+                logger.info("Benchmark completed successfully")
+            benchmark.failed = exit_code != 0
 
         return exit_code
 
@@ -855,8 +890,9 @@ class BenchmarkStageMixin:
         In a Dynamo sidecar job, built-in runners get exactly what Tachometer
         scrapes (``sidecar_worker_metrics_targets``): each sidecar's runtime
         endpoint and each native engine's own Prometheus endpoint. Custom
-        runners keep one URL per logical leader, aligned with
-        ``SRT_*_ENDPOINTS`` (``sidecar_logical_worker_metrics_target``).
+        runners keep one URL per logical leader (aligned with
+        ``SRT_*_ENDPOINTS``) plus each DP-owning follower
+        (``sidecar_logical_worker_metrics_target``).
         """
         urls: list[str] = []
         frontend = self.frontend
@@ -875,12 +911,12 @@ class BenchmarkStageMixin:
             )
         )
         if self.config.dynamo.sidecar and logical_workers_only:
-            # One live URL per routable logical leader, in SRT_*_ENDPOINTS order;
-            # consumers such as drain detection read them positionally. Like the
-            # other sidecar URLs before it, this list is not gated on TRT-LLM's
-            # publish flags, which never reach a sidecar.
+            # One live URL per routable logical leader plus any follower that
+            # owns DP ranks of its own, matching the non-sidecar branch below.
+            # Not gated on TRT-LLM's publish flags, which never reach a sidecar.
             for process in self.backend_processes:
-                if frontend.worker_endpoint_port(process, self.config, self.runtime) is None:
+                routable = frontend.worker_endpoint_port(process, self.config, self.runtime) is not None
+                if not routable and not self._process_owns_dp_ranks(process):
                     continue
                 target = sidecar_logical_worker_metrics_target(process, self.backend_processes, backend, frontend)
                 if target is not None:

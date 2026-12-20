@@ -193,7 +193,7 @@ benchmark:
     node: last_decode   # head | last_decode | dedicated
 ```
 
-`node: dedicated` reserves a node for that component: the job asks Slurm for one more node and nothing else runs there. Any other value names an existing node: `head` is the first allocated node (where the orchestrator runs), `first_decode` and `last_decode` are the first and last node of the decode role. The default for both blocks is `head`. `telemetry` requires the benchmark client on `head`.
+`node: dedicated` reserves a node for that component: the job asks Slurm for one more node and nothing else runs there. Any other value names an existing node: `head` is the first allocated node (where the orchestrator runs), `first_decode` and `last_decode` are the first and last node of the decode role. The default for both blocks is `head`. `telemetry` requires the benchmark client on `head`. With `enable_multiple_frontends`, a dedicated frontend node runs NGINX and every Dynamo frontend replica; see [Frontends on a dedicated node](frontends.md#frontends-on-a-dedicated-node).
 
 The discovery plane (etcd, and NATS when a plane uses it) is placed through its services: an `etcd` or `nats` entry under [`services`](services.md) with `placement.node: dedicated`. See [Implicit Services](services.md#implicit-services).
 

@@ -139,7 +139,7 @@ def test_capture_preset_has_fresh_barrier_and_no_benchmark_controls(tmp_path, fr
 @pytest.mark.parametrize("enabled", [False, True])
 def test_every_dynamo_frontend_is_wrapped_and_gets_shutdown_budget(tmp_path, enabled):
     cfg = config(observability={"enabled": enabled, "nsys": {"report_timeout_secs": 60}})
-    topology = SimpleNamespace(frontend_nodes=["node-a", "node-b"], frontend_port=8180)
+    topology = SimpleNamespace(frontend_nodes=["node-a", "node-b"], frontend_port=8180, frontend_ports=[8180, 8180])
     runtime = SimpleNamespace(
         log_dir=tmp_path,
         nodes=SimpleNamespace(infra="head", het_group_for=lambda node: None),

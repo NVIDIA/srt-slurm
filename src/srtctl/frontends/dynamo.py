@@ -12,7 +12,6 @@ import shlex
 import threading
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
-import requests
 import yaml
 
 from srtctl.backends.tilert import TileRTBackend
@@ -44,8 +43,6 @@ logger = logging.getLogger(__name__)
 
 ROUTER_POLICY_CONFIG_FILENAME = "router_policy_config.yaml"
 ROUTER_POLICY_CONFIG_CONTAINER_PATH = f"/logs/{ROUTER_POLICY_CONFIG_FILENAME}"
-# Since ai-dynamo/dynamo#16454 (a789babbe3) /health is status-only unless asked for its instance list.
-HEALTH_INSTANCES_ENDPOINT = "/health?instances=true"
 
 
 def router_policy_config_path(router_policy_config: dict[str, Any] | str | None) -> str | None:
@@ -152,9 +149,29 @@ class DynamoFrontend(DynamicFrontend):
     # dynamo.<engine> workers register over the request plane; they bind no OpenAI port.
     worker_launch: ClassVar[Literal["dynamo", "direct"]] = "dynamo"
     runs_dynamo: ClassVar[bool] = True
+    # dynamo.frontend's only fixed listener is --http-port (metrics included).
+    replicas_share_node: ClassVar[bool] = True
     profiling_control_prefix: ClassVar[str] = "/engine/control"
     # Workers register over etcd (and NATS when a plane rides on it). ``--direct`` keeps discovery in-process.
     uses_discovery_plane: ClassVar[bool] = True
+
+    def validate(self, config: Any) -> None:
+        """Warn when replicas that share the dedicated node would each open the same extra listener."""
+        args = config.frontend.args or {}
+        kserve = any(
+            str(key).replace("_", "-") == "kserve-grpc-server" and value not in (False, None)
+            for key, value in args.items()
+        )
+        if (
+            kserve
+            and config.frontend.replicas_on_dedicated_node
+            and config.frontend.additional_frontends(dedicated_node=True) > 0
+        ):
+            logger.warning(
+                "frontend.args kserve-grpc-server: every Dynamo frontend replica on the dedicated node binds "
+                "the same --grpc-metrics-port (default 8788), so replicas sharing the node collide; run one "
+                "replica (num_additional_frontends: 0) or leave the KServe gRPC server off"
+            )
 
     def get_managed_frontend_args(
         self, config: Any, backend: Any, backend_processes: list["Process"], runtime: "RuntimeContext"
@@ -236,22 +253,11 @@ class DynamoFrontend(DynamicFrontend):
         """Count the generate instances in a Dynamo /health instance listing (see ``probe_ready``)."""
         return check_dynamo_health(response_json, expected_prefill, expected_decode)
 
-    def probe_ready(
-        self, host: str, port: int, expected_prefill: int, expected_decode: int, config: Any
-    ) -> WorkerHealthResult:
-        """Count instances from ``/health``, asking ``/health?instances=true`` when it answers status-only.
-
-        Frontends before ai-dynamo/dynamo#16454 always list instances in ``/health`` and get the one
-        request they always got; newer ones answer ``{"status": "healthy", "stage": "ready"}`` there.
-        """
-        for endpoint in (self.health_endpoint, HEALTH_INSTANCES_ENDPOINT):
-            response = requests.get(f"http://{host}:{port}{endpoint}", timeout=5.0)
-            if response.status_code != 200:
-                return WorkerHealthResult(ready=False, message=f"{endpoint} returned HTTP {response.status_code}")
-            body = response.json()
-            if "instances" in body:
-                break
-        return self.parse_health(body, expected_prefill, expected_decode)
+    @property
+    def health_endpoint(self) -> str:
+        # Dynamo requires an explicit instance listing since ai-dynamo/dynamo#16454.
+        # Older versions ignore the query and always include the listing.
+        return "/health?instances=true"
 
     def health_expectations(self, config: Any, processes: list["Process"] | None) -> tuple[int, int, str]:
         """Dynamo's /health counts registered generate instances.
@@ -328,11 +334,11 @@ class DynamoFrontend(DynamicFrontend):
         if policy_container_path is not None:
             frontend_args["router-policy-config"] = policy_container_path
 
-        for idx, node in enumerate(topology.frontend_nodes):
+        for idx, (node, port) in enumerate(zip(topology.frontend_nodes, topology.frontend_ports, strict=True)):
             logger.info("Starting dynamo frontend %d on %s", idx, node)
 
             frontend_log = runtime.log_dir / f"{node}_frontend_{idx}.out"
-            cmd = ["python3", "-m", "dynamo.frontend", f"--http-port={topology.frontend_port}"]
+            cmd = ["python3", "-m", "dynamo.frontend", f"--http-port={port}"]
             cmd.extend(self.get_managed_frontend_args(config, backend, backend_processes, runtime))
             cmd.extend(self.get_frontend_args_list(frontend_args))
 
@@ -348,7 +354,7 @@ class DynamoFrontend(DynamicFrontend):
                 )
                 logger.info("Observability: nsys on frontend %d and all worker ranks", idx)
 
-            cmd = numactl_prefix(config) + cmd
+            cmd = numactl_prefix(config, replica=topology.frontend_nodes[:idx].count(node)) + cmd
 
             env_to_set = {
                 **(discovery_env(config, runtime) if self.uses_discovery_plane else {}),

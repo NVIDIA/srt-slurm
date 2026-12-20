@@ -127,19 +127,23 @@ Frontend/router configuration.
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `type` | str | `'dynamo'` | Frontend type - "dynamo" (default), "dynamo-direct" (the Dynamo frontend dialing native SGLang gRPC engines itself, no etcd) and "infera" (Infera router, SGLang workers register in etcd); "sglang-router" (SGLang Model Gateway), "sgl-router" (SGLang's Rust router), "vllm-router", "smg" (Shepherd Model Gateway, any backend), "llm-d" (llm-d Endpoint Picker behind Envoy, vLLM), "atomesh", and "tilert-router" (static routers); "sglang", "vllm", and "trtllm_serve" (direct: the single aggregate worker binds the public port, no router process); "none" (services-only job: no router, no OpenAI endpoint, no worker-count health gate; requires no engine roles). Pre-2.0 recipes spelled the router "sglang"; ``srtctl migrate`` rewrites that to "sglang-router". |
-| `enable_multiple_frontends` | bool | `True` | Launch router replicas across worker nodes when the job has multiple worker nodes. Set to ``False`` for one router. |
-| `num_additional_frontends` | int | `9` | Maximum number of router replicas beyond the first (default: 9). |
+| `enable_multiple_frontends` | bool | `True` | Launch router replicas across worker nodes when the job has multiple worker nodes. With ``placement.node: dedicated``, nginx and every Dynamo frontend replica run on the dedicated node instead, each replica on its own port, also when the job has one worker node. Set to ``False`` for one router. |
+| `num_additional_frontends` | int \| None | `None` | Router replicas beyond the first. Across worker nodes it is a maximum, also capped by the number of worker nodes other than the head (unset: 9). On a dedicated frontend node it is the number of replicas beyond the first (unset: 1, with a warning to set it). |
 | `nginx_container` | str | `'nginx:1.27.4'` | Custom nginx container image (default: nginx:1.27.4) |
 | `nginx_raise_ulimit` | bool | `False` | Raise nofile before nginx and set ``worker_rlimit_nofile`` in generated nginx.conf. Off by default; enable on clusters that allow it. Override per job or set ``nginx_raise_ulimit`` in srtslurm.yaml for the cluster. |
-| `nginx_session_affinity` | bool | `False` | Consistently hash ``nginx_session_affinity_header`` to a frontend. Requests without that header use a generated request ID and stay distributed. |
-| `nginx_session_affinity_header` | str | `'X-Dynamo-Session-ID'` | Header hashed when affinity is on (default ``X-Dynamo-Session-ID``). Set ``X-Correlation-ID`` for clients (e.g. aiperf) that carry the session id in that header instead. |
+| `nginx_session_affinity` | bool | `False` | Use consistent hashing across NGINX frontends. Check the optional parent header first, then the session header, then a generated request ID. |
+| `nginx_session_affinity_header` | str | `'X-Dynamo-Session-ID'` | Session header for NGINX affinity (default ``X-Dynamo-Session-ID``). Use ``X-Correlation-ID`` if the client sends session IDs there. Both header names allow only ASCII letters, digits and hyphens. |
+| `nginx_session_affinity_parent_header` | str \| None | `None` | Optional header such as ``X-Dynamo-Parent-Session-ID``. Its value must match the parent's session ID in the same ID space. Direct parent IDs only group one level. A shared root ID pins the whole tree to one frontend and can skew load. |
+| `nginx_tree_affinity` | bool | `False` | Forward a request that carries ``nginx_session_affinity_parent_header`` with that value as its ``nginx_session_affinity_header``, so the Dynamo router handles it as part of its direct parent's session (Dynamo ignores a parent ID equal to the session ID). One level deep: for deeper trees, the parent header must carry the root's ID on every descendant. With ``X-Dynamo-Session-ID`` as the session header, ``X-Dynamo-Session-Final`` is dropped from those requests, so a subagent's end-of-session hint does not end its parent's session. Requests without the parent header pass unchanged. Requires ``nginx_session_affinity_parent_header``, naming another header; takes effect wherever NGINX runs, also in front of a single frontend. Off by default. |
 | `nginx_keepalive_timeout` | str | `'600s'` | Idle timeout for client and upstream keepalive connections in the generated nginx.conf (default "600s"). nginx's own default is 75s, which closes a session's connection during the long recorded think-time of an agentic replay; the client's next write on that pooled socket then fails with "broken pipe" / "server disconnected" and nothing is logged server-side. |
+| `nginx_listen_backlog` | int \| None | `None` | ``backlog`` of NGINX's public listen socket, for bursts of new connections such as many clients connecting at once. None (default) keeps NGINX's default (511 on Linux); the kernel caps it at ``net.core.somaxconn``. |
+| `nginx_request_buffering` | bool | `True` | Read each request body completely before proxying it (NGINX's default). ``False`` streams bodies to the frontend as they arrive (``proxy_request_buffering off`` with a 4 MiB ``client_body_buffer_size``), so large prompts are not first written to a temporary file. |
 | `router_policy_config` | dict[str, Any] \| str \| None | `None` | Dynamo's ``--router-policy-config`` document, as a path or inline. A string is a path to the YAML file: relative to srtctl's ``configs/`` directory (mounted at ``/configs``), or an absolute path inside the container. A mapping is the document itself (``worker_selection``, ``request_classifier``, ``policy_classes`` / ``default_policy_class``, ``models``, ``router``); srtctl writes it unchanged to ``/logs/router_policy_config.yaml``. Either way the Dynamo frontend is started with ``--router-policy-config`` and validates the file. |
 | `epp_config` | dict[str, Any] \| None | `None` | llm-d Endpoint Picker configuration (``EndpointPickerConfig``: ``plugins``, ``schedulingProfiles``, ...) for ``frontend.type: llm-d``. srtctl writes it to a file with the ``file-discovery`` plugin and ``dataLayer.discovery`` added, so the EPP reads the job's workers from the endpoints file srtctl renders. Omitted, srtctl runs the scorers of llm-d's no-Kubernetes guide (in prefill and decode profiles for a prefill/decode job). |
 | `args` | dict[str, Any] \| None | `None` | CLI arguments passed to the frontend/router process |
 | `env` | dict[str, str] \| None | `None` | Environment variables for frontend processes |
 | `container_image` | str \| None | `None` | Optional router-specific image. Static routers use the model/backend image when omitted. |
-| `numa_bind` | bool | `False` | Prefix the frontend process command with ``numactl --cpunodebind=0 --membind=0``. Off by default. Has no effect on direct frontends (``sglang``, ``vllm``, aggregate ``trtllm_serve``) that launch no separate frontend process. |
+| `numa_bind` | bool \| list[int] | `False` | ``True`` prefixes the frontend process command with ``numactl --cpunodebind=0 --membind=0``. A list of NUMA node IDs spreads the replicas that share a node over them: replica ``i`` on a node binds its CPUs and memory to entry ``i`` modulo the list's length (``[0, 1]`` alternates two sockets). Off by default. Has no effect on direct frontends (``sglang``, ``vllm``, aggregate ``trtllm_serve``) that launch no separate frontend process. |
 | `ctx_router` | dict[str, Any] \| None | `None` | trtllm_serve orchestrator (ser.yaml) options; ignored by other frontends. |
 | `gen_router` | dict[str, Any] \| None | `None` | generation_servers.router |
 | `server_config_extra` | dict[str, Any] \| None | `None` | extra top-level ser.yaml keys |
@@ -247,6 +251,8 @@ Profiling configuration.
 | `type` | str | `'none'` | "none", "nsys", "nsys-time", or "torch" |
 | `extra_nsys_args` | list[str] \| None | `None` | Extra arguments passed to nsys profile (appended before `-o`; see get_nsys_prefix) |
 | `nsys_trace` | str | `'cuda,nvtx'` | Non-TRT-LLM Nsight activity domains. ``cuda-sw`` can be selected explicitly where software tracing is preferred over hardware tracing. |
+| `nsys_extract_tables` | str \| None | `'^StringIds$,^CUPTI_ACTIVITY_KIND_KERNEL$'` | Comma-separated Nsight table patterns. Null disables extraction. An empty string exports all available tables. |
+| `nsys_extract_output_file` | str | `'{stem}.nsys-extract.sqlite'` | Output filename beside the report. {stem} expands to its basename without .nsys-rep. |
 | `trace_fork_before_exec` | bool \| None | `None` | None preserves the existing Dynamo-specific default. Set explicitly for worker launchers that require or cannot tolerate child-process injection. |
 | `capture_range_end` | str | `'stop'` | Non-TRT-LLM behavior when cudaProfilerStop closes a capture range. |
 | `detailed_trace_annotation` | bool | `False` | Adds detailed nvtx marker flag for vLLM |
@@ -404,6 +410,7 @@ Reporting configuration for status updates, AI analysis, and log exports.
 | `ai_analysis` | [AIAnalysisConfig](#aianalysisconfig) \| None | `None` | Failure analysis run after a failed job. Unset disables it. |
 | `s3` | [S3Config](#s3config) \| None | `None` | Upload of the log directory to S3-compatible storage after the run. Unset disables it. |
 | `failures` | [ReportingFailuresConfig](#reportingfailuresconfig) \| None | `None` | Structured failure records written by the in-job coordinator. Unset uses the defaults. |
+| `events` | [ReportingEventsConfig](#reportingeventsconfig) \| None | `None` | Runtime events written by the in-job coordinator. Unset uses the defaults. |
 
 ### RestartPolicy
 
@@ -504,6 +511,8 @@ Configuration for a metrics exporter deployed on worker nodes.
 | `kind` | one of `'dcgm'`, `'custom'` | `'dcgm'` | GPU exporter kind: `dcgm` (built-in DCGM command, labels, metrics and tachometer scrape) or `custom` (any other exporter; set `command`, `gpu_labels` and `gpu_metrics`, and tachometer keeps its rows as served). |
 | `gpu_labels` | [GpuLabelsConfig](#gpulabelsconfig) \| None | `None` | GPU power telemetry: labels identifying a GPU in the scrape; unset means DCGM (`gpu`, `UUID`). |
 | `gpu_metrics` | [GpuMetricsConfig](#gpumetricsconfig) \| None | `None` | GPU power telemetry: per-GPU metrics to record; unset means DCGM. |
+| `gpu_extra_metrics` | list[str] \| None | `None` | GPU power telemetry: per-GPU metrics to copy into `extra-metrics.csv`; unset means DCGM's for `kind: dcgm`. |
+| `gpu_extra_labels` | list[str] \| None | `None` | GPU power telemetry: power-sample labels to copy into `extra-metrics.csv`; unset means DCGM's for `kind: dcgm`. |
 
 ### CpuPowerExporterConfig
 
@@ -679,6 +688,15 @@ Where the coordinator writes structured failure records.
 |---|---|---|---|
 | `file` | bool | `True` | Append failure records to `<job output dir>/logs/failures.jsonl` (created on the first failure). |
 | `stdout` | bool | `False` | Also print each record to the sweep log as a line starting with `SRT_FAILURE `. |
+
+### ReportingEventsConfig
+
+Where the coordinator writes runtime events.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `file` | bool | `True` | Append runtime events to `<job output dir>/logs/events.jsonl`. |
+| `stdout` | bool | `False` | Also print each event to the sweep log as a line starting with `SRT_EVENT `. |
 
 ### GpuLabelsConfig
 

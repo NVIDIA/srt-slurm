@@ -512,8 +512,8 @@ sequenceDiagram
     Note over wait: counts from frontend.health_expectations(config, processes)
     loop until ready or timeout (the loop owns timing, abort, logging)
         wait->>fe: probe_ready(host, port, n_prefill, n_decode, config)
-        alt dynamo /health, then /health?instances=true if status-only
-            Note over fe: DynamoFrontend.probe_ready, then parse_health
+        alt dynamo /health?instances=true
+            Note over fe: probe_json_health, then DynamoFrontend.parse_health
         else routers /workers
             Note over fe: probe_json_health
         else trtllm-serve (bare 200)

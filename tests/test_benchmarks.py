@@ -673,7 +673,7 @@ class TestCustomBenchmarkRunner:
             "http://ip-node-a:7500/metrics,http://ip-node-c:7502/metrics,http://ip-node-e:7504/metrics"
         )
 
-    def test_tilert_custom_metrics_exclude_decode_without_hiding_routing_endpoints(self):
+    def test_tilert_custom_metrics_include_decode(self):
         from unittest.mock import patch
 
         from srtctl.benchmarks.custom import CustomBenchmarkRunner
@@ -692,7 +692,9 @@ class TestCustomBenchmarkRunner:
         ):
             env = stage._get_benchmark_env(CustomBenchmarkRunner())
 
-        assert env["AIPERF_SERVER_METRICS_URLS"] == "http://ip-node-a:6100/metrics"
+        assert env["AIPERF_SERVER_METRICS_URLS"] == (
+            "http://ip-node-a:6100/metrics,http://ip-node-b:6100/metrics,http://ip-node-b:6132/metrics"
+        )
         assert env["SRT_PREFILL_ENDPOINTS"] == "ip-node-a:6100"
         assert env["SRT_DECODE_ENDPOINTS"] == "ip-node-b:6100,ip-node-b:6132"
 
@@ -743,8 +745,7 @@ class TestCustomBenchmarkRunner:
 
         assert env["SRT_PREFILL_ENDPOINTS"] == "ip-node-a:6100"
         assert env["SRT_DECODE_ENDPOINTS"] == "ip-node-c:6100"
-        # One URL per logical leader, aligned with SRT_*_ENDPOINTS: the native SGLang endpoint.
-        # Followers serve /metrics too under sidecars, but custom runners list leaders only.
+        # Pure-TP followers own no DP ranks, so custom runners advertise logical leaders only.
         assert env["AIPERF_SERVER_METRICS_URLS"] == ("http://ip-node-a:6100/metrics,http://ip-node-c:6100/metrics")
 
     def test_aggregated_worker_endpoint_uses_http_port_without_dynamo(self):
@@ -2145,17 +2146,46 @@ class TestRunPostEval:
         assert result == 1
 
     def test_eval_only_health_check_fails(self):
-        """Returns 1 when health check fails in eval-only mode."""
-        import os
+        """Returns False when health check fails in eval-only mode."""
         import threading
         from unittest.mock import patch
 
         orch = self._make_orchestrator()
         stop = threading.Event()
-        with patch.dict(os.environ, {"EVAL_ONLY": "true"}, clear=False):
-            with patch.object(orch, "_wait_for_service_ready", return_value=False):
-                result = orch._run_post_eval(stop)
-        assert result == 1
+        with patch.object(orch, "_wait_for_service_ready", return_value=False):
+            assert orch._wait_for_eval_ready(stop) is False
+
+    def test_readiness_wait_ends_when_a_critical_process_has_exited(self, caplog):
+        """A worker that exits with code 0 while loading fails the wait at once, not at the health budget."""
+        import threading
+        from subprocess import Popen
+        from unittest.mock import MagicMock, patch
+
+        from srtctl.core.processes import ManagedProcess, ProcessRegistry
+
+        orch = self._make_orchestrator()
+        registry = ProcessRegistry(job_id="12345")
+        popen = MagicMock(spec=Popen)
+        popen.poll.return_value = 0
+        popen.pid = 1
+        registry.add_process(ManagedProcess(name="agg_0_node0", popen=popen, critical=True))
+
+        polls = 0
+
+        def never_ready(*args, **kwargs):
+            nonlocal polls
+            polls += 1
+            raise ConnectionError("refused")
+
+        with (
+            patch("srtctl.frontends.get_frontend") as get_frontend,
+            caplog.at_level("ERROR", logger="srtctl.core.health"),
+        ):
+            get_frontend.return_value.probe_ready.side_effect = never_ready
+            assert orch._wait_for_service_ready(threading.Event(), registry) is False
+        assert polls == 0  # the wait ended before the first probe, not after max_attempts of them
+        assert "agg_0_node0 exited with code 0 before the server became healthy" in caplog.text
+        assert registry.has_failures
 
     def test_runner_not_available(self):
         """Returns 1 when lm-eval runner is not registered."""
@@ -2228,6 +2258,8 @@ class TestRunPostEval:
             patch("srtctl.cli.do_sweep.wait_for_port", return_value=True) as port_ready,
             patch("srtctl.cli.do_sweep.start_srun_process", return_value=proc) as launch,
         ):
+            if eval_only:
+                assert orch._wait_for_eval_ready(threading.Event())
             assert orch._run_post_eval(threading.Event()) == 0
         return model_ready, port_ready, launch.call_args.kwargs
 
@@ -2474,7 +2506,10 @@ class TestSweepRunEvalIntegration:
                 mock_head.return_value = MagicMock()
                 with patch.object(orch, "start_all_workers", return_value={}):
                     with patch.object(orch, "start_frontend", return_value=[]):
-                        with patch.object(orch, "_run_post_eval", return_value=0) as mock_eval:
+                        with (
+                            patch.object(orch, "_wait_for_eval_ready", return_value=True),
+                            patch.object(orch, "_run_post_eval", return_value=0) as mock_eval,
+                        ):
                             with patch.object(orch, "run_benchmark") as mock_bench:
                                 with patch.object(orch, "run_postprocess"):
                                     with patch("srtctl.cli.do_sweep.StatusReporter") as mock_reporter_cls:
@@ -2520,7 +2555,10 @@ class TestSweepRunEvalIntegration:
                 mock_head.return_value = MagicMock()
                 with patch.object(orch, "start_all_workers", return_value={}):
                     with patch.object(orch, "start_frontend", return_value=[]):
-                        with patch.object(orch, "_run_post_eval", return_value=1):
+                        with (
+                            patch.object(orch, "_wait_for_eval_ready", return_value=True),
+                            patch.object(orch, "_run_post_eval", return_value=1),
+                        ):
                             with patch.object(orch, "run_postprocess"):
                                 with patch("srtctl.cli.do_sweep.StatusReporter") as mock_reporter_cls:
                                     mock_reporter_cls.from_config.return_value = MagicMock()

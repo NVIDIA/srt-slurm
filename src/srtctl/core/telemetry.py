@@ -99,15 +99,14 @@ def sidecar_worker_metrics_targets(
 def sidecar_logical_worker_metrics_target(
     process: Process, processes: Sequence[Process], backend: Backend, frontend: Frontend
 ) -> WorkerMetricsTarget | None:
-    """The one metrics endpoint a Dynamo sidecar job advertises for a logical worker to custom benchmarks.
+    """The one metrics endpoint a Dynamo sidecar job advertises for a custom-benchmark worker process.
 
-    Custom benchmarks receive one URL per logical worker, aligned position by
-    position with ``SRT_*_ENDPOINTS`` (``docs/benchmarks.md``), so ``process``
-    is the worker's routable leader. That is the native engine's own endpoint
-    where it serves one (the leader's HTTP port; for TRT-LLM only with the
-    performance-metrics opt-in, ``TRTLLMBackend.sidecar_engine_metrics_port``),
-    else the sidecar's runtime endpoint, so a consumer that drains on the list
-    always gets a live URL per worker.
+    Custom benchmarks receive one URL per logical leader (aligned with
+    ``SRT_*_ENDPOINTS``), plus each DP-owning follower (``Backend.owns_dp_ranks``).
+    That is the native engine's own endpoint where it serves one (the process's
+    HTTP port; for TRT-LLM only with the performance-metrics opt-in,
+    ``TRTLLMBackend.sidecar_engine_metrics_port``), else the sidecar's runtime
+    endpoint, so every scraped process gets a live URL.
     """
     endpoint_processes = _endpoint_groups(processes)[(process.endpoint_mode, process.endpoint_index)]
     return _sidecar_engine_target(process, endpoint_processes, backend) or _sidecar_runtime_target(
@@ -262,10 +261,15 @@ def generate_tachometer_config(
     # SGLang or aggregate trtllm-serve) has no separate process either: the endpoint
     # is the aggregate leader's node, which may differ from the configured frontend node.
     frontend_nodes: list[str] = []
+    frontend_ports: list[int] = []
     if frontend is not None:
-        frontend_nodes = frontend.direct_endpoint_nodes(processes) or list(frontend_topology.frontend_nodes)
+        frontend_nodes = frontend.direct_endpoint_nodes(processes)
+        frontend_ports = [frontend_topology.frontend_port] * len(frontend_nodes)
+        if not frontend_nodes:
+            frontend_nodes = list(frontend_topology.frontend_nodes)
+            frontend_ports = list(frontend_topology.frontend_ports)
 
-    for frontend_index, node in enumerate(frontend_nodes):
+    for frontend_index, (node, port) in enumerate(zip(frontend_nodes, frontend_ports, strict=True)):
         node_ip = get_hostname_ip(node, runtime.network_interface)
         node_metadata = {
             "frontend_index": str(frontend_index),
@@ -275,7 +279,7 @@ def generate_tachometer_config(
         endpoints.append(
             TelemetryEndpoint(
                 name=f"frontend{frontend_index}",
-                url=f"http://{url_host(node_ip)}:{frontend_metrics_port or frontend_topology.frontend_port}{metrics_path}",
+                url=f"http://{url_host(node_ip)}:{frontend_metrics_port or port}{metrics_path}",
                 collect_interval_ms=tachometer.collect_interval_ms,
                 filter="frontend",
                 node_metadata=node_metadata,

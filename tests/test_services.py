@@ -745,7 +745,7 @@ def test_dynamo_lifecycle_defaults_reach_frontend_and_workers(tmp_path, enabled)
     config = _load("", head=head)
     orchestrator = _orchestrator(config, tmp_path)
     runtime = orchestrator.runtime
-    topology = SimpleNamespace(frontend_nodes=["node0"], frontend_port=8180)
+    topology = SimpleNamespace(frontend_nodes=["node0"], frontend_port=8180, frontend_ports=[8180])
     with patch("srtctl.frontends.dynamo.start_srun_process", return_value=_proc()) as launch:
         DynamoFrontend().start_frontends(topology, runtime, config, config.backend, [])
     envs = [launch.call_args.kwargs["env_to_set"]]

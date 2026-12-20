@@ -54,6 +54,131 @@ frontend:
 
 Fields: [FrontendConfig](schema-reference.md#frontendconfig), [PlacementConfig](schema-reference.md#placementconfig).
 
+#### Frontends on a dedicated node
+
+A single frontend process can become the bottleneck at high request rates, and
+replicas on worker nodes compete with the engines for host CPU and memory. With
+`placement.node: dedicated` and `enable_multiple_frontends: true`, the Dynamo
+frontend (`dynamo` or `dynamo-direct`) runs NGINX and `num_additional_frontends + 1`
+replicas on the dedicated node, however many worker nodes the job has. Left unset,
+`num_additional_frontends` starts two replicas there and logs a warning; set it to
+choose the count. NGINX listens on port 8000 and the replicas on consecutive ports
+from 8180; recipe validation rejects a count whose ports would reach another port
+srtctl assigns (85 replicas fit). The benchmark client shares the node unless
+`benchmark.placement.node` places it elsewhere. The
+[Mocker example](https://github.com/NVIDIA/srt-slurm/blob/main/examples/mocker/dynamo-dedicated-frontends.yaml)
+runs two replicas.
+
+```yaml
+frontend:
+  type: dynamo
+  placement:
+    node: dedicated
+  enable_multiple_frontends: true
+  num_additional_frontends: 1   # two replicas
+  numa_bind: [0, 1]             # replica 0 on NUMA node 0, replica 1 on NUMA node 1
+```
+
+`numa_bind: true` binds every frontend process to NUMA node 0
+(`numactl --cpunodebind=0 --membind=0`). A list spreads the replicas that share a
+node across NUMA nodes: replica `i` binds to entry `i` modulo the list's length.
+List NUMA nodes that have CPUs (`numactl --hardware`); some systems expose GPU
+memory as extra NUMA nodes without CPUs.
+
+Only Dynamo frontend replicas share a node: their one listener is the HTTP port
+(`--http-port`, which also serves metrics), and each replica gets its own. A
+listener turned on through `frontend.args` keeps one fixed port in every replica
+and collides on the shared node; for example `kserve-grpc-server` binds
+`--grpc-metrics-port` (8788), and validation warns about it. Run one replica for
+such options. Other routers keep one replica per worker node, behind NGINX on the
+dedicated node, and `load_balancer: client` keeps its replicas on worker nodes.
+With `enable_multiple_frontends: false` the dedicated node runs a single frontend.
+
+#### NGINX session affinity
+
+On multi-node jobs with multiple frontends behind NGINX, enable consistent
+hashing to keep a session on one frontend. The
+[Mocker example](https://github.com/NVIDIA/srt-slurm/blob/main/examples/mocker/dynamo-nginx-affinity.yaml) sends a parent
+request and a child request through the same public endpoint.
+
+```yaml
+frontend:
+  type: dynamo
+  enable_multiple_frontends: true
+  load_balancer: nginx
+  nginx_session_affinity: true
+  nginx_session_affinity_header: X-Dynamo-Session-ID
+  nginx_session_affinity_parent_header: X-Dynamo-Parent-Session-ID
+```
+
+The client supplies the headers. For AgentX with a compatible AIPerf client,
+set `AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID: "true"` in
+`benchmark.env`. NGINX hashes the first nonempty value from the optional
+parent header, the session header and finally `$request_id`. It forwards both
+headers unchanged. Use only ASCII letters, digits and hyphens in header names.
+
+If the parent sends session ID `A`, a child sending session ID `B` and parent
+ID `A` also hashes on `A`. Both headers must use the same ID space. For
+example, if sessions use `X-Correlation-ID`, the parent value must be the
+parent's correlation ID.
+
+A grandchild that names its direct parent `B` hashes on `B` and may reach
+another frontend. To keep a whole tree together, configure the affinity
+parent header to read a separate root ID supplied by the client on every
+descendant. Keep the direct parent header for Dynamo. A few large trees
+can concentrate traffic on a single frontend.
+
+NGINX picks the frontend; the Dynamo router then sees each request's own session
+header. Set `nginx_tree_affinity: true` to forward a request that carries the
+parent header with the parent's ID as its session header, so the router handles
+the request as part of its direct parent's session. Requests without the parent
+header pass unchanged, and the parent header is forwarded as sent: Dynamo drops a
+parent ID equal to the session ID
+([`lib/llm/src/protocols/agents.rs`](https://github.com/ai-dynamo/dynamo/blob/v1.7.1/lib/llm/src/protocols/agents.rs#L67-L71),
+Dynamo 1.7.1). Tree affinity requires `nginx_session_affinity_parent_header`,
+naming a header other than `nginx_session_affinity_header`, and applies wherever
+NGINX runs, with or without `nginx_session_affinity`.
+
+```yaml
+frontend:
+  nginx_session_affinity: true
+  nginx_session_affinity_parent_header: X-Dynamo-Parent-Session-ID
+  nginx_tree_affinity: true
+```
+
+The rewrite is one level deep. If root `A` spawns `B` and `B` spawns `C`, `B`'s
+requests reach the router as session `A`, but `C`'s reach it as session `B`, an
+ID the router has not seen from `B` itself. To group a deeper tree under its
+root, have the client send the root's ID on every descendant in a header of its
+own (for example `X-Root-Session-ID`) and name that header in
+`nginx_session_affinity_parent_header`; NGINX then hashes and forwards the whole
+tree as session `A`, and `X-Dynamo-Parent-Session-ID` still reaches Dynamo with
+the direct parent.
+
+The router then treats a parent and its subagents as one session, also for
+per-session lifecycle and policy. With `X-Dynamo-Session-ID` as the session
+header, NGINX drops `X-Dynamo-Session-Final` from requests that carry the parent
+header, so a subagent's end-of-session hint does not end its parent's session.
+A router policy that keeps per-session state sees the merged session: Dynamo's
+ThunderAgent request classifier, for example, runs one request per session at a
+time, so concurrent subagents of one parent would wait for each other.
+
+#### NGINX listen backlog and request buffering
+
+```yaml
+frontend:
+  nginx_listen_backlog: 16384     # listen 8000 backlog=16384;
+  nginx_request_buffering: false  # proxy_request_buffering off;
+```
+
+`nginx_listen_backlog` sets the backlog of NGINX's public listen socket. NGINX's
+default (511 on Linux) can overflow when many clients connect at once; the kernel
+caps the value at `net.core.somaxconn`. `nginx_request_buffering: false` streams
+each request body to the frontend as it arrives instead of reading the whole body
+first, which NGINX does in a temporary file for bodies above
+`client_body_buffer_size` (4 MiB with this option). Both keep NGINX's defaults
+unless set.
+
 #### Client-side load balancing
 
 Set `frontend.load_balancer: client` to send requests directly to the frontends. With
