@@ -249,7 +249,7 @@ with `worker_identity_invalid`.
 - `gpu_model` tells NVLink 4 switches (sum VDD, DVDD and HVDD) from NVLink 5 switches (VDD alone).
 - With `command` unset the exporter runs `dcgm-exporter --collect-interval=1000 --address :{port} -r localhost:5555 -f /configs/dcgm-counters-nvswitch.csv`:
   - `-r localhost:5555` reads the host's hostengine, because only a root hostengine sees switches. Losing it stops only these rows, never GPU power.
-  - [`configs/dcgm-counters-nvswitch.csv`](../configs/dcgm-counters-nvswitch.csv) lists fields 705-707, which no stock counters file has, plus one GPU field to carry `modelName`. The repo's `configs/` is mounted at `/configs` in every exporter container; a host-native exporter (`binary`) gets no mount, so it must set `command` with a host path to this file.
+  - [`configs/dcgm-counters-nvswitch.csv`](https://github.com/NVIDIA/srt-slurm/blob/main/configs/dcgm-counters-nvswitch.csv) lists fields 705-707, which no stock counters file has, plus one GPU field to carry `modelName`. The repo's `configs/` is mounted at `/configs` in every exporter container; a host-native exporter (`binary`) gets no mount, so it must set `command` with a host path to this file.
   - `--collect-interval=1000` matches the default `telemetry.collect_interval_ms`; the exporter otherwise samples every 30 s and consecutive rows repeat one reading.
 - `switch` is the exporter's `nvswitch` label, which depends on the dcgm-exporter version:
   - up to 4.4.1-4.5.2 (including the default GPU exporter 3.3.9-3.6.1): the bare entity id, `0`, `1` ([pipeline.go](https://github.com/NVIDIA/dcgm-exporter/blob/3.3.9-3.6.1/pkg/dcgmexporter/pipeline.go#L312-L317));
