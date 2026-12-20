@@ -147,8 +147,17 @@ class NvSwitchPowerCollector(ScrapeCollector):
             self._closed = True
             if self._file is not None:
                 self._file.close()
+        # Endpoints stay None only when start() never ran; the telemetry stage skips start()
+        # after a failed exporter launch, so that is the cause named here.
+        started = self._endpoints is not None
         resolved = {endpoint.hostname for endpoint in self._endpoints or ()}
         for hostname, tally in sorted(self._tallies.items()):
+            if not started:
+                logger.info(
+                    "NVSwitch power on %s: no rows, collection never started (see the exporter launch error above)",
+                    hostname,
+                )
+                continue
             if hostname not in resolved:
                 logger.info("NVSwitch power on %s: no rows, its address did not resolve", hostname)
                 continue

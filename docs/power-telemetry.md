@@ -290,7 +290,7 @@ with `worker_identity_invalid`.
   - 4.6.0-4.8.3 is not supported: with two or more switches its renderer rejects the repeated label set and every scrape returns HTTP 500 ([render_metrics.go](https://github.com/NVIDIA/dcgm-exporter/blob/4.6.0-4.8.3/internal/pkg/rendermetrics/render_metrics.go#L180-L183));
   - 4.8.4 and later: `nvswitch<entity id>`, unique ([gpu_collector.go](https://github.com/NVIDIA/dcgm-exporter/blob/4.8.4/internal/pkg/collector/gpu_collector.go#L750-L755)).
 - Fields 705-707 are defined in [dcgm_fields.h](https://github.com/NVIDIA/DCGM/blob/v4.6.1/dcgmlib/dcgm_fields.h#L1972-L1985). On NVLink 5, DCGM maps only VDD, to the NVSDM platform power counter ([DcgmNvsdmManager.cpp](https://github.com/NVIDIA/DCGM/blob/v4.6.1/modules/nvswitch/DcgmNvsdmManager.cpp#L151-L165)). The NvSwitch module needs a root nv-hostengine ([DCGM modularity](https://docs.nvidia.com/datacenter/dcgm/latest/user-guide/dcgm-modularity.html)).
-- At finalize, the log names each node's rows written, failed scrapes, and scrapes without switch rows, so a wrong port, missing fields or an unsupported exporter shows up there.
+- At finalize, the log names each node's rows written, failed scrapes, and scrapes without switch rows, so a wrong port, missing fields or an unsupported exporter shows up there. A node with no rows says instead whether its address did not resolve or collection never started because the exporter launch failed.
 - The file is outside `samples_sha256` and the validator.
 
 `manifest.json` records producer identity (version, git commit, exporter image

@@ -2033,6 +2033,31 @@ class TestNvSwitchExporterLaunch:
         ]
         assert registry.get_all_processes()["telemetry_nvswitch_exporter"].critical is False
 
+    @patch("srtctl.core.power.scrape_collector.get_hostname_ip", return_value="127.0.0.1")
+    @patch("srtctl.cli.mixins.telemetry_stage.start_srun_process", side_effect=RuntimeError("srun launch failed"))
+    def test_a_failed_launch_is_named_at_finalize_not_blamed_on_the_address(self, _srun, resolve, tmp_path, caplog):
+        import logging
+
+        harness = _power_harness(tmp_path, [_worker("node-a", range(4)), _worker("node-b", range(4), index=1)])
+        harness.config = _make_config(
+            telemetry=_dcgm_power(
+                request_timeout_seconds=0.1,
+                collector_join_timeout_seconds=3.0,
+                nvswitch_exporter=TelemetryExporterConfig(container_image="dcgm", port=9402),
+            ),
+            benchmark=_sa_bench(),
+        )
+
+        with caplog.at_level(logging.INFO):
+            harness.start_nvswitch_power_telemetry(ProcessRegistry(job_id="12345"))
+            harness.finalize_nvswitch_power_telemetry()
+
+        resolve.assert_not_called()
+        assert "NVSwitch power exporter launch failed" in caplog.text
+        for node in ("node-a", "node-b"):
+            assert f"NVSwitch power on {node}: no rows, collection never started" in caplog.text
+        assert "did not resolve" not in caplog.text
+
 
 class TestCpuPowerExporterLaunch:
     """Independent, best-effort CPU power exporter: bundled binary with a Python fallback."""

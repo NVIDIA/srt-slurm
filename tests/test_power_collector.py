@@ -1803,6 +1803,38 @@ class TestNvSwitchCollector:
         assert "node-c: 0 rows, 2 failed scrapes, 0 scrapes without switch rows" in caplog.text
         assert "node-d: no rows, its address did not resolve" in caplog.text
 
+    def test_finalize_names_a_collector_that_never_started(self, tmp_path, caplog):
+        # The telemetry stage skips start() when the exporter launch fails, so no address was looked up.
+        collector = NvSwitchPowerCollector(
+            settings=ScrapeSettings(
+                power_dir=tmp_path / "power",
+                sample_interval_seconds=0.05,
+                request_timeout_seconds=0.5,
+                collector_join_timeout_seconds=5.0,
+                exporter_port=9402,
+            ),
+            nodes=["node-a", "node-b"],
+        )
+
+        with caplog.at_level(logging.INFO, logger="srtctl.core.power.nvswitch_session"):
+            collector.stop_and_finalize()
+
+        assert not collector.samples_path.exists()
+        for node in ("node-a", "node-b"):
+            assert f"NVSwitch power on {node}: no rows, collection never started" in caplog.text
+        assert "did not resolve" not in caplog.text
+
+    def test_finalize_blames_the_address_when_a_started_collector_resolved_no_node(self, tmp_path, caplog):
+        # Started, but no address resolved: the endpoint list is empty, not missing.
+        collector = _switch_collector(tmp_path, ("node-a", None), ("node-b", None))
+
+        with caplog.at_level(logging.INFO, logger="srtctl.core.power.nvswitch_session"):
+            collector.stop_and_finalize()
+
+        for node in ("node-a", "node-b"):
+            assert f"NVSwitch power on {node}: no rows, its address did not resolve" in caplog.text
+        assert "never started" not in caplog.text
+
     def test_a_switch_reading_zero_keeps_its_place_among_repeated_labels(self, tmp_path, exporters):
         b300 = exporters(_switches("NVIDIA B300", 'VDD{nvswitch="nvswitch0"} 289', 'VDD{nvswitch="nvswitch0"} 295'))
         collector = _switch_collector(tmp_path, ("node-a", b300.url))
