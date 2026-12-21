@@ -122,9 +122,9 @@ command: |
     
     '
 
-## decode_0_node-02
-nodelist: node-02
-output: <output>/logs/node-02_decode_w0.out
+## decode_0_node-01
+nodelist: node-01
+output: <output>/logs/node-01_decode_w0.out
 container_image: vllm
 container_mounts:
     <repo>/src/srtctl/benchmarks/scripts: /srtctl-benchmarks
@@ -132,7 +132,7 @@ container_mounts:
     <model>: /model
     <output>/logs: /logs
 env_to_set:
-    CUDA_VISIBLE_DEVICES: 0
+    CUDA_VISIBLE_DEVICES: 1
     DYN_HEALTH_CHECK_ENABLED: false
     DYN_LIFECYCLE_TRACE_ENABLED: 1
     DYN_LOG: info,dynamo_runtime::pipeline::network::ingress::push_handler=warn
@@ -189,7 +189,7 @@ command: |
         exit "${status}"
     }
     trap cleanup EXIT INT TERM
-    vllm-rs serve /model --served-model-name Qwen/Qwen3-0.6B --host 0.0.0.0 --port 6100 --grpc-port 19001 --max-model-len 4096 --kv-transfer-config '"'"'{"kv_connector": "NixlConnector", "kv_role": "kv_both"}'"'"' --gpu-memory-utilization 0.5 --tensor-parallel-size 1 &
+    vllm-rs serve /model --served-model-name Qwen/Qwen3-0.6B --host 0.0.0.0 --port 6132 --grpc-port 19001 --max-model-len 4096 --kv-transfer-config '"'"'{"kv_connector": "NixlConnector", "kv_role": "kv_both"}'"'"' --gpu-memory-utilization 0.5 --tensor-parallel-size 1 &
     ENGINE_PID=$!
     port_ready=0
     for _ in $(seq 1 3600); do
