@@ -1966,6 +1966,48 @@ class TestSbatchNodeCount:
         ]
         assert len(gpu_slots) == len(set(gpu_slots)) == prefill_workers * prefill_gpus + decode_workers * decode_gpus
 
+    @pytest.mark.parametrize(
+        ("workers", "prefill_gpus", "across_nodes", "expected_nodes"),
+        [(1, 4, False, 1), (2, 4, True, 2), (1, 6, True, 2)],
+    )
+    def test_vllm_spread_colocation_sizes_for_prefill_node_reuse(
+        self, workers, prefill_gpus, across_nodes, expected_nodes
+    ):
+        from srtctl.backends import VLLMBackend
+        from srtctl.cli.submit import generate_minimal_sbatch_script
+        from srtctl.core.docker import DockerLauncher
+        from srtctl.core.schema import ModelConfig, ResourceConfig
+
+        config = SrtConfig(
+            name="test",
+            model=ModelConfig(path="/model", container="vllm:test", precision="fp8"),
+            resources=ResourceConfig(gpu_type="h100", gpus_per_node=8, spread_workers=True, het_jobs=False),
+            roles={
+                "prefill": RoleConfig(nodes=workers, workers=workers, gpus=prefill_gpus),
+                "decode": RoleConfig(nodes=workers, workers=workers, gpus=4),
+            },
+            engine=VLLMBackend(
+                allow_prefill_decode_colocation=True,
+                allow_prefill_decode_colocation_across_nodes=across_nodes,
+            ),
+            services=_infra_services(False),
+        )
+
+        script = generate_minimal_sbatch_script(config, Path("/tmp/test.yaml"))
+        assert f"#SBATCH --nodes={expected_nodes}" in script.splitlines()
+        if expected_nodes == 1:
+            assert DockerLauncher().validate(config) == []
+
+        nodes = [f"node{i}" for i in range(expected_nodes)]
+        endpoints = config.allocate_worker_endpoints(nodes)
+        assert endpoints == config.allocate_worker_endpoints([*nodes, "spare"])
+        if prefill_gpus == 4:
+            assert [(e.nodes, e.gpu_indices) for e in endpoints if e.mode == "decode"] == [
+                ((node,), frozenset(range(4, 8))) for node in nodes
+            ]
+        else:
+            assert next(e.nodes for e in endpoints if e.mode == "decode") == ("node1",)
+
 
 class TestVLLMPrefillDecodeColocation:
     """Tests for vLLM prefill/decode same-node packing."""

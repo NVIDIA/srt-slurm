@@ -268,14 +268,21 @@ def placed_node(processes: list[Process], placement: str, head: str, *, kind: st
 
 
 def spread_onto_nodes(
-    placed: Sequence[Endpoint], mode: WorkerMode, count: int, gpus_per_worker: int, gpus_per_node: int
+    placed: Sequence[Endpoint],
+    mode: WorkerMode,
+    count: int,
+    gpus_per_worker: int,
+    gpus_per_node: int,
+    *,
+    require_fit: bool,
 ) -> list[Endpoint]:
     """Workers of ``mode`` on the nodes the ``placed`` endpoints hold, one worker per node in turn, each on its node's
     highest free GPUs: the colocated decode of spread prefill workers (``resources.spread_workers`` with
     ``roles.decode.nodes: colocate``). The highest free GPUs keep each decode as far from its node's prefill as the
     node allows: where GPUs are numbered socket by socket (GPUs 0-1 on socket 0 and 2-3 on socket 1 of a 4-GPU
     node), a TP1 or TP2 decode beside a TP1 prefill on GPU 0 gets the other socket, its CPUs and its memory.
-    Raises ValueError when a worker does not fit on its node's free GPUs.
+    If a worker does not fit on its node's free GPUs, raise ValueError when
+    ``require_fit`` is set; otherwise return no endpoints.
     """
     nodes = list(dict.fromkeys(node for endpoint in placed for node in endpoint.nodes))
     used: dict[str, set[int]] = {node: set() for node in nodes}
@@ -287,6 +294,8 @@ def spread_onto_nodes(
         node = nodes[i % len(nodes)]
         free = sorted(set(range(gpus_per_node)) - used[node])
         if gpus_per_worker > len(free):
+            if not require_fit:
+                return []
             raise ValueError(
                 f"Not enough free GPUs: {mode} worker {i} needs {gpus_per_worker} GPU(s) on {node}, "
                 f"which has {len(free)} free beside the workers already placed there"
@@ -574,17 +583,22 @@ def allocate_endpoints(
     if num_prefill > 0:
         endpoints.extend(allocate_workers_simple("prefill", num_prefill, gpus_per_prefill))
 
-    # By default, when there's a partial allocation on the current node
-    # (gpu_offset > 0) and there are more nodes available, advance to ensure
-    # prefill and decode don't share a node unless colocation was requested.
-    if num_decode > 0 and spread_workers and endpoints and (colocated_decode or node_idx >= len(available_nodes)):
-        endpoints.extend(spread_onto_nodes(endpoints, "decode", num_decode, gpus_per_decode, gpus_per_node))
-    elif num_decode > 0:
+    if num_decode > 0:
+        spread_decode = []
         share_prefill_node = colocated_decode or allow_prefill_decode_colocation
-        if not share_prefill_node and gpu_offset > 0 and (node_idx + 1) < len(available_nodes):
-            node_idx += 1
-            gpu_offset = 0
-        endpoints.extend(allocate_workers_simple("decode", num_decode, gpus_per_decode))
+        if spread_workers and endpoints:
+            require_fit = colocated_decode or node_idx >= len(available_nodes)
+            if require_fit or allow_prefill_decode_colocation:
+                spread_decode = spread_onto_nodes(
+                    endpoints, "decode", num_decode, gpus_per_decode, gpus_per_node, require_fit=require_fit
+                )
+        if spread_decode:
+            endpoints.extend(spread_decode)
+        else:
+            if not share_prefill_node and gpu_offset > 0 and (node_idx + 1) < len(available_nodes):
+                node_idx += 1
+                gpu_offset = 0
+            endpoints.extend(allocate_workers_simple("decode", num_decode, gpus_per_decode))
 
     if num_agg > 0:
         endpoints.extend(allocate_workers_simple("agg", num_agg, gpus_per_agg))
