@@ -1921,6 +1921,120 @@ class TestSbatchNodeCount:
 
         assert config.total_nodes == 2
 
+    @pytest.mark.parametrize(
+        ("prefill_workers", "prefill_gpus", "decode_workers", "decode_gpus", "decode_nodes", "expected_nodes"),
+        [
+            (1, 4, 1, 12, 2, 3),
+            (1, 4, 1, 12, "colocate", 3),
+            (1, 4, 1, 4, 2, 1),
+            (1, 1, 15, 1, 2, 2),
+            (3, 3, 2, 3, 2, 3),
+        ],
+    )
+    def test_vllm_colocation_requests_enough_nodes_for_actual_placement(
+        self, prefill_workers, prefill_gpus, decode_workers, decode_gpus, decode_nodes, expected_nodes
+    ):
+        from srtctl.backends import VLLMBackend
+        from srtctl.cli.submit import generate_minimal_sbatch_script
+        from srtctl.core.schema import ModelConfig, ResourceConfig
+
+        config = SrtConfig(
+            name="test",
+            model=ModelConfig(path="/model", container="/container.sqsh", precision="fp8"),
+            resources=ResourceConfig(gpu_type="h100", gpus_per_node=8),
+            roles={
+                "prefill": RoleConfig(nodes=2, workers=prefill_workers, gpus=prefill_gpus),
+                "decode": RoleConfig(nodes=decode_nodes, workers=decode_workers, gpus=decode_gpus),
+            },
+            engine=VLLMBackend(
+                allow_prefill_decode_colocation=True,
+                allow_prefill_decode_colocation_across_nodes=True,
+            ),
+            services=_infra_services(False),
+        )
+
+        script = generate_minimal_sbatch_script(config, Path("/tmp/test.yaml"))
+        assert f"#SBATCH --nodes={expected_nodes}" in script.splitlines()
+        nodes = [f"node{i}" for i in range(expected_nodes)]
+        endpoints = config.allocate_worker_endpoints(nodes)
+        assert {node for endpoint in endpoints for node in endpoint.nodes} == set(nodes)
+        gpu_slots = [
+            (node, gpu)
+            for endpoint in endpoints
+            for rank, node in enumerate(endpoint.nodes)
+            for gpu in endpoint.gpus_on_node(rank)
+        ]
+        assert len(gpu_slots) == len(set(gpu_slots)) == prefill_workers * prefill_gpus + decode_workers * decode_gpus
+
+    @pytest.mark.parametrize(
+        ("workers", "prefill_gpus", "across_nodes", "expected_nodes"),
+        [(1, 4, False, 1), (2, 4, True, 2), (1, 6, True, 2)],
+    )
+    def test_vllm_spread_colocation_sizes_for_prefill_node_reuse(
+        self, workers, prefill_gpus, across_nodes, expected_nodes
+    ):
+        from srtctl.backends import VLLMBackend
+        from srtctl.cli.submit import generate_minimal_sbatch_script
+        from srtctl.core.docker import DockerLauncher
+        from srtctl.core.schema import ModelConfig, ResourceConfig
+
+        config = SrtConfig(
+            name="test",
+            model=ModelConfig(path="/model", container="vllm:test", precision="fp8"),
+            resources=ResourceConfig(gpu_type="h100", gpus_per_node=8, spread_workers=True, het_jobs=False),
+            roles={
+                "prefill": RoleConfig(nodes=workers, workers=workers, gpus=prefill_gpus),
+                "decode": RoleConfig(nodes=workers, workers=workers, gpus=4),
+            },
+            engine=VLLMBackend(
+                allow_prefill_decode_colocation=True,
+                allow_prefill_decode_colocation_across_nodes=across_nodes,
+            ),
+            services=_infra_services(False),
+        )
+
+        script = generate_minimal_sbatch_script(config, Path("/tmp/test.yaml"))
+        assert f"#SBATCH --nodes={expected_nodes}" in script.splitlines()
+        if expected_nodes == 1:
+            assert DockerLauncher().validate(config) == []
+
+        nodes = [f"node{i}" for i in range(expected_nodes)]
+        endpoints = config.allocate_worker_endpoints(nodes)
+        assert endpoints == config.allocate_worker_endpoints([*nodes, "spare"])
+        if prefill_gpus == 4:
+            assert [(e.nodes, e.gpu_indices) for e in endpoints if e.mode == "decode"] == [
+                ((node,), frozenset(range(4, 8))) for node in nodes
+            ]
+        else:
+            assert next(e.nodes for e in endpoints if e.mode == "decode") == ("node1",)
+
+    @pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
+    def test_vllm_spread_colocation_respects_explicit_gpu_indices(self, pinned_role):
+        from srtctl.backends import VLLMBackend
+        from srtctl.cli.submit import generate_minimal_sbatch_script
+        from srtctl.core.schema import ModelConfig, ResourceConfig
+
+        pinned_gpus = [0, 2, 4, 6]
+        config = SrtConfig(
+            name="test",
+            model=ModelConfig(path="/model", container="vllm:test", precision="fp8"),
+            resources=ResourceConfig(gpu_type="h100", gpus_per_node=8, spread_workers=True, het_jobs=False),
+            roles={
+                role: RoleConfig(nodes=1, workers=1, gpus=4, gpu_indices=pinned_gpus if role == pinned_role else None)
+                for role in ("prefill", "decode")
+            },
+            engine=VLLMBackend(allow_prefill_decode_colocation=True),
+            services=_infra_services(False),
+        )
+
+        script = generate_minimal_sbatch_script(config, Path("/tmp/test.yaml"))
+        assert "#SBATCH --nodes=2" in script.splitlines()
+        endpoints = config.allocate_worker_endpoints(["node0", "node1"])
+        assert [(ep.mode, ep.nodes, ep.gpu_indices) for ep in endpoints] == [
+            (role, (f"node{i}",), frozenset(pinned_gpus if role == pinned_role else range(4)))
+            for i, role in enumerate(("prefill", "decode"))
+        ]
+
 
 class TestVLLMPrefillDecodeColocation:
     """Tests for vLLM prefill/decode same-node packing."""

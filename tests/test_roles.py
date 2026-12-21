@@ -223,6 +223,19 @@ def test_spread_colocated_decode_loads_and_a_misfit_is_rejected() -> None:
         SrtConfig.Schema().load(config)
 
 
+def test_spread_colocated_decode_ignores_spare_nodes() -> None:
+    config = _colocated(2, 2, 2, 2, 2)
+    config["resources"]["spread_workers"] = True
+    cfg = SrtConfig.Schema().load(config)
+    endpoints = cfg.allocate_worker_endpoints(["n0", "n1", "spare0", "spare1"])
+    assert [(e.mode, e.nodes, e.gpu_indices) for e in endpoints] == [
+        ("prefill", ("n0",), frozenset({0, 1})),
+        ("prefill", ("n1",), frozenset({0, 1})),
+        ("decode", ("n0",), frozenset({6, 7})),
+        ("decode", ("n1",), frozenset({6, 7})),
+    ]
+
+
 def test_colocated_decode_continues_past_a_partly_used_prefill_node() -> None:
     # 2 nodes x 8 GPUs: 1 prefill x 1 + 15 decode x 1 (one SGLang engine). The decode workers fill
     # node0 after the prefill and continue onto node1 instead of skipping node0's free GPUs.

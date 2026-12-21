@@ -4323,8 +4323,8 @@ class SrtConfig:
             raise ValidationError(
                 "roles.decode.nodes: colocate needs at least one prefill node and one prefill worker to share"
             )
-        if self.total_nodes != topology.total_nodes:
-            return  # the backend packs prefill and decode across extra nodes itself (vLLM)
+        if self.engine_node_count != topology.total_nodes:
+            return  # vLLM's engine-level settings let the packer resize the allocation.
         capacity = prefill_nodes * topology.gpus_per_node
         demand = topology.prefill_gpus + topology.decode_gpus
         layout = (
@@ -5120,22 +5120,13 @@ class SrtConfig:
         counts = [svc.nodes for svc in self.pool_services if svc.nodes is not None]
         return sum(counts) if counts else None
 
-    @property
+    @cached_property
     def engine_node_count(self) -> int:
-        """Nodes the engine roles own; zero when the recipe has no engine workers."""
-        if not self.topology.has_engine_workers:
-            return 0
-        return self._engine_total_nodes()
-
-    @property
-    def total_nodes(self) -> int:
-        """Node count of the job: the engine roles' nodes plus every service pool, at least one."""
-        return (self.engine_node_count + (self.services_node_count or 0)) or 1
-
-    def _engine_total_nodes(self) -> int:
-        """Worker node count of the engine roles, adjusted for backend-specific packing."""
+        """Nodes the engine roles own, adjusted for backend-specific packing."""
         topology = self.topology
-        if self.has_role_backends:
+        if not topology.has_engine_workers:
+            return 0
+        if self.has_role_backends or (topology.colocated_decode and self.resources.spread_workers):
             return topology.total_nodes
         if isinstance(self.backend, VLLMBackend) and self.backend.should_colocate_prefill_decode(
             num_prefill=topology.num_prefill,
@@ -5146,9 +5137,20 @@ class SrtConfig:
             gpus_per_agg=topology.gpus_per_agg,
             gpus_per_node=topology.gpus_per_node,
         ):
-            total_worker_gpus = topology.prefill_gpus + topology.decode_gpus + topology.num_agg * topology.gpus_per_agg
-            return (total_worker_gpus + topology.gpus_per_node - 1) // topology.gpus_per_node
+            gpus_per_node = topology.gpus_per_node
+            # Give each worker enough nodes of its own so placement can determine what actually fits together.
+            node_limit = sum(
+                topology.workers(role) * ((topology.gpus_per_worker(role) + gpus_per_node - 1) // gpus_per_node)
+                for role in ("prefill", "decode", "agg")
+            )
+            endpoints = self.allocate_worker_endpoints(tuple(str(i) for i in range(node_limit)))
+            return len({node for endpoint in endpoints for node in endpoint.nodes})
         return topology.total_nodes
+
+    @property
+    def total_nodes(self) -> int:
+        """Node count of the job: the engine roles' nodes plus every service pool, at least one."""
+        return (self.engine_node_count + (self.services_node_count or 0)) or 1
 
     @property
     def backend_type(self) -> str:
