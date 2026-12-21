@@ -2008,6 +2008,33 @@ class TestSbatchNodeCount:
         else:
             assert next(e.nodes for e in endpoints if e.mode == "decode") == ("node1",)
 
+    @pytest.mark.parametrize("pinned_role", ["prefill", "decode"])
+    def test_vllm_spread_colocation_respects_explicit_gpu_indices(self, pinned_role):
+        from srtctl.backends import VLLMBackend
+        from srtctl.cli.submit import generate_minimal_sbatch_script
+        from srtctl.core.schema import ModelConfig, ResourceConfig
+
+        pinned_gpus = [0, 2, 4, 6]
+        config = SrtConfig(
+            name="test",
+            model=ModelConfig(path="/model", container="vllm:test", precision="fp8"),
+            resources=ResourceConfig(gpu_type="h100", gpus_per_node=8, spread_workers=True, het_jobs=False),
+            roles={
+                role: RoleConfig(nodes=1, workers=1, gpus=4, gpu_indices=pinned_gpus if role == pinned_role else None)
+                for role in ("prefill", "decode")
+            },
+            engine=VLLMBackend(allow_prefill_decode_colocation=True),
+            services=_infra_services(False),
+        )
+
+        script = generate_minimal_sbatch_script(config, Path("/tmp/test.yaml"))
+        assert "#SBATCH --nodes=2" in script.splitlines()
+        endpoints = config.allocate_worker_endpoints(["node0", "node1"])
+        assert [(ep.mode, ep.nodes, ep.gpu_indices) for ep in endpoints] == [
+            (role, (f"node{i}",), frozenset(pinned_gpus if role == pinned_role else range(4)))
+            for i, role in enumerate(("prefill", "decode"))
+        ]
+
 
 class TestVLLMPrefillDecodeColocation:
     """Tests for vLLM prefill/decode same-node packing."""

@@ -440,6 +440,7 @@ def allocate_endpoints(
     # Reset for cleaner allocation
     node_idx = 0
     gpu_offset = 0
+    gpu_layouts = gpu_indices_by_mode or {}
 
     # Simpler allocation: each worker gets nodes sequentially
     def allocate_workers_simple(mode: WorkerMode, count: int, gpus_per_worker: int) -> list[Endpoint]:
@@ -447,7 +448,7 @@ def allocate_endpoints(
         result = []
 
         nodes_per_worker = (gpus_per_worker + gpus_per_node - 1) // gpus_per_node
-        slots = tuple((gpu_indices_by_mode or {}).get(mode) or ())
+        slots = tuple(gpu_layouts.get(mode) or ())
         if slots:
             # The explicit layout is the node's: workers fill its slots in order and
             # take a fresh node when the slots are used up, whatever the packing
@@ -586,7 +587,8 @@ def allocate_endpoints(
     if num_decode > 0:
         spread_decode = []
         share_prefill_node = colocated_decode or allow_prefill_decode_colocation
-        if spread_workers and endpoints:
+        has_explicit_layout = bool(gpu_layouts.get("prefill") or gpu_layouts.get("decode"))
+        if spread_workers and endpoints and not has_explicit_layout:
             require_fit = colocated_decode or node_idx >= len(available_nodes)
             if require_fit or allow_prefill_decode_colocation:
                 spread_decode = spread_onto_nodes(
