@@ -3541,6 +3541,12 @@ class SrtConfig:
     def allocate_worker_endpoints(self, nodes: Sequence[str]) -> list["Endpoint"]:
         from srtctl.core.worker_backends import allocate_worker_endpoints
 
+        # The spread packer shares the prefill nodes only when it sees no spare nodes.
+        if self.resources.spread_workers and (
+            self.topology.colocated_decode
+            or (isinstance(self.backend, VLLMBackend) and self.backend.allow_prefill_decode_colocation)
+        ):
+            nodes = nodes[: self.engine_node_count]
         return allocate_worker_endpoints(self, nodes)
 
     def worker_processes(
@@ -4323,8 +4329,6 @@ class SrtConfig:
             raise ValidationError(
                 "roles.decode.nodes: colocate needs at least one prefill node and one prefill worker to share"
             )
-        if self.total_nodes != topology.total_nodes:
-            return  # the backend packs prefill and decode across extra nodes itself (vLLM)
         capacity = prefill_nodes * topology.gpus_per_node
         demand = topology.prefill_gpus + topology.decode_gpus
         layout = (
@@ -5135,7 +5139,7 @@ class SrtConfig:
     def _engine_total_nodes(self) -> int:
         """Worker node count of the engine roles, adjusted for backend-specific packing."""
         topology = self.topology
-        if self.has_role_backends:
+        if self.has_role_backends or topology.colocated_decode:
             return topology.total_nodes
         if isinstance(self.backend, VLLMBackend) and self.backend.should_colocate_prefill_decode(
             num_prefill=topology.num_prefill,
@@ -5146,8 +5150,29 @@ class SrtConfig:
             gpus_per_agg=topology.gpus_per_agg,
             gpus_per_node=topology.gpus_per_node,
         ):
-            total_worker_gpus = topology.prefill_gpus + topology.decode_gpus + topology.num_agg * topology.gpus_per_agg
-            return (total_worker_gpus + topology.gpus_per_node - 1) // topology.gpus_per_node
+            from srtctl.core.worker_backends import allocate_worker_endpoints
+
+            # Give each worker its own nodes as an upper bound. Only the packer knows which
+            # partial nodes can be shared and which workers need a fresh node boundary.
+            upper_bound = sum(
+                topology.workers(role) * math.ceil(topology.gpus_per_worker(role) / topology.gpus_per_node)
+                for role in topology.roles
+            )
+            try:
+                endpoints = allocate_worker_endpoints(self, [f"node{i}" for i in range(upper_bound)])
+            except ValueError as exc:
+                raise ValidationError(f"cannot pack vLLM workers: {exc}") from exc
+            count = len({node for endpoint in endpoints for node in endpoint.nodes})
+            if self.resources.spread_workers and not topology.num_agg and "decode" not in topology.gpu_indices_by_mode:
+                # Spread shares only when prefill occupies every available node. Try that
+                # budget too, keeping the separate placement if decode cannot share.
+                prefill_nodes = sorted({node for ep in endpoints if ep.mode == "prefill" for node in ep.nodes})
+                try:
+                    allocate_worker_endpoints(self, prefill_nodes)
+                except ValueError:
+                    return count
+                return len(prefill_nodes)
+            return count
         return topology.total_nodes
 
     @property
