@@ -309,7 +309,7 @@ class SGLangBackend(Backend):
         available_nodes: Sequence[str],
         spread_workers: bool = False,
         gpu_indices_by_mode: Mapping[WorkerMode, Sequence[frozenset[int]]] | None = None,
-        allow_prefill_decode_colocation: bool = False,
+        colocated_decode: bool = False,
     ) -> list["Endpoint"]:
         """Allocate endpoints to nodes."""
         from srtctl.core.topology import allocate_endpoints
@@ -325,7 +325,7 @@ class SGLangBackend(Backend):
             available_nodes=available_nodes,
             spread_workers=spread_workers,
             gpu_indices_by_mode=gpu_indices_by_mode,
-            allow_prefill_decode_colocation=allow_prefill_decode_colocation,
+            colocated_decode=colocated_decode,
         )
 
     def endpoints_to_processes(

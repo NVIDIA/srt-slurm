@@ -1921,6 +1921,51 @@ class TestSbatchNodeCount:
 
         assert config.total_nodes == 2
 
+    @pytest.mark.parametrize(
+        ("prefill_workers", "prefill_gpus", "decode_workers", "decode_gpus", "decode_nodes", "expected_nodes"),
+        [
+            (1, 4, 1, 12, 2, 3),
+            (1, 4, 1, 12, "colocate", 3),
+            (1, 4, 1, 4, 2, 1),
+            (1, 1, 15, 1, 2, 2),
+            (3, 3, 2, 3, 2, 3),
+        ],
+    )
+    def test_vllm_colocation_requests_enough_nodes_for_actual_placement(
+        self, prefill_workers, prefill_gpus, decode_workers, decode_gpus, decode_nodes, expected_nodes
+    ):
+        from srtctl.backends import VLLMBackend
+        from srtctl.cli.submit import generate_minimal_sbatch_script
+        from srtctl.core.schema import ModelConfig, ResourceConfig
+
+        config = SrtConfig(
+            name="test",
+            model=ModelConfig(path="/model", container="/container.sqsh", precision="fp8"),
+            resources=ResourceConfig(gpu_type="h100", gpus_per_node=8),
+            roles={
+                "prefill": RoleConfig(nodes=2, workers=prefill_workers, gpus=prefill_gpus),
+                "decode": RoleConfig(nodes=decode_nodes, workers=decode_workers, gpus=decode_gpus),
+            },
+            engine=VLLMBackend(
+                allow_prefill_decode_colocation=True,
+                allow_prefill_decode_colocation_across_nodes=True,
+            ),
+            services=_infra_services(False),
+        )
+
+        script = generate_minimal_sbatch_script(config, Path("/tmp/test.yaml"))
+        assert f"#SBATCH --nodes={expected_nodes}" in script.splitlines()
+        nodes = [f"node{i}" for i in range(expected_nodes)]
+        endpoints = config.allocate_worker_endpoints(nodes)
+        assert {node for endpoint in endpoints for node in endpoint.nodes} == set(nodes)
+        gpu_slots = [
+            (node, gpu)
+            for endpoint in endpoints
+            for rank, node in enumerate(endpoint.nodes)
+            for gpu in endpoint.gpus_on_node(rank)
+        ]
+        assert len(gpu_slots) == len(set(gpu_slots)) == prefill_workers * prefill_gpus + decode_workers * decode_gpus
+
 
 class TestVLLMPrefillDecodeColocation:
     """Tests for vLLM prefill/decode same-node packing."""

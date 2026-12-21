@@ -310,6 +310,7 @@ def allocate_endpoints(
     allow_prefill_decode_colocation: bool = False,
     pack_multinode_workers: bool = False,
     gpu_indices_by_mode: Mapping[WorkerMode, Sequence[frozenset[int]]] | None = None,
+    colocated_decode: bool = False,
 ) -> list[Endpoint]:
     """Allocate endpoints to nodes based on GPU requirements.
 
@@ -331,6 +332,8 @@ def allocate_endpoints(
             workers, allowing adjacent workers to share a partially filled node.
         allow_prefill_decode_colocation: If True, decode workers may use
             remaining GPUs on a node already used by prefill workers.
+        colocated_decode: Explicit ``roles.decode.nodes: colocate``. With
+            spread workers, use the prefill endpoints even if spare nodes exist.
         gpu_indices_by_mode: The GPU layout of a node for a mode, as the physical
             GPU set of each worker slot on the node, for partial-node workers
             whose GPUs must not be the first contiguous ones (one GPU per socket,
@@ -573,15 +576,12 @@ def allocate_endpoints(
 
     # By default, when there's a partial allocation on the current node
     # (gpu_offset > 0) and there are more nodes available, advance to ensure
-    # prefill and decode don't share a node. This prevents the bug where a
-    # multi-node decode worker overlaps with a partial-node prefill worker.
-    # When there are no more nodes (decode_nodes=0 config), allow sharing.
-    if num_decode > 0 and spread_workers and endpoints and node_idx >= len(available_nodes):
-        # Spread prefill workers took every node and the decode reserved none (roles.decode.nodes: colocate): it shares
-        # the prefill nodes, spread like them.
+    # prefill and decode don't share a node unless colocation was requested.
+    if num_decode > 0 and spread_workers and endpoints and (colocated_decode or node_idx >= len(available_nodes)):
         endpoints.extend(spread_onto_nodes(endpoints, "decode", num_decode, gpus_per_decode, gpus_per_node))
     elif num_decode > 0:
-        if not allow_prefill_decode_colocation and gpu_offset > 0 and (node_idx + 1) < len(available_nodes):
+        share_prefill_node = colocated_decode or allow_prefill_decode_colocation
+        if not share_prefill_node and gpu_offset > 0 and (node_idx + 1) < len(available_nodes):
             node_idx += 1
             gpu_offset = 0
         endpoints.extend(allocate_workers_simple("decode", num_decode, gpus_per_decode))

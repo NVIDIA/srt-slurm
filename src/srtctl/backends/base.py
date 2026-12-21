@@ -257,14 +257,13 @@ class Backend(ABC):
         available_nodes: Sequence[str],
         spread_workers: bool = False,
         gpu_indices_by_mode: Mapping[WorkerMode, Sequence[frozenset[int]]] | None = None,
-        allow_prefill_decode_colocation: bool = False,
+        colocated_decode: bool = False,
     ) -> list["Endpoint"]:
         """Allocate logical endpoints based on resource requirements.
 
         ``gpu_indices_by_mode`` carries ``roles.<role>.gpu_indices``: the physical
         GPU set of each worker slot on a node of that mode.
-        ``allow_prefill_decode_colocation`` carries ``roles.decode.nodes: colocate``:
-        decode workers continue on the GPUs the prefill workers leave free.
+        ``colocated_decode`` carries ``roles.decode.nodes: colocate``.
         """
         raise NotImplementedError
 
