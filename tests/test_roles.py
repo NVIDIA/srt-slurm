@@ -223,6 +223,27 @@ def test_spread_colocated_decode_loads_and_a_misfit_is_rejected() -> None:
         SrtConfig.Schema().load(config)
 
 
+def test_spread_colocated_decode_ignores_spare_nodes() -> None:
+    cfg = SrtConfig.Schema().load(
+        _minimal(
+            engine="sglang",
+            resources={"gpus_per_node": 4, "spread_workers": True},
+            roles={
+                "prefill": {"nodes": 2, "workers": 2, "gpus": 1},
+                "decode": {"nodes": "colocate", "workers": 2, "gpus": 1},
+            },
+        )
+    )
+    endpoints = cfg.allocate_worker_endpoints(["n0", "n1"])
+    assert cfg.allocate_worker_endpoints(["n0", "n1", "n2", "n3"]) == endpoints
+    assert [(e.mode, e.nodes, sorted(e.gpu_indices)) for e in endpoints] == [
+        ("prefill", ("n0",), [0]),
+        ("prefill", ("n1",), [0]),
+        ("decode", ("n0",), [3]),
+        ("decode", ("n1",), [3]),
+    ]
+
+
 def test_colocated_decode_continues_past_a_partly_used_prefill_node() -> None:
     # 2 nodes x 8 GPUs: 1 prefill x 1 + 15 decode x 1 (one SGLang engine). The decode workers fill
     # node0 after the prefill and continue onto node1 instead of skipping node0's free GPUs.
@@ -237,6 +258,58 @@ def test_colocated_decode_continues_past_a_partly_used_prefill_node() -> None:
     config["frontend"] = {"type": "dynamo"}
     config["telemetry"] = {"enabled": True, "cpu_power_exporter": {"port": 9405}}
     SrtConfig.Schema().load(config)
+
+
+def test_vllm_colocation_counts_the_nodes_the_workers_can_use() -> None:
+    config = _roles_sglang_disagg()
+    config["resources"]["gpus_per_node"] = 4
+    config["engine"] = {
+        "type": "vllm",
+        "allow_prefill_decode_colocation": True,
+        "allow_prefill_decode_colocation_across_nodes": True,
+    }
+    config["frontend"] = {"type": "vllm-router"}
+
+    def load(prefill_nodes: int, decode_nodes: int | str, workers: int = 1, gpus: int = 6) -> SrtConfig:
+        config["roles"] = {
+            "prefill": {"nodes": prefill_nodes, "workers": 1, "gpus": 1},
+            "decode": {"nodes": decode_nodes, "workers": workers, "gpus": gpus},
+        }
+        return _load(config)
+
+    # Seven GPUs fit in two nodes by count, but the decode needs two fresh nodes of three GPUs each.
+    for cfg in (load(1, 2), load(3, "colocate")):
+        assert cfg.engine_node_count == 3
+        p, d = cfg.allocate_worker_endpoints(["n0", "n1", "n2"])
+        assert p.nodes == ("n0",)
+        assert d.nodes == ("n1", "n2")
+        assert d.gpus_on_node(0) == d.gpus_on_node(1) == {0, 1, 2}
+
+    with pytest.raises(ValidationError, match="cannot be packed onto the prefill nodes"):
+        load(2, "colocate")
+    with pytest.raises(ValidationError, match="do not fit on the prefill nodes"):
+        load(2, "colocate", gpus=8)
+
+    # The engine opt-in still packs workers together where a partial node can be shared.
+    assert load(1, 2, workers=7, gpus=1).engine_node_count == 2
+    with pytest.raises(ValidationError, match="not an even split"):
+        _ = load(1, 2, gpus=5).engine_node_count
+
+    config["resources"]["spread_workers"] = True
+    spread = load(1, 2)
+    assert spread.engine_node_count == 3
+    assert spread.allocate_worker_endpoints(["n0", "n1", "n2"])[1].nodes == ("n1", "n2")
+    shared = load(1, 1, gpus=1)
+    assert shared.engine_node_count == 1
+    assert shared.allocate_worker_endpoints(["n0"])[1].gpu_indices == {3}
+    assert shared.allocate_worker_endpoints(["n0", "n1"]) == shared.allocate_worker_endpoints(["n0"])
+
+
+def test_service_nodes_do_not_add_capacity_to_colocated_decode() -> None:
+    config = _colocated(1, 1, 6, 1, 4)
+    config["services"] = [{"name": "train", "type": "ray", "nodes": 1}]
+    with pytest.raises(ValidationError, match="do not fit on the prefill nodes"):
+        SrtConfig.Schema().load(config)
 
 
 def test_colocated_decode_keeps_the_engine_packer() -> None:
