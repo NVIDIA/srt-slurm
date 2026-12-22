@@ -220,7 +220,7 @@ class FakeTokenizer:
         return int(piece[1:]) if piece.startswith("t") and piece[1:].isdigit() else 0
 
     def apply_chat_template(self, messages, add_generation_prompt=False, tokenize=False):
-        return f"t900 t901 {messages[0]['content']} t902"
+        return f"t1000 t1001 {messages[0]['content']} t1002"
 
 
 def _sample_one(sa_bench, *, wrap_chat_template):
@@ -246,7 +246,7 @@ def test_chat_api_prompts_reserve_the_template_without_rendering_it():
 
     tokenizer, prompt, prompt_len = _sample_one(sa_bench, wrap_chat_template=False)
 
-    assert "t900" not in prompt and "t902" not in prompt
+    assert "t1000" not in prompt and "t1002" not in prompt
     # Three tokens are left for the template the server will add.
     assert len(tokenizer.encode(prompt)) == 7
     assert prompt_len == 10
@@ -257,7 +257,7 @@ def test_completions_prompts_still_render_the_template_client_side():
 
     tokenizer, prompt, prompt_len = _sample_one(sa_bench, wrap_chat_template=True)
 
-    assert prompt.startswith("t900 t901 ")
-    assert prompt.endswith(" t902")
+    assert prompt.startswith("t1000 t1001 ")
+    assert prompt.endswith(" t1002")
     assert len(tokenizer.encode(prompt)) == 10
     assert prompt_len == 10
