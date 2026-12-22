@@ -83,12 +83,13 @@ No file is named `samples.csv` or `manifest.json`: the power energy report and d
 - `sample_seq` numbers a node's sampler passes from 0. Every port read in a pass carries the same value.
 - `timestamp_unix` is the midpoint of that port's own transmit and receive reads, not the start of the pass. Counter reads are not instant: on the MI355X node above, one ionic `hw_counters` read took a median of 0.4 ms but up to 98 ms, and a pass over its 16 counter files took up to 456 ms. With one timestamp per pass, a port read late in a slow pass was stamped early, and 1-second peaks of a 391 Gbit/s transfer read up to 437 Gbit/s, above the 400G line rate.
 
-`nic_manifest.json` records `status` (`running` while capturing, then `complete` or `incomplete`), `expected_nodes`, `observed_nodes`, `missing_nodes`, `node_errors`, `sample_row_count`, `exited_processes` and, under `nodes`, each node's metadata: the sampled `devices` with their `driver`, `counter_source`, counter files and `bytes_per_unit`, and the `unsupported` devices with the reason. `reason_codes` lists every reason the capture is incomplete:
+`nic_manifest.json` records `status` (`running` while capturing, then `complete` or `incomplete`), `expected_nodes`, `observed_nodes`, `missing_nodes`, `missing_ports` (each `<host>/<device>/<port>` in a node's metadata with no rows), `node_errors`, `sample_row_count`, `exited_processes` and, under `nodes`, each node's metadata: the sampled `devices` with their `driver`, `counter_source`, counter files and `bytes_per_unit`, and the `unsupported` devices with the reason. `reason_codes` lists every reason the capture is incomplete:
 
 | Reason | Meaning |
 | --- | --- |
 | `nic_counters_unavailable` | At least one node found no RDMA port with readable counters (see `node_errors`). |
 | `nic_node_samples_missing` | At least one expected node has no rows (see `missing_nodes`). |
+| `nic_port_samples_missing` | At least one port a sampler found at startup has no rows, because every read of it failed (see `missing_ports`). |
 | `nic_samples_malformed` | A node CSV had an unexpected header or a row of the wrong width; the rest merged. |
 | `nic_sampler_exited` | A sampler step had exited before teardown. |
 | `interrupted` | The job was stopped by a signal or a critical process failure. |
@@ -102,13 +103,14 @@ For each window and NIC, the window is snapped to the NIC's nearest sample on ea
 - `mean_*_gbps` is the summed byte delta times 8, over the summed interval time, in 10^9 bit/s;
 - `peak_*_gbps` is the highest single-interval rate, so its resolution is `sample_interval_seconds`.
 
-Each window has one `nic` row per covered NIC and one `node` row per host. The columns are `concurrency, window_start_unix, window_end_unix, scope, hostname, device, port, netdev, driver, intervals, dropped_intervals, mean_tx_gbps, mean_rx_gbps, peak_tx_gbps, peak_rx_gbps`. On a `node` row:
+Each window has one `nic` row per covered NIC and one `node` row per host. The columns are `concurrency, window_start_unix, window_end_unix, scope, hostname, device, port, netdev, driver, intervals, dropped_intervals, missing_ports, mean_tx_gbps, mean_rx_gbps, peak_tx_gbps, peak_rx_gbps`. On a `node` row:
 
 - the mean is the sum of its NICs' means;
 - the peak is the highest sum of NIC rates over a span between two `sample_seq` passes that every NIC sampled. NICs read in one pass have different timestamps, so the pass, not the time, aligns them;
 - a NIC that missed a read widens its span to two passes, so the other NICs' rates are summed over the same two passes;
 - `intervals` counts the spans, leaving out any in which a NIC dropped an interval; the peak is empty when none remains;
-- `dropped_intervals` sums its NICs' dropped intervals.
+- `dropped_intervals` sums its NICs' dropped intervals;
+- `missing_ports` counts its ports, from its metadata or samples, without a `nic` row for the window. Its mean and peak leave those ports out. `nic` rows hold 0.
 
 ## Running the Sampler by Hand
 

@@ -11,8 +11,10 @@ below the log directory as power evidence.
 from __future__ import annotations
 
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from srtctl.core.nic_traffic import SAMPLES_HEADER, SCHEMA_VERSION
 from srtctl.core.node_samples import (
@@ -28,10 +30,19 @@ from srtctl.core.processes import ManagedProcess
 
 TRAFFIC_FILENAME = "nic_traffic.csv"
 MANIFEST_FILENAME = "nic_manifest.json"
+NODES_DIRNAME = "nodes"
+_PORT_COLUMNS = ("hostname", "device", "port")
 
 _NOTHING_MERGED = NodeCapture(
     merged=MergedNodeCsvs(row_count=0, observed_nodes=(), malformed=False), missing_nodes=(), exited_processes=()
 )
+
+
+def discovered_ports(nodes: Mapping[str, Any]) -> frozenset[tuple[str, str, str]]:
+    """Each ``(host, device, port)`` in the nodes' ``<host>.metadata.json``, which a sampler writes at startup."""
+    return frozenset(
+        (host, device["device"], device["port"]) for host, metadata in nodes.items() for device in metadata["devices"]
+    )
 
 
 @dataclass(frozen=True)
@@ -55,7 +66,7 @@ class NicTrafficSession:
 
     def __init__(self, settings: NicTrafficSessionSettings) -> None:
         self.settings = settings
-        self.samples_dir = settings.nic_dir / "nodes"
+        self.samples_dir = settings.nic_dir / NODES_DIRNAME
         self.ready_dir = settings.nic_dir / "ready"
         self.traffic_path = settings.nic_dir / TRAFFIC_FILENAME
         self.manifest_path = settings.nic_dir / MANIFEST_FILENAME
@@ -77,21 +88,32 @@ class NicTrafficSession:
             SAMPLES_HEADER,
             self.traffic_path,
             sort_key=lambda row: (float(row[0]), row[2], row[3], row[4]),
+            series_columns=_PORT_COLUMNS,
         )
         node_errors = read_node_markers(self.ready_dir).errors
+        nodes = read_node_metadata(self.samples_dir)
+        missing_ports = sorted("/".join(port) for port in discovered_ports(nodes) - capture.merged.observed_series)
         reasons = tuple(
             reason
             for reason, applies in (
                 ("interrupted", interrupted),
                 ("nic_counters_unavailable", bool(node_errors)),
                 ("nic_node_samples_missing", bool(capture.missing_nodes)),
+                ("nic_port_samples_missing", bool(missing_ports)),
                 ("nic_samples_malformed", capture.merged.malformed),
                 ("nic_sampler_exited", bool(capture.exited_processes)),
             )
             if applies
         )
         status = "incomplete" if reasons else "complete"
-        self._write_manifest(status=status, reasons=reasons, capture=capture, node_errors=node_errors)
+        self._write_manifest(
+            status=status,
+            reasons=reasons,
+            capture=capture,
+            node_errors=node_errors,
+            nodes=nodes,
+            missing_ports=missing_ports,
+        )
         return NicTrafficOutcome(status=status, reason_codes=reasons)
 
     def _write_manifest(
@@ -101,6 +123,8 @@ class NicTrafficSession:
         reasons: tuple[str, ...] = (),
         capture: NodeCapture = _NOTHING_MERGED,
         node_errors: dict[str, str] | None = None,
+        nodes: dict[str, Any] | None = None,
+        missing_ports: list[str] | None = None,
     ) -> None:
         atomic_write_json(
             self.manifest_path,
@@ -114,12 +138,13 @@ class NicTrafficSession:
                 "expected_nodes": list(self.settings.nodes),
                 "observed_nodes": list(capture.merged.observed_nodes),
                 "missing_nodes": list(capture.missing_nodes),
+                "missing_ports": missing_ports or [],
                 "node_errors": node_errors or {},
                 "sample_row_count": capture.merged.row_count,
                 "reason_codes": list(reasons),
                 "exited_processes": list(capture.exited_processes),
                 "producer_git_commit": self.settings.producer_git_commit,
-                "nodes": read_node_metadata(self.samples_dir),
+                "nodes": nodes or {},
                 "updated_at_unix": time.time(),
             },
         )

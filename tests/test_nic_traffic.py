@@ -340,9 +340,9 @@ def test_manifest_names_missing_and_counterless_nodes(tmp_path: Path) -> None:
     session = _session(tmp_path, ("node-a", "node-b", "node-c"))
     session.add_process(_FakeProcess("telemetry_nic_traffic", running=False))  # type: ignore[arg-type]
     _write_node_csv(session.samples_dir, "node-a", [(1.0, "rdma0", 1, 1)])
-    (session.samples_dir / "node-a.metadata.json").write_text(
-        json.dumps({"devices": [{"device": "rdma0", "driver": "ionic"}], "unsupported": []})
-    )
+    # node-a discovered rdma1 too, but every read of it failed.
+    devices = [{"device": "rdma0", "port": "1"}, {"device": "rdma1", "port": "1"}]
+    (session.samples_dir / "node-a.metadata.json").write_text(json.dumps({"devices": devices, "unsupported": []}))
     (session.ready_dir / "node-b.error.json").write_text(json.dumps({"error": "no RDMA port"}))
 
     outcome = session.stop_and_finalize(interrupted=True)
@@ -352,14 +352,16 @@ def test_manifest_names_missing_and_counterless_nodes(tmp_path: Path) -> None:
         "interrupted",
         "nic_counters_unavailable",
         "nic_node_samples_missing",
+        "nic_port_samples_missing",
         "nic_sampler_exited",
     )
     manifest = json.loads(session.manifest_path.read_text())
     assert manifest["expected_nodes"] == ["node-a", "node-b", "node-c"]
     assert manifest["observed_nodes"] == ["node-a"]
     assert manifest["missing_nodes"] == ["node-b", "node-c"]
+    assert manifest["missing_ports"] == ["node-a/rdma1/1"]
     assert manifest["node_errors"] == {"node-b": "no RDMA port"}
-    assert manifest["nodes"]["node-a"]["devices"] == [{"device": "rdma0", "driver": "ionic"}]
+    assert manifest["nodes"]["node-a"]["devices"] == devices
     assert manifest["exited_processes"] == ["telemetry_nic_traffic"]
 
 

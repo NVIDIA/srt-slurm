@@ -80,6 +80,8 @@ class MergedNodeCsvs:
     row_count: int
     observed_nodes: tuple[str, ...]
     malformed: bool
+    # Each distinct value of the caller's ``series_columns`` among the merged rows.
+    observed_series: frozenset[tuple[str, ...]] = frozenset()
 
 
 def merge_node_csvs(
@@ -88,6 +90,7 @@ def merge_node_csvs(
     output: Path,
     *,
     sort_key: Callable[[list[str]], Any],
+    series_columns: tuple[str, ...] = (),
 ) -> MergedNodeCsvs:
     """Concatenate every ``<nodes_dir>/*.csv`` whose header is ``header`` into ``output``.
 
@@ -95,8 +98,10 @@ def merge_node_csvs(
     is skipped and reported as ``malformed``; the rows that do parse still merge.
     """
     hostname_column = header.index("hostname")
+    series_indexes = [header.index(column) for column in series_columns]
     rows: list[list[str]] = []
     observed: set[str] = set()
+    series: set[tuple[str, ...]] = set()
     malformed = False
     for path in sorted(nodes_dir.glob("*.csv")):
         try:
@@ -111,6 +116,8 @@ def merge_node_csvs(
                         continue
                     rows.append(row)
                     observed.add(row[hostname_column])
+                    if series_indexes:
+                        series.add(tuple(row[index] for index in series_indexes))
         except (OSError, csv.Error, UnicodeDecodeError):
             malformed = True
     rows.sort(key=sort_key)
@@ -118,7 +125,12 @@ def merge_node_csvs(
         writer = csv.writer(handle)
         writer.writerow(header)
         writer.writerows(rows)
-    return MergedNodeCsvs(row_count=len(rows), observed_nodes=tuple(sorted(observed)), malformed=malformed)
+    return MergedNodeCsvs(
+        row_count=len(rows),
+        observed_nodes=tuple(sorted(observed)),
+        malformed=malformed,
+        observed_series=frozenset(series),
+    )
 
 
 @dataclass(frozen=True)
@@ -138,11 +150,12 @@ def stop_and_merge(
     output: Path,
     *,
     sort_key: Callable[[list[str]], Any],
+    series_columns: tuple[str, ...] = (),
 ) -> NodeCapture:
     """Terminate ``processes``, then merge ``nodes_dir``'s CSVs into ``output``."""
     exited = tuple(process.name for process in processes if not process.is_running)
     for process in processes:
         process.terminate()
-    merged = merge_node_csvs(nodes_dir, header, output, sort_key=sort_key)
+    merged = merge_node_csvs(nodes_dir, header, output, sort_key=sort_key, series_columns=series_columns)
     missing = tuple(sorted(set(expected_nodes) - set(merged.observed_nodes)))
     return NodeCapture(merged=merged, missing_nodes=missing, exited_processes=exited)

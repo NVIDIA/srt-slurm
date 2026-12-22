@@ -149,3 +149,27 @@ def test_postprocess_writes_the_summary_without_power_telemetry(tmp_path: Path) 
     ]
     assert rows[0]["concurrency"] == "4"
     assert float(rows[2]["peak_tx_gbps"]) == pytest.approx(4.0)
+
+
+def test_node_row_counts_discovered_ports_without_usable_samples(tmp_path: Path) -> None:
+    # Of node-a's four discovered ports, rdma1 is idle, rdma2 failed every read and rdma3's counter only fell.
+    _sa_bench_run(tmp_path, 100.0, 102.0)
+    samples = [
+        *(("node-a", "rdma0", seq, 100.0 + seq, seq * GB, 0) for seq in range(3)),
+        *(("node-a", "rdma1", seq, 100.0 + seq, 0, 0) for seq in range(3)),
+        *(("node-a", "rdma3", seq, 100.0 + seq, (2 - seq) * GB, 0) for seq in range(3)),
+    ]
+    _write_traffic(tmp_path / "nic_traffic" / "nic_traffic.csv", samples)
+    nodes_dir = tmp_path / "nic_traffic" / "nodes"
+    nodes_dir.mkdir()
+    devices = [{"device": f"rdma{index}", "port": "1"} for index in range(4)]
+    (nodes_dir / "node-a.metadata.json").write_text(json.dumps({"devices": devices}))
+
+    _PostProcess(tmp_path)._build_nic_traffic_summary()
+
+    with (tmp_path / "nic_traffic" / SUMMARY_FILENAME).open(newline="", encoding="utf-8") as handle:
+        rows = {(row["scope"], row["device"]): row for row in csv.DictReader(handle)}
+    assert rows[("nic", "rdma1")]["missing_ports"] == "0"
+    node = rows[("node", "")]
+    assert node["missing_ports"] == "2"
+    assert float(node["mean_tx_gbps"]) == pytest.approx(1.0)

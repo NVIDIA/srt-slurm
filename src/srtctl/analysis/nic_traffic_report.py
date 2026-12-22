@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import csv
 import functools
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -27,7 +27,8 @@ import numpy as np
 
 from srtctl.analysis.power_energy_report import ConcurrencyWindow, discover_concurrency_windows, nearest_sample_index
 from srtctl.core.nic_traffic import SAMPLES_HEADER
-from srtctl.core.nic_traffic_session import TRAFFIC_FILENAME
+from srtctl.core.nic_traffic_session import NODES_DIRNAME, TRAFFIC_FILENAME, discovered_ports
+from srtctl.core.node_samples import read_node_metadata
 from srtctl.core.power.contract import MAX_SAMPLE_GAP_SECONDS
 
 SUMMARY_FILENAME = "nic_traffic_summary.csv"
@@ -43,6 +44,7 @@ SUMMARY_HEADER = (
     "driver",
     "intervals",
     "dropped_intervals",
+    "missing_ports",
     "mean_tx_gbps",
     "mean_rx_gbps",
     "peak_tx_gbps",
@@ -195,31 +197,44 @@ class NicTrafficSummary:
     uncovered: list[str]
 
 
-def summarize(series: list[NicSeries], windows: list[ConcurrencyWindow]) -> NicTrafficSummary:
-    """One ``nic`` row per covered NIC and one ``node`` row per host, per window."""
+def summarize(
+    series: list[NicSeries], windows: list[ConcurrencyWindow], discovered: frozenset[tuple[str, str, str]] = frozenset()
+) -> NicTrafficSummary:
+    """One ``nic`` row per covered NIC and one ``node`` row per host, per window.
+
+    ``discovered`` holds each ``(host, device, port)`` a sampler found at startup. A node row's
+    ``missing_ports`` counts its discovered or sampled ports without a usable window, which its totals leave out.
+    """
     rows: list[tuple[object, ...]] = []
     uncovered: list[str] = []
+    unsampled = sorted(discovered - {(nic.hostname, nic.device, nic.port) for nic in series})
     for window in windows:
         head = (window.concurrency, window.start_unix, window.end_unix)
         by_node: dict[str, list[_NicWindow]] = defaultdict(list)
+        missing = Counter(host for host, _, _ in unsampled)
+        uncovered.extend(
+            f"{host}/{device}/{port} @ concurrency {window.concurrency}" for host, device, port in unsampled
+        )
         for nic in series:
             result = _nic_window(nic, window.start_unix, window.end_unix)
             if result is None:
+                missing[nic.hostname] += 1
                 uncovered.append(f"{nic.hostname}/{nic.device}/{nic.port} @ concurrency {window.concurrency}")
                 continue
             by_node[nic.hostname].append(result)
             rows.append(
-                (*head, "nic", nic.hostname, nic.device, nic.port, nic.netdev, nic.driver, *_values(result.traffic))
+                (*head, "nic", nic.hostname, nic.device, nic.port, nic.netdev, nic.driver, *_values(result.traffic, 0))
             )
         for hostname, nics in sorted(by_node.items()):
-            rows.append((*head, "node", hostname, "", "", "", "", *_values(_node_window(nics))))
+            rows.append((*head, "node", hostname, "", "", "", "", *_values(_node_window(nics), missing[hostname])))
     return NicTrafficSummary(rows=rows, uncovered=uncovered)
 
 
-def _values(traffic: WindowTraffic) -> tuple[object, ...]:
+def _values(traffic: WindowTraffic, missing_ports: int) -> tuple[object, ...]:
     return (
         traffic.intervals,
         traffic.dropped_intervals,
+        missing_ports,
         round(traffic.mean_tx_gbps, 6),
         round(traffic.mean_rx_gbps, 6),
         "" if traffic.peak_tx_gbps is None else round(traffic.peak_tx_gbps, 6),
@@ -234,7 +249,8 @@ def write_run_summary(log_dir: Path, nic_dir: Path) -> NicTrafficSummary:
         PowerReportError: The run has no benchmark windows to summarize over.
     """
     windows = discover_concurrency_windows(log_dir)
-    summary = summarize(load_nic_series(nic_dir / TRAFFIC_FILENAME), windows)
+    discovered = discovered_ports(read_node_metadata(nic_dir / NODES_DIRNAME))
+    summary = summarize(load_nic_series(nic_dir / TRAFFIC_FILENAME), windows, discovered)
     with (nic_dir / SUMMARY_FILENAME).open("w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
         writer.writerow(SUMMARY_HEADER)
