@@ -77,9 +77,8 @@ class WindowTraffic:
     dropped_intervals: int
     mean_tx_gbps: float
     mean_rx_gbps: float
-    # None for a node without a span that every NIC sampled at both ends.
-    peak_tx_gbps: float | None
-    peak_rx_gbps: float | None
+    peak_tx_gbps: float
+    peak_rx_gbps: float
 
 
 @dataclass(frozen=True)
@@ -162,17 +161,22 @@ def _nic_window(series: NicSeries, start: float, end: float) -> _NicWindow | Non
 
 
 def _node_window(nics: list[_NicWindow]) -> WindowTraffic:
-    """Summed NIC means, and the peak summed rate over spans between passes (``sample_seq``) every NIC sampled.
+    """Summed NIC means, and as peak the highest node rate the samples prove, so the peak never overstates the node.
 
     A row's timestamp is its own reads, up to hundreds of milliseconds into a pass, so passes, not times, align NICs.
     """
-    # A NIC that missed a read has a two-pass interval; adding it to a one-pass rate would overstate the node.
+    # Rates add only over spans between passes (``sample_seq``) every NIC sampled: a NIC that missed a read has a
+    # two-pass interval, and adding it to a one-pass rate would overstate the node.
     passes = functools.reduce(np.intersect1d, (nic.seqs for nic in nics))
-    spans = [np.searchsorted(nic.seqs, passes) for nic in nics]
-    # A span between consecutive shared passes is kept when no NIC dropped an interval inside it.
+    spans = []
     kept = np.ones(max(len(passes) - 1, 0), dtype=bool)
-    for nic, at in zip(nics, spans, strict=True):
-        kept &= np.diff(np.concatenate(([0], np.cumsum(~nic.valid)))[at]) == 0
+    for nic in nics:
+        # Rows are in time order, which a clock step can make differ from pass order.
+        order = np.argsort(nic.seqs, kind="stable")
+        at = order[np.searchsorted(nic.seqs, passes, sorter=order)]
+        dropped = np.concatenate(([0], np.cumsum(~nic.valid)))[at]
+        kept &= (np.diff(at) > 0) & (np.diff(dropped) == 0)
+        spans.append(at)
     tx_gbps: np.ndarray = np.zeros(int(kept.sum()))
     rx_gbps: np.ndarray = np.zeros(int(kept.sum()))
     for nic, at in zip(nics, spans, strict=True):
@@ -180,13 +184,14 @@ def _node_window(nics: list[_NicWindow]) -> WindowTraffic:
         seconds = nic.times[end] - nic.times[start]
         tx_gbps += (nic.tx_bytes[end] - nic.tx_bytes[start]) * 8 / seconds / _BITS_PER_GBIT
         rx_gbps += (nic.rx_bytes[end] - nic.rx_bytes[start]) * 8 / seconds / _BITS_PER_GBIT
+    # The other NICs' traffic is not negative, so each NIC's own peak is also a proven node rate.
     return WindowTraffic(
         intervals=int(kept.sum()),
         dropped_intervals=sum(nic.traffic.dropped_intervals for nic in nics),
         mean_tx_gbps=sum(nic.traffic.mean_tx_gbps for nic in nics),
         mean_rx_gbps=sum(nic.traffic.mean_rx_gbps for nic in nics),
-        peak_tx_gbps=float(tx_gbps.max()) if kept.any() else None,
-        peak_rx_gbps=float(rx_gbps.max()) if kept.any() else None,
+        peak_tx_gbps=float(max([*tx_gbps, *(nic.traffic.peak_tx_gbps for nic in nics)])),
+        peak_rx_gbps=float(max([*rx_gbps, *(nic.traffic.peak_rx_gbps for nic in nics)])),
     )
 
 
@@ -237,8 +242,8 @@ def _values(traffic: WindowTraffic, missing_ports: int) -> tuple[object, ...]:
         missing_ports,
         round(traffic.mean_tx_gbps, 6),
         round(traffic.mean_rx_gbps, 6),
-        "" if traffic.peak_tx_gbps is None else round(traffic.peak_tx_gbps, 6),
-        "" if traffic.peak_rx_gbps is None else round(traffic.peak_rx_gbps, 6),
+        round(traffic.peak_tx_gbps, 6),
+        round(traffic.peak_rx_gbps, 6),
     )
 
 

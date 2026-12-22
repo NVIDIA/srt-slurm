@@ -106,9 +106,9 @@ For each window and NIC, the window is snapped to the NIC's nearest sample on ea
 Each window has one `nic` row per covered NIC and one `node` row per host. The columns are `concurrency, window_start_unix, window_end_unix, scope, hostname, device, port, netdev, driver, intervals, dropped_intervals, missing_ports, mean_tx_gbps, mean_rx_gbps, peak_tx_gbps, peak_rx_gbps`. On a `node` row:
 
 - the mean is the sum of its NICs' means;
-- the peak is the highest sum of NIC rates over a span between two `sample_seq` passes that every NIC sampled. NICs read in one pass have different timestamps, so the pass, not the time, aligns them;
+- the peak is the highest sum of NIC rates over a span between two `sample_seq` passes that every NIC sampled, or its highest NIC peak if that is higher, since the other NICs' traffic is not negative. NICs read in one pass have different timestamps, so the pass, not the time, aligns them;
 - a NIC that missed a read widens its span to two passes, so the other NICs' rates are summed over the same two passes;
-- `intervals` counts the spans, leaving out any in which a NIC dropped an interval; the peak is empty when none remains;
+- `intervals` counts the spans, leaving out any in which a NIC dropped an interval;
 - `dropped_intervals` sums its NICs' dropped intervals;
 - `missing_ports` counts its ports, from its metadata or samples, without a `nic` row for the window. Its mean and peak leave those ports out. `nic` rows hold 0.
 

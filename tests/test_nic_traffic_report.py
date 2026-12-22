@@ -108,6 +108,36 @@ def test_node_peak_adds_rates_only_over_passes_every_nic_spans(tmp_path: Path) -
     assert node["intervals"] == 1
 
 
+def test_node_peak_is_at_least_each_nic_peak(tmp_path: Path) -> None:
+    # rdma1 is read 0.4 s after rdma0, so the window's start snaps rdma1 to pass 0 and rdma0 to pass 1;
+    # rdma1's 90 Gbit/s first second has no rdma0 rate in the window to add to.
+    samples = [
+        *(("node-a", "rdma0", seq, 100.0 + seq, tx * GB, 0) for seq, tx in enumerate([0, 0, 0, 0, 90])),
+        *(("node-a", "rdma1", seq, 100.4 + seq, tx * GB, 0) for seq, tx in enumerate([0, 90, 90, 90, 90])),
+    ]
+    _write_traffic(tmp_path / "nic_traffic.csv", samples)
+
+    summary = summarize(load_nic_series(tmp_path / "nic_traffic.csv"), [_window(100.75, 103.75)])
+
+    assert _rows(summary.rows)[("node", "node-a", "")]["peak_tx_gbps"] == pytest.approx(90.0)
+
+
+def test_node_peak_skips_passes_a_clock_step_reorders(tmp_path: Path) -> None:
+    # The clock steps back 1.5 s after pass 2, so time order reads passes 0, 1, 3, 2, 4, 5.
+    samples = [
+        (host, device, seq, 100.0 + seq - (1.5 if seq >= 3 else 0.0) + offset, seq * 10 * GB, 0)
+        for host, device, offset in (("node-a", "rdma0", 0.0), ("node-a", "rdma1", 0.2))
+        for seq in range(6)
+    ]
+    _write_traffic(tmp_path / "nic_traffic.csv", samples)
+
+    summary = summarize(load_nic_series(tmp_path / "nic_traffic.csv"), [_window(100.0, 103.5)])
+
+    node = _rows(summary.rows)[("node", "node-a", "")]
+    assert node["intervals"] == 2  # passes 0 -> 1 and 4 -> 5
+    assert node["peak_tx_gbps"] == pytest.approx(40.0)  # each NIC's 10 Gbit in the 0.5 s from pass 1 to pass 3
+
+
 def _sa_bench_run(log_dir: Path, start: float, end: float) -> None:
     log_dir.mkdir(parents=True, exist_ok=True)
     (log_dir / "benchmark.out").write_text("============ Serving Benchmark Result ============\n")
