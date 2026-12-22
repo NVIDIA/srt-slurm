@@ -102,7 +102,13 @@ For each window and NIC, the window is snapped to the NIC's nearest sample on ea
 - `mean_*_gbps` is the summed byte delta times 8, over the summed interval time, in 10^9 bit/s;
 - `peak_*_gbps` is the highest single-interval rate, so its resolution is `sample_interval_seconds`.
 
-Each window has one `nic` row per covered NIC and one `node` row per host. A node's mean is the sum of its NICs' means. Its peak sums the rates of the NIC intervals that end at the same `sample_seq` and takes the highest; NICs read in one pass have different timestamps, so the pass, not the time, aligns them. On a `node` row, `intervals` counts those passes and `dropped_intervals` sums its NICs' dropped intervals. The columns are `concurrency, window_start_unix, window_end_unix, scope, hostname, device, port, netdev, driver, intervals, dropped_intervals, mean_tx_gbps, mean_rx_gbps, peak_tx_gbps, peak_rx_gbps`.
+Each window has one `nic` row per covered NIC and one `node` row per host. The columns are `concurrency, window_start_unix, window_end_unix, scope, hostname, device, port, netdev, driver, intervals, dropped_intervals, mean_tx_gbps, mean_rx_gbps, peak_tx_gbps, peak_rx_gbps`. On a `node` row:
+
+- the mean is the sum of its NICs' means;
+- the peak is the highest sum of NIC rates over a span between two `sample_seq` passes that every NIC sampled. NICs read in one pass have different timestamps, so the pass, not the time, aligns them;
+- a NIC that missed a read widens its span to two passes, so the other NICs' rates are summed over the same two passes;
+- `intervals` counts the spans, leaving out any in which a NIC dropped an interval; the peak is empty when none remains;
+- `dropped_intervals` sums its NICs' dropped intervals.
 
 ## Running the Sampler by Hand
 
@@ -118,5 +124,5 @@ This writes `/tmp/nic/<host>.csv`, `<host>.metadata.json` and the ready or error
 
 - Pollara traffic is unicast RDMA payload only. Multicast, retransmitted and other firmware-counted bytes are not included.
 - A device whose port performance counters are only 32 bits wide exposes saturating counters. Once saturated, such a port reports no further traffic.
-- A port that fails a read during a pass misses that row; its next interval then spans two passes, which lowers the peak resolution for that interval.
+- A port that fails a read during a pass misses that row; its next interval then spans two passes, which lowers the peak resolution of that NIC and of its node for that span.
 - Peaks shorter than the sample interval are averaged over it.

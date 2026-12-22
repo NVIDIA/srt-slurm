@@ -33,12 +33,12 @@ SAMPLES = [
 ]
 
 
-def _write_traffic(path: Path) -> None:
+def _write_traffic(path: Path, samples: list[tuple[str, str, int, float, int, int]] = SAMPLES) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
         writer.writerow(SAMPLES_HEADER)
-        for host, device, seq, timestamp, tx, rx in sorted(SAMPLES, key=lambda sample: sample[3]):
+        for host, device, seq, timestamp, tx, rx in sorted(samples, key=lambda sample: sample[3]):
             writer.writerow((repr(timestamp), seq, host, device, "1", f"net-{device}", "ionic", tx, rx))
 
 
@@ -80,7 +80,7 @@ def test_window_mean_and_peak_drop_the_counter_reset_interval(tmp_path: Path) ->
     assert rdma1["intervals"] == 4
     assert (rdma1["mean_tx_gbps"], rdma1["peak_tx_gbps"]) == pytest.approx((1.25, 2.0))
     node = rows[("node", "node-a", "")]
-    assert node["intervals"] == 4
+    assert node["intervals"] == 3  # rdma0's counter reset takes its pass out of the node peak
     assert node["mean_tx_gbps"] == pytest.approx(3.25)
     # 3 + 1 Gbit/s in the last pass, though rdma1's row is stamped 0.3 s after rdma0's; the NIC peaks
     # (3 and 2 Gbit/s) fall in different passes, so their sum is not the node peak.
@@ -88,6 +88,24 @@ def test_window_mean_and_peak_drop_the_counter_reset_interval(tmp_path: Path) ->
     assert node["peak_rx_gbps"] == pytest.approx(2.0)
     assert node["dropped_intervals"] == 1
     assert summary.uncovered == ["node-b/rdma0/1 @ concurrency 4"]
+
+
+def test_node_peak_adds_rates_only_over_passes_every_nic_spans(tmp_path: Path) -> None:
+    # rdma0 sends 100 Gbit in the first second and rdma1 in the next, so no second carries more than
+    # 100 Gbit/s. rdma0 fails its middle read, so its one interval spans both passes at 50 Gbit/s.
+    samples = [
+        ("node-a", "rdma0", 0, 100.0, 0, 0),
+        ("node-a", "rdma0", 2, 102.0, 100 * GB, 0),
+        *(("node-a", "rdma1", seq, 100.0 + seq, tx * GB, 0) for seq, tx in enumerate([0, 0, 100])),
+    ]
+    _write_traffic(tmp_path / "nic_traffic.csv", samples)
+
+    summary = summarize(load_nic_series(tmp_path / "nic_traffic.csv"), [_window(100.0, 102.0)])
+
+    node = _rows(summary.rows)[("node", "node-a", "")]
+    assert node["peak_tx_gbps"] == pytest.approx(100.0)
+    assert node["mean_tx_gbps"] == pytest.approx(100.0)
+    assert node["intervals"] == 1
 
 
 def _sa_bench_run(log_dir: Path, start: float, end: float) -> None:
