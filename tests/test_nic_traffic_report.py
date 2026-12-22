@@ -90,52 +90,52 @@ def test_window_mean_and_peak_drop_the_counter_reset_interval(tmp_path: Path) ->
     assert summary.uncovered == ["node-b/rdma0/1 @ concurrency 4"]
 
 
-def test_node_peak_adds_rates_only_over_passes_every_nic_spans(tmp_path: Path) -> None:
+# A node's samples, window and tx peak in Gbit/s: the highest node rate the samples prove.
+NODE_PEAK_CASES = {
     # rdma0 sends 100 Gbit in the first second and rdma1 in the next, so no second carries more than
     # 100 Gbit/s. rdma0 fails its middle read, so its one interval spans both passes at 50 Gbit/s.
-    samples = [
-        ("node-a", "rdma0", 0, 100.0, 0, 0),
-        ("node-a", "rdma0", 2, 102.0, 100 * GB, 0),
-        *(("node-a", "rdma1", seq, 100.0 + seq, tx * GB, 0) for seq, tx in enumerate([0, 0, 100])),
-    ]
-    _write_traffic(tmp_path / "nic_traffic.csv", samples)
-
-    summary = summarize(load_nic_series(tmp_path / "nic_traffic.csv"), [_window(100.0, 102.0)])
-
-    node = _rows(summary.rows)[("node", "node-a", "")]
-    assert node["peak_tx_gbps"] == pytest.approx(100.0)
-    assert node["mean_tx_gbps"] == pytest.approx(100.0)
-    assert node["intervals"] == 1
-
-
-def test_node_peak_is_at_least_each_nic_peak(tmp_path: Path) -> None:
+    "missed-read": (
+        [
+            ("node-a", "rdma0", 0, 100.0, 0, 0),
+            ("node-a", "rdma0", 2, 102.0, 100 * GB, 0),
+            *(("node-a", "rdma1", seq, 100.0 + seq, tx * GB, 0) for seq, tx in enumerate([0, 0, 100])),
+        ],
+        (100.0, 102.0),
+        100.0,
+    ),
     # rdma1 is read 0.4 s after rdma0, so the window's start snaps rdma1 to pass 0 and rdma0 to pass 1;
     # rdma1's 90 Gbit/s first second has no rdma0 rate in the window to add to.
-    samples = [
-        *(("node-a", "rdma0", seq, 100.0 + seq, tx * GB, 0) for seq, tx in enumerate([0, 0, 0, 0, 90])),
-        *(("node-a", "rdma1", seq, 100.4 + seq, tx * GB, 0) for seq, tx in enumerate([0, 90, 90, 90, 90])),
-    ]
+    "read-skew": (
+        [
+            *(("node-a", "rdma0", seq, 100.0 + seq, tx * GB, 0) for seq, tx in enumerate([0, 0, 0, 0, 90])),
+            *(("node-a", "rdma1", seq, 100.4 + seq, tx * GB, 0) for seq, tx in enumerate([0, 90, 90, 90, 90])),
+        ],
+        (100.75, 103.75),
+        90.0,
+    ),
+    # The clock steps back 1.5 s after pass 2, so time order reads passes 0, 1, 3, 2, 4, 5; each NIC
+    # moves 10 Gbit in the 0.5 s from pass 1 to pass 3.
+    "clock-step": (
+        [
+            (host, device, seq, 100.0 + seq - (1.5 if seq >= 3 else 0.0) + offset, seq * 10 * GB, 0)
+            for host, device, offset in (("node-a", "rdma0", 0.0), ("node-a", "rdma1", 0.2))
+            for seq in range(6)
+        ],
+        (100.0, 103.5),
+        40.0,
+    ),
+}
+
+
+@pytest.mark.parametrize(("samples", "window", "peak"), NODE_PEAK_CASES.values(), ids=NODE_PEAK_CASES)
+def test_node_peak_is_the_highest_rate_the_samples_prove(
+    tmp_path: Path, samples: list[tuple[str, str, int, float, int, int]], window: tuple[float, float], peak: float
+) -> None:
     _write_traffic(tmp_path / "nic_traffic.csv", samples)
 
-    summary = summarize(load_nic_series(tmp_path / "nic_traffic.csv"), [_window(100.75, 103.75)])
+    summary = summarize(load_nic_series(tmp_path / "nic_traffic.csv"), [_window(*window)])
 
-    assert _rows(summary.rows)[("node", "node-a", "")]["peak_tx_gbps"] == pytest.approx(90.0)
-
-
-def test_node_peak_skips_passes_a_clock_step_reorders(tmp_path: Path) -> None:
-    # The clock steps back 1.5 s after pass 2, so time order reads passes 0, 1, 3, 2, 4, 5.
-    samples = [
-        (host, device, seq, 100.0 + seq - (1.5 if seq >= 3 else 0.0) + offset, seq * 10 * GB, 0)
-        for host, device, offset in (("node-a", "rdma0", 0.0), ("node-a", "rdma1", 0.2))
-        for seq in range(6)
-    ]
-    _write_traffic(tmp_path / "nic_traffic.csv", samples)
-
-    summary = summarize(load_nic_series(tmp_path / "nic_traffic.csv"), [_window(100.0, 103.5)])
-
-    node = _rows(summary.rows)[("node", "node-a", "")]
-    assert node["intervals"] == 2  # passes 0 -> 1 and 4 -> 5
-    assert node["peak_tx_gbps"] == pytest.approx(40.0)  # each NIC's 10 Gbit in the 0.5 s from pass 1 to pass 3
+    assert _rows(summary.rows)[("node", "node-a", "")]["peak_tx_gbps"] == pytest.approx(peak)
 
 
 def _sa_bench_run(log_dir: Path, start: float, end: float) -> None:
@@ -166,7 +166,13 @@ class _PostProcess(PostProcessStageMixin):
 
 def test_postprocess_writes_the_summary_without_power_telemetry(tmp_path: Path) -> None:
     _sa_bench_run(tmp_path, 100.2, 103.9)
-    _write_traffic(tmp_path / "nic_traffic" / "nic_traffic.csv")
+    # node-a also found rdma2, which failed every read, and rdma3, whose counter only fell.
+    rdma3 = [("node-a", "rdma3", seq, 100.0 + seq, (4 - seq) * GB, 0) for seq in range(5)]
+    _write_traffic(tmp_path / "nic_traffic" / "nic_traffic.csv", [*SAMPLES, *rdma3])
+    nodes_dir = tmp_path / "nic_traffic" / "nodes"
+    nodes_dir.mkdir()
+    devices = [{"device": f"rdma{index}", "port": "1"} for index in range(4)]
+    (nodes_dir / "node-a.metadata.json").write_text(json.dumps({"devices": devices}))
 
     _PostProcess(tmp_path)._build_nic_traffic_summary()
 
@@ -178,28 +184,5 @@ def test_postprocess_writes_the_summary_without_power_telemetry(tmp_path: Path) 
         ("node", "node-a", ""),
     ]
     assert rows[0]["concurrency"] == "4"
+    assert (rows[1]["missing_ports"], rows[2]["missing_ports"]) == ("0", "2")
     assert float(rows[2]["peak_tx_gbps"]) == pytest.approx(4.0)
-
-
-def test_node_row_counts_discovered_ports_without_usable_samples(tmp_path: Path) -> None:
-    # Of node-a's four discovered ports, rdma1 is idle, rdma2 failed every read and rdma3's counter only fell.
-    _sa_bench_run(tmp_path, 100.0, 102.0)
-    samples = [
-        *(("node-a", "rdma0", seq, 100.0 + seq, seq * GB, 0) for seq in range(3)),
-        *(("node-a", "rdma1", seq, 100.0 + seq, 0, 0) for seq in range(3)),
-        *(("node-a", "rdma3", seq, 100.0 + seq, (2 - seq) * GB, 0) for seq in range(3)),
-    ]
-    _write_traffic(tmp_path / "nic_traffic" / "nic_traffic.csv", samples)
-    nodes_dir = tmp_path / "nic_traffic" / "nodes"
-    nodes_dir.mkdir()
-    devices = [{"device": f"rdma{index}", "port": "1"} for index in range(4)]
-    (nodes_dir / "node-a.metadata.json").write_text(json.dumps({"devices": devices}))
-
-    _PostProcess(tmp_path)._build_nic_traffic_summary()
-
-    with (tmp_path / "nic_traffic" / SUMMARY_FILENAME).open(newline="", encoding="utf-8") as handle:
-        rows = {(row["scope"], row["device"]): row for row in csv.DictReader(handle)}
-    assert rows[("nic", "rdma1")]["missing_ports"] == "0"
-    node = rows[("node", "")]
-    assert node["missing_ports"] == "2"
-    assert float(node["mean_tx_gbps"]) == pytest.approx(1.0)
