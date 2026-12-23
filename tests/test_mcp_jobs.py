@@ -407,3 +407,42 @@ def test_job_status_reports_the_final_record_of_a_shrunk_job(tmp_path: Path, mon
     assert status["slurm"]["nodelist"] == "ptyche0242"
     assert status["slurm"]["end"] == "2026-10-26T11:16:18"
     assert status["slurm"]["elapsed"] == "00:05:52"
+
+
+SSH_ID = "ssh-" + "a" * 32
+
+
+def test_submit_job_returns_the_ssh_job_and_how_to_follow_it(tmp_path: Path, monkeypatch) -> None:
+    recipe = tmp_path / "r.yaml"
+    recipe.write_text("name: x\n")
+    accepted = {"schema_version": 1, "status": "accepted", "ssh_job_id": SSH_ID, "ssh_host": "gpu-box"}
+    monkeypatch.setattr(job_tools, "_run", _Runner(_done(json.dumps(accepted) + "\n")))
+
+    result = job_tools.submit_job(str(recipe))
+
+    assert result["ok"] is True
+    assert result["submissions"] == [accepted]
+    assert "srtctl remote" in result["next"]
+    assert job_tools._accepted_ids([accepted]) == [SSH_ID]
+
+
+@pytest.mark.parametrize(
+    ("tool", "action"), [(job_tools.job_status, "status"), (job_tools.job_logs, "logs"), (job_tools.cancel_job, "stop")]
+)
+def test_job_tools_point_at_srtctl_remote_for_an_ssh_job(monkeypatch, tool, action) -> None:
+    monkeypatch.setattr(job_tools, "_run", _Runner())  # no Slurm command may run
+
+    result = tool(SSH_ID)
+
+    assert result["ok"] is False
+    assert result["command"] == ["srtctl", "remote", action, SSH_ID]
+    assert f"srtctl remote {action} {SSH_ID}" in result["error"]
+
+
+def test_list_jobs_points_at_srtctl_remote_when_jobs_run_over_ssh(tmp_path: Path, monkeypatch) -> None:
+    config = tmp_path / "srtslurm.yaml"
+    config.write_text("launcher: host\nssh: {host: gpu-box, workdir: /repo}\n")
+    monkeypatch.setenv("SRTSLURM_CONFIG", str(config))
+    monkeypatch.setattr(job_tools, "_run", _Runner())
+
+    assert job_tools.list_jobs()["command"] == ["srtctl", "remote", "list"]

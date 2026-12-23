@@ -41,6 +41,7 @@ from ruamel.yaml.error import YAMLError as RuamelYAMLError
 
 from srtctl.backends import SGLangBackend, TileRTBackend, VLLMBackend, VLLMMooncakeKVStoreConfig
 from srtctl.backends.base import WorkerMode
+from srtctl.cli import remote
 from srtctl.cli.apply_report import ApplyReport
 from srtctl.contract.failures import FailureCode, InvocationError, SrtFailure, reraise_as
 from srtctl.core.config import (
@@ -1381,6 +1382,83 @@ def _render_to_dir(
     return str(script_path.resolve())
 
 
+def _check_launcher(config: SrtConfig, *, serve_only: bool = False) -> None:
+    launcher = get_launcher()
+    problems = launcher.validate(config, serve_only=serve_only)
+    if problems:
+        raise SrtFailure(
+            FailureCode.RECIPE_INVALID,
+            f"{config.name} cannot run under launcher: {launcher.name}:\n"
+            + "\n".join(f"  - {problem}" for problem in problems),
+        )
+
+
+def _load_variant(document: dict[str, Any]) -> SrtConfig:
+    """One expanded job of an override or sweep recipe, with the defaults and expansions ``load_config`` applies."""
+    resolved = resolve_config_with_defaults(document, load_cluster_config())
+    expand_engine_config_defaults(resolved)
+    return cast(SrtConfig, SrtConfig.Schema().load(resolved))
+
+
+def validate_recipe(
+    config_path: Path, *, selector: str | None = None, force_sweep: bool = False, serve_only: bool = False
+) -> list[str]:
+    """Load every job ``config_path`` expands to and check it against the launcher; return the job names.
+
+    Reads only the recipe and srtslurm.yaml, so it holds for a job that another machine runs: whether
+    the model, binaries and mounts exist is for that machine to check.
+    """
+    from srtctl.core.sweep import generate_sweep_configs
+
+    cluster_port_bases()
+    with reraise_as(FailureCode.RECIPE_INVALID, *_RECIPE_ERRORS):
+        if is_override_config(config_path):
+            variants = [
+                document
+                for _suffix, document in generate_override_configs(
+                    yaml.safe_load(config_path.read_text()), selector=selector
+                )
+            ]
+            if serve_only and len(variants) != 1:
+                raise InvocationError("--serve-only requires an override selector that resolves to exactly one job")
+            sweeps = [document for document in variants if "sweep" in document]
+            configs = [_load_variant(document) for document in variants if "sweep" not in document]
+        elif force_sweep or is_sweep_config(config_path):
+            sweeps, configs = [yaml.safe_load(config_path.read_text())], []
+        else:
+            sweeps, configs = [], [load_config(config_path)]
+        if serve_only and sweeps:
+            raise InvocationError("--serve-only does not support sweep configs")
+        configs += [_load_variant(point) for sweep in sweeps for point, _params in generate_sweep_configs(sweep)]
+    for config in configs:
+        _check_launcher(config, serve_only=serve_only)
+    return [get_job_name(config) for config in configs]
+
+
+def submit_over_ssh(
+    submission: remote.Submission, effective_config_path: Path, *, force_sweep: bool = False, serve_only: bool = False
+) -> None:
+    """Validate the recipe here, then run its whole ``srtctl apply`` on the SSH target.
+
+    ``effective_config_path`` is the recipe with this command's overrides applied. It is only
+    validated: the target gets the recipe as written and applies the forwarded overrides itself.
+    """
+    job_names = validate_recipe(
+        effective_config_path, selector=submission.selector, force_sweep=force_sweep, serve_only=serve_only
+    )
+    host = submission.client.config.host
+    _report.attempting_over_ssh(submission.job_id, host)
+    state = submission.send()
+    _report.accepted_over_ssh(
+        submission.job_id,
+        host,
+        job_names[0] if len(job_names) == 1 else submission.recipe.stem,
+        state["output_dir"],
+        state["log_file"],
+    )
+    remote.print_submitted(submission.client, state, console)
+
+
 def submit_with_orchestrator(
     config_path: Path,
     config: SrtConfig | None = None,
@@ -1456,13 +1534,10 @@ def submit_with_orchestrator(
             console.print(f"[yellow]⚠ HF model: {hf_result.message}[/]")
 
     launcher = get_launcher()
-    launcher_problems = launcher.validate(config, serve_only=serve_only)
-    if launcher_problems:
-        raise SrtFailure(
-            FailureCode.RECIPE_INVALID,
-            f"{config.name} cannot run under launcher: {launcher.name}:\n"
-            + "\n".join(f"  - {problem}" for problem in launcher_problems),
-        )
+    _check_launcher(config, serve_only=serve_only)
+    if not dry_run and get_srtslurm_setting("ssh"):
+        # The last stop for any caller that did not dispatch to the target.
+        raise InvocationError("srtslurm.yaml sets ssh, so jobs do not start on this machine; use srtctl apply")
 
     if dry_run:
         console.print()
@@ -2158,13 +2233,8 @@ def submit_override(
             logger.info(f"Override variant: {variant_label} -> {job_name}")
 
             with reraise_as(FailureCode.RECIPE_INVALID, *_RECIPE_ERRORS):
-                resolved_config = resolve_config_with_defaults(
-                    yaml.safe_load(runtime_config_text), load_cluster_config()
-                )
-                # Same expansions load_config applies, so the dry-run details and the
-                # sbatch-time config match what the in-job loader will run with.
-                expand_engine_config_defaults(resolved_config)
-                config = SrtConfig.Schema().load(resolved_config)
+                # The dry-run details and the sbatch-time config match what the in-job loader will run with.
+                config = _load_variant(yaml.safe_load(runtime_config_text))
 
             if "sweep" in config_cm:
                 if serve_only:
@@ -2369,9 +2439,9 @@ def build_parser() -> argparse.ArgumentParser:
   srtctl apply -f config.yaml --sweep            # Submit sweep
   srtctl preflight -f config.yaml                # Check model/container availability
   srtctl dry-run -f config.yaml                  # Dry run
-  srtctl remote list                            # List jobs submitted through ssh in srtslurm.yaml
-  srtctl remote logs ssh-<id> --follow            # Follow a remote host job; Ctrl+C leaves it running
-  srtctl remote stop ssh-<id>                     # Request graceful shutdown of a remote host job
+  srtctl remote list                             # List jobs submitted through ssh in srtslurm.yaml
+  srtctl remote logs ssh-<id> --follow           # Follow a remote host job; Ctrl+C leaves it running
+  srtctl remote stop ssh-<id>                    # Request graceful shutdown of a remote host job
   srtctl cache-inputs -f config.yaml             # Pre-generate benchmark datasets
   srtctl bake-image --image model.sqsh --sa-bench  # Bake dependencies into an image
   srtctl render -f config.yaml --to ./rendered   # Write the sbatch script for someone else to submit
@@ -2405,9 +2475,7 @@ def build_parser() -> argparse.ArgumentParser:
         )
     )
 
-    from srtctl.cli.remote import add_arguments as add_remote_arguments
-
-    add_remote_arguments(subparsers.add_parser("remote", help="Inspect and stop jobs submitted over SSH"))
+    remote.add_arguments(subparsers.add_parser("remote", help="Inspect and stop jobs submitted over SSH"))
 
     def add_override_args(p):
         p.add_argument(
@@ -3004,14 +3072,13 @@ def _run():
         return
 
     if args.command == "remote":
-        from srtctl.cli.remote import run_remote_command
-
         try:
-            exit_code = run_remote_command(args)
+            exit_code = remote.run_remote_command(args)
         except KeyboardInterrupt:
             exit_code = 130
-        except (OSError, ValueError, RuntimeError) as exc:
-            console.print(f"[bold red]SSH command failed:[/] {exc}")
+        except SrtFailure as exc:
+            # Without its code: the failure codes describe submissions.
+            print(f"Error: {exc.message}", file=sys.stderr)
             exit_code = 1
         restore_console()
         sys.exit(exit_code)
@@ -3022,17 +3089,16 @@ def _run():
     try:
         # Supports path:selector format for overrides
         config_path, selector = parse_config_arg(args.config)
+        ssh_submission: remote.Submission | None = None
         if args.command in ("apply", "dry-run", "preflight", "render", "cache-inputs"):
-            from srtctl.cli.remote import submit_over_ssh
-
-            remote_exit_code = submit_over_ssh(args, config_path, selector, console)
-            if remote_exit_code is not None:
-                restore_console()
-                sys.exit(remote_exit_code)
+            ssh_submission = remote.submission_from_args(args, config_path, selector)
         with (
             contextlib.nullcontext() if config_path.is_dir() else _report.item(recipe_path=str(config_path)),
             materialize_config_path(
-                config_path, overrides, pin_sources=args.command == "apply"
+                config_path,
+                overrides,
+                # The SSH target resolves source revisions itself, from the recipe as written.
+                pin_sources=args.command == "apply" and ssh_submission is None,
             ) as effective_config_path,
         ):
             if not effective_config_path.exists():
@@ -3110,8 +3176,15 @@ def _run():
                 logger.info("preflight skipped: srtslurm.yaml sets preflight: false")
             enforce_preflight = not (mock_mode or is_dry_run or no_preflight or cluster_preflight is False)
 
+            if ssh_submission is not None and is_dry_run:
+                remote.print_plan(ssh_submission, console)
+                # The dry-run below lists a sweep's points without checking them against the launcher.
+                validate_recipe(effective_config_path, selector=selector, force_sweep=args.sweep)
+
+            if ssh_submission is not None and not is_dry_run:
+                submit_over_ssh(ssh_submission, effective_config_path, force_sweep=args.sweep, serve_only=serve_only)
             # Handle directory input
-            if effective_config_path.is_dir():
+            elif effective_config_path.is_dir():
                 if serve_only:
                     raise InvocationError("--serve-only expects a single config file, not a directory")
                 if render_dir is not None:

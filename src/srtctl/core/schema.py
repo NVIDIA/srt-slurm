@@ -733,8 +733,12 @@ class SSHConfig:
     workdir: str
     # Remote Python 3.10+ used for the dependency-free job supervisor.
     python: str = "python3"
-    # Remote uv executable used to run srtctl from workdir.
+    # Remote uv executable used to run srtctl from workdir. When it is not on the SSH session's PATH, the
+    # checkout's bin/ and ~/.local/bin are searched too.
     uv: str = "uv"
+    # Seconds `srtctl remote stop` gives the job to shut down on its own (engines, telemetry flush,
+    # host_setup.teardown) before the supervisor terminates every process the job started.
+    stop_timeout_seconds: float = 900.0
 
     Schema: ClassVar[type[Schema]] = Schema
 
@@ -746,6 +750,8 @@ class SSHConfig:
         for name, value in (("python", self.python), ("uv", self.uv)):
             if not value or "\0" in value or "\n" in value:
                 raise ValueError(f"ssh.{name} must name one executable, not an empty value")
+        if not _is_finite_positive(self.stop_timeout_seconds):
+            raise ValueError(f"ssh.stop_timeout_seconds must be finite and > 0, got {self.stop_timeout_seconds!r}")
 
 
 @dataclass

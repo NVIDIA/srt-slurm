@@ -3,7 +3,6 @@
 
 """Tests for dry-run config details display (mounts, env vars)."""
 
-import io
 import os
 import re
 import tempfile
@@ -18,21 +17,69 @@ from srtctl.cli import remote, submit
 from srtctl.cli.submit import show_config_details
 from srtctl.core.schema import SrtConfig
 
+SSH_RECIPE = {
+    "schema": 2,
+    "name": "ssh-job",
+    "model": {"path": "/only/on/remote", "container": "/only/on/remote/image.sqsh", "precision": "fp8"},
+    "resources": {"gpu_type": "h100", "gpus_per_node": 1},
+    "frontend": {"type": "vllm", "enable_multiple_frontends": False},
+    "engine": "vllm",
+    "roles": {"agg": {"nodes": 1, "workers": 1, "gpus": 1}},
+    "extra_mount": ["/only/on/remote/data:/data"],
+    "environment": {"MARKER_ENV": "marker-value"},
+    "benchmark": {"type": "manual"},
+}
 
-def test_ssh_dry_run_is_offline_and_defers_remote_filesystem_checks(tmp_path, monkeypatch):
+
+def _ssh_dry_run(tmp_path, monkeypatch, capsys, recipe_text: str, *args: str) -> tuple[int, str]:
+    """``srtctl dry-run`` with an SSH target configured, failing on any connection."""
     cluster = tmp_path / "cluster.yaml"
-    cluster.write_text("launcher: host\nssh:\n  host: gpu-box\n  workdir: /remote/repo\n")
+    cluster.write_text("launcher: host\ncluster: lab\nssh:\n  host: gpu-box\n  workdir: /remote/repo\n")
     monkeypatch.setenv("SRTSLURM_CONFIG", str(cluster))
+    monkeypatch.setenv("COLUMNS", "200")
+    monkeypatch.chdir(tmp_path)
     recipe = tmp_path / "recipe.yaml"
-    recipe.write_text("model: {path: /only/on/remote, container: /only/on/remote/image.sqsh}\n")
-    args = submit.build_parser().parse_args(["dry-run", "-f", str(recipe)])
-    stream = io.StringIO()
+    recipe.write_text(recipe_text)
+    monkeypatch.setattr("sys.argv", ["srtctl", "dry-run", "-f", str(recipe), *args])
+    code = 0
     with patch.object(remote.subprocess, "run", side_effect=AssertionError("dry-run connected")):
-        assert remote.submit_over_ssh(args, recipe, None, Console(file=stream)) == 0
-    assert "gpu-box" in stream.getvalue() and "/remote/repo" in stream.getvalue()
-    assert "no connection" in stream.getvalue()
-    assert "existing host launcher using the remote environment" in stream.getvalue()
+        try:
+            submit.main()
+        except SystemExit as exc:
+            code = exc.code
+    return code, capsys.readouterr().out
+
+
+def test_ssh_dry_run_prints_the_plan_and_the_normal_dry_run_offline(tmp_path, monkeypatch, capsys):
+    code, out = _ssh_dry_run(tmp_path, monkeypatch, capsys, yaml.safe_dump(SSH_RECIPE), "--set", "name=renamed")
+    assert code == 0, out
+    # Where the job goes, and what is sent there.
+    assert "gpu-box" in out and "/remote/repo" in out and "no connection" in out
+    assert "--set name=renamed" in out
+    assert "Cluster settings sent: launcher, cluster" in out
+    # The usual dry-run: job script, mounts and environment, with paths that exist only on the target.
+    assert "Generated sbatch Script" in out and "srtctl.cli.do_sweep" in out
+    assert "/only/on/remote/data" in out and "MARKER_ENV" in out and "renamed" in out
     assert not (tmp_path / "outputs").exists()
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"benchmrak": {}}, "benchmrak"),
+        ({"roles": {"agg": {"nodes": 2, "workers": 1, "gpus": 2}}}, "runs on one machine"),
+        ({"roles": {"agg": {"nodes": 2, "workers": 1, "gpus": 2}}, "sweep": {"n": [1]}}, "runs on one machine"),
+    ],
+    ids=["unknown-key", "two-nodes", "two-node-sweep"],
+)
+def test_ssh_dry_run_fails_on_an_invalid_recipe(tmp_path, monkeypatch, capsys, change, message):
+    code, out = _ssh_dry_run(tmp_path, monkeypatch, capsys, yaml.safe_dump({**SSH_RECIPE, **change}))
+    assert code == 1 and "recipe_invalid" in out and message in out
+
+
+def test_ssh_dry_run_fails_on_invalid_yaml(tmp_path, monkeypatch, capsys):
+    code, out = _ssh_dry_run(tmp_path, monkeypatch, capsys, "{{{ not yaml")
+    assert code == 1 and "recipe_invalid" in out
 
 
 # Minimal valid config (2.0 layout) that all tests build on

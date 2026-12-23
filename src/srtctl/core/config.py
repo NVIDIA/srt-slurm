@@ -22,7 +22,12 @@ from typing import Any
 import yaml
 from ruamel.yaml.comments import CommentedMap
 
-from srtctl.contract.failures import InvocationError, RecipeInvalidError, UnsupportedRecipeSchemaError
+from srtctl.contract.failures import (
+    ClusterConfigError,
+    InvocationError,
+    RecipeInvalidError,
+    UnsupportedRecipeSchemaError,
+)
 from srtctl.ports import validate_port_bases
 
 from .lockfile import verify_lock_integrity
@@ -57,35 +62,47 @@ def find_cluster_config_path() -> Path | None:
     return None
 
 
+def read_cluster_config() -> dict[str, Any] | None:
+    """The srtslurm.yaml keys as written, without schema defaults; None when there is no file or it is empty.
+
+    Raises:
+        ClusterConfigError: The file exists but cannot be read or is not a YAML mapping.
+    """
+    path = find_cluster_config_path()
+    if path is None:
+        return None
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, yaml.YAMLError) as e:
+        raise ClusterConfigError(f"Cannot read cluster config {path}: {e}") from e
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ClusterConfigError(f"Invalid cluster config {path}: expected a mapping, got {type(raw).__name__}")
+    return raw
+
+
 def load_cluster_config() -> dict[str, Any] | None:
     """
     Load cluster configuration from srtslurm.yaml if it exists.
 
-    Returns None if file doesn't exist (graceful degradation). Invalid SSH
-    configuration raises rather than silently falling back to local execution.
+    Returns None if the file doesn't exist or sets nothing. A file that cannot be
+    loaded raises: running without it would fall back to the default launcher, and so
+    start on Slurm, or on this machine, a job meant for another one.
+
+    Raises:
+        ClusterConfigError: The file exists but is not valid YAML or fails validation.
     """
-    cluster_config_path = find_cluster_config_path()
-    if not cluster_config_path:
+    raw_config = read_cluster_config()
+    if raw_config is None:
         return None
-
-    raw_config: Any = None
+    schema = ClusterConfig.Schema()
     try:
-        with open(cluster_config_path) as f:
-            raw_config = yaml.safe_load(f)
-
-        # Validate with marshmallow schema
-        schema = ClusterConfig.Schema()
         validated = schema.load(raw_config)
-        logger.debug(f"Loaded cluster config from {cluster_config_path}")
-
-        # Dump back to dict for compatibility
-        return schema.dump(validated)
     except Exception as e:
-        # An invalid SSH target must never turn an intended remote apply into a local job.
-        if isinstance(raw_config, dict) and raw_config.get("ssh") is not None:
-            raise ValueError(f"Invalid SSH cluster config {cluster_config_path}: {e}") from e
-        logger.warning(f"Failed to load or validate srtslurm.yaml: {e}")
-        return None
+        raise ClusterConfigError(f"Invalid cluster config {find_cluster_config_path()}: {e}") from e
+    # Dump back to dict for compatibility
+    return schema.dump(validated)
 
 
 # Keys whose string values name a container image. Any such leaf anywhere in a

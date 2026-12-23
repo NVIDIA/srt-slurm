@@ -180,6 +180,7 @@ model_paths:
 # ssh:
 #   host: gpu-box
 #   workdir: /home/user/srt-slurm
+# default_bash_preamble: 'export PATH=/path/to/venv/bin:$PATH'  # where the engine is on that machine
 # See docs/cluster-config.md#host-jobs-over-ssh for remote paths and lifecycle.
 
 # Usage:

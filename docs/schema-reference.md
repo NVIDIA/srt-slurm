@@ -948,4 +948,5 @@ Run a complete host-mode job on one passwordless SSH target.
 | `host` | str | required | SSH destination, such as an alias in ~/.ssh/config or user@hostname. |
 | `workdir` | str | required | Existing remote srt-slurm checkout, with launcher: host support; absolute or ~/relative. |
 | `python` | str | `'python3'` | Remote Python 3.10+ used for the dependency-free job supervisor. |
-| `uv` | str | `'uv'` | Remote uv executable used to run srtctl from workdir. |
+| `uv` | str | `'uv'` | Remote uv executable used to run srtctl from workdir. When it is not on the SSH session's PATH, the checkout's bin/ and ~/.local/bin are searched too. |
+| `stop_timeout_seconds` | float | `900.0` | Seconds `srtctl remote stop` gives the job to shut down on its own (engines, telemetry flush, host_setup.teardown) before the supervisor terminates every process the job started. |

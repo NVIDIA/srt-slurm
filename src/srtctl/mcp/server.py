@@ -128,7 +128,8 @@ def submit_job(
 
     On failure, `errors` holds the failure records and `accepted` the IDs of jobs Slurm accepted anyway;
     check them before retrying. After a timeout `accepted` lists only the IDs printed before it, so an empty
-    list there does not mean no job was accepted.
+    list there does not mean no job was accepted. When srtslurm.yaml sets ssh, the job runs on that machine and
+    has an ssh_job_id instead of a slurm_job_id: use `srtctl remote status|logs|stop <ssh_job_id>` for it.
     """
     return job_tools.submit_job(
         config_path,

@@ -4,6 +4,10 @@
 
 Every launch goes through `srtctl.core.slurm.start_srun_process` with a `step_name`. A module that imports it (or `get_hostname_ip`, `wait_for_health`, `wait_for_http_endpoints`) by name must also be patched in `src/srtctl/mock.py`, or the mock orchestrator and the launch snapshots will try to reach a real cluster.
 
+## SSH targets
+
+With `ssh` in `srtslurm.yaml` the whole job runs on that machine: `cli/remote.py` is the client, and `runtime_scripts/ssh_job.py` is sent to the target, where only the standard library is available. Every command that starts a job goes through `submit_over_ssh` in `cli/submit.py`, which validates the recipe here before it connects; `submit_with_orchestrator` refuses to start anything on this machine while `ssh` is set. Send the target only the cluster keys the user wrote (`read_cluster_config`), never the schema's dump: an older srtctl there rejects keys it does not know.
+
 ## Host Setup
 
 `host_setup` runs commands on each node's **bare host, outside the container**, before any

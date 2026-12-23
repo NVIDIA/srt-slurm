@@ -896,8 +896,13 @@
         },
         "uv": {
           "type": "string",
-          "description": "Remote uv executable used to run srtctl from workdir.",
+          "description": "Remote uv executable used to run srtctl from workdir. When it is not on the SSH session's PATH, the checkout's bin/ and ~/.local/bin are searched too.",
           "default": "uv"
+        },
+        "stop_timeout_seconds": {
+          "type": "number",
+          "description": "Seconds `srtctl remote stop` gives the job to shut down on its own (engines, telemetry flush, host_setup.teardown) before the supervisor terminates every process the job started.",
+          "default": 900.0
         }
       },
       "description": "Run a complete host-mode job on one passwordless SSH target.",

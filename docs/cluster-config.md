@@ -146,6 +146,8 @@ launcher: host
 ssh:
   host: gpu-box
   workdir: /home/user/srt-slurm
+# Where the target's vllm (or sglang, ...) is installed; a non-interactive SSH session does not find it itself.
+default_bash_preamble: 'export PATH=/path/to/venv/bin:$PATH'
 ```
 
 `host` is an OpenSSH destination (an alias from `~/.ssh/config` or
@@ -159,26 +161,42 @@ for supervision and `uv`. Submission invokes the existing host-mode `srtctl appl
 on that checkout, using the remote SSH session's environment. Engine and benchmark
 tools, recipe setup hooks and dependency requirements behave exactly as in local
 host mode. There is no separate SSH virtualenv or package configuration. The `uv`
-job environment uses Python 3.12, as local host jobs do. `ssh.python` and `ssh.uv`
-select executables when they are not on the remote SSH session's `PATH`. The
-checkout is used in place, without fetching, resetting or copying source from
-the submitting machine.
+job environment uses Python 3.12, as local host jobs do. The checkout is used in
+place, without fetching, resetting or copying source from the submitting machine.
+
+A non-interactive SSH session reads no login profile, and most `~/.bashrc` files
+return early in one, so its `PATH` is often only `/usr/local/bin:/usr/bin:/bin`.
+Two things follow:
+
+- `uv` is looked up on that `PATH`, then in the checkout's `bin/` and in
+  `~/.local/bin`, where its installer puts it. Set `ssh.uv` to a path when it is
+  elsewhere, and `ssh.python` when `python3` is missing or older than 3.10.
+- An engine installed in a virtualenv is not found (`vllm: not found`, exit 127)
+  unless `default_bash_preamble` puts it on `PATH`, as above. The preamble runs
+  before every process of the job, so the benchmark client finds it too. Check what
+  the session sees with `ssh gpu-box 'echo $PATH'`.
 
 ```bash
 srtctl dry-run -f examples/host/vllm-agg-1gpu.yaml
 srtctl apply -f examples/host/vllm-agg-1gpu.yaml --json
 ```
 
-The dry-run prints the target, remote checkout, environment and output plan
-without connecting or creating remote files. Apply transfers that one recipe
-and the effective cluster configuration into a private remote submission
-directory. Recipe overrides, selectors, sweeps, tags, `--serve-only` and
-`--no-preflight` are forwarded as arguments. Directory submissions are not
-supported. Model resolution, source pinning, preflight and setup checks take
-place remotely, so a laptop need not have the remote model or binary paths.
-The `preflight`, `render` and `cache-inputs` subcommands are not supported with
-an SSH target; they require local execution. Only the recipe and configuration
-are transferred: models, mounts, setup
+The dry-run prints where the job would go and what would be sent, then the usual
+dry-run of the recipe: resolved configuration, mounts, environment and job script.
+It neither connects nor creates remote files. The script it shows is rendered with
+this machine's checkout and output paths; the target renders its own. `apply`
+validates the recipe and the host launcher's limits (with `--serve-only` taken into
+account) the same way before it connects, so a typo or an unsupported recipe fails
+here with exit code 1 and nothing is sent.
+
+Apply transfers that one recipe and the keys you wrote in `srtslurm.yaml` into a
+private remote submission directory. Recipe overrides, selectors, sweeps, tags,
+`--serve-only` and `--no-preflight` are forwarded as arguments. Directory and stdin
+submissions and `--mock` are not supported. Model resolution, source pinning,
+preflight and setup checks take place remotely, so a laptop need not have the
+remote model or binary paths. The `preflight`, `render` and `cache-inputs`
+subcommands are not supported with an SSH target; they require local execution.
+Only the recipe and configuration are transferred: models, mounts, setup
 scripts and other referenced files must already exist on the target. All paths
 except the local `-f` recipe refer to the remote machine; relative output paths
 are relative to `ssh.workdir`.
@@ -187,12 +205,20 @@ srtctl does not copy the local process environment or authentication secrets int
 the request; your OpenSSH settings still apply. Configure authentication for
 gated models or reporting on the target, and keep credentials
 out of recipe and cluster YAML, which are saved with the job. The remote copy
-of the cluster configuration clears `ssh` to avoid recursive dispatch and sets
-`srtctl_root` to the resolved remote checkout.
+of the cluster configuration omits `ssh` to avoid recursive dispatch and sets
+`srtctl_root` to the resolved remote checkout. The target's srtctl must load that
+copy with `launcher: host`. If its version rejects a key, the job fails with the
+reason in its log and never runs under another launcher.
 
 Apply returns an `ssh-<id>` once the detached supervisor starts. This acknowledges
-submission, not model readiness or benchmark success; validation or startup
-failures are recorded in status and logs. Jobs continue after the SSH connection
+submission, not model readiness or benchmark success; remote preflight or startup
+failures are recorded in status and logs. With `--json`, that is one `accepted`
+[record](cli.md#machine-readable-output-json) with `ssh_job_id`, `ssh_host` and the
+remote `output_dir` and `log_file`. An error during submission also names the ID: when
+the connection drops or times out the job may have started, so check
+`srtctl remote status <ssh-id>` before you retry. Interactive mode (`srtctl` without
+arguments) submits to the target as well, and nothing starts a job on the submitting
+machine while `ssh` is set. Jobs continue after the SSH connection
 or local terminal closes. Use the same SSH cluster configuration to manage them:
 
 ```bash
@@ -202,21 +228,44 @@ srtctl remote logs ssh-0123456789abcdef0123456789abcdef --follow
 srtctl remote stop ssh-0123456789abcdef0123456789abcdef
 ```
 
-List and status return JSON with state, exit code and remote output/log paths.
-Logs reads the saved apply output; Ctrl+C stops following without stopping the
-job. Stop requests graceful Ctrl+C handling from the remote supervisor: the
-host orchestrator cleans up the engine groups and runs teardown. The supervisor
-allows 180 seconds, then kills the apply process group and marks a timeout as
-failed; inspect the target for surviving processes in that case. A missing
-supervisor heartbeat is reported as `unknown`, never as a successful stop, and
-stop does not signal a PID from a stale status file.
+List and status return JSON with the recipe name, state, exit code and remote
+output/log paths. Logs reads the saved apply output; Ctrl+C stops following without
+stopping the job.
+
+Stop asks the remote supervisor for the graceful shutdown Ctrl+C gives a local job:
+the host orchestrator stops the engines and services, flushes telemetry and runs
+`host_setup.teardown`. The supervisor repeats the signal every two seconds, since an
+orchestrator that is still starting ignores it. A job that has not ended after
+`ssh.stop_timeout_seconds` (default 900) is forced to: the supervisor terminates the
+engines and services first, gives the orchestrator a last few seconds to finish, then
+kills it. The job is then `failed` with an error that says so and lists any process
+group it could not stop. Raise the timeout when a clean shutdown takes longer, for
+example with large Nsight Systems reports.
+
+A supervisor whose heartbeat is more than ten seconds old is reported as `unknown`,
+never as stopped. Stop then still leaves its request, for a supervisor that was only
+slow, but cannot confirm it. It never signals a PID from a stale status file, so
+inspect the target for surviving processes.
+
+Each submission starts at once: the points of one sweep run one after another, but
+nothing queues separate submissions. Two jobs on the same target at the same time use
+the same ports and, unless their recipes name different GPUs, the same GPUs. Check
+`srtctl remote list` before you submit another.
+
+A target whose `systemd-logind` sets `KillUserProcesses=yes` (the default is `no`)
+kills the job when the submitting connection closes, and its heartbeat goes stale. Have
+an administrator add the user to `KillExcludeUsers=` in `logind.conf`;
+`loginctl enable-linger` alone does not protect a process an SSH session started. It
+does help with `RemoveIPC=yes`, which deletes a user's shared memory, which engines use
+between their processes, after the last session ends: run `loginctl enable-linger <user>`
+on the target if engines fail after you disconnect.
 
 Submission records and the aggregate log are under
 `<ssh.workdir>/outputs/ssh/<ssh-id>/`. By default the underlying host jobs write
 their usual output directories under its `runs/` subdirectory; `--output` or
 the cluster's `output_dir` overrides that destination on the remote machine.
-The Slurm dashboard and MCP job tools do not list these submissions; use the
-`remote` commands. To call the server from your laptop, use a reachable server
+The Slurm dashboard does not list these submissions, and the MCP job tools answer for
+them with the `srtctl remote` command to run; use the `remote` commands. To call the server from your laptop, use a reachable server
 address or an SSH port forward; remote benchmarks use the target's loopback
 address.
 
@@ -225,7 +274,7 @@ A copyable cluster configuration is in
 
 ### Running without `srtslurm.yaml`
 
-`srtslurm.yaml` is optional. A recipe can be fully self-sustaining as long as it supplies everything the cluster yaml would otherwise provide:
+`srtslurm.yaml` is optional, but one that exists must load: srtctl refuses to run with a file that is not valid YAML or has an unknown key, instead of ignoring it and its `launcher`. Without the file, a recipe can be fully self-sustaining as long as it supplies everything the cluster yaml would otherwise provide:
 
 - Set `slurm.account`, `slurm.partition`, and `slurm.time_limit` directly in the recipe (no `default_*` fallback).
 - Use absolute paths for `model.path`, `model.container`, and any other container fields; alias resolution is a no-op without the yaml's `containers:` / `model_paths:` maps.

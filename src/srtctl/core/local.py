@@ -328,12 +328,11 @@ class LocalLauncher(Launcher):
                         log.write(line)
                         log.flush()
                         sys.stderr.write(line)
-                    break
+                    return proc.wait()
                 except KeyboardInterrupt:
                     # Ctrl+C also reached the orchestrator (same process group); keep
-                    # streaming while it cleans up.
+                    # streaming while it cleans up. It may be sent again at any point.
                     continue
-            return proc.wait()
 
     # -- validation ----------------------------------------------------------
 
