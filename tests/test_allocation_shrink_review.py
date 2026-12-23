@@ -346,6 +346,24 @@ def test_a_signal_during_cleanup_lets_it_finish(restore_signal_handlers: None) -
     assert registry.received_signal == "SIGINT" and recorded == ["SIGINT"]
 
 
+def test_a_signal_during_the_final_cleanup_still_fails_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, restore_signal_handlers: None
+) -> None:
+    """The cleanup and post-processing finish, and the job reports the termination rather than success."""
+    stop_registered = ProcessRegistry._stop_registered
+
+    def signalled(self: ProcessRegistry) -> None:
+        signal.raise_signal(signal.SIGTERM)
+        stop_registered(self)
+
+    with patch.object(ProcessRegistry, "_stop_registered", signalled):
+        sweep = _run_sweep(tmp_path, monkeypatch, release=None)
+    assert sweep.system_exit is None and sweep.exit_code == 1
+    assert sweep.events[sweep.only("run_postprocess")][1]["kwargs"]["received_signal"] == "SIGTERM"
+    assert sweep.events[sweep.only("report_completed")][1] == 1
+    assert '"terminated"' in (sweep.log_dir / "failures.jsonl").read_text().lower()
+
+
 @pytest.mark.skipif(not hasattr(signal, "SIGHUP"), reason="SIGHUP is POSIX-only")
 def test_an_ignored_sighup_stays_ignored(restore_signal_handlers: None) -> None:
     """``nohup srtctl apply ... &`` must keep the job running after logout."""

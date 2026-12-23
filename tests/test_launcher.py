@@ -459,6 +459,7 @@ class TestContainerPaths:
                 "export LOG='/home/me/outputs/7/logs/x' && cat \"/home/me/outputs/7/logs/y\"",
             ),
             ("tee $(ls /logs)", "tee $(ls /home/me/outputs/7/logs)"),
+            ("curl -d @/logs/x", "curl -d @/home/me/outputs/7/logs/x"),
         ],
     )
     def test_container_paths_become_host_paths(self, text, expected):
@@ -481,6 +482,15 @@ class TestContainerPaths:
     def test_a_rewritten_path_is_not_rewritten_again(self):
         paths = ContainerPaths({Path("/srv/model"): Path("/model"), Path("/x/model"): Path("/srv")})
         assert paths.to_host("/model /srv") == "/srv/model /x/model"
+
+    @pytest.mark.parametrize("options", ["ro", "rw", "ro,rslave"])
+    def test_mount_options_are_not_part_of_the_container_path(self, options):
+        paths = ContainerPaths({Path("/scratch/ds"): Path(f"/data:{options}")})
+        assert paths.to_host("--dataset /data/x.json --root=/data") == "--dataset /scratch/ds/x.json --root=/scratch/ds"
+
+    def test_a_directory_mounted_at_its_own_path_stays_itself_below_another_mount(self):
+        paths = ContainerPaths({Path("/scratch/ds"): Path("/data"), Path("/data/cache"): Path("/data/cache")})
+        assert paths.to_host("/data/x /data/cache/y /data/cached") == "/scratch/ds/x /data/cache/y /scratch/ds/cached"
 
     def test_no_mounts_leave_text_unchanged(self):
         assert ContainerPaths(None).to_host("/logs/x") == "/logs/x"
@@ -537,20 +547,35 @@ class TestHostCommand:
             "/repo/configs/nats.conf",
         ]
 
-    def test_exported_env_and_workdir_are_rewritten(self, host, cluster, caplog):
+    def test_exported_env_and_workdir_are_rewritten(self, host, cluster, caplog, tmp_path):
         cluster(launcher="host")
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
         spec = LaunchSpec(
             command=["true"],
-            container_mounts={Path("/gha/workspace"): Path("/infmax-workspace")},
+            container_mounts={workspace: Path("/infmax-workspace")},
             srun_export_env={"RESULTS": "/infmax-workspace/results"},
             srun_options={"container-workdir": "/infmax-workspace", "mem": "0", "gres": "gpu:1"},
         )
         with caplog.at_level("WARNING"):
             _, env, cwd = host.host_command(spec)
-        assert env["RESULTS"] == "/gha/workspace/results"
-        assert cwd == "/gha/workspace"
-        warnings = [r.getMessage() for r in caplog.records if "ignores srun_options" in r.getMessage()]
-        assert warnings == ["launcher: host ignores srun_options gres"]
+        assert env["RESULTS"] == f"{workspace}/results"
+        assert cwd == str(workspace)
+        assert [r.getMessage() for r in caplog.records] == ["launcher: host ignores srun_options gres"]
+
+    @pytest.mark.parametrize("image", ["vllm/vllm-openai:v0.11.0", None])
+    def test_a_workdir_only_the_image_has_falls_back_with_one_warning(self, image, host, cluster, caplog, tmp_path):
+        """The launch starts where it would without the option: the scratch directory, or the orchestrator's."""
+        cluster(launcher="host")
+        workdir = f"{tmp_path}/only-in-the-image"
+        spec = LaunchSpec(
+            command=["true"], container_image=image, srun_options={"container-workdir": workdir, "mem": "0"}
+        )
+        with caplog.at_level("WARNING"):
+            cwds = [host.host_command(spec)[2] for _ in range(2)]
+        assert cwds == [str(host.scratch_dir()) if image else None] * 2
+        (warning,) = [r.getMessage() for r in caplog.records]
+        assert f"container-workdir: {workdir}" in warning and "extra_mount" in warning
 
     def test_bash_wrapper_matches_slurm_without_mounts(self, cluster):
         cluster(default_bash_preamble="ulimit -n 4096")
@@ -698,6 +723,45 @@ class TestHostProcesses:
         assert proc.wait(timeout=10) == 0
         assert (logs / "marker").read_text().strip() == "hello world"
         assert out.read_text().strip() == "done"
+
+    def test_a_read_only_mount_reaches_its_host_directory(self, host, cluster, tmp_path):
+        """``extra_mount: ["<host>:/srt-test-data:ro"]``."""
+        cluster(launcher="host")
+        dataset = tmp_path / "ds"
+        dataset.mkdir()
+        (dataset / "x.txt").write_text("rows\n")
+        out = tmp_path / "cat.out"
+        proc = host.launch(
+            LaunchSpec(
+                command=["cat", "/srt-test-data/x.txt"],
+                container_mounts={dataset: Path("/srt-test-data:ro")},
+                output=str(out),
+            )
+        )
+        assert proc.wait(timeout=10) == 0, out.read_text()
+        assert out.read_text() == "rows\n"
+
+    def test_a_workdir_only_the_image_has_does_not_stop_the_launch(self, host, cluster, tmp_path):
+        cluster(launcher="host")
+        out = tmp_path / "pwd.out"
+        proc = host.launch(
+            LaunchSpec(
+                command=["pwd", "-P"],
+                container_image="ignored:1",
+                srun_options={"container-workdir": "/srt-test-only-in-the-image"},
+                output=str(out),
+            )
+        )
+        assert proc.wait(timeout=10) == 0
+        assert out.read_text().strip() == os.path.realpath(host.scratch_dir())
+
+    def test_a_signal_handler_can_use_the_launcher_its_thread_was_using(self, host, cluster):
+        """The handler cleans up on the main thread, which the signal may have caught inside the launcher."""
+        cluster(launcher="host")
+        with host._lock:
+            assert host._lock.acquire(blocking=False)
+            host._lock.release()
+            assert host.list_step_ids() == {}
 
     def test_paths_a_shell_would_split_still_work(self, host, cluster, tmp_path):
         cluster(launcher="host")
@@ -893,6 +957,38 @@ class TestHostValidation:
         assert any("set reporting.ai_analysis.enabled: false" in p for p in problems)
         cluster(launcher="host", reporting={"ai_analysis": {"enabled": False}})
         assert HostLauncher().validate(_config(tmp_path, SINGLE_NODE_DISAGG)) == []
+
+    def test_s3_upload_is_rejected(self, tmp_path, cluster):
+        """It pip-installs awscli into the user's virtualenv, or fails after the run without one."""
+        reporting = {"s3": {"bucket": "logs"}}
+        cluster(launcher="host", reporting=reporting)
+        config = _config(tmp_path, SINGLE_NODE_DISAGG)
+        (problem,) = HostLauncher().validate(config)
+        assert "remove reporting.s3" in problem
+        cluster(launcher="docker", reporting=reporting)
+        assert DockerLauncher().validate(config) == []
+
+    def test_benchmarks_whose_script_needs_a_container_are_rejected(self, tmp_path, cluster):
+        cluster(launcher="host")
+        bench = {"type": "sa-bench", "isl": 128, "osl": 128, "concurrencies": [1]}
+        config = _config(tmp_path, {**SINGLE_NODE_DISAGG, "benchmark": bench})
+        (problem,) = HostLauncher().validate(config)
+        assert "benchmark.type: sa-bench" in problem and "/logs" in problem and "custom" in problem
+        assert DockerLauncher().validate(config) == []
+        # Serve-only never starts the benchmark.
+        assert HostLauncher().validate(config, serve_only=True) == []
+        for works in ({"type": "manual"}, {**bench, "type": "sglang-bench"}):
+            assert HostLauncher().validate(_config(tmp_path, {**SINGLE_NODE_DISAGG, "benchmark": works})) == []
+
+    def test_dry_run_refuses_a_container_only_benchmark_unless_serve_only(self, tmp_path, cluster):
+        from srtctl.cli.submit import submit_with_orchestrator
+
+        cluster(launcher="host")
+        bench = {"type": "sa-bench", "isl": 128, "osl": 128, "concurrencies": [1]}
+        config = _config(tmp_path, {**SINGLE_NODE_DISAGG, "benchmark": bench})
+        with pytest.raises(SrtFailure, match="(?s)cannot run under launcher: host.*sa-bench"):
+            submit_with_orchestrator(tmp_path / "recipe.yaml", config=config, dry_run=True)
+        submit_with_orchestrator(tmp_path / "recipe.yaml", config=config, dry_run=True, serve_only=True)
 
 
 def test_mock_sweep_under_host_launcher_places_everything_on_this_host(tmp_path, cluster):

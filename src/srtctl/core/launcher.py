@@ -209,8 +209,11 @@ class Launcher(ABC):
     def status_hint(self, job_id: str) -> str:
         """A command that shows whether ``job_id`` is still running."""
 
-    def validate(self, config: SrtConfig) -> list[str]:
-        """Reasons ``config`` cannot run under this launcher; empty when it can."""
+    def validate(self, config: SrtConfig, *, serve_only: bool = False) -> list[str]:
+        """Reasons ``config`` cannot run under this launcher; empty when it can.
+
+        ``serve_only``: the job keeps the endpoint up and never starts the recipe's benchmark.
+        """
         return []
 
     def setup_problems(self, srtctl_source: Path, config: SrtConfig | None) -> list[str]:

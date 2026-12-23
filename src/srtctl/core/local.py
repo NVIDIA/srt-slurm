@@ -112,7 +112,8 @@ class LocalLauncher(Launcher):
         self._steps: dict[str, _LocalStep] = {}
         # Every host process this launcher started, named or not, for stop_leftovers.
         self._groups: list[subprocess.Popen] = []
-        self._lock = threading.Lock()
+        # Reentrant: a signal handler cleans up on the main thread, which may already hold it.
+        self._lock = threading.RLock()
         self._counter = 0
         self._warned_srun_options: set[str] = set()
 
@@ -332,7 +333,7 @@ class LocalLauncher(Launcher):
 
     # -- validation ----------------------------------------------------------
 
-    def validate(self, config: SrtConfig) -> list[str]:
+    def validate(self, config: SrtConfig, *, serve_only: bool = False) -> list[str]:
         """What keeps a recipe off one machine: more nodes, Slurm-only layouts, multi-task MPI steps."""
         from srtctl.core.config import get_srtslurm_setting
 

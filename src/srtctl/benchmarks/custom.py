@@ -43,6 +43,8 @@ class CustomBenchmarkRunner(BenchmarkRunner):
 
     # BenchmarkConfig fields this runner reads (beyond the shared ones); see benchmark_config_fields().
     config_fields: ClassVar[frozenset[str]] = frozenset({"command", "container_image", "env"})
+    # The recipe's own command: what it writes and installs is up to its author.
+    runs_without_container: ClassVar[bool] = True
 
     @property
     def name(self) -> str:

@@ -22,7 +22,8 @@ script, the Dynamo install, a setup script) out of the machine; on the host ther
 no such boundary. ``host_environment`` hands every process the ``PATH`` of the shell
 that ran ``srtctl apply`` instead of srtctl's own, and stops ``pip`` from installing
 into a Python that is not a virtualenv, and ``HostLauncher.validate`` turns away the
-steps that would install outside Python altogether.
+steps that need the container: those that install into it, and bundled benchmark scripts
+that write to ``/logs`` themselves.
 """
 
 from __future__ import annotations
@@ -36,7 +37,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import threading
 from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -132,8 +132,8 @@ def _own_venv() -> str | None:
 
 
 # A container path starts a value or follows one of these: whitespace, a quote, or shell/flag
-# punctuation (`--model=/model`, `PATH=/configs:$PATH`, `$(cat /logs/x)`).
-_NOT_PATH_START = r"""[^\s"'`=:,;(\[{<>|&]"""
+# punctuation (`--model=/model`, `PATH=/configs:$PATH`, `$(cat /logs/x)`, `curl -d @/logs/x`).
+_NOT_PATH_START = r"""[^\s"'`=:,;(\[{<>|&@]"""
 
 
 class ContainerPaths:
@@ -142,18 +142,19 @@ class ContainerPaths:
     A container path is rewritten wherever it appears as a whole path, on its own or
     as the start of a longer one (``/logs`` and ``/logs/x``), inside any argument,
     including a ``bash -c`` script. It is left alone inside a longer path segment
-    (``/models``, ``/data/logs``) or a URL (``http://host:8000/model``). Mounts whose
-    container path is the host path, or ``/``, need no rewriting.
+    (``/models``, ``/data/logs``) or a URL (``http://host:8000/model``). The longest mounted
+    path wins, so a directory mounted at its own path stays itself below another mount's
+    container path. Mount options (``/data:ro``) belong to the bind mount and are no part of
+    the path; nothing enforces them here. A mount at ``/`` is not rewritten.
     """
 
     def __init__(self, mounts: Mapping[Path, Path] | None) -> None:
         self._host: dict[str, str] = {}
         for host, container in (mounts or {}).items():
-            container_path = Path(container).as_posix()
-            host_path = Path(host).as_posix()
-            if container_path in ("", "/") or container_path == host_path:
+            container_path = Path(str(container).partition(":")[0]).as_posix()
+            if container_path == "/" or not container_path.startswith("/"):
                 continue
-            self._host[container_path] = host_path
+            self._host[container_path] = Path(host).as_posix()
         self._pattern: re.Pattern[str] | None = None
         if self._host:
             alternatives = "|".join(re.escape(c) for c in sorted(self._host, key=len, reverse=True))
@@ -182,8 +183,8 @@ class HostLauncher(LocalLauncher):
         super().__init__()
         self._ignored_images: set[str] = set()
         self._aliases: dict[str, Path] = {}
+        self._missing_workdirs: set[str] = set()
         self._scratch_dir: Path | None = None
-        self._scratch_lock = threading.Lock()
 
     def _at_exit(self) -> None:
         super()._at_exit()
@@ -198,7 +199,7 @@ class HostLauncher(LocalLauncher):
         have run in a container starts: outside the srt-slurm checkout the orchestrator
         runs in, where a step's ``uv`` would find srtctl's own ``.venv``.
         """
-        with self._scratch_lock:
+        with self._lock:
             if self._scratch_dir is None:
                 base = Path(tempfile.gettempdir())
                 if _SHELL_UNSAFE.search(base.as_posix()):
@@ -247,14 +248,36 @@ class HostLauncher(LocalLauncher):
             cmd = ["bash", "-c", 'exec -- "$@"', "bash", *cmd]
         env = host_environment(os.environ, _own_venv())
         env.update({key: paths.to_host(value) for key, value in (spec.srun_export_env or {}).items()})
+        return cmd, env, self._working_directory(spec, paths)
+
+    def _working_directory(self, spec: LaunchSpec, paths: ContainerPaths) -> str | None:
+        """The recipe's ``container-workdir`` on this host, or where ``spec`` starts without one.
+
+        Without one, a launch that would have run in a container starts in the job's scratch
+        directory, and srtctl's own host commands (None) where an srun step on the bare node
+        would. A ``container-workdir`` that names a directory only the image has
+        (``/workspace``) falls back to the same place: like the image itself it does not
+        exist here, and ``Popen`` would raise on it inside the orchestrator.
+        """
         workdir = self._container_workdir(spec)
         if workdir:
-            cwd: str | None = paths.to_host(workdir)
-        elif spec.container_image:
-            cwd = str(self.scratch_dir())
-        else:
-            cwd = None  # srtctl's own host commands start where an srun step on the bare node would
-        return cmd, env, cwd
+            host_workdir = paths.to_host(workdir)
+            if os.path.isdir(host_workdir) and os.access(host_workdir, os.X_OK):
+                return host_workdir
+        default = str(self.scratch_dir()) if spec.container_image else None
+        if workdir:
+            with self._lock:
+                first = workdir not in self._missing_workdirs
+                self._missing_workdirs.add(workdir)
+            if first:
+                logger.warning(
+                    "launcher: host has no directory %s for srun_options container-workdir: %s; starting in %s. "
+                    "Mount a host directory there (extra_mount) or remove the option",
+                    host_workdir,
+                    workdir,
+                    f"{default}, which is removed when the job ends" if default else "the orchestrator's directory",
+                )
+        return default
 
     def launch(self, spec: LaunchSpec) -> subprocess.Popen:
         self._check_single_host(spec)
@@ -283,12 +306,23 @@ class HostLauncher(LocalLauncher):
         # every other process of the job is its descendant.
         return f"ps -A -o pid,ppid,etime,command | grep -F -- {shlex.quote(job_id)} | grep -v grep"
 
-    def validate(self, config: SrtConfig) -> list[str]:
-        """The single-machine checks, plus the steps that would install into this machine rather than a container."""
+    def validate(self, config: SrtConfig, *, serve_only: bool = False) -> list[str]:
+        """The single-machine checks, plus the steps that need a container.
+
+        Those would install into this machine, or write to a container path inside a script.
+        """
+        from srtctl.benchmarks import get_runner_class
         from srtctl.core.config import get_srtslurm_setting
         from srtctl.core.schema import installs_dynamo
 
-        errors = super().validate(config)
+        errors = super().validate(config, serve_only=serve_only)
+        runner = None if serve_only else get_runner_class(config.benchmark.type)
+        if runner is not None and not runner.runs_without_container:
+            errors.append(
+                f"benchmark.type: {config.benchmark.type} runs a script written for a container: it uses fixed paths "
+                "such as /logs, which launcher: host cannot mount, and may install its own tools. Use benchmark.type: "
+                "custom with a command that takes its output directory as an argument (see examples/host/), or manual"
+            )
         if installs_dynamo(config):
             errors.append(
                 "frontend.type: dynamo installs ai-dynamo into the worker's Python before it starts "
@@ -302,6 +336,12 @@ class HostLauncher(LocalLauncher):
             errors.append(
                 "reporting.ai_analysis installs Claude Code and the GitHub CLI into your home directory "
                 "with curl, which launcher: host does not do; set reporting.ai_analysis.enabled: false"
+            )
+        if isinstance(reporting, dict) and reporting.get("s3"):
+            errors.append(
+                "reporting.s3 runs `pip install awscli` after the benchmark, which under launcher: host changes the "
+                "virtualenv your engine runs from, or fails without one; remove reporting.s3 from srtslurm.yaml and "
+                "upload outputs/<job_id>/logs yourself"
             )
         return errors
 

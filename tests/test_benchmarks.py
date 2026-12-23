@@ -3,6 +3,8 @@
 
 """Tests for benchmark runners."""
 
+import re
+
 import pytest
 
 from srtctl.benchmarks import get_runner, list_benchmarks
@@ -35,6 +37,22 @@ class TestBenchmarkRegistry:
         """Raises ValueError for unknown benchmark type."""
         with pytest.raises(ValueError, match="Unknown benchmark type"):
             get_runner("nonexistent-benchmark")
+
+    def test_runners_that_work_without_a_container(self):
+        """``launcher: host`` runs these; a new runner opts in only when its script needs no container path."""
+        assert {name for name in list_benchmarks() if get_runner(name).runs_without_container} == {
+            "custom",
+            "sglang-bench",
+        }
+
+    @pytest.mark.parametrize("name", list_benchmarks())
+    def test_a_script_with_a_container_path_or_an_install_needs_a_container(self, name):
+        script_dir = SCRIPTS_DIR / name
+        if not get_runner(name).runs_without_container or not script_dir.is_dir():
+            return
+        for script in script_dir.glob("*.sh"):
+            text = script.read_text()
+            assert not re.search(r"/(logs|model|configs)\b|pip install|\| sh\b", text), script
 
 
 class TestSABenchRunner:

@@ -1454,7 +1454,7 @@ def submit_with_orchestrator(
             console.print(f"[yellow]⚠ HF model: {hf_result.message}[/]")
 
     launcher = get_launcher()
-    launcher_problems = launcher.validate(config)
+    launcher_problems = launcher.validate(config, serve_only=serve_only)
     if launcher_problems:
         raise SrtFailure(
             FailureCode.RECIPE_INVALID,
