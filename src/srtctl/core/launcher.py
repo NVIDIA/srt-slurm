@@ -119,6 +119,7 @@ class Launcher(ABC):
     # opens an image, so ``model.container`` is optional, preflight does not stat the recipe's
     # images and the runtime does not require the file to exist.
     uses_container_images: ClassVar[bool] = True
+    supports_ssh: ClassVar[bool] = False
 
     @classmethod
     def missing_container(cls, image: str | None) -> str | None:

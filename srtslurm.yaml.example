@@ -175,6 +175,13 @@ model_paths:
 #     file: true     # write <output_dir>/logs/events.jsonl (default true)
 #     stdout: false  # also print each event as an SRT_EVENT line in the sweep log (default false)
 
+# To run an entire host-mode job on another machine over passwordless SSH:
+# launcher: host
+# ssh:
+#   host: gpu-box
+#   workdir: /home/user/srt-slurm
+# See docs/cluster-config.md#host-jobs-over-ssh for remote paths and lifecycle.
+
 # Usage:
 # In your job config, you can now use:
 #   model:
