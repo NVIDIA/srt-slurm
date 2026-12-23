@@ -18,6 +18,10 @@ Rules for `src/srtctl/backends/`. Every consumer asks a backend through `Backend
    - `process_exporter_groups` - Defaults to `()`; the engine's process-exporter groups (handler, launcher, retitled engine children) in first-match order; the process exporter's group file carries them for every engine the recipe runs
    - `should_set_visible_devices()` - Defaults to `True`; override if the engine takes its devices on the command line
    - `get_served_model_name(default)` - Defaults to the supplied model name
+   - `required_frontend` - Defaults to `None` (any frontend); the one `frontend.type` an engine with a single serving topology works with. `SrtConfig._validate_frontend` enforces it for every active role, the counterpart of `Frontend.required_backend`
+   - `launch_settings()` - Defaults to `{}`; engine-level launch inputs beyond role args and env (binary, model file) that `srtctl dry-run` lists under "Engine Launch Settings"
+   - `required_model_files()` - Defaults to `{}`; files the engine opens by name under `model.path`, keyed by the engine field that names each. Preflight (`core/validation.py`) checks they exist, so config load never reads the filesystem and `preflight: false` still covers node-local models
+   - `get_metrics_path(mode)` - Defaults to `grpc_metrics_path` for a gRPC mode and `prometheus_metrics_path` otherwise; return `None` when the recipe turns the engine's metrics off. `Frontend.worker_metrics_path` reads it
    - `prometheus_metrics_path` - Defaults to `/metrics`; where the engine's own HTTP server serves Prometheus text (trtllm-serve overrides it with `/prometheus/metrics`)
    - `is_grpc_mode(mode)` - Defaults to `False`; override when the mode's workers serve gRPC (static routers advertise `grpc://` from it)
    - `direct_worker_scheme(mode)` / `router_worker_address(process, frontend_node)` - Default to HTTP/gRPC and a positive worker HTTP port on `process.node`; override for a transport whose listener belongs to the gateway. Static routers consume this address without changing physical worker topology. `Frontend.worker_scheme` selects URL transport independently of `worker_launch`.
@@ -29,6 +33,7 @@ Rules for `src/srtctl/backends/`. Every consumer asks a backend through `Backend
 
 **Current backends:**
 - **ATOM**: Native ROCm servers behind AToMesh, with one Slurm node per logical worker and allocator-owned Mooncake handshake ports
+- **llama.cpp**: One aggregate `llama-server` on one node over a local GGUF (`engine.model_file`), behind the `llamacpp` direct frontend only; the option tables in `backends/llamacpp.py` (`_ON_OFF_FLAGS`, `_JSON_OPTIONS`, `_RESERVED_OPTIONS`) follow the upstream option parser at the commit the example image ships
 - **SGLang**: Per-process srun launching, supports prefill/decode/aggregated modes
 - **TileRT**: Decode workers behind `tilert-router`, paired with an explicit prefill engine and image.
 - **TokenSpeed**: `dynamo.tokenspeed` workers behind the Dynamo frontend, or `tokenspeed.cli serve --headless` dialing SMG over TCP ZMQ, aggregated or prefill/decode; allocator-owned gateway handshake, per-node metrics, `--port` scan base and a dist-init block sized for its control-plane cluster

@@ -233,6 +233,14 @@ class Backend(ABC):
         """Engine-specific launch inputs displayed by dry-run, beyond role args and environment."""
         return {}
 
+    def required_model_files(self) -> dict[str, str]:
+        """Files the engine opens by name under ``model.path``, keyed by the engine field that names each.
+
+        Preflight checks that they exist next to its check of the model directory.
+        Empty for an engine that is given only the directory.
+        """
+        return {}
+
     def fatal_log_patterns(self, mode: WorkerMode) -> tuple[str, ...]:
         """Regular expressions that, printed in a worker's log, mean the engine is gone.
 

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 from textwrap import indent
@@ -20,6 +21,7 @@ from srtctl.core.docker import DockerLauncher
 from srtctl.core.launcher import LaunchSpec
 from srtctl.core.runtime import RuntimeContext
 from srtctl.core.schema import SrtConfig
+from srtctl.core.validation import preflight_config_variants
 from srtctl.mock import MockOptions, run_mock_sweep
 
 
@@ -65,6 +67,45 @@ def test_invalid_model_file_is_rejected_at_load(recipe, model_file):
         load(recipe)
 
 
+@pytest.mark.parametrize(
+    ("model_file", "first"),
+    [
+        ("Qwen-00002-of-00004.gguf", "Qwen-00001-of-00004.gguf"),
+        ("q8/Qwen-00012-of-00012.gguf", "q8/Qwen-00001-of-00012.gguf"),
+    ],
+)
+def test_later_gguf_shard_is_rejected_with_the_first_shard_name(recipe, model_file, first):
+    recipe["engine"]["model_file"] = model_file
+    with pytest.raises(ValidationError, match=f"first shard, '{first}'"):
+        load(recipe)
+
+
+@pytest.mark.parametrize("model_file", ["Qwen-00001-of-00004.gguf", "Qwen-2-of-4.gguf"])
+def test_first_shard_and_unsharded_names_load(recipe, model_file):
+    recipe["engine"]["model_file"] = model_file
+    assert load(recipe).backend.model_file == model_file
+
+
+def test_preflight_requires_the_gguf_file_inside_the_model_directory(recipe):
+    assert preflight_config_variants(recipe)[0].errors == []
+
+    recipe["engine"]["model_file"] = "nested/missing.gguf"
+    [issue] = preflight_config_variants(recipe)[0].errors
+    assert (issue.code, issue.field) == ("model-file-not-available", "engine.model_file")
+    assert "nested/missing.gguf" in issue.message
+    # Only preflight reads the filesystem, so `preflight: false` still submits node-local models.
+    assert load(recipe).backend.model_file == "nested/missing.gguf"
+
+    recipe["model"]["path"] = "/nonexistent/models"
+    assert [issue.code for issue in preflight_config_variants(recipe)[0].errors] == ["model-not-available"]
+
+
+def test_preflight_names_the_role_engine_field(recipe):
+    recipe["roles"]["agg"]["engine"] = {**recipe.pop("engine"), "model_file": "missing.gguf"}
+    [issue] = preflight_config_variants(recipe)[0].errors
+    assert issue.field == "roles.agg.engine.model_file"
+
+
 def test_missing_model_file_is_required(recipe):
     del recipe["engine"]["model_file"]
     with pytest.raises(ValidationError, match="model_file"):
@@ -106,18 +147,20 @@ def load_yaml_arguments(recipe: dict, tmp_path: Path, arguments: str) -> SrtConf
     return load_config(path)
 
 
-@pytest.mark.parametrize("flag", ["flash-attn", "flash_attn", "fit", "reasoning", "log-colors"])
+@pytest.mark.parametrize("flag", ["flash-attn", "flash_attn", "fit", "lazy-mode", "reasoning", "log-colors"])
 @pytest.mark.parametrize("value, expected", [("on", "on"), ("off", "off"), ("true", "on"), ("false", "off")])
 def test_yaml_value_booleans_emit_explicit_values(recipe, tmp_path, flag, value, expected):
-    config = load_yaml_arguments(recipe, tmp_path, f"{flag}: {value}\nn-gpu-layers: 99\nmlock: true\nmmap: false")
+    config = load_yaml_arguments(
+        recipe, tmp_path, f"{flag}: {value}\nn-gpu-layers: 99\nswa-full: true\ncont-batching: null"
+    )
     runtime = RuntimeContext.from_config(config, "llama-bools", log_dir_base=tmp_path / "out")
     processes = config.worker_processes(config.allocate_worker_endpoints(runtime.nodes.worker))
     command = config.backend.build_worker_command(processes[0], processes, runtime, frontend_type="llamacpp")
     name = "--" + flag.replace("_", "-")
     assert command[command.index(name) + 1] == expected
     assert command[command.index("--n-gpu-layers") + 1] == "99"
-    assert "--mlock" in command
-    assert "--mmap" not in command
+    assert "--swa-full" in command
+    assert "--cont-batching" not in command
     # Command rendering must not mutate the bound recipe args.
     assert config.backend.get_config_for_mode("agg")[flag] == yaml.safe_load(value)
 
@@ -152,6 +195,39 @@ def test_csv_strings_and_two_token_layer_range_keep_their_cli_shape(recipe, tmp_
     assert command[command.index("--flash-attn") + 1] == "auto"
     start = command.index("--control-vector-layer-range")
     assert command[start + 1 : start + 3] == ["2", "8"]
+
+
+@pytest.mark.parametrize(
+    ("argument", "hint"),
+    [
+        ("cache-prompt: false", "no-cache-prompt: true"),
+        ("cont_batching: off", "no-cont-batching: true"),
+        ("warmup: false", "no-warmup: true"),
+        ("no-kv-offload: false", "kv-offload: true"),
+    ],
+)
+def test_false_on_a_bare_flag_is_rejected_with_the_opposite_flag(recipe, tmp_path, argument, hint):
+    with pytest.raises(ValueError, match=f"would not reach llama-server.*e.g. {hint}"):
+        load_yaml_arguments(recipe, tmp_path, argument)
+
+
+def test_yaml_mapping_becomes_json_for_json_options(recipe, tmp_path):
+    config = load_yaml_arguments(
+        recipe,
+        tmp_path,
+        "chat-template-kwargs: {enable_thinking: false, effort: low}\njson_schema:\n  type: object\n  required: [answer]",
+    )
+    runtime = RuntimeContext.from_config(config, "llama-json", log_dir_base=tmp_path / "out")
+    processes = config.worker_processes(config.allocate_worker_endpoints(runtime.nodes.worker))
+    command = config.backend.build_worker_command(processes[0], processes, runtime, frontend_type="llamacpp")
+    assert command[command.index("--chat-template-kwargs") + 1] == '{"enable_thinking":false,"effort":"low"}'
+    schema = json.loads(command[command.index("--json-schema") + 1])
+    assert schema == {"type": "object", "required": ["answer"]}
+
+
+def test_yaml_mapping_is_rejected_for_other_options(recipe, tmp_path):
+    with pytest.raises(ValueError, match="override-kv does not accept a YAML mapping.*chat-template-kwargs"):
+        load_yaml_arguments(recipe, tmp_path, "override-kv: {tokenizer.ggml.add_bos_token: false}")
 
 
 @pytest.mark.parametrize("values", ["[]", "[2]", "[2, 8, 10]"])
@@ -242,7 +318,12 @@ def test_custom_binary_and_metrics_opt_out(recipe, tmp_path):
 
 @pytest.mark.parametrize(
     ("alias", "server_aliases", "client_name"),
-    [(None, "weights", "weights"), ("", "weights", "weights"), ("primary,secondary", "primary,secondary", "primary")],
+    [
+        (None, "weights", "weights"),
+        ("primary,secondary", "primary,secondary", "primary"),
+        (" primary , ,secondary, ", "primary,secondary", "primary"),
+        (",primary", "primary", "primary"),
+    ],
 )
 def test_command_and_client_resolve_the_same_model_identity(recipe, tmp_path, alias, server_aliases, client_name):
     recipe["roles"]["agg"]["args"]["alias"] = alias
@@ -252,6 +333,13 @@ def test_command_and_client_resolve_the_same_model_identity(recipe, tmp_path, al
     command = config.backend.build_worker_command(processes[0], processes, runtime, frontend_type="llamacpp")
     assert command[command.index("--alias") + 1] == server_aliases
     assert config.served_model_name == client_name
+
+
+@pytest.mark.parametrize("alias", ["", "  ", " , ,"])
+def test_alias_without_a_name_is_rejected(recipe, alias):
+    recipe["roles"]["agg"]["args"]["alias"] = alias
+    with pytest.raises(ValidationError, match="alias has no model name"):
+        load(recipe)
 
 
 def test_mock_docker_run_keeps_worker_and_benchmark_images_separate(recipe, tmp_path):

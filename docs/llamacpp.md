@@ -24,7 +24,12 @@ SRT still waits for `/health` and `/v1/models` on the actual serving port.
 Copy [the one-GPU example](https://github.com/NVIDIA/srt-slurm/blob/main/examples/docker/llamacpp-agg-1gpu.yaml).
 Set `model.path` to an existing directory containing your GGUF files and
 `engine.model_file` to the filename relative to that directory. For split
-models, keep all shards together and select the first shard. Adjust
+models, keep all shards together and select the first shard
+(`*-00001-of-NNNNN.gguf`); a later shard is rejected at config load, because
+`llama-server` only loads a split model from its first file. `srtctl apply` also
+checks that `engine.model_file` exists under `model.path` before launch. When the
+model exists only on the compute node, `--no-preflight` or `preflight: false` in
+`srtslurm.yaml` skips that check. Adjust
 `resources.gpu_type`, `resources.gpus_per_node`, and the worker's GPU settings
 for the machine. The example pins the official CUDA server image by digest.
 
@@ -57,7 +62,9 @@ The directory is mounted using SRT's existing model mount resolution, normally
 at `/model`. The generated command selects the GGUF within that mount and
 explicitly sets `--host 0.0.0.0` and the SRT public port (8000). The default
 executable is `/app/llama-server`, the location in the official server image;
-`engine.server_binary` selects an executable in a custom image.
+`engine.server_binary` selects an executable elsewhere. When `llama-server` runs
+on a bare host rather than in the official container, set
+`engine.server_binary: llama-server` to find it on `PATH`.
 
 ```bash
 uv run srtctl dry-run -f examples/docker/llamacpp-agg-1gpu.yaml
@@ -74,17 +81,35 @@ to stop the worker container. Logs are written under `outputs/<job_id>/logs/`.
 Pass server flags in `roles.agg.args`, using names such as `ctx-size`,
 `batch-size`, `threads`, `n-gpu-layers`, `tensor-split`, and `parallel`.
 Underscores are normalized to hyphens. For the value-taking options `flash-attn`,
-`fit`, `reasoning`, and `log-colors`, YAML booleans are emitted as explicit `on`
-or `off` values. This also handles unquoted YAML `on` and `off`; `auto` is passed
-through as a string for options that support it. For other options, boolean
-`true` emits a bare flag and `false` omits it; use the actual `no-*` flag with
-`true` when upstream requires an explicit disabling flag.
+`fit`, `lazy-mode`, `reasoning`, and `log-colors`, YAML booleans are emitted as
+explicit `on` or `off` values. This also handles unquoted YAML `on` and `off`;
+`auto` is passed through as a string for options that support it.
+
+For every other option, `true` emits a bare flag and `false` is rejected at config
+load, because omitting the flag would leave options such as `cache-prompt` and
+`warmup` at their enabled default. Turn those off with the flag's own `no-*`
+form (`no-cache-prompt: true`, `no-warmup: true`), or omit the key (or set it to
+`null`) to keep the server's default.
 
 Values that llama.cpp expects as a comma-separated string, such as `tensor-split`,
 `device`, and `lora`, must be quoted strings. YAML lists for these arguments are
 rejected at config load with guidance to use the quoted form. The two-token
 option `control-vector-layer-range` accepts a list of exactly two values,
 `[START, END]`.
+
+The JSON options `chat-template-kwargs`, `json-schema`, `ui-config`, and
+`mcp-servers-json` accept a YAML mapping, which SRT passes as compact JSON:
+
+```yaml
+roles:
+  agg:
+    args:
+      chat-template-kwargs: {reasoning_effort: low}
+```
+
+A quoted JSON string also works. A mapping on any other option is rejected.
+`chat-template-kwargs: {enable_thinking: false}` works too, but upstream deprecates
+that key in favor of `reasoning: off`.
 
 SRT manages `model`, `host`, `port`, and `metrics`; setting those flags under
 `roles.agg.args` is rejected at config load. Model download flags (`hf-repo`,
@@ -93,9 +118,18 @@ SRT manages `model`, `host`, `port`, and `metrics`; setting those flags under
 Their llama.cpp environment equivalents are rejected in both recipe
 `environment` and `roles.agg.env`, so the selected GGUF, HTTP readiness checks,
 and metrics setting remain consistent. Set `engine.model_file` or
-`engine.metrics` instead. `alias` controls the API model name; without it SRT
-uses the GGUF filename without `.gguf`. With comma-separated aliases, clients
-use the first alias.
+`engine.metrics` instead. Do not use llama.cpp's preset flags
+(`--gpt-oss-20b-default`, `--fim-qwen-*-default` and the other `--*-default`
+model presets) with a local GGUF recipe: they override the model and port that
+SRT set.
+
+`alias` controls the API model name; without it SRT uses the GGUF filename
+without `.gguf`. Separate several aliases with commas; surrounding whitespace and
+empty entries are dropped, and an alias with no name left is rejected. SRT clients
+use the first alias in the recipe. `llama-server` stores aliases in a sorted set,
+so `/v1/models` lists them alphabetically and reports the alphabetically first one
+as the model `id`, whatever their order in the recipe. It serves its one model
+under any of them.
 
 `engine.metrics` defaults to `true`, enabling `/metrics` on the same HTTP
 port. The existing Tachometer and custom-benchmark metrics discovery use that

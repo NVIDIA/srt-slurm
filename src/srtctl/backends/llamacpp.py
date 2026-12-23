@@ -6,10 +6,12 @@
 from __future__ import annotations
 
 import builtins
+import json
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import field
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from marshmallow import Schema, ValidationError
 from marshmallow_dataclass import dataclass
@@ -24,9 +26,10 @@ if TYPE_CHECKING:
     from srtctl.core.topology import Endpoint, NodePortAllocator, Process
 
 
-# Value-taking booleans and reserved option/env pairs in llama.cpp b12464,
+# Value-taking booleans, JSON-valued options and reserved option/env pairs in llama.cpp b12464,
 # common/arg.cpp at d3c3e242c16b8cbf51400fad410cd69b22d64f35.
-_ON_OFF_FLAGS = frozenset({"flash-attn", "fit", "reasoning", "log-colors"})
+_ON_OFF_FLAGS = frozenset({"flash-attn", "fit", "lazy-mode", "reasoning", "log-colors"})
+_JSON_OPTIONS = frozenset({"chat-template-kwargs", "json-schema", "mcp-servers-json", "ui-config", "webui-config"})
 _RESERVED_OPTIONS = {
     "model": "LLAMA_ARG_MODEL",
     "host": "LLAMA_ARG_HOST",
@@ -42,6 +45,14 @@ _RESERVED_OPTIONS = {
     "ssl-key-file": "LLAMA_ARG_SSL_KEY_FILE",
     "ssl-cert-file": "LLAMA_ARG_SSL_CERT_FILE",
 }
+# Shard names are "%s-%05d-of-%05d.gguf" (src/llama.cpp), and src/llama-model-loader.cpp
+# refuses to load a split model from any shard but the first.
+_GGUF_SHARD = re.compile(r"-(\d{5,})-of-(\d{5,})(\.gguf)$", re.IGNORECASE)
+
+
+def _split_aliases(value: Any) -> list[str]:
+    """Comma-separated ``--alias`` names as llama-server reads them: stripped, empty entries dropped."""
+    return [name for part in str(value).split(",") if (name := part.strip())]
 
 
 @dataclass(frozen=True)
@@ -72,6 +83,13 @@ class LlamaCppBackend(Backend):
         path = PurePosixPath(self.model_file)
         if not self.model_file.strip() or path.is_absolute() or ".." in path.parts or path.suffix.lower() != ".gguf":
             raise ValidationError("engine.model_file must be a relative .gguf filename inside model.path")
+        shard = _GGUF_SHARD.search(self.model_file)
+        if shard and int(shard[1]) != 1:
+            first = f"{self.model_file[: shard.start()]}-{1:0{len(shard[1])}d}-of-{shard[2]}{shard[3]}"
+            raise ValidationError(
+                f"engine.model_file names shard {int(shard[1])} of {int(shard[2])}; use the first shard, {first!r}: "
+                "llama-server loads the others from the same directory"
+            )
         if not self.server_binary.strip():
             raise ValidationError("engine.server_binary must not be empty")
         for role, settings in self.roles.items():
@@ -83,17 +101,32 @@ class LlamaCppBackend(Backend):
                     "model downloads, API authentication, API prefixes and TLS are unsupported"
                 )
             for key, value in settings.args.items():
-                if not isinstance(value, list):
-                    continue
-                if key.replace("_", "-") == "control-vector-layer-range":
-                    if len(value) != 2:
-                        raise ValidationError(f"roles.{role}.args.{key} requires two values: [START, END]")
-                else:
-                    raise ValidationError(
-                        f"roles.{role}.args.{key} does not accept a YAML list; "
-                        'use a quoted string for comma-separated values, e.g. tensor-split: "0.5,0.5"'
-                    )
+                self._validate_argument(f"roles.{role}.args.{key}", key.replace("_", "-"), value)
             self.validate_environment(settings.env, f"roles.{role}.env")
+
+    @staticmethod
+    def _validate_argument(location: str, option: str, value: Any) -> None:
+        """Reject YAML values that have no unambiguous llama-server spelling."""
+        if option == "alias" and value is not None and not _split_aliases(value):
+            raise ValidationError(f"{location} has no model name; omit it to serve the GGUF filename")
+        if value is False and option not in _ON_OFF_FLAGS:
+            opposite = option.removeprefix("no-") if option.startswith("no-") else f"no-{option}"
+            raise ValidationError(
+                f"{location}: false would not reach llama-server; omit the key to keep the server's default, "
+                f"or set the opposite flag if llama-server has one, e.g. {opposite}: true"
+            )
+        if isinstance(value, dict) and option not in _JSON_OPTIONS:
+            raise ValidationError(
+                f"{location} does not accept a YAML mapping; only {', '.join(sorted(_JSON_OPTIONS))} take JSON"
+            )
+        if isinstance(value, list):
+            if option != "control-vector-layer-range":
+                raise ValidationError(
+                    f"{location} does not accept a YAML list; "
+                    'use a quoted string for comma-separated values, e.g. tensor-split: "0.5,0.5"'
+                )
+            if len(value) != 2:
+                raise ValidationError(f"{location} requires two values: [START, END]")
 
     @staticmethod
     def validate_environment(environment: Mapping[str, str], location: str) -> None:
@@ -105,12 +138,15 @@ class LlamaCppBackend(Backend):
                 "use engine.model_file and engine.metrics with the local GGUF and unauthenticated HTTP endpoint"
             )
 
-    def _model_aliases(self) -> str:
+    def _model_aliases(self) -> list[str]:
         alias = self.get_config_for_mode("agg").get("alias")
-        return str(alias) if alias else PurePosixPath(self.model_file).stem
+        return [PurePosixPath(self.model_file).stem] if alias is None else _split_aliases(alias)
 
     def get_served_model_name(self, default: str) -> str:
-        return self._model_aliases().split(",", 1)[0]
+        return self._model_aliases()[0]
+
+    def required_model_files(self) -> dict[str, str]:
+        return {"model_file": self.model_file}
 
     def get_metrics_path(self, mode: WorkerMode) -> str | None:
         return super().get_metrics_path(mode) if self.metrics else None
@@ -134,6 +170,7 @@ class LlamaCppBackend(Backend):
         available_nodes: Sequence[str],
         spread_workers: bool = False,
         gpu_indices_by_mode: Mapping[WorkerMode, Sequence[frozenset[int]]] | None = None,
+        colocated_decode: bool = False,
     ) -> list[Endpoint]:
         from srtctl.core.topology import allocate_endpoints
 
@@ -150,6 +187,7 @@ class LlamaCppBackend(Backend):
             available_nodes=available_nodes,
             spread_workers=spread_workers,
             gpu_indices_by_mode=gpu_indices_by_mode,
+            colocated_decode=colocated_decode,
         )
 
     def endpoints_to_processes(
@@ -186,10 +224,12 @@ class LlamaCppBackend(Backend):
         if process.endpoint_mode != "agg" or not process.is_leader or len(endpoint_processes) != 1:
             raise ValueError("llamacpp requires one aggregate server process on one node")
         config = self.get_config_for_mode(process.endpoint_mode)
-        config["alias"] = self._model_aliases()
+        config["alias"] = ",".join(self._model_aliases())
         for key, value in config.items():
             if isinstance(value, bool) and key.replace("_", "-") in _ON_OFF_FLAGS:
                 config[key] = "on" if value else "off"
+            elif isinstance(value, dict):
+                config[key] = json.dumps(value, separators=(",", ":"))
         port = (
             runtime.frontend_port if frontend.worker_api_port(process.endpoint_mode) == "public" else process.http_port
         )
