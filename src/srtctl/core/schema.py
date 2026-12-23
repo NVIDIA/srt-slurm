@@ -3564,6 +3564,10 @@ class SrtConfig:
     # Reporting configuration (status API, future: logs to S3, etc.)
     reporting: ReportingConfig | None = None
 
+    # Set by _apply_telemetry_default_gate: why a default-filled block lost a leg or was skipped.
+    # Not a recipe key (init=False keeps it out of the schema); read by core/power_default.py.
+    _telemetry_default_reasons: tuple[str, ...] = field(default=(), init=False, repr=False, compare=False)
+
     Schema: ClassVar[type[Schema]] = Schema
 
     def __post_init__(self):
@@ -5079,7 +5083,7 @@ class SrtConfig:
             problems = self._telemetry_default_problems()
             if problems:
                 raise ValidationError(telemetry_default_error(problems))
-        # Read by core/power_default.py for the dry-run table and the job record.
+        # The declared field above, read by core/power_default.py for the dry-run table and the job record.
         object.__setattr__(self, "_telemetry_default_reasons", tuple(reasons))
 
     def _turn_telemetry_default_off(self) -> None:

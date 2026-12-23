@@ -15,6 +15,7 @@ tests/test_power_default_persist.py covers how submit writes it into the job's r
 """
 
 import copy
+import dataclasses
 import logging
 from pathlib import Path
 
@@ -24,6 +25,7 @@ from marshmallow import ValidationError
 
 import srtctl.core.config as core_config
 from srtctl.contract.failures import SrtFailure
+from srtctl.core import power_default as power_default_module
 from srtctl.core import setup_checks, telemetry_defaults
 from srtctl.core.config import cluster_config_from_raw, generate_override_configs, resolve_config_with_defaults
 from srtctl.core.power_default import decide_power_default
@@ -1275,3 +1277,24 @@ class TestHostChecksAtSubmit:
         assert resolved["telemetry"]["origin"] == "default"
         telemetry = _load(recipe, _cluster()).telemetry
         assert telemetry.enabled and telemetry.dcgm_exporter is None and telemetry.cpu_power_exporter is not None
+
+
+class TestDefaultReasonsField:
+    """The gate's reasons are a declared ``SrtConfig`` field, read directly: a rename fails loudly."""
+
+    def test_the_reasons_are_a_declared_field_left_out_of_the_schema(self):
+        field = {f.name: f for f in dataclasses.fields(SrtConfig)}.get("_telemetry_default_reasons")
+        assert field is not None and not field.init and field.default == ()
+        recipe = _recipe("gb300", benchmark={"type": "sglang-bench"})
+        config = _load(recipe, _cluster())
+        assert config._telemetry_default_reasons
+        assert "_telemetry_default_reasons" not in SrtConfig.Schema().dump(config)
+
+    def test_a_recipe_without_the_default_carries_no_reasons(self):
+        config = _load(_recipe("gb300", telemetry={"enabled": False}), _cluster())
+        assert config._telemetry_default_reasons == ()
+
+    def test_the_power_default_module_reads_the_field_without_getattr(self):
+        """CLAUDE.md: no ``getattr`` probing in src/; a default hides a rename."""
+        source = Path(power_default_module.__file__).read_text()
+        assert "getattr(config" not in source
