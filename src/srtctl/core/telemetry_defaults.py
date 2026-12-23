@@ -73,7 +73,7 @@ def table_path(cluster_config: Mapping[str, Any]) -> Path | None:
     setting = cluster_config.get("default_telemetry")
     if setting is False or (isinstance(setting, str) and setting.strip().lower() in ("off", "false")):
         return None
-    if setting is None or setting is True:
+    if not names_a_table(cluster_config):
         return checkout_dir(cluster_config) / TABLE_RELATIVE_PATH
     path = Path(str(setting)).expanduser()
     if not path.is_absolute():
@@ -84,6 +84,15 @@ def table_path(cluster_config: Mapping[str, Any]) -> Path | None:
     return path
 
 
+def names_a_table(cluster_config: Mapping[str, Any]) -> bool:
+    """srtslurm.yaml ``default_telemetry`` is a path the cluster wrote (not unset, ``off`` or ``false``).
+
+    Such a table must exist: only the checkout's own table may be missing (an older checkout).
+    """
+    setting = cluster_config.get("default_telemetry")
+    return isinstance(setting, str) and setting.strip().lower() not in ("off", "false")
+
+
 def checkout_dir(cluster_config: Mapping[str, Any]) -> Path:
     """The srtctl checkout the job runs from: srtslurm.yaml ``srtctl_root``, else this repo."""
     srtctl_root = cluster_config.get("srtctl_root")
@@ -91,15 +100,20 @@ def checkout_dir(cluster_config: Mapping[str, Any]) -> Path:
     return Path(srtctl_root) if srtctl_root else Path(__file__).resolve().parent.parent.parent.parent
 
 
-def load_table(path: Path) -> tuple[TelemetryDefaultRow, ...] | None:
+def load_table(path: Path, *, must_exist: bool = False) -> tuple[TelemetryDefaultRow, ...] | None:
     """The rows of the table at ``path``; None when the file does not exist (an older checkout).
 
-    Raises :class:`TelemetryDefaultsError` for anything else that stops the table being used.
-    Cached per state of the file, since every config load on a cluster may ask.
+    ``must_exist`` is for a table srtslurm.yaml names (:func:`names_a_table`): a missing file is
+    then an error too. Raises :class:`TelemetryDefaultsError` for anything that stops the table
+    being used. Cached per state of the file, since every config load on a cluster may ask.
     """
     try:
         stat = path.stat()
     except FileNotFoundError:
+        if must_exist:
+            raise TelemetryDefaultsError(
+                path, "does not exist; srtslurm.yaml default_telemetry names it (a path to a table, or off)"
+            ) from None
         return None
     except OSError as exc:
         raise TelemetryDefaultsError(path, f"cannot be read: {exc}") from exc
@@ -110,21 +124,28 @@ def load_table(path: Path) -> tuple[TelemetryDefaultRow, ...] | None:
 def _load_table(path_text: str, *_state: object) -> tuple[TelemetryDefaultRow, ...]:
     path = Path(path_text)
     try:
-        document = yaml.safe_load(path.read_text())
-    except (OSError, yaml.YAMLError) as exc:
+        document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise TelemetryDefaultsError(path, f"cannot be read: {exc}") from exc
+    except UnicodeDecodeError as exc:
+        raise TelemetryDefaultsError(path, f"is not UTF-8 text: {exc}") from exc
+    except yaml.YAMLError as exc:
         raise TelemetryDefaultsError(path, f"is not valid YAML: {exc}") from exc
     if document is None:
         return ()
     if not isinstance(document, list):
         raise TelemetryDefaultsError(path, "must be a list of rows (name, gpu_types, telemetry)")
     rows: list[TelemetryDefaultRow] = []
-    owner: dict[str, str] = {}
+    owner: dict[str, str] = {}  # GPU type -> the row that lists it
+    names: dict[str, int] = {}  # row name -> its 1-based position
     for index, raw in enumerate(document):
-        rows.append(_parse_row(path, index, raw, owner))
+        rows.append(_parse_row(path, index, raw, owner, names))
     return tuple(rows)
 
 
-def _parse_row(path: Path, index: int, raw: object, owner: dict[str, str]) -> TelemetryDefaultRow:
+def _parse_row(
+    path: Path, index: int, raw: object, owner: dict[str, str], names: dict[str, int]
+) -> TelemetryDefaultRow:
     where = f"row {index + 1}"
     if not isinstance(raw, Mapping):
         raise TelemetryDefaultsError(path, f"{where} must be a mapping with name, gpu_types and telemetry")
@@ -143,6 +164,9 @@ def _parse_row(path: Path, index: int, raw: object, owner: dict[str, str]) -> Te
     name = raw["name"]
     if not isinstance(name, str) or not name.strip():
         raise TelemetryDefaultsError(path, f"{where}: name must be a non-empty string")
+    if name in names:
+        raise TelemetryDefaultsError(path, f"{where}: name {name!r} is already used by row {names[name]}")
+    names[name] = index + 1
     where = f"row {name!r}"
     gpu_types = raw["gpu_types"]
     if not isinstance(gpu_types, list) or not gpu_types:
@@ -152,6 +176,8 @@ def _parse_row(path: Path, index: int, raw: object, owner: dict[str, str]) -> Te
         key = normalize_gpu_type(gpu_type)
         if not isinstance(gpu_type, str) or not key:
             raise TelemetryDefaultsError(path, f"{where}: every gpu_types entry must be a non-empty string")
+        if key in normalized:
+            raise TelemetryDefaultsError(path, f"{where}: gpu_types lists {key!r} more than once")
         if key in owner:
             raise TelemetryDefaultsError(
                 path, f"gpu_type {key!r} is in row {owner[key]!r} and row {name!r}; a gpu_type may be in one row only"
@@ -169,16 +195,24 @@ def _parse_row(path: Path, index: int, raw: object, owner: dict[str, str]) -> Te
 
 
 def _check_telemetry_block(path: Path, where: str, telemetry: Mapping[str, Any]) -> None:
-    """Load the row's block as a recipe ``telemetry`` block, so a typo fails here and not per job."""
+    """Load the row's block as a recipe ``telemetry`` block, so a typo fails here and not per job.
+
+    The row's ``cpu_power`` gets the checks a recipe's gets. No recipe can set ``cpu_power`` under
+    the default (naming it is the recipe's own power choice), so a value that fails them would
+    fail every recipe on the row.
+    """
     from marshmallow import ValidationError as MarshmallowValidationError
 
-    from srtctl.core.schema import TelemetryConfig
+    from srtctl.core.schema import TelemetryConfig, cpu_power_problems
 
     try:
-        TelemetryConfig.Schema().load({**telemetry, "enabled": True})
+        block = TelemetryConfig.Schema().load({**telemetry, "enabled": True})
     except (MarshmallowValidationError, ValueError, TypeError) as exc:
         detail = exc.normalized_messages() if isinstance(exc, MarshmallowValidationError) else exc
         raise TelemetryDefaultsError(path, f"{where}: telemetry is not a valid telemetry block: {detail}") from exc
+    problems = cpu_power_problems(block)
+    if problems:
+        raise TelemetryDefaultsError(path, f"{where}: {problems[0]}")
 
 
 def find_row(rows: tuple[TelemetryDefaultRow, ...], gpu_type: object) -> TelemetryDefaultRow | None:

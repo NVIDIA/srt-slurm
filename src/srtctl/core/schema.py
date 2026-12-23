@@ -2434,6 +2434,15 @@ TELEMETRY_LEG_FIELDS: dict[str, str] = {
 }
 
 
+# What turns a default-filled block off: no leg, and `cpu_power` (which only the table row can
+# have set) back to its default, since a block that is off may not carry an enabled one.
+TELEMETRY_DEFAULT_OFF: dict[str, Any] = {
+    "enabled": False,
+    **dict.fromkeys(TELEMETRY_LEG_FIELDS.values()),
+    "cpu_power": CpuPowerConfig(),
+}
+
+
 @dataclass(frozen=True)
 class CpuPowerExporterConfig:
     """Best-effort CPU power collection via the cpu-power-exporter binary.
@@ -3361,6 +3370,54 @@ def power_telemetry_runs(config: "SrtConfig") -> bool:
     Reads the job environment, like the other ``EVAL_ONLY`` checks.
     """
     return bool(config.telemetry.enabled) and os.environ.get("EVAL_ONLY", "false").lower() != "true"
+
+
+def _enabled_cpu_power_problems(telemetry: TelemetryConfig) -> list[str]:
+    """What stops an enabled ``telemetry.cpu_power`` leg, in the order the load reports it."""
+    cpu_power = telemetry.cpu_power
+    problems = [
+        f"telemetry.cpu_power.{name} must be finite and positive"
+        for name in ("sample_interval_seconds", "startup_timeout_seconds")
+        if not _is_finite_positive(getattr(cpu_power, name))
+    ]
+    if not problems and cpu_power.sample_interval_seconds > _CPU_POWER_MAX_SAMPLE_GAP_SECONDS:
+        problems.append(
+            f"telemetry.cpu_power.sample_interval_seconds={cpu_power.sample_interval_seconds} exceeds the "
+            f"{_CPU_POWER_MAX_SAMPLE_GAP_SECONDS}s max sample gap; every window would fail sample_gap_exceeded"
+        )
+    if not _is_safe_relative_subpath(cpu_power.storage_subdir):
+        problems.append("telemetry.cpu_power.storage_subdir must be a safe relative path below the run log directory")
+    if cpu_power.storage_subdir == telemetry.storage_subdir:
+        problems.append(
+            "telemetry.cpu_power.storage_subdir must differ from telemetry.storage_subdir; "
+            "the two legs write their own samples and manifest"
+        )
+    return problems
+
+
+def _inert_cpu_power_problems(telemetry: TelemetryConfig) -> list[str]:
+    """``telemetry.cpu_power`` settings that demand a leg which is not enabled."""
+    cpu_power = telemetry.cpu_power
+    problems: list[str] = []
+    if cpu_power.required:
+        problems.append("telemetry.cpu_power.required has no effect unless telemetry.cpu_power.enabled")
+    if cpu_power.source != "auto":
+        problems.append(
+            f'telemetry.cpu_power.source: "{cpu_power.source}" has no effect unless telemetry.cpu_power.enabled; '
+            "it names a mandatory provider for a leg that will not run"
+        )
+    return problems
+
+
+def cpu_power_problems(telemetry: TelemetryConfig) -> list[str]:
+    """Why ``telemetry.cpu_power`` cannot be used as set in an enabled block; empty when it can.
+
+    The checks ``SrtConfig._validate_telemetry`` runs on that key. The power telemetry default
+    table (core/telemetry_defaults.py) runs them on each row when the table loads.
+    """
+    if telemetry.cpu_power.enabled:
+        return _enabled_cpu_power_problems(telemetry)
+    return _inert_cpu_power_problems(telemetry)
 
 
 @dataclass(frozen=True)
@@ -4923,7 +4980,7 @@ class SrtConfig:
         if whole_run:
             logger.warning("Power telemetry default skipped: %s", "; ".join(whole_run))
             reasons += [f"skipped: {reason}" for reason in whole_run]
-            self._replace_telemetry(enabled=False, dcgm_exporter=None, cpu_power_exporter=None, nvswitch_exporter=None)
+            self._turn_telemetry_default_off()
         else:
             checks = (
                 ("GPU", self._telemetry_default_gpu_blockers),
@@ -4950,9 +5007,18 @@ class SrtConfig:
                 # NVSwitch power rides on a GPU or CPU leg (_validate_telemetry), so it goes too.
                 logger.warning("Power telemetry default skipped: neither GPU nor CPU power can run")
                 reasons.append("skipped: neither GPU nor CPU power can run")
-                self._replace_telemetry(enabled=False, nvswitch_exporter=None)
+                self._turn_telemetry_default_off()
         # Read by core/power_default.py for the dry-run table and the job record.
         object.__setattr__(self, "_telemetry_default_reasons", tuple(reasons))
+
+    def _turn_telemetry_default_off(self) -> None:
+        """Turn a default-filled block off: no leg, and nothing left that needs ``enabled``.
+
+        ``cpu_power`` goes back to its default as well. Only the table row can have set it (a
+        recipe that names it made its own power choice), and ``_validate_telemetry`` rejects an
+        enabled or demanding ``cpu_power`` in a block that is off.
+        """
+        self._replace_telemetry(**TELEMETRY_DEFAULT_OFF)
 
     def _replace_telemetry(self, **changes: Any) -> None:
         # Frozen dataclass; precedent: dynamo.sidecar in _validate_dynamo_sidecar.
@@ -5141,36 +5207,15 @@ class SrtConfig:
 
     def _validate_cpu_power(self) -> None:
         """Validate the host-side CPU power collector leg (``telemetry.cpu_power``)."""
-        cpu_power = self.telemetry.cpu_power
-        for name in ("sample_interval_seconds", "startup_timeout_seconds"):
-            if not _is_finite_positive(getattr(cpu_power, name)):
-                raise ValidationError(f"telemetry.cpu_power.{name} must be finite and positive")
-        if cpu_power.sample_interval_seconds > _CPU_POWER_MAX_SAMPLE_GAP_SECONDS:
-            raise ValidationError(
-                f"telemetry.cpu_power.sample_interval_seconds={cpu_power.sample_interval_seconds} exceeds the "
-                f"{_CPU_POWER_MAX_SAMPLE_GAP_SECONDS}s max sample gap; every window would fail sample_gap_exceeded"
-            )
-
-        if not _is_safe_relative_subpath(cpu_power.storage_subdir):
-            raise ValidationError(
-                "telemetry.cpu_power.storage_subdir must be a safe relative path below the run log directory"
-            )
-        if cpu_power.storage_subdir == self.telemetry.storage_subdir:
-            raise ValidationError(
-                "telemetry.cpu_power.storage_subdir must differ from telemetry.storage_subdir; "
-                "the two legs write their own samples and manifest"
-            )
+        problems = _enabled_cpu_power_problems(self.telemetry)
+        if problems:
+            raise ValidationError(problems[0])
 
     def _reject_inert_cpu_power_demand(self) -> None:
         """Reject mandatory CPU power semantics that nothing will act on."""
-        cpu_power = self.telemetry.cpu_power
-        if cpu_power.required:
-            raise ValidationError("telemetry.cpu_power.required has no effect unless telemetry.cpu_power.enabled")
-        if cpu_power.source != "auto":
-            raise ValidationError(
-                f'telemetry.cpu_power.source: "{cpu_power.source}" has no effect unless telemetry.cpu_power.enabled; '
-                "it names a mandatory provider for a leg that will not run"
-            )
+        problems = _inert_cpu_power_problems(self.telemetry)
+        if problems:
+            raise ValidationError(problems[0])
 
     @property
     def observability_nsys_enabled(self) -> bool:

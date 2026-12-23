@@ -128,6 +128,10 @@ def _table_gpu_types() -> frozenset[str]:
 
 
 def gpu_type_names(rel: str, tree: ast.Module) -> Iterator[Site]:
+    # The names come from the shipped table, so this rule couples a data edit to the code: adding a
+    # GPU type to configs/telemetry-defaults.yaml flags every existing string constant in src/srtctl
+    # that equals it, in code the edit never touched. That is a true finding (Python names the GPU
+    # type); fix it with a table lookup, or record it in the baseline below.
     names = _table_gpu_types()
     for node in ast.walk(tree):
         if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.strip().lower() in names:
@@ -187,7 +191,9 @@ RULES = [
         "Cluster differences live in srtslurm.yaml (GPU types)",
         gpu_type_names,
         "Do not name a GPU type in Python. Per-GPU-type values belong in a data table keyed by gpu_type "
-        "(configs/telemetry-defaults.yaml for the power telemetry default) or in a ClusterConfig field.",
+        "(configs/telemetry-defaults.yaml for the power telemetry default) or in a ClusterConfig field. "
+        "If you only added a GPU type to configs/telemetry-defaults.yaml, the rule now flags an existing "
+        "constant with that value: replace it with a table lookup, or add the site to this rule's baseline.",
         frozenset(
             {
                 ("backends/trtllm.py", "gpu_type 'gb200'"),

@@ -295,15 +295,20 @@ def compare_power_default(prev: Any, new: Any) -> tuple[list[str], list[str]]:
     """Compare two runs' power telemetry default records (``lock.resolved.power_default``).
 
     Returns ``(report_lines, issues)``. Reasons are reported but not compared: a run
-    reproduced from a lockfile reuses the decision, so only applied and the legs count.
+    reproduced from a lockfile reuses the decision, so only applied and the legs count. A
+    previous lockfile without a record (written before the power default existed) is reported
+    in one line and is not an issue: there is nothing to compare.
     """
     if not isinstance(prev, dict) and not isinstance(new, dict):
         return [], []
+    has_previous = isinstance(prev, dict)
     prev = prev if isinstance(prev, dict) else {}
     new = new if isinstance(new, dict) else {}
     lines = ["Power default:"]
     issues: list[str] = []
-    for key in ("applied", "gpu", "cpu"):
+    if not has_previous:
+        lines.append("  --  the previous run has no power default record; nothing to compare")
+    for key in ("applied", "gpu", "cpu", "nvswitch") if has_previous else ():
         prev_value, new_value = prev.get(key, "?"), new.get(key, "?")
         if prev_value == new_value:
             lines.append(f"  OK  {key}: {prev_value} == {new_value}")
@@ -326,8 +331,8 @@ def generate_reproduction_report(
 
     Compares per-worker: each worker in the previous run is matched against
     the same worker key in the new run. Detects added/removed workers and
-    per-worker environment differences, and compares the two runs' NVIDIA
-    power default records.
+    per-worker environment differences, and compares the two runs' power
+    telemetry default records.
 
     Args:
         prev_lock: The lock: section from the previous lockfile.

@@ -20,6 +20,7 @@ from collections.abc import Callable, Generator, Mapping
 from pathlib import Path
 from typing import Any
 
+import marshmallow
 import yaml
 from ruamel.yaml.comments import CommentedMap
 
@@ -32,6 +33,7 @@ from .schema import TELEMETRY_ORIGIN_DEFAULT, ClusterConfig, SrtConfig
 from .telemetry_defaults import TelemetryDefaultRow, normalize_gpu_type
 from .telemetry_defaults import find_row as find_telemetry_row
 from .telemetry_defaults import load_table as load_telemetry_table
+from .telemetry_defaults import names_a_table as telemetry_table_is_named
 from .telemetry_defaults import table_path as telemetry_table_path
 
 logger = logging.getLogger(__name__)
@@ -207,6 +209,17 @@ def require_current_schema(config: Mapping[str, Any]) -> None:
 POWER_COMPONENT_KEYS: tuple[str, ...] = ("dcgm_exporter", "cpu_power_exporter", "cpu_power", "nvswitch_exporter")
 
 
+def _reads_as_false(value: object) -> bool:
+    """``value`` is false as the schema reads a boolean field (a quoted ``'false'``, ``'no'``, ``'off'`` too).
+
+    A value the schema rejects is not a choice: the recipe then fails its own load.
+    """
+    try:
+        return not marshmallow.fields.Boolean().deserialize(value)
+    except marshmallow.ValidationError:
+        return False
+
+
 def recipe_power_choice(config: Mapping[str, Any]) -> list[str] | None:
     """What a recipe's ``telemetry`` block decides about power itself; None when it is not a mapping.
 
@@ -218,7 +231,7 @@ def recipe_power_choice(config: Mapping[str, Any]) -> list[str] | None:
     if not isinstance(telemetry, Mapping):
         return None
     chosen = [key for key in POWER_COMPONENT_KEYS if key in telemetry]
-    if "enabled" in telemetry and not telemetry["enabled"]:
+    if "enabled" in telemetry and _reads_as_false(telemetry["enabled"]):
         chosen.append("enabled: false")
     if "origin" in telemetry:
         chosen.append("origin")
@@ -234,31 +247,45 @@ def telemetry_default_row(
     ``default_gpu_type``) in the cluster's table (core/telemetry_defaults.py). A recipe
     ``telemetry`` block that makes its own power choice (:func:`recipe_power_choice`) is left as
     written, and a run without srtslurm.yaml gets no default. The table is read only when the
-    recipe could take a row; a malformed one raises ``TelemetryDefaultsError``.
+    recipe could take a row; a malformed one, or a missing one that srtslurm.yaml
+    ``default_telemetry`` names, raises ``TelemetryDefaultsError``.
+    """
+    row, reason, _table_was_asked = _telemetry_default_lookup(config, cluster_config)
+    return row, reason
+
+
+def _telemetry_default_lookup(
+    config: Mapping[str, Any], cluster_config: Mapping[str, Any] | None
+) -> tuple[TelemetryDefaultRow | None, str | None, bool]:
+    """:func:`telemetry_default_row`, plus whether the recipe left power to the default table.
+
+    True from the point the table is looked for: the recipe made no choice and the cluster did
+    not switch the default off, so "no row" is worth telling the user (``_apply_telemetry_default``).
     """
     if cluster_config is None:
-        return None, "no srtslurm.yaml was found"
+        return None, "no srtslurm.yaml was found", False
     chosen = recipe_power_choice(config)
     if chosen is None:
         # `telemetry: null` or a malformed value is the recipe's own; the schema reports it.
-        return None, "recipe telemetry is not a mapping"
+        return None, "recipe telemetry is not a mapping", False
     if chosen:
-        return None, f"recipe telemetry sets {', '.join(chosen)}"
+        return None, f"recipe telemetry sets {', '.join(chosen)}", False
     path = telemetry_table_path(cluster_config)
     if path is None:
-        return None, "srtslurm.yaml sets default_telemetry: off"
-    rows = load_telemetry_table(path)
+        return None, "srtslurm.yaml sets default_telemetry: off", False
+    rows = load_telemetry_table(path, must_exist=telemetry_table_is_named(cluster_config))
     if rows is None:
-        return None, f"no power telemetry default table at {path}"
+        return None, f"no power telemetry default table at {path}", True
     resources = config.get("resources")
     recipe_gpu_type = resources.get("gpu_type") if isinstance(resources, Mapping) else None
     gpu_type = normalize_gpu_type(recipe_gpu_type or cluster_config.get("default_gpu_type"))
     if not gpu_type:
-        return None, "no gpu_type (recipe resources.gpu_type or srtslurm.yaml default_gpu_type)"
+        reason = f"no gpu_type (recipe resources.gpu_type or srtslurm.yaml default_gpu_type) to look up in {path}"
+        return None, reason, True
     row = find_telemetry_row(rows, gpu_type)
     if row is None:
-        return None, f"gpu_type {gpu_type!r} is in no row of {path}"
-    return row, None
+        return None, f"gpu_type {gpu_type!r} is in no row of {path}", True
+    return row, None, True
 
 
 def fill_telemetry_default(config: dict[str, Any], row: TelemetryDefaultRow) -> None:
@@ -300,10 +327,11 @@ def _apply_telemetry_default(
     recipe that fails that way gets no default, so the caller's own load fails with the same
     error it would without the default; only what the default adds is ever best effort.
     """
-    row, reason = telemetry_default_row(config, cluster_config)
+    row, reason, table_was_asked = _telemetry_default_lookup(config, cluster_config)
     if row is None:
-        level = logging.INFO if reason is not None and "is in no row" in reason else logging.DEBUG
-        logger.log(level, "Power telemetry default off: %s", reason)
+        # INFO when the recipe left power to the table and got nothing from it (no table in the
+        # checkout, no GPU type, a GPU type in no row); DEBUG when the recipe or cluster chose.
+        logger.log(logging.INFO if table_was_asked else logging.DEBUG, "Power telemetry default off: %s", reason)
         return
     as_written = resolve_config_with_defaults(user_config, cluster_config, telemetry_default=False)
     expand_engine_config_defaults(as_written)
