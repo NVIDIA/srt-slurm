@@ -4,7 +4,7 @@
 """Checks on what ``make setup`` installed in the srtctl checkout.
 
 ``validate_setup`` (``srtctl apply``) fails a submit on them, and the power telemetry
-default (``decide_power_default``) drops its CPU leg on them, so both read the same answer.
+default (``decide_power_default``) fails the submit on them too, so both read the same answer.
 """
 
 from __future__ import annotations

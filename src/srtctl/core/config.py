@@ -64,6 +64,45 @@ def find_cluster_config_path() -> Path | None:
     return None
 
 
+class ClusterSettings(dict[str, Any]):
+    """srtslurm.yaml as :func:`load_cluster_config` returns it, plus the keys the file itself wrote.
+
+    The mapping is the ``ClusterConfig`` dump, so every field is present with its built-in value
+    whether or not the file set it: an unset ``default_gpu_exporter`` reads as the built-in DCGM
+    exporter, and an unset ``default_nvswitch_exporter`` reads ``None`` exactly as a written
+    ``null`` does. ``written_keys`` keeps what the dump loses; :func:`cluster_wrote` reads it. It is
+    an attribute, not a key, so the mapping still holds ``ClusterConfig`` fields only.
+    """
+
+    written_keys: frozenset[str]
+
+    def __init__(self, values: Mapping[str, Any] | None = None, *, written_keys: frozenset[str] = frozenset()) -> None:
+        super().__init__(values or {})
+        self.written_keys = written_keys
+
+
+def cluster_config_from_raw(raw_config: Any) -> ClusterSettings:
+    """A parsed srtslurm.yaml as the cluster config srtctl works with.
+
+    Validated through ``ClusterConfig`` and dumped back to a dict (every field present), with the
+    top-level keys the file wrote recorded on the result. Raises what the schema raises.
+    """
+    schema = ClusterConfig.Schema()
+    validated = schema.load(raw_config)
+    written = frozenset(map(str, raw_config)) if isinstance(raw_config, Mapping) else frozenset()
+    return ClusterSettings(schema.dump(validated), written_keys=written)
+
+
+def cluster_wrote(cluster_config: Mapping[str, Any], key: str) -> bool:
+    """srtslurm.yaml itself set ``key`` (to a value or to ``null``), as opposed to a built-in fallback.
+
+    A plain mapping with no record of the file (a caller that built one by hand) is read as
+    written: the keys it holds are the keys that were set.
+    """
+    written = getattr(cluster_config, "written_keys", None)
+    return key in cluster_config if written is None else key in written
+
+
 def load_cluster_config() -> dict[str, Any] | None:
     """
     Load cluster configuration from srtslurm.yaml if it exists.
@@ -78,13 +117,10 @@ def load_cluster_config() -> dict[str, Any] | None:
         with open(cluster_config_path) as f:
             raw_config = yaml.safe_load(f)
 
-        # Validate with marshmallow schema
-        schema = ClusterConfig.Schema()
-        validated = schema.load(raw_config)
+        # Validate with marshmallow schema, dumped back to a dict for compatibility
+        cluster_config = cluster_config_from_raw(raw_config)
         logger.debug(f"Loaded cluster config from {cluster_config_path}")
-
-        # Dump back to dict for compatibility
-        return schema.dump(validated)
+        return cluster_config
     except Exception as e:  # noqa: BLE001
         logger.warning(f"Failed to load or validate srtslurm.yaml: {e}")
         return None
@@ -288,16 +324,32 @@ def _telemetry_default_lookup(
     return row, None, True
 
 
-def fill_telemetry_default(config: dict[str, Any], row: TelemetryDefaultRow) -> None:
+# The srtslurm.yaml key that overrides each exporter a default table row can name.
+CLUSTER_EXPORTER_KEYS: dict[str, str] = {
+    "dcgm_exporter": "default_gpu_exporter",
+    "nvswitch_exporter": "default_nvswitch_exporter",
+}
+
+
+def fill_telemetry_default(config: dict[str, Any], row: TelemetryDefaultRow, cluster_config: Mapping[str, Any]) -> None:
     """Fill the recipe's ``telemetry`` block from ``row``: the recipe's keys win.
 
-    Adds ``enabled: true`` and ``origin: default``; the block's legs are best effort
-    (``SrtConfig._apply_telemetry_default_gate``). Runs before the cluster exporters are inherited,
-    which needs ``enabled`` already set.
+    Adds ``enabled: true`` and ``origin: default`` (``SrtConfig._apply_telemetry_default_gate``
+    checks the merged block). For the row's exporters (:data:`CLUSTER_EXPORTER_KEYS`) the cluster
+    has the last word, by what srtslurm.yaml itself wrote (:func:`cluster_wrote`): an exporter
+    there replaces the row's, a ``null`` turns that leg off, and a key the file left out keeps the
+    row's. A row that names no exporter leaves the key out, so the cluster exporter (or the built-in
+    one) is inherited as for any recipe with telemetry enabled, which needs ``enabled`` set first.
     """
     telemetry = config.get("telemetry") or {}
+    block = copy.deepcopy(dict(row.telemetry))
+    for leg_key, cluster_key in CLUSTER_EXPORTER_KEYS.items():
+        if not cluster_wrote(cluster_config, cluster_key):
+            continue
+        cluster_exporter = cluster_config.get(cluster_key)
+        block[leg_key] = copy.deepcopy(cluster_exporter) if isinstance(cluster_exporter, dict) else None
     config["telemetry"] = {
-        **copy.deepcopy(dict(row.telemetry)),
+        **block,
         **telemetry,
         "enabled": True,
         "origin": TELEMETRY_ORIGIN_DEFAULT,
@@ -325,7 +377,8 @@ def _apply_telemetry_default(
 
     First the recipe is loaded as written (every cluster default, no telemetry default). A
     recipe that fails that way gets no default, so the caller's own load fails with the same
-    error it would without the default; only what the default adds is ever best effort.
+    error it would without the default. Only the merged block is then judged as the default's
+    (``SrtConfig._apply_telemetry_default_gate``).
     """
     row, reason, table_was_asked = _telemetry_default_lookup(config, cluster_config)
     if row is None:
@@ -341,7 +394,7 @@ def _apply_telemetry_default(
     except Exception as exc:  # noqa: BLE001 - the caller's load reports the recipe's own error
         logger.debug("Power telemetry default off: the recipe as written does not load: %s", exc)
         return
-    fill_telemetry_default(config, row)
+    fill_telemetry_default(config, row, cluster_config)
 
 
 def resolve_config_with_defaults(
@@ -409,7 +462,8 @@ def resolve_config_with_defaults(
             resources_defaults["gpus_per_node"] = cluster_config["gpus_per_node"]
             logger.debug("Applied cluster gpus_per_node: %s", resources_defaults["gpus_per_node"])
 
-    # Before the exporter steps below, so a default-filled block inherits the cluster exporters.
+    # Before the exporter steps below: they need `enabled`, and fill only an exporter the block
+    # leaves out (a row without one), so the row's and the cluster's own choices both stand.
     if telemetry_default:
         _apply_telemetry_default(user_config, config, cluster_config)
 

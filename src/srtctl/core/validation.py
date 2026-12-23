@@ -105,8 +105,8 @@ def _check_path(path_str: str, *, expect: str) -> tuple[bool, str]:
 def unavailable_local_container(image: str) -> bool:
     """A local container path (not a registry URI) that is not a file on this host.
 
-    Preflight reports such a telemetry image; the power telemetry default drops its GPU
-    leg on it when preflight is on (``core/power_default.py``), so the two agree.
+    Preflight reports such a telemetry image; the power telemetry default fails the submit on
+    it when preflight is on (``core/power_default.py``), so the two agree.
     """
     if not image or _is_registry_uri(image):
         return False
@@ -499,7 +499,8 @@ def preflight_config_variants(
 
     Telemetry is checked as the power telemetry default decided it: ``decided`` is the config
     ``srtctl apply`` already decided for this one-variant recipe; without it each variant is
-    decided here (``decide_power_default`` with preflight on).
+    decided here (``decide_power_default``). A default that cannot run fails that variant like
+    any other rule the recipe breaks.
     """
     active_cluster_config = cluster_config
     variants = (
@@ -514,7 +515,9 @@ def preflight_config_variants(
     for suffix, variant in variants:
         try:
             resolved = resolve_config_with_defaults(variant, active_cluster_config)
-            loaded = decided or decide_power_default(SrtConfig.Schema().load(resolved), preflight=True)[0]
+            # Image paths are this function's own findings (_preflight_telemetry below), so the
+            # decision checks everything but them here.
+            loaded = decided or decide_power_default(SrtConfig.Schema().load(resolved), preflight=False)[0]
         except (TypeError, ValueError, MarshmallowValidationError) as exc:
             # A pre-2.0 layout, a malformed block, or any rule the schema enforces is a
             # finding for this variant, not a crash of the whole preflight.
@@ -536,7 +539,7 @@ def preflight_config_variants(
         topology_issues = validate_topology(
             resolved.get("roles"), service_nodes=_declared_service_nodes(resolved.get("services"))
         )
-        # Telemetry as decide_power_default decided it: a power telemetry default it skipped, or a leg
+        # Telemetry as the load decided it: a power telemetry default it turned off, or a GPU leg
         # it dropped, has no image to check (the resolved dict still holds the default as added).
         decided_resolved = {**resolved, "telemetry": TelemetryConfig.Schema().dump(loaded.telemetry)}
         telemetry_issues = _preflight_telemetry(variant, decided_resolved, active_cluster_config)

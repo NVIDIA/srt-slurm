@@ -5,12 +5,13 @@
 
 ``resolve_config_with_defaults`` (core/config.py) looks the recipe's GPU type up in the table
 (core/telemetry_defaults.py, configs/telemetry-defaults.yaml) and, for a block that names no power
-component, fills the row in, marked ``origin: default``, after loading the recipe as written. Loading
-drops what the config alone shows cannot run (``SrtConfig._apply_telemetry_default_gate``) and
-``decide_power_default`` (core/power_default.py) what the submit host cannot run: a whole-run blocker
-turns the block off, a leg's blocker drops that leg, each with a warning. Setup, preflight and the
-launch read that decision. tests/test_power_default_persist.py covers how submit writes it into the
-job's runtime config.
+component, fills the row in, marked ``origin: default``, after loading the recipe as written. The row
+is the base, the recipe's values win, and srtslurm.yaml has the last word on the row's exporters.
+Loading judges the merged block from the config alone (``SrtConfig._apply_telemetry_default_gate``)
+and ``decide_power_default`` (core/power_default.py) adds the submit host's checks: what the
+submitter can fix fails, naming the fix; GPU power alone is dropped with a warning where the recipe
+or cluster cannot support it. Setup, preflight and the launch read that decision.
+tests/test_power_default_persist.py covers how submit writes it into the job's runtime config.
 """
 
 import copy
@@ -22,9 +23,9 @@ import yaml
 from marshmallow import ValidationError
 
 import srtctl.core.config as core_config
-from srtctl.cli.submit import validate_setup
+from srtctl.contract.failures import SrtFailure
 from srtctl.core import setup_checks
-from srtctl.core.config import generate_override_configs, resolve_config_with_defaults
+from srtctl.core.config import cluster_config_from_raw, generate_override_configs, resolve_config_with_defaults
 from srtctl.core.power_default import decide_power_default
 from srtctl.core.schema import (
     DEFAULT_DCGM_EXPORTER,
@@ -39,11 +40,14 @@ from srtctl.services.implicit import DCGM_EXPORTER_SERVICE_NAME, effective_servi
 
 SKIP_WARNING = "Power telemetry default skipped"
 GPU_SKIP_WARNING = "Power telemetry default: GPU power skipped"
-CPU_SKIP_WARNING = "Power telemetry default: CPU power skipped"
-NVSWITCH_SKIP_WARNING = "Power telemetry default: NVSwitch power skipped"
+# Starts every error for a default-filled block that cannot run for a reason the submitter can fix.
+DEFAULT_ERROR = "power telemetry default cannot run"
 
 REPO_TABLE = Path(__file__).resolve().parents[1] / TABLE_RELATIVE_PATH
 NVSWITCH_EXPORTER = {"container_image": "nvcr.io#nvidia/k8s/dcgm-exporter:4.5.2-4.8.1-distroless", "port": 9402}
+# The exporter image the shipped row names for both the GPU and the NVSwitch leg.
+ROW_IMAGE = "nvcr.io#nvidia/k8s/dcgm-exporter:4.6.1-4.8.4-distroless"
+CLUSTER_GPU_EXPORTER = {"container_image": "nvcr.io#nvidia/k8s/dcgm-exporter:4.6.0-4.8.3-distroless", "port": 19401}
 
 # The two blocks InferenceX merges into every recipe that measures power
 # (inferencex-e2e/configs/srt-recipes/telemetry-dcgm.yaml and telemetry-native.yaml).
@@ -100,12 +104,13 @@ def _installed_checkout(srtslurm):
 
 
 def _cluster(**settings):
-    """A cluster config as load_cluster_config returns it: srtslurm.yaml loaded and dumped back.
+    """A cluster config as load_cluster_config returns it for an srtslurm.yaml holding ``settings``.
 
+    Loaded and dumped back through ClusterConfig, with the keys the file wrote recorded: a key left
+    out here was not written (the default table's exporters apply), one set to None is a written null.
     The table is this repo's configs/telemetry-defaults.yaml unless ``default_telemetry`` says otherwise.
     """
-    schema = ClusterConfig.Schema()
-    return schema.dump(schema.load(settings))
+    return cluster_config_from_raw(settings)
 
 
 def _recipe(gpu_type="gb300", telemetry=None, benchmark=None, **extra):
@@ -129,6 +134,20 @@ def _load(recipe, cluster, *, preflight=True):
     return decide_power_default(loaded, preflight=preflight)[0]
 
 
+def _srtslurm_yaml(tmp_path, monkeypatch, text):
+    """The cluster config ``load_cluster_config`` reads from a real srtslurm.yaml holding ``text``."""
+    path = tmp_path / "srtslurm.yaml"
+    path.write_text(text)
+    monkeypatch.setenv("SRTSLURM_CONFIG", str(path))
+    cluster = core_config.load_cluster_config()
+    assert cluster is not None, "srtslurm.yaml did not load"
+    return cluster
+
+
+def _exporter(exporter):
+    return None if exporter is None else (exporter.container_image, exporter.port)
+
+
 def _table(tmp_path, text, name="telemetry-defaults.yaml"):
     path = tmp_path / name
     path.write_text(text)
@@ -142,11 +161,13 @@ class TestDetection:
     def test_a_gpu_type_in_the_shipped_table_gets_its_row(self, gpu_type):
         resolved = resolve_config_with_defaults(_recipe(gpu_type), _cluster())
         assert resolved["telemetry"] == {
+            "storage_subdir": "power",
             "startup_timeout_seconds": 180,
+            "dcgm_exporter": {"container_image": ROW_IMAGE, "port": 9401},
+            "nvswitch_exporter": {"container_image": ROW_IMAGE, "port": 9403},
             "cpu_power_exporter": {"port": 9405, "source": "auto"},
             "enabled": True,
             "origin": "default",
-            "dcgm_exporter": ClusterConfig.Schema().dump(ClusterConfig())["default_gpu_exporter"],
         }
         telemetry = decide_power_default(SrtConfig.Schema().load(resolved), preflight=True)[0].telemetry
         assert telemetry.enabled and telemetry.from_default
@@ -287,6 +308,14 @@ class TestTable:
                 "row 'a': telemetry.cpu_power.storage_subdir must differ from telemetry.storage_subdir",
             ),
             (
+                "- name: a\n  gpu_types: [h100]\n  telemetry:\n    cpu_power: {enabled: true, storage_subdir: cpu_watts}\n",
+                "row 'a': telemetry.cpu_power.storage_subdir 'cpu_watts' must be named cpu or cpu_power",
+            ),
+            (
+                "- name: a\n  gpu_types: [h100]\n  telemetry:\n    cpu_power: {storage_subdir: node}\n",
+                "row 'a': telemetry.cpu_power.storage_subdir 'node' must be named cpu or cpu_power",
+            ),
+            (
                 "- name: a\n  gpu_types: [gb300, ' GB300']\n  telemetry: {}\n",
                 "row 'a': gpu_types lists 'gb300' more than once",
             ),
@@ -309,6 +338,8 @@ class TestTable:
             "cpu_power-bad-interval",
             "cpu_power-required-not-enabled",
             "cpu_power-shared-subdir",
+            "cpu_power-subdir-the-report-reads-as-gpu",
+            "cpu_power-subdir-the-report-reads-as-gpu-not-enabled",
             "gpu-type-twice-in-a-row",
             "duplicate-row-name",
         ],
@@ -319,6 +350,12 @@ class TestTable:
             resolve_config_with_defaults(_recipe("gb300"), _cluster(default_telemetry=str(table)))
         assert str(table) in str(raised.value) and problem in str(raised.value)
         assert raised.value.code.value == "setup_incomplete"
+
+    @pytest.mark.parametrize("subdir", ["cpu", "cpu_power"])
+    def test_a_row_cpu_power_directory_the_energy_report_reads_as_cpu_loads(self, subdir, tmp_path):
+        row = f"- name: a\n  gpu_types: [gb300]\n  telemetry:\n    cpu_power: {{enabled: true, storage_subdir: {subdir}}}\n"
+        cluster = _cluster(default_telemetry=str(_table(tmp_path, row)))
+        assert _load(_recipe("gb300"), cluster).telemetry.cpu_power.storage_subdir == subdir
 
     def test_a_table_that_is_not_utf8_fails_naming_the_file(self, tmp_path):
         table = tmp_path / "telemetry-defaults.yaml"
@@ -428,20 +465,31 @@ class TestRecipeTelemetryWins:
         ("block", "key"),
         [
             ({"collector_join_timeout_seconds": 5}, "collector_join_timeout_seconds"),
+            ({"collect_interval_ms": 0}, "collect_interval_ms must be positive"),
             ({"collect_interval_ms": 60000}, "collect_interval_ms=60000"),
             ({"startup_timeout_seconds": -1}, "startup_timeout_seconds"),
+            ({"request_timeout_seconds": 0}, "request_timeout_seconds"),
             ({"storage_subdir": "../out"}, "storage_subdir"),
         ],
-        ids=["join-timeout", "interval", "startup-timeout", "storage-subdir"],
+        ids=["join-timeout", "interval-0", "interval", "startup-timeout", "request-timeout", "storage-subdir"],
     )
-    def test_a_bad_tuning_value_skips_the_default_and_keeps_the_value(self, block, key, caplog):
-        """Main never validated these with telemetry off; the default must not start failing them."""
-        with caplog.at_level(logging.WARNING):
-            telemetry = _load(_recipe("gb300", telemetry=copy.deepcopy(block)), _cluster()).telemetry
-        assert not telemetry.enabled
-        assert SKIP_WARNING in caplog.text and key in caplog.text
-        for name, value in block.items():
-            assert getattr(telemetry, name) == value
+    def test_a_bad_tuning_value_in_a_tuning_only_block_fails_naming_the_fix(self, block, key):
+        """The row is the base and the recipe's values win; a merged block that does not validate fails."""
+        recipe = _recipe("gb300", telemetry=copy.deepcopy(block))
+        # Main never validated these with telemetry off, so the recipe loads without the default.
+        assert not _load(copy.deepcopy(recipe), _cluster(default_telemetry=False)).telemetry.enabled
+        with pytest.raises(ValidationError) as raised:
+            _load(recipe, _cluster())
+        message = str(raised.value)
+        assert DEFAULT_ERROR in message and key in message
+        assert "in the recipe's telemetry block" in message
+        # Fix first; telemetry off is the last resort, with its cost stated.
+        assert "To keep power telemetry, apply the fix above." in message
+        assert (
+            "Only if this run must use this configuration as is, set telemetry.enabled: false in the recipe; "
+            "the run will then collect no power data." in message
+        )
+        assert "to submit without it" not in message
 
 
 class TestRecipeAsWrittenFirst:
@@ -499,10 +547,130 @@ class TestRecipeAsWrittenFirst:
         assert str(with_default.value) == str(without.value)
 
 
+class TestShippedRow:
+    def test_the_shipped_table_is_one_row_with_the_three_exporters(self):
+        assert yaml.safe_load(REPO_TABLE.read_text()) == [
+            {
+                "name": "nvidia",
+                "gpu_types": [
+                    *("a100", "h100", "h200", "h20", "b200", "b300", "gb200", "gb300"),
+                    *("l4", "l40s", "rtx5090", "rtx6000pro", "vr200", "vrnvl72"),
+                ],
+                "telemetry": {
+                    "storage_subdir": "power",
+                    "startup_timeout_seconds": 180,
+                    "dcgm_exporter": {"container_image": ROW_IMAGE, "port": 9401},
+                    "nvswitch_exporter": {"container_image": ROW_IMAGE, "port": 9403},
+                    "cpu_power_exporter": {"port": 9405, "source": "auto"},
+                },
+            }
+        ]
+
+
+class TestClusterExporterStates:
+    """srtslurm.yaml default_gpu_exporter / default_nvswitch_exporter: unset, an exporter, or a written null.
+
+    The dumped cluster config cannot tell the three apart (an unset GPU exporter is filled with the
+    built-in one, an unset NVSwitch exporter reads None like a null), so these go through
+    ``load_cluster_config`` on a real file.
+    """
+
+    GPU_YAML = "default_gpu_exporter:\n  container_image: {container_image}\n  port: {port}\n".format(
+        **CLUSTER_GPU_EXPORTER
+    )
+    NVSWITCH_YAML = "default_nvswitch_exporter:\n  container_image: {container_image}\n  port: {port}\n".format(
+        **NVSWITCH_EXPORTER
+    )
+    ROW_GPU = (ROW_IMAGE, 9401)
+    ROW_NVSWITCH = (ROW_IMAGE, 9403)
+
+    @pytest.mark.parametrize(
+        ("text", "gpu", "nvswitch"),
+        [
+            ("default_gpu_type: gb300\n", ROW_GPU, ROW_NVSWITCH),
+            (GPU_YAML, tuple(CLUSTER_GPU_EXPORTER.values()), ROW_NVSWITCH),
+            ("default_gpu_exporter: null\n", None, ROW_NVSWITCH),
+            (NVSWITCH_YAML, ROW_GPU, tuple(NVSWITCH_EXPORTER.values())),
+            ("default_nvswitch_exporter: null\n", ROW_GPU, None),
+            ("default_gpu_exporter: null\ndefault_nvswitch_exporter: null\n", None, None),
+            (GPU_YAML + NVSWITCH_YAML, tuple(CLUSTER_GPU_EXPORTER.values()), tuple(NVSWITCH_EXPORTER.values())),
+        ],
+        ids=["unset", "gpu-set", "gpu-null", "nvswitch-set", "nvswitch-null", "both-null", "both-set"],
+    )
+    def test_unset_takes_the_row_an_exporter_wins_and_null_turns_the_leg_off(
+        self, text, gpu, nvswitch, tmp_path, monkeypatch
+    ):
+        config = _load(_recipe("gb300"), _srtslurm_yaml(tmp_path, monkeypatch, text))
+        telemetry = config.telemetry
+        assert telemetry.from_default
+        assert (_exporter(telemetry.dcgm_exporter), _exporter(telemetry.nvswitch_exporter)) == (gpu, nvswitch)
+        expected_legs = [leg for leg, on in (("GPU", gpu), ("CPU", True), ("NVSwitch", nvswitch)) if on]
+        assert config.telemetry_legs() == expected_legs
+
+    def test_the_loaded_cluster_config_holds_cluster_config_fields_only(self, tmp_path, monkeypatch):
+        """What records the written keys is not a key: the mapping still loads as a ClusterConfig."""
+        cluster = _srtslurm_yaml(tmp_path, monkeypatch, "default_gpu_exporter: null\n")
+        schema = ClusterConfig.Schema()
+        assert set(cluster) == set(schema.dump(schema.load({})))
+        assert schema.dump(schema.load(dict(cluster))) == dict(cluster)
+        assert core_config.cluster_wrote(cluster, "default_gpu_exporter")
+        assert not core_config.cluster_wrote(cluster, "default_nvswitch_exporter")
+        assert not core_config.cluster_wrote(copy.deepcopy(cluster), "default_nvswitch_exporter")
+
+    def test_the_built_in_exporter_stays_for_the_tachometer(self, tmp_path, monkeypatch):
+        cluster = _srtslurm_yaml(tmp_path, monkeypatch, "default_gpu_type: gb300\n")
+        resolved = resolve_config_with_defaults(_recipe("gb300"), cluster)
+        tachometer = resolved["observability"]["tachometer"]["default_gpu_exporter"]
+        assert tachometer["container_image"] == DEFAULT_DCGM_EXPORTER.container_image
+
+    @pytest.mark.parametrize(
+        "block",
+        [{"enabled": True, "cpu_power_exporter": {"port": 9405}}, {"enabled": True, "cpu_power": {"enabled": True}}],
+        ids=["cpu-exporter", "cpu-power"],
+    )
+    def test_a_recipe_s_own_block_keeps_the_built_in_exporter_and_no_nvswitch(self, block, tmp_path, monkeypatch):
+        """As on main: only the default takes the row's exporters."""
+        cluster = _srtslurm_yaml(tmp_path, monkeypatch, "default_gpu_type: gb300\n")
+        telemetry = _load(_recipe("gb300", telemetry=block), cluster).telemetry
+        assert not telemetry.from_default
+        assert _exporter(telemetry.dcgm_exporter) == (DEFAULT_DCGM_EXPORTER.container_image, 9401)
+        assert telemetry.nvswitch_exporter is None
+
+    def test_a_site_row_without_exporters_inherits_the_built_in_one(self, tmp_path, monkeypatch):
+        table = _table(
+            tmp_path, "- name: site\n  gpu_types: [gb300]\n  telemetry:\n    cpu_power_exporter: {port: 9405}\n"
+        )
+        cluster = _srtslurm_yaml(tmp_path, monkeypatch, f"default_telemetry: {table}\n")
+        config = _load(_recipe("gb300"), cluster)
+        assert _exporter(config.telemetry.dcgm_exporter) == (DEFAULT_DCGM_EXPORTER.container_image, 9401)
+        assert config.telemetry_legs() == ["GPU", "CPU"]
+
+    def test_a_site_row_without_exporters_takes_the_cluster_ones(self, tmp_path, monkeypatch):
+        table = _table(
+            tmp_path, "- name: site\n  gpu_types: [gb300]\n  telemetry:\n    cpu_power_exporter: {port: 9405}\n"
+        )
+        text = f"default_telemetry: {table}\n{self.GPU_YAML}{self.NVSWITCH_YAML}"
+        telemetry = _load(_recipe("gb300"), _srtslurm_yaml(tmp_path, monkeypatch, text)).telemetry
+        assert _exporter(telemetry.dcgm_exporter) == tuple(CLUSTER_GPU_EXPORTER.values())
+        assert _exporter(telemetry.nvswitch_exporter) == tuple(NVSWITCH_EXPORTER.values())
+
+    def test_a_hand_built_mapping_is_read_as_written(self):
+        """No record of the file: the keys the mapping holds are the keys that were set."""
+        telemetry = _load(_recipe("gb300"), {"default_gpu_type": "gb300"}).telemetry
+        assert (_exporter(telemetry.dcgm_exporter), _exporter(telemetry.nvswitch_exporter)) == (
+            self.ROW_GPU,
+            self.ROW_NVSWITCH,
+        )
+        schema = ClusterConfig.Schema()
+        dumped = _load(_recipe("gb300"), schema.dump(schema.load({}))).telemetry
+        assert _exporter(dumped.dcgm_exporter) == (DEFAULT_DCGM_EXPORTER.container_image, 9401)
+        assert dumped.nvswitch_exporter is None
+
+
 class TestGpuExporter:
-    def test_unset_cluster_exporter_falls_back_to_the_built_in_one(self):
+    def test_a_cluster_that_sets_no_exporter_gets_the_rows_image(self):
         exporter = _load(_recipe("gb300"), _cluster()).telemetry.dcgm_exporter
-        assert (exporter.container_image, exporter.port) == (DEFAULT_DCGM_EXPORTER.container_image, 9401)
+        assert (exporter.container_image, exporter.port) == (ROW_IMAGE, 9401)
 
     def test_a_cluster_exporter_set_in_srtslurm_yaml_is_used(self):
         image = "nvcr.io#nvidia/k8s/dcgm-exporter:4.6.0-4.8.3-distroless"
@@ -517,36 +685,50 @@ class TestGpuExporter:
 
 
 class TestNvSwitch:
-    """The cluster's default_nvswitch_exporter is a third leg of the default, dropped on its own."""
+    """NVSwitch power is a third leg of the default: the row's exporter, the cluster's, or off."""
 
-    def test_a_cluster_nvswitch_exporter_joins_the_default(self):
+    def test_a_cluster_nvswitch_exporter_replaces_the_rows(self):
         config = _load(_recipe("gb300"), _cluster(default_nvswitch_exporter=NVSWITCH_EXPORTER))
         assert config.telemetry_legs() == ["GPU", "CPU", "NVSwitch"]
-        assert config.telemetry.nvswitch_exporter.port == 9402
+        assert _exporter(config.telemetry.nvswitch_exporter) == tuple(NVSWITCH_EXPORTER.values())
 
-    def test_without_a_cluster_nvswitch_exporter_there_is_no_nvswitch_leg(self):
-        assert _load(_recipe("gb300"), _cluster()).telemetry_legs() == ["GPU", "CPU"]
+    @pytest.mark.parametrize("gpu_type", ["gb300", "h100", "a100", "l40s"])
+    def test_a_cluster_that_sets_no_nvswitch_exporter_gets_the_rows_on_every_type(self, gpu_type):
+        config = _load(_recipe(gpu_type), _cluster())
+        assert config.telemetry_legs() == ["GPU", "CPU", "NVSwitch"]
+        assert _exporter(config.telemetry.nvswitch_exporter) == (ROW_IMAGE, 9403)
 
-    def test_a_port_clash_with_the_cpu_exporter_drops_nvswitch_only(self, caplog):
+    def test_a_null_cluster_nvswitch_exporter_turns_the_leg_off(self):
+        assert _load(_recipe("gb300"), _cluster(default_nvswitch_exporter=None)).telemetry_legs() == ["GPU", "CPU"]
+
+    def test_a_port_clash_with_the_cpu_exporter_fails(self):
         cluster = _cluster(default_nvswitch_exporter={**NVSWITCH_EXPORTER, "port": 9405})
-        with caplog.at_level(logging.WARNING):
-            config = _load(_recipe("gb300"), cluster)
-        assert config.telemetry_legs() == ["GPU", "CPU"]
-        assert NVSWITCH_SKIP_WARNING in caplog.text and "collides with telemetry.cpu_power_exporter.port" in caplog.text
+        with pytest.raises(ValidationError) as raised:
+            _load(_recipe("gb300"), cluster)
+        message = str(raised.value)
+        assert DEFAULT_ERROR in message
+        assert "telemetry.nvswitch_exporter.port=9405 collides with telemetry.cpu_power_exporter.port" in message
+        assert "default_nvswitch_exporter" in message
 
-    def test_a_host_native_exporter_without_a_command_drops_nvswitch_only(self, caplog):
+    def test_a_host_native_exporter_without_a_command_fails(self):
         exporter = {"container_image": "", "binary": "/usr/bin/dcgm-exporter", "port": 9402}
-        with caplog.at_level(logging.WARNING):
-            config = _load(_recipe("gb300"), _cluster(default_nvswitch_exporter=exporter))
-        assert config.telemetry_legs() == ["GPU", "CPU"]
-        assert NVSWITCH_SKIP_WARNING in caplog.text and "command is required" in caplog.text
+        with pytest.raises(ValidationError) as raised:
+            _load(_recipe("gb300"), _cluster(default_nvswitch_exporter=exporter))
+        message = str(raised.value)
+        assert DEFAULT_ERROR in message and "command is required" in message
+        assert "default_nvswitch_exporter" in message
 
-    def test_nvswitch_goes_when_neither_gpu_nor_cpu_power_can_run(self, srtslurm, tmp_path, caplog):
-        srtslurm(srtctl_root=str(_checkout(tmp_path / "bare", cpu_power_exporter=False)))
-        cluster = _cluster(default_gpu_exporter=None, default_nvswitch_exporter=NVSWITCH_EXPORTER)
+    def test_nvswitch_goes_when_neither_gpu_nor_cpu_power_can_run(self, tmp_path, caplog):
+        """NVSwitch power never runs alone: with GPU power dropped and no CPU leg the default is off."""
+        row = (
+            "- name: site\n  gpu_types: [gb300]\n  telemetry:\n"
+            "    nvswitch_exporter: {container_image: 'x#dcgm-exporter:1', port: 9403}\n"
+        )
+        cluster = _cluster(default_telemetry=str(_table(tmp_path, row)))
         with caplog.at_level(logging.WARNING):
-            telemetry = _load(_recipe("gb300"), cluster).telemetry
+            telemetry = _load(_recipe("gb300", benchmark={"type": "sglang-bench"}), cluster).telemetry
         assert not telemetry.enabled and telemetry.nvswitch_exporter is None
+        assert GPU_SKIP_WARNING in caplog.text
         assert "neither GPU nor CPU power can run" in caplog.text
 
     def test_a_recipe_written_block_with_a_bad_cluster_nvswitch_exporter_still_raises(self):
@@ -556,18 +738,134 @@ class TestNvSwitch:
             _load(_recipe("gb300", telemetry=block), _cluster(default_nvswitch_exporter=exporter))
 
 
-class TestBlockedDefaultWarnsAndTurnsOff:
-    """Whole-run blockers: no leg can run."""
+class TestMergedBlockThatCannotRunFails:
+    """The row under the recipe's values must validate: what the submitter can fix fails, naming the fix."""
 
-    def test_a_shared_storage_subdir_skips_the_default_and_the_recipe_loads(self, caplog):
+    def test_a_storage_subdir_shared_with_the_tachometer_fails(self):
         recipe = _recipe("gb300", observability={"tachometer": {"storage_subdir": "power"}})
+        assert not _load(copy.deepcopy(recipe), _cluster(default_telemetry=False)).telemetry.enabled
+        with pytest.raises(ValidationError) as raised:
+            _load(recipe, _cluster())
+        message = str(raised.value)
+        assert DEFAULT_ERROR in message
+        assert "observability.tachometer.storage_subdir and telemetry.storage_subdir must be different" in message
+        assert "to another directory" in message
+
+    def test_a_recipe_storage_subdir_that_is_the_rows_cpu_power_directory_fails(self, tmp_path):
+        row = "- name: site\n  gpu_types: [gb300]\n  telemetry:\n    cpu_power: {enabled: true}\n"
+        cluster = _cluster(default_telemetry=str(_table(tmp_path, row)))
+        with pytest.raises(ValidationError) as raised:
+            _load(_recipe("gb300", telemetry={"storage_subdir": "cpu_power"}), cluster)
+        message = str(raised.value)
+        assert DEFAULT_ERROR in message
+        assert "telemetry.cpu_power.storage_subdir must differ from telemetry.storage_subdir" in message
+        assert "set telemetry.storage_subdir in the recipe to another directory" in message
+
+    def test_a_tachometer_dcgm_exporter_fails(self):
+        tachometer = {"dcgm_exporter": {"container_image": "x#dcgm:1", "port": 9401}}
+        with pytest.raises(ValidationError) as raised:
+            _load(_recipe("gb300", observability={"tachometer": tachometer}), _cluster())
+        message = str(raised.value)
+        assert DEFAULT_ERROR in message and "shared DCGM exporter" in message
+        assert "remove observability.tachometer.dcgm_exporter" in message
+
+    def test_a_tachometer_dcgm_exporter_is_no_problem_once_gpu_power_is_dropped(self, caplog):
+        """The clash is with the default's GPU exporter; a recipe GPU power cannot measure has none."""
+        tachometer = {"dcgm_exporter": {"container_image": "x#dcgm:1", "port": 9401}}
+        recipe = _recipe("gb300", benchmark={"type": "sglang-bench"}, observability={"tachometer": tachometer})
         with caplog.at_level(logging.WARNING):
-            telemetry = _load(recipe, _cluster(default_nvswitch_exporter=NVSWITCH_EXPORTER)).telemetry
-        assert not telemetry.enabled
-        # Off clears every leg, so the block cannot read as a configured exporter.
-        assert (telemetry.dcgm_exporter, telemetry.cpu_power_exporter, telemetry.nvswitch_exporter) == (None,) * 3
-        assert telemetry.from_default
-        assert SKIP_WARNING in caplog.text and "storage_subdir" in caplog.text
+            assert _load(recipe, _cluster()).telemetry_legs() == ["CPU", "NVSwitch"]
+        assert GPU_SKIP_WARNING in caplog.text
+
+    @pytest.mark.parametrize(
+        ("exporter", "port", "leg"),
+        [
+            ("node_exporter", 9405, "telemetry.cpu_power_exporter"),
+            ("process_exporter", 9405, "telemetry.cpu_power_exporter"),
+            ("node_exporter", 9403, "telemetry.nvswitch_exporter"),
+            ("process_exporter", 9403, "telemetry.nvswitch_exporter"),
+            ("process_exporter", 9401, "telemetry.dcgm_exporter"),
+        ],
+        ids=["node-cpu", "process-cpu", "node-nvswitch", "process-nvswitch", "process-gpu"],
+    )
+    def test_a_tachometer_exporter_on_a_default_legs_port_fails(self, exporter, port, leg):
+        tachometer = {exporter: {"container_image": "x#exporter:1", "port": port}}
+        with pytest.raises((ValidationError, SrtFailure)) as raised:
+            _load(_recipe("gb300", observability={"tachometer": tachometer}), _cluster())
+        message = str(raised.value)
+        assert DEFAULT_ERROR in message
+        assert f"{leg}.port={port} collides with observability.tachometer.{exporter}.port" in message
+
+    @pytest.mark.parametrize(
+        ("port", "leg", "fix"),
+        [
+            (9405, "telemetry.cpu_power_exporter", "default_telemetry"),
+            (9401, "telemetry.dcgm_exporter", "default_gpu_exporter"),
+            (9403, "telemetry.nvswitch_exporter", "default_nvswitch_exporter"),
+        ],
+        ids=["cpu", "gpu", "nvswitch"],
+    )
+    def test_worker_ports_moved_onto_a_default_legs_port_fail(self, port, leg, fix, srtslurm):
+        """Review finding: port_bases moved the worker HTTP port onto an exporter's."""
+        srtslurm(port_bases={"http": port})
+        recipe = _recipe("gb300", roles={"agg": {"nodes": 1, "workers": 1, "gpus": 4}})
+        with pytest.raises(SrtFailure) as raised:
+            _load(recipe, _cluster(port_bases={"http": port}))
+        message = str(raised.value)
+        assert DEFAULT_ERROR in message and f"{leg}.port={port} falls in the worker http ports" in message
+        assert "port_bases" in message and fix in message
+        assert raised.value.code.value == "recipe_invalid"
+
+    def test_a_dynamo_system_port_collision_is_reported_once(self):
+        """Review finding 3: the system port showed up twice, from both port checks."""
+        recipe = _recipe("gb300", roles={"agg": {"nodes": 1, "workers": 1, "gpus": 4}})
+        (system_port,) = _load(recipe, _cluster(default_telemetry=False))._dynamo_system_ports()
+        # The default block with its CPU exporter moved onto that port, as a table row could set it.
+        resolved = resolve_config_with_defaults(recipe, _cluster())
+        resolved["telemetry"]["cpu_power_exporter"] = {"port": system_port}
+        with pytest.raises(ValidationError) as raised:
+            SrtConfig.Schema().load(resolved)
+        assert str(raised.value).count(f"cpu_power_exporter.port={system_port}") == 1
+
+    def test_worker_ports_elsewhere_leave_the_exporters_alone(self, srtslurm):
+        srtslurm(port_bases={"http": 12000})
+        recipe = _recipe("gb300", roles={"agg": {"nodes": 1, "workers": 1, "gpus": 4}})
+        assert _load(recipe, _cluster(port_bases={"http": 12000})).telemetry_legs() == ["GPU", "CPU", "NVSwitch"]
+
+    @pytest.mark.parametrize(
+        ("exporter", "problem"),
+        [
+            (
+                {"container_image": "nvcr.io#nvidia/k8s/dcgm-exporter:4.6.0-4.8.3-distroless", "port": 0},
+                "port must be in",
+            ),
+            ({"container_image": "", "port": 9401}, "container_image must be non-empty"),
+        ],
+        ids=["port-0", "no-image-no-binary"],
+    )
+    def test_a_cluster_gpu_exporter_that_is_misconfigured_fails(self, exporter, problem):
+        with pytest.raises(ValidationError) as raised:
+            _load(_recipe("gb300"), _cluster(default_gpu_exporter=exporter))
+        message = str(raised.value)
+        assert DEFAULT_ERROR in message and problem in message and "default_gpu_exporter" in message
+
+    def test_a_checkout_without_the_cpu_exporter_fails_naming_make_setup(self, srtslurm, tmp_path):
+        bare = _checkout(tmp_path / "bare", cpu_power_exporter=False)
+        srtslurm(srtctl_root=str(bare))
+        with pytest.raises(SrtFailure) as raised:
+            _load(_recipe("gb300"), _cluster())
+        message = str(raised.value)
+        assert DEFAULT_ERROR in message and "bin/cpu-power-exporter" in message
+        assert "make setup ARCH=<compute_arch>" in message and str(bare) in message
+        assert raised.value.code.value == "setup_incomplete"
+
+    def test_every_problem_is_listed(self, srtslurm, tmp_path):
+        srtslurm(srtctl_root=str(_checkout(tmp_path / "bare", cpu_power_exporter=False)), port_bases={"http": 9403})
+        recipe = _recipe("gb300", roles={"agg": {"nodes": 1, "workers": 1, "gpus": 4}})
+        with pytest.raises(SrtFailure) as raised:
+            _load(recipe, _cluster(port_bases={"http": 9403}))
+        message = str(raised.value)
+        assert "bin/cpu-power-exporter" in message and "telemetry.nvswitch_exporter.port=9403" in message
 
     @pytest.mark.parametrize(
         "overrides",
@@ -586,8 +884,9 @@ class TestBlockedDefaultWarnsAndTurnsOff:
             "required": False,
             "cpu_power_exporter": {"port": 9405, "source": "auto"},
         }
-        with pytest.raises(ValidationError):
+        with pytest.raises(ValidationError) as raised:
             _load(_recipe("gb300", telemetry=block) | overrides, _cluster())
+        assert DEFAULT_ERROR not in str(raised.value)  # main's own message
 
 
 class TestRowCpuPower:
@@ -603,29 +902,25 @@ class TestRowCpuPower:
         ],
         ids=["bad-tuning", "tachometer-subdir"],
     )
-    def test_a_whole_run_blocker_turns_the_rows_cpu_power_off_too(self, overrides, tmp_path, caplog):
+    def test_a_merged_block_that_cannot_run_fails_with_the_rows_cpu_power_too(self, overrides, tmp_path):
         cluster = _cluster(default_telemetry=str(_table(tmp_path, self.ROW)))
         recipe = _recipe("gb300") | overrides
-        # The recipe loads without the default, so it must load with it.
+        # The recipe loads without the default.
         assert not _load(copy.deepcopy(recipe), _cluster(default_telemetry=False)).telemetry.enabled
-        with caplog.at_level(logging.WARNING):
-            telemetry = _load(copy.deepcopy(recipe), cluster).telemetry
-        assert SKIP_WARNING in caplog.text
-        assert not telemetry.enabled and telemetry.cpu_power == CpuPowerConfig()
+        with pytest.raises(ValidationError, match=DEFAULT_ERROR):
+            _load(copy.deepcopy(recipe), cluster)
 
     def test_the_row_runs_when_nothing_blocks_it(self, tmp_path):
         cluster = _cluster(default_telemetry=str(_table(tmp_path, self.ROW)))
         config = _load(_recipe("gb300"), cluster)
         assert config.telemetry.cpu_power.enabled and config.telemetry_legs() == ["GPU", "CPU"]
 
-    def test_a_default_the_host_turns_off_resets_cpu_power(self, srtslurm, tmp_path):
-        row = (
-            "- name: site\n  gpu_types: [gb300]\n  telemetry:\n"
-            "    cpu_power: {sample_interval_seconds: 0.5}\n    cpu_power_exporter: {port: 9405}\n"
-        )
-        srtslurm(srtctl_root=str(_checkout(tmp_path / "bare", cpu_power_exporter=False)))
-        cluster = _cluster(default_telemetry=str(_table(tmp_path, row)), default_gpu_exporter=None)
-        telemetry = _load(_recipe("gb300"), cluster).telemetry
+    def test_a_default_that_is_turned_off_resets_cpu_power(self, tmp_path, caplog):
+        row = "- name: site\n  gpu_types: [gb300]\n  telemetry:\n    cpu_power: {sample_interval_seconds: 0.5}\n"
+        cluster = _cluster(default_telemetry=str(_table(tmp_path, row)))
+        with caplog.at_level(logging.WARNING):
+            telemetry = _load(_recipe("gb300", benchmark={"type": "sglang-bench"}), cluster).telemetry
+        assert "neither GPU nor CPU power can run" in caplog.text
         assert not telemetry.enabled and telemetry.cpu_power == CpuPowerConfig()
 
 
@@ -643,8 +938,8 @@ class TestResolvedConfigRoundTrip:
         assert second.telemetry == first.telemetry
 
 
-class TestOneLegDropped:
-    """A blocker that only one leg hits drops that leg; the others keep running."""
+class TestGpuLegDropped:
+    """Where the recipe or cluster shape cannot support GPU power, only that leg goes, with a warning."""
 
     @pytest.mark.parametrize(
         ("overrides", "reason"),
@@ -658,15 +953,47 @@ class TestOneLegDropped:
         ],
         ids=["benchmark-type", "no-concurrencies", "dedicated-infra"],
     )
-    def test_a_benchmark_or_deployment_gpu_power_cannot_measure_keeps_cpu_power(self, overrides, reason, caplog):
+    def test_a_benchmark_or_deployment_gpu_power_cannot_measure_keeps_the_other_legs(self, overrides, reason, caplog):
         """As on main, these checks are GPU power's: a CPU-only block loads with any benchmark."""
         recipe = _recipe("gb300") | overrides
         with caplog.at_level(logging.WARNING):
-            telemetry = _load(recipe, _cluster()).telemetry
+            config, decision = decide_power_default(
+                SrtConfig.Schema().load(resolve_config_with_defaults(recipe, _cluster())), preflight=True
+            )
+        telemetry = config.telemetry
         assert telemetry.enabled and telemetry.dcgm_exporter is None
         assert telemetry.cpu_power_exporter is not None and telemetry.cpu_power_exporter.port == 9405
+        assert config.telemetry_legs() == ["CPU", "NVSwitch"]
         assert GPU_SKIP_WARNING in caplog.text and reason in caplog.text
         assert SKIP_WARNING not in caplog.text
+        # The same reason goes to the dry-run table and the job record.
+        assert any(line.startswith("GPU power skipped: ") and reason in line for line in decision.reasons)
+
+    @pytest.mark.parametrize("concurrencies", [[8, 8], [0], [-4, 8]], ids=["duplicate", "zero", "negative"])
+    def test_bad_concurrencies_fail_naming_the_fix(self, concurrencies):
+        """Fixable in the recipe, so an error like the tuning values, not a dropped GPU leg."""
+        recipe = _recipe(
+            "gb300", benchmark={"type": "sa-bench", "isl": 1024, "osl": 1024, "concurrencies": concurrencies}
+        )
+        with pytest.raises(ValidationError) as raised:
+            _load(recipe, _cluster())
+        message = str(raised.value)
+        assert DEFAULT_ERROR in message and "benchmark.concurrencies" in message
+        assert "[fix: list each benchmark.concurrencies value once, and only positive values]" in message
+
+    def test_bad_concurrencies_do_not_matter_once_the_gpu_leg_is_dropped(self, caplog):
+        """An unsupported benchmark drops GPU power first; its concurrencies are then never read."""
+        recipe = _recipe("gb300", benchmark={"type": "sglang-bench", "concurrencies": [8, 8]})
+        with caplog.at_level(logging.WARNING):
+            telemetry = _load(recipe, _cluster()).telemetry
+        assert telemetry.enabled and telemetry.dcgm_exporter is None
+        assert GPU_SKIP_WARNING in caplog.text and "benchmark.type" in caplog.text
+
+    def test_bad_concurrencies_do_not_matter_without_a_gpu_leg(self):
+        """Only GPU power reads the concurrencies; a CPU-only cluster loads as before."""
+        recipe = _recipe("gb300", benchmark={"type": "sa-bench", "isl": 1024, "osl": 1024, "concurrencies": [8, 8]})
+        telemetry = _load(recipe, _cluster(default_gpu_exporter=None)).telemetry
+        assert telemetry.enabled and telemetry.dcgm_exporter is None
 
     def test_a_cpu_only_cluster_keeps_cpu_power_on_an_unsupported_benchmark(self):
         recipe = _recipe("gb300", benchmark={"type": "sglang-bench"})
@@ -674,105 +1001,33 @@ class TestOneLegDropped:
         assert telemetry.enabled and telemetry.dcgm_exporter is None
         assert telemetry.cpu_power_exporter.port == 9405
 
-    def test_a_checkout_without_the_cpu_exporter_keeps_gpu_power(self, srtslurm, tmp_path, caplog):
-        srtslurm(srtctl_root=str(_checkout(tmp_path / "bare", cpu_power_exporter=False)))
-        with caplog.at_level(logging.WARNING):
-            telemetry = _load(_recipe("gb300"), _cluster()).telemetry
-        assert telemetry.enabled
-        assert telemetry.cpu_power_exporter is None
-        assert telemetry.dcgm_exporter is not None
-        assert CPU_SKIP_WARNING in caplog.text and "bin/cpu-power-exporter" in caplog.text
-
-    def test_setup_then_passes_on_that_checkout(self, srtslurm, tmp_path):
-        """Review finding: srtctl apply failed setup_incomplete on the optional binary."""
-        bare = _checkout(tmp_path / "bare", cpu_power_exporter=False)
-        srtslurm(srtctl_root=str(bare))
-        validate_setup(bare, _load(_recipe("gb300"), _cluster()))
-
-    @pytest.mark.parametrize(
-        "exporter",
-        [
-            {"container_image": "", "binary": "configs/dcgm-exporter", "port": 9401},
-            {"container_image": "nvcr.io#nvidia/k8s/dcgm-exporter:4.6.0-4.8.3-distroless", "port": 0},
-        ],
-        ids=["host-native", "port-0"],
-    )
-    def test_a_cluster_gpu_exporter_power_cannot_use_keeps_cpu_power(self, exporter, caplog):
+    def test_a_host_binary_cluster_gpu_exporter_keeps_the_other_legs(self, caplog):
         """Review finding: every NVIDIA recipe failed to load on such a cluster."""
+        exporter = {"container_image": "", "binary": "configs/dcgm-exporter", "port": 9401}
         with caplog.at_level(logging.WARNING):
-            telemetry = _load(_recipe("gb300"), _cluster(default_gpu_exporter=exporter)).telemetry
-        assert telemetry.enabled
-        assert telemetry.dcgm_exporter is None
-        assert telemetry.cpu_power_exporter.port == 9405
-        assert GPU_SKIP_WARNING in caplog.text
+            config = _load(_recipe("gb300"), _cluster(default_gpu_exporter=exporter))
+        assert config.telemetry.enabled and config.telemetry.dcgm_exporter is None
+        assert config.telemetry_legs() == ["CPU", "NVSwitch"]
+        assert GPU_SKIP_WARNING in caplog.text and "host binary" in caplog.text
 
-    def test_a_tachometer_dcgm_exporter_keeps_cpu_power(self, caplog):
-        tachometer = {"dcgm_exporter": {"container_image": "x#dcgm:1", "port": 9401}}
-        recipe = _recipe("gb300", observability={"tachometer": tachometer})
+    def test_with_gpu_power_dropped_and_no_cpu_leg_the_default_is_off(self, tmp_path, caplog):
+        row = "- name: site\n  gpu_types: [gb300]\n  telemetry:\n    startup_timeout_seconds: 180\n"
+        cluster = _cluster(default_telemetry=str(_table(tmp_path, row)))
         with caplog.at_level(logging.WARNING):
-            telemetry = _load(recipe, _cluster()).telemetry
-        assert telemetry.enabled and telemetry.dcgm_exporter is None and telemetry.cpu_power_exporter is not None
-        assert GPU_SKIP_WARNING in caplog.text and "shared DCGM exporter" in caplog.text
-
-    @pytest.mark.parametrize(
-        "exporter", ["node_exporter", "process_exporter"], ids=["node-exporter", "process-exporter"]
-    )
-    def test_a_tachometer_exporter_on_9405_keeps_gpu_power(self, exporter, caplog):
-        """Review finding (process exporter): the CPU exporter shared its port without a warning."""
-        tachometer = {exporter: {"container_image": "x#exporter:1", "port": 9405}}
-        recipe = _recipe("gb300", observability={"tachometer": tachometer})
-        with caplog.at_level(logging.WARNING):
-            telemetry = _load(recipe, _cluster()).telemetry
-        assert telemetry.enabled and telemetry.cpu_power_exporter is None and telemetry.dcgm_exporter is not None
-        assert CPU_SKIP_WARNING in caplog.text and f"tachometer.{exporter}" in caplog.text
-
-    def test_worker_ports_moved_onto_9405_keep_gpu_power(self, srtslurm, caplog):
-        """Review finding: port_bases moved the worker HTTP port onto the CPU exporter's."""
-        srtslurm(port_bases={"http": 9405})
-        recipe = _recipe("gb300", roles={"agg": {"nodes": 1, "workers": 1, "gpus": 4}})
-        with caplog.at_level(logging.WARNING):
-            telemetry = _load(recipe, _cluster(port_bases={"http": 9405})).telemetry
-        assert telemetry.enabled and telemetry.cpu_power_exporter is None and telemetry.dcgm_exporter is not None
-        assert CPU_SKIP_WARNING in caplog.text and "worker http ports" in caplog.text
-
-    def test_worker_ports_moved_onto_the_gpu_exporter_drop_gpu_power(self, srtslurm, caplog):
-        """Review finding: the GPU exporter port was not checked against port_bases; CPU and NVSwitch were."""
-        srtslurm(port_bases={"http": 9401})
-        recipe = _recipe("gb300", roles={"agg": {"nodes": 1, "workers": 1, "gpus": 4}})
-        with caplog.at_level(logging.WARNING):
-            telemetry = _load(recipe, _cluster(port_bases={"http": 9401})).telemetry
-        assert telemetry.dcgm_exporter is None
-        assert GPU_SKIP_WARNING in caplog.text
-        assert "telemetry.dcgm_exporter.port=9401 falls in the worker http ports" in caplog.text
-
-    def test_a_dynamo_system_port_collision_is_reported_once(self, caplog):
-        """Review finding 3: the system port showed up twice, from both port checks."""
-        recipe = _recipe("gb300", roles={"agg": {"nodes": 1, "workers": 1, "gpus": 4}})
-        (system_port,) = _load(recipe, _cluster(default_telemetry=False))._dynamo_system_ports()
-        # The default block with its CPU exporter moved onto that port, as a table row could set it.
-        resolved = resolve_config_with_defaults(recipe, _cluster())
-        resolved["telemetry"]["cpu_power_exporter"] = {"port": system_port}
-        with caplog.at_level(logging.WARNING):
-            telemetry = decide_power_default(SrtConfig.Schema().load(resolved), preflight=True)[0].telemetry
-        assert telemetry.cpu_power_exporter is None
-        assert caplog.text.count(f"cpu_power_exporter.port={system_port}") == 1
-
-    def test_worker_ports_elsewhere_leave_the_cpu_exporter_alone(self, srtslurm):
-        srtslurm(port_bases={"http": 12000})
-        recipe = _recipe("gb300", roles={"agg": {"nodes": 1, "workers": 1, "gpus": 4}})
-        telemetry = _load(recipe, _cluster(port_bases={"http": 12000})).telemetry
-        assert telemetry.cpu_power_exporter is not None and telemetry.cpu_power_exporter.port == 9405
-
-    def test_with_both_legs_dropped_the_default_is_off(self, srtslurm, tmp_path, caplog):
-        srtslurm(srtctl_root=str(_checkout(tmp_path / "bare", cpu_power_exporter=False)))
-        with caplog.at_level(logging.WARNING):
-            telemetry = _load(_recipe("gb300"), _cluster(default_gpu_exporter=None)).telemetry
+            telemetry = _load(_recipe("gb300", benchmark={"type": "sglang-bench"}), cluster).telemetry
         assert not telemetry.enabled
         assert (telemetry.dcgm_exporter, telemetry.cpu_power_exporter) == (None, None)
         assert "neither GPU nor CPU power can run" in caplog.text
 
+    def test_a_default_that_is_off_does_not_fail_on_a_tuning_value(self, tmp_path):
+        """Nothing of the default runs, so nothing of it is checked: the recipe loads as on main."""
+        row = "- name: site\n  gpu_types: [gb300]\n  telemetry:\n    startup_timeout_seconds: 180\n"
+        cluster = _cluster(default_telemetry=str(_table(tmp_path, row)))
+        recipe = _recipe("gb300", benchmark={"type": "sglang-bench"}, telemetry={"collect_interval_ms": 0})
+        assert not _load(recipe, cluster).telemetry.enabled
+
     def test_a_recipe_written_block_with_the_same_problem_still_raises(self):
-        """The leg drops are the default's; a user who asked for GPU power gets the error."""
+        """The leg drop is the default's; a user who asked for GPU power gets the error."""
         exporter = {"container_image": "", "binary": "configs/dcgm-exporter", "port": 9401}
         block = {"enabled": True, "cpu_power_exporter": {"port": 9405}}
         with pytest.raises(ValidationError, match="container_image must be non-empty"):
@@ -805,31 +1060,33 @@ class TestPreflight:
         (result,) = preflight_config_variants(recipe, cluster_config=cluster)
         return [issue for issue in result.errors if issue.field.startswith("telemetry")]
 
-    def test_a_skipped_default_has_no_image_to_check(self):
+    def test_a_dropped_gpu_leg_has_no_image_to_check(self):
         cluster = _cluster(default_gpu_exporter={"container_image": "/missing/dcgm-exporter.sqsh", "port": 9401})
         recipe = _recipe("gb300", benchmark={"type": "sglang-bench"})
+        assert _load(recipe, cluster).telemetry_legs() == ["CPU", "NVSwitch"]
         assert self._telemetry_issues(recipe, cluster) == []
 
-    def test_a_dropped_gpu_leg_has_no_image_to_check(self):
-        cluster = _cluster(default_gpu_exporter={"container_image": "/missing/dcgm-exporter.sqsh", "port": 0})
-        assert self._telemetry_issues(_recipe("gb300"), cluster) == []
-
-    def test_a_missing_local_gpu_image_drops_the_gpu_leg_and_preflight_passes(self, caplog):
-        """Review finding: preflight failed a recipe that never asked for telemetry on the cluster's image."""
-        cluster = _cluster(default_gpu_exporter={"container_image": "/missing/dcgm-exporter.sqsh", "port": 9401})
-        with caplog.at_level(logging.WARNING):
-            telemetry = _load(_recipe("gb300"), cluster).telemetry
-        assert telemetry.enabled and telemetry.dcgm_exporter is None and telemetry.cpu_power_exporter is not None
-        assert GPU_SKIP_WARNING in caplog.text and "does not exist on this host" in caplog.text
-        assert self._telemetry_issues(_recipe("gb300"), cluster) == []
-
-    def test_a_missing_local_nvswitch_image_drops_the_nvswitch_leg(self, caplog):
-        cluster = _cluster(default_nvswitch_exporter={"container_image": "/missing/nvswitch.sqsh", "port": 9402})
-        with caplog.at_level(logging.WARNING):
-            config = _load(_recipe("gb300"), cluster)
-        assert config.telemetry_legs() == ["GPU", "CPU"]
-        assert NVSWITCH_SKIP_WARNING in caplog.text and "does not exist on this host" in caplog.text
-        assert self._telemetry_issues(_recipe("gb300"), cluster) == []
+    @pytest.mark.parametrize(
+        ("key", "field"),
+        [
+            ("default_gpu_exporter", "telemetry.dcgm_exporter"),
+            ("default_nvswitch_exporter", "telemetry.nvswitch_exporter"),
+        ],
+        ids=["gpu", "nvswitch"],
+    )
+    def test_a_missing_local_image_fails_the_submit_and_is_a_preflight_finding(self, key, field):
+        cluster = _cluster(**{key: {"container_image": "/missing/exporter.sqsh", "port": 9410}})
+        with pytest.raises(SrtFailure) as raised:
+            _load(_recipe("gb300"), cluster)
+        message = str(raised.value)
+        assert DEFAULT_ERROR in message
+        assert f"{field}.container_image '/missing/exporter.sqsh' is a local container path" in message
+        assert key in message and "--no-preflight" in message
+        assert raised.value.code.value == "preflight_failed"
+        # `srtctl preflight` lists it beside the recipe's other findings.
+        assert [issue.field for issue in self._telemetry_issues(_recipe("gb300"), cluster)] == [
+            f"{field}.container_image"
+        ]
 
     def test_a_local_gpu_image_that_exists_keeps_the_gpu_leg(self, tmp_path):
         image = tmp_path / "dcgm-exporter.sqsh"
@@ -853,7 +1110,16 @@ class TestPreflight:
         raw = {"schema": 2, "base": base, "override_a": {"name": "a"}, "override_b": {"name": "b"}}
         results = preflight_config_variants(raw, cluster_config=cluster)
         assert [result.variant for result in results] == ["a", "b"]
-        assert all(not [i for i in r.errors if i.field.startswith("telemetry")] for r in results)
+        for result in results:
+            assert [i.field for i in result.errors if i.field.startswith("telemetry")] == [
+                "telemetry.dcgm_exporter.container_image"
+            ]
+
+    def test_a_problem_the_submit_fails_on_is_a_preflight_finding_for_that_variant(self, srtslurm, tmp_path):
+        srtslurm(srtctl_root=str(_checkout(tmp_path / "bare", cpu_power_exporter=False)))
+        (result,) = preflight_config_variants(_recipe("gb300"), cluster_config=_cluster())
+        assert not result.ok
+        assert any(DEFAULT_ERROR in issue.message and "make setup" in issue.message for issue in result.errors)
 
     def test_a_recipe_written_block_with_a_missing_image_is_still_reported(self):
         block = {"enabled": True, "dcgm_exporter": {"container_image": "/missing/dcgm-exporter.sqsh", "port": 9401}}
@@ -872,14 +1138,13 @@ class TestCheckoutCheckCache:
             assert _load(_recipe("gb300"), _cluster()).telemetry.cpu_power_exporter is not None
         assert len(calls) <= 1
 
-    def test_a_chmod_after_a_load_is_seen(self, srtslurm, tmp_path, caplog):
+    def test_a_chmod_after_a_load_is_seen(self, srtslurm, tmp_path):
         root = _checkout(tmp_path / "tree", cpu_power_exporter=True)
         srtslurm(srtctl_root=str(root))
         assert _load(_recipe("gb300"), _cluster()).telemetry.cpu_power_exporter is not None
         (root / "bin" / "cpu-power-exporter").chmod(0o644)
-        with caplog.at_level(logging.WARNING):
-            assert _load(_recipe("gb300"), _cluster()).telemetry.cpu_power_exporter is None
-        assert "present but not executable" in caplog.text
+        with pytest.raises(SrtFailure, match="present but not executable"):
+            _load(_recipe("gb300"), _cluster())
 
 
 class TestHostChecksAtSubmit:

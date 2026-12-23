@@ -11,9 +11,12 @@ A cluster replaces it with srtslurm.yaml ``default_telemetry: <path>`` or switch
     - name: example            # used in logs only
       gpu_types: [type-a, type-b]
       telemetry:               # TelemetryConfig keys; srtctl adds enabled and origin
+        dcgm_exporter: {container_image: registry#exporter:tag, port: 9401}
         cpu_power_exporter: {port: 9405, source: auto}
 
-``resolve_config_with_defaults`` (core/config.py) looks a recipe up here and fills its block.
+``resolve_config_with_defaults`` (core/config.py) looks a recipe up here and fills its block; the
+cluster's ``default_gpu_exporter`` / ``default_nvswitch_exporter`` replace or switch off a row's
+``dcgm_exporter`` / ``nvswitch_exporter`` (``fill_telemetry_default``).
 A table that cannot be read as above fails the submit, naming the file.
 """
 
@@ -199,7 +202,8 @@ def _check_telemetry_block(path: Path, where: str, telemetry: Mapping[str, Any])
 
     The row's ``cpu_power`` gets the checks a recipe's gets. No recipe can set ``cpu_power`` under
     the default (naming it is the recipe's own power choice), so a value that fails them would
-    fail every recipe on the row.
+    fail every recipe on the row. Its directory must also be one the power energy report counts
+    as CPU power (``CPU_SAMPLES_DIRNAMES``).
     """
     from marshmallow import ValidationError as MarshmallowValidationError
 
@@ -213,6 +217,17 @@ def _check_telemetry_block(path: Path, where: str, telemetry: Mapping[str, Any])
     problems = cpu_power_problems(block)
     if problems:
         raise TelemetryDefaultsError(path, f"{where}: {problems[0]}")
+    # The energy report tells CPU samples from GPU samples by the directory name alone.
+    from srtctl.analysis.power_energy_report import CPU_SAMPLES_DIRNAMES
+
+    cpu_dir = block.cpu_power.storage_subdir
+    if Path(cpu_dir).name not in CPU_SAMPLES_DIRNAMES:
+        raise TelemetryDefaultsError(
+            path,
+            f"{where}: telemetry.cpu_power.storage_subdir {cpu_dir!r} must be named "
+            f"{' or '.join(CPU_SAMPLES_DIRNAMES)}; the power energy report reads samples under any other "
+            "directory name as GPU power",
+        )
 
 
 def find_row(rows: tuple[TelemetryDefaultRow, ...], gpu_type: object) -> TelemetryDefaultRow | None:

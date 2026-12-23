@@ -78,7 +78,10 @@ def _write_cluster_config(tmp_path: Path, *, release: bool | None, extra: dict |
     data: dict[str, Any] = {
         "reporting": {
             "ai_analysis": {"enabled": True, "openrouter_api_key": "sk-or-mock", "gh_token": "ghp-mock"},
-        }
+        },
+        # These runs are about the allocation, not power: without this the power telemetry default
+        # would need bin/cpu-power-exporter (make setup) in the checkout the tests run from.
+        "default_telemetry": False,
     }
     if s3:
         data["reporting"]["s3"] = {"bucket": "mock-bucket", "prefix": "mock"}

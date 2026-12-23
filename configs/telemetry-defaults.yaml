@@ -3,10 +3,14 @@
 # A recipe that leaves power to srtctl (no telemetry block, only tuning keys, or a bare
 # `enabled: true`) gets the `telemetry` block of the row listing its GPU type
 # (resources.gpu_type, else srtslurm.yaml default_gpu_type; compared trimmed and lower-cased).
-# The recipe's own keys win, and every leg is best effort: one that cannot run is dropped with a
-# warning. A GPU type in no row gets no default. The GPU exporter itself comes from srtslurm.yaml
-# default_gpu_exporter and the NVSwitch exporter from default_nvswitch_exporter, as for any
-# recipe with telemetry enabled.
+# The row is the base and the recipe's own keys win. A merged block that cannot run for a reason
+# the submitter can fix (a bad value, a directory or port clash, a missing bin/cpu-power-exporter)
+# fails the submit, naming the fix; GPU power alone is dropped with a warning where the recipe or
+# cluster cannot support it. A GPU type in no row gets no default.
+#
+# srtslurm.yaml overrides the exporters, per cluster: `default_gpu_exporter` replaces the row's
+# `dcgm_exporter` and `default_nvswitch_exporter` its `nvswitch_exporter`; either key written as
+# `null` turns that leg off; a key left out keeps the row's exporter.
 #
 # A cluster replaces this file with srtslurm.yaml `default_telemetry: <path>` (same format; the
 # rows there are the whole table) or turns the default off with `default_telemetry: off`.
@@ -15,8 +19,19 @@
 - name: nvidia
   gpu_types: [a100, h100, h200, h20, b200, b300, gb200, gb300, l4, l40s, rtx5090, rtx6000pro, vr200, vrnvl72]
   telemetry:
+    storage_subdir: power
     # Exporters on a cold node (image pull, DCGM start) can take minutes to answer.
     startup_timeout_seconds: 180
+    # GPU power. 4.6.1-4.8.4 is the oldest exporter that labels each NVSwitch by its own id, so
+    # both DCGM legs share one image and a site pulls it once.
+    dcgm_exporter:
+      container_image: "nvcr.io#nvidia/k8s/dcgm-exporter:4.6.1-4.8.4-distroless"
+      port: 9401
+    # NVSwitch rail power, read from the node's root DCGM hostengine. On for every type: a node
+    # that shows no switches writes no rows, and the job logs a warning and carries on.
+    nvswitch_exporter:
+      container_image: "nvcr.io#nvidia/k8s/dcgm-exporter:4.6.1-4.8.4-distroless"
+      port: 9403
     cpu_power_exporter:
       port: 9405
       source: auto

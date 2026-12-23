@@ -1702,7 +1702,7 @@ def submit_single(
         preflight_on: Whether preflight is on for this submit: not ``--no-preflight`` and not
             srtslurm.yaml ``preflight: false``. Unlike ``enforce_preflight`` it stays on for
             dry-run and ``--mock``, so they decide the power default as apply would. With it
-            off, a local GPU exporter image missing on this host does not drop the GPU leg.
+            off, a local exporter image missing on this host does not fail a power default submit.
 
     Returns:
         job_id string on success, None for dry_run.
