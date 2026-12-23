@@ -94,7 +94,7 @@ command: |
         exit "${status}"
     }
     trap cleanup EXIT INT TERM
-    vllm-rs serve /model --served-model-name Qwen/Qwen3-0.6B --host 0.0.0.0 --port 6100 --grpc-port 19000 --max-model-len 4096 --kv-transfer-config '"'"'{"kv_connector": "NixlConnector", "kv_role": "kv_both"}'"'"' --kv-events-config '"'"'{"publisher": "zmq", "topic": "kv-events", "enable_kv_cache_events": true, "endpoint": "tcp://127.0.0.1:3000"}'"'"' --gpu-memory-utilization 0.5 --tensor-parallel-size 1 &
+    vllm-rs serve /model --served-model-name Qwen/Qwen3-0.6B --host 0.0.0.0 --port 6100 --grpc-port 19000 --max-model-len 4096 --kv-transfer-config '"'"'{"kv_connector": "NixlConnector", "kv_role": "kv_both"}'"'"' --kv-events-config '"'"'{"publisher": "zmq", "topic": "kv-events", "enable_kv_cache_events": true, "endpoint": "tcp://*:3000"}'"'"' --gpu-memory-utilization 0.5 --tensor-parallel-size 1 &
     ENGINE_PID=$!
     port_ready=0
     for _ in $(seq 1 3600); do
