@@ -5,10 +5,12 @@
 
 ``resolve_config_with_defaults`` (``core/config.py``) fills the default from the table
 (``core/telemetry_defaults.py``) into a recipe that made no power choice and marks the block
-``origin: default``; building the ``SrtConfig`` drops what the config alone shows cannot run
-(``SrtConfig._apply_telemetry_default_gate``) and reads nothing from the host.
-:func:`decide_power_default` adds the submit host's checks (a local exporter image, the
-``bin/cpu-power-exporter`` binary, srtslurm.yaml ``port_bases``) and drops what fails them.
+``origin: default``; building the ``SrtConfig`` judges the merged block from the config alone
+(``SrtConfig._apply_telemetry_default_gate``: GPU power is dropped with a warning where the recipe
+or cluster cannot support it, anything else that does not validate fails the load) and reads
+nothing from the host. :func:`decide_power_default` adds the submit host's checks (a local
+exporter image, the ``bin/cpu-power-exporter`` binary, srtslurm.yaml ``port_bases``) and fails the
+submit, naming the fix, on any of them.
 Only ``srtctl apply``, ``dry-run`` and ``render`` call it, through :func:`prepare_power_default`,
 which also writes the decided block into the runtime config the job runs, so the job never
 reads the table or decides again (docs/power-telemetry.md).
@@ -20,19 +22,21 @@ import copy
 import dataclasses
 import json
 import logging
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import yaml
 
+from srtctl.contract.failures import FailureCode, SrtFailure
 from srtctl.core.config import cluster_port_bases, recipe_power_choice, telemetry_default_row
 from srtctl.core.schema import (
-    TELEMETRY_DEFAULT_OFF,
+    TELEMETRY_DEFAULT_LEG_FIXES,
     TELEMETRY_LEG_FIELDS,
     TELEMETRY_ORIGIN_DEFAULT,
     TelemetryConfig,
+    telemetry_default_error,
 )
 
 if TYPE_CHECKING:
@@ -124,81 +128,112 @@ def load_power_default_record(output_dir: Path, job_id: str, config: SrtConfig) 
     return describe_power_default(config).to_dict()
 
 
-def _with_telemetry(config: SrtConfig, telemetry: TelemetryConfig) -> SrtConfig:
-    """A copy of ``config`` with ``telemetry`` swapped in and the telemetry checks run on it.
+class PowerDefaultError(SrtFailure, ValueError):
+    """A default-filled telemetry block cannot run on the job for a reason the submitter can fix."""
 
-    Only the telemetry block changes, so the rest of ``__post_init__`` is not run again: its
-    checks passed at load and its warnings (e.g. the sidecar hint) were already printed. The
-    copy keeps whatever else the instance carries, such as a lockfile's ``_lock_data``.
-    """
-    replaced = copy.copy(config)
-    object.__setattr__(replaced, "telemetry", telemetry)
-    replaced._validate_decided_telemetry()
-    return replaced
+    def __init__(self, problems: Sequence[HostProblem]) -> None:
+        super().__init__(
+            problems[0].code,
+            telemetry_default_error([(found.problem, found.fix) for found in problems]),
+            subcode="power_default",
+        )
 
 
-def _local_image_blockers(name: str, exporter: Any, *, preflight: bool) -> list[str]:
+@dataclass(frozen=True)
+class HostProblem:
+    """One thing on the submit host that stops a default leg, how to fix it, and its failure code."""
+
+    problem: str
+    fix: str
+    code: FailureCode
+
+
+def _local_image_problems(name: str, cluster_key: str, exporter: Any, *, preflight: bool) -> list[HostProblem]:
     if exporter is None or not preflight or exporter.binary:
         # With preflight off the image may exist only on the compute nodes; the telemetry
         # stage checks it there and records exporter_image_missing instead of waiting.
         return []
     from srtctl.core.validation import unavailable_local_container
 
-    if unavailable_local_container(exporter.container_image):
-        return [
-            (
-                f"{name}.container_image {exporter.container_image!r} is a local container path that does not "
-                "exist on this host"
-            )
-        ]
-    return []
+    if not unavailable_local_container(exporter.container_image):
+        return []
+    return [
+        HostProblem(
+            f"{name}.container_image {exporter.container_image!r} is a local container path that does not "
+            "exist on this host",
+            f"put the image there, or name one that exists in srtslurm.yaml {cluster_key}.container_image; "
+            "if it exists on the compute nodes only, submit with --no-preflight",
+            FailureCode.PREFLIGHT_FAILED,
+        )
+    ]
 
 
-def _port_base_blockers(config: SrtConfig, name: str, exporter: Any) -> list[str]:
+def _port_problems(
+    config: SrtConfig, leg: str, name: str, exporter: Any, port_bases: dict[str, int]
+) -> list[HostProblem]:
     if exporter is None:
         return []
+    fix = (
+        "move srtslurm.yaml port_bases or the Tachometer process exporter off that port, or "
+        f"{TELEMETRY_DEFAULT_LEG_FIXES[leg]}"
+    )
+    return [
+        HostProblem(conflict, fix, FailureCode.RECIPE_INVALID)
+        for conflict in config._default_exporter_port_base_conflicts(name, exporter.port, port_bases)
+    ]
+
+
+def _host_problems(config: SrtConfig, *, preflight: bool) -> list[HostProblem]:
+    """Why a default-filled block cannot run on the job, as far as only this submit host can tell."""
+    telemetry = config.telemetry
+    problems: list[HostProblem] = []
+    if telemetry.cpu_power_exporter is not None:
+        from srtctl.core.setup_checks import cpu_power_exporter_problem, srtctl_source_dir
+
+        checkout = srtctl_source_dir()
+        problem = cpu_power_exporter_problem(checkout)
+        if problem is not None:
+            problems.append(
+                HostProblem(
+                    f"{problem} is missing or cannot run",
+                    f"run make setup ARCH=<compute_arch> in the srtctl checkout {checkout}",
+                    FailureCode.SETUP_INCOMPLETE,
+                )
+            )
+    exporters = (
+        ("GPU", "telemetry.dcgm_exporter", "default_gpu_exporter", telemetry.dcgm_exporter),
+        ("NVSwitch", "telemetry.nvswitch_exporter", "default_nvswitch_exporter", telemetry.nvswitch_exporter),
+    )
+    for _leg, name, cluster_key, exporter in exporters:
+        problems += _local_image_problems(name, cluster_key, exporter, preflight=preflight)
     try:
         port_bases = cluster_port_bases()
     except ValueError as exc:
         # srtctl apply rejects it with this message before submitting.
-        return [f"srtslurm.yaml port_bases is invalid: {exc}"]
-    return config._default_exporter_port_base_conflicts(name, exporter.port, port_bases)
-
-
-def _host_blockers(config: SrtConfig, leg: str, *, preflight: bool) -> list[str]:
-    """Why a leg of a default-filled block cannot run on the job, from this submit host."""
-    telemetry = config.telemetry
-    if leg == "GPU":
-        exporter = telemetry.dcgm_exporter
         return [
-            *_local_image_blockers("telemetry.dcgm_exporter", exporter, preflight=preflight),
-            *_port_base_blockers(config, "telemetry.dcgm_exporter", exporter),
+            *problems,
+            HostProblem(
+                f"srtslurm.yaml port_bases is invalid: {exc}", "correct port_bases", FailureCode.RECIPE_INVALID
+            ),
         ]
-    if leg == "CPU":
-        if telemetry.cpu_power_exporter is None:
-            return []
-        from srtctl.core.setup_checks import cpu_power_exporter_problem, srtctl_source_dir
-
-        blockers: list[str] = []
-        problem = cpu_power_exporter_problem(srtctl_source_dir())
-        if problem is not None:
-            blockers.append(f"{problem} is missing or cannot run; run make setup ARCH=<compute_arch>")
-        return [*blockers, *_port_base_blockers(config, "telemetry.cpu_power_exporter", telemetry.cpu_power_exporter)]
-    exporter = telemetry.nvswitch_exporter
-    return [
-        *_local_image_blockers("telemetry.nvswitch_exporter", exporter, preflight=preflight),
-        *_port_base_blockers(config, "telemetry.nvswitch_exporter", exporter),
-    ]
+    for leg, name, _cluster_key, exporter in (
+        *exporters,
+        ("CPU", "telemetry.cpu_power_exporter", "", telemetry.cpu_power_exporter),
+    ):
+        problems += _port_problems(config, leg, name, exporter, port_bases)
+    return problems
 
 
 def decide_power_default(config: SrtConfig, *, preflight: bool) -> tuple[SrtConfig, PowerDefaultDecision]:
-    """Finish a default-filled telemetry block on the submit host: drop each leg the host cannot run.
+    """Finish a default-filled telemetry block on the submit host: fail what the host cannot run.
 
-    The load already dropped what the config alone rules out. Here a GPU or NVSwitch exporter
-    image that is a local path missing on this host (only when ``preflight`` is on for this
-    submit: ``--no-preflight`` and srtslurm.yaml ``preflight: false`` keep images on the compute
-    nodes), a missing ``bin/cpu-power-exporter``, and a port the srtslurm.yaml ``port_bases``
-    hand to a worker drop that leg; with neither GPU nor CPU power left the block is off.
+    The load already judged what the config alone shows (GPU power dropped where the recipe or
+    cluster cannot support it, the rest of the merged block validated). Here the submit host
+    adds what only it can see, each a :class:`PowerDefaultError` naming the fix: a missing or
+    unrunnable ``bin/cpu-power-exporter``, a GPU or NVSwitch exporter image that is a local path
+    missing on this host (only when ``preflight`` is on for this submit: ``--no-preflight`` and
+    srtslurm.yaml ``preflight: false`` keep images on the compute nodes), and an exporter port the
+    srtslurm.yaml ``port_bases`` hand to a worker or the Tachometer process exporter uses.
 
     A config that is not default-filled (the recipe's own telemetry) is returned unchanged with
     the decision it carries; nothing is checked.
@@ -206,27 +241,10 @@ def decide_power_default(config: SrtConfig, *, preflight: bool) -> tuple[SrtConf
     telemetry = config.telemetry
     if not telemetry.from_default or not telemetry.enabled:
         return config, describe_power_default(config)
-
-    reasons = list(_gate_reasons(config))
-    dropped: dict[str, None] = {}
-    for leg, attr in TELEMETRY_LEG_FIELDS.items():
-        blockers = _host_blockers(config, leg, preflight=preflight)
-        if blockers:
-            logger.warning("Power telemetry default: %s power skipped: %s", leg, "; ".join(blockers))
-            reasons += [f"{leg} power skipped: {reason}" for reason in blockers]
-            dropped[attr] = None
-    if not dropped:
-        return config, PowerDefaultDecision(True, tuple(config.telemetry_legs()), tuple(reasons))
-
-    decided = dataclasses.replace(config.telemetry, **dropped)
-    if decided.dcgm_exporter is None and decided.cpu_power_exporter is None and not decided.cpu_power.enabled:
-        # NVSwitch power rides on a GPU or CPU leg (_validate_telemetry), so it goes too.
-        logger.warning("Power telemetry default skipped: neither GPU nor CPU power can run")
-        reasons.append("skipped: neither GPU nor CPU power can run")
-        decided = dataclasses.replace(decided, **TELEMETRY_DEFAULT_OFF)
-    config = _with_telemetry(config, decided)
-    object.__setattr__(config, "_telemetry_default_reasons", tuple(reasons))
-    return config, PowerDefaultDecision(True, tuple(config.telemetry_legs()), tuple(reasons))
+    problems = _host_problems(config, preflight=preflight)
+    if problems:
+        raise PowerDefaultError(problems)
+    return config, describe_power_default(config)
 
 
 def decided_telemetry_block(

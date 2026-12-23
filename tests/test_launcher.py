@@ -391,7 +391,8 @@ class TestLocalValidation:
 
 def test_mock_sweep_under_docker_launcher_places_everything_on_this_host(tmp_path, cluster):
     """The real orchestrator, with only process launches faked, carves its nodes from this machine."""
-    cluster(launcher="docker")
+    # No power telemetry default: it would need bin/cpu-power-exporter (make setup) in this checkout.
+    cluster(launcher="docker", default_telemetry=False)
     path = tmp_path / "recipe.yaml"
     path.write_text(yaml.safe_dump(SINGLE_NODE_DISAGG))
     launches: list[dict] = []

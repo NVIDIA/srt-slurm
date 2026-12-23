@@ -4110,7 +4110,7 @@
               "type": "null"
             }
           ],
-          "description": "Internal: `default` marks a block srtctl filled from the power telemetry default table (docs/power-telemetry.md). Its legs are best effort: one that cannot run is dropped with a warning. Unset: the recipe's own block, validated as written.",
+          "description": "Internal: `default` marks a block srtctl filled from the power telemetry default table (docs/power-telemetry.md). GPU power is dropped from it with a warning where the recipe or cluster cannot support it. Unset: the recipe's own block, validated as written.",
           "default": null
         }
       },

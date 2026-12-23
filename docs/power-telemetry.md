@@ -107,23 +107,59 @@ row names GPU types and the `telemetry` block they get:
 - name: nvidia            # used in logs only
   gpu_types: [a100, h100, h200, h20, b200, b300, gb200, gb300, l4, l40s, rtx5090, rtx6000pro, vr200, vrnvl72]
   telemetry:
+    storage_subdir: power
     startup_timeout_seconds: 180
+    dcgm_exporter: {container_image: "nvcr.io#nvidia/k8s/dcgm-exporter:4.6.1-4.8.4-distroless", port: 9401}
+    nvswitch_exporter: {container_image: "nvcr.io#nvidia/k8s/dcgm-exporter:4.6.1-4.8.4-distroless", port: 9403}
     cpu_power_exporter: {port: 9405, source: auto}
 ```
+
+The shipped table is that one row: GPU power, NVSwitch power and CPU power for every NVIDIA GPU
+type srtctl knows. GPU power on a cluster that sets no `default_gpu_exporter` therefore uses the
+4.6.1-4.8.4 exporter image; a recipe that enables telemetry itself still inherits the built-in
+3.3.9-3.6.1 one.
 
 **Matching.** The recipe's `resources.gpu_type`, else the cluster `default_gpu_type`, trimmed
 and lower-cased, must equal an entry of one row's `gpu_types`. A GPU type in no row, or no GPU
 type at all, gets nothing (an INFO line says which and names the table). A GPU type may appear
 in one row only, so row order never matters.
 
-**What a row adds.** srtctl fills the recipe's `telemetry` block from the row, adds
-`enabled: true` and `origin: default`, and keeps every key the recipe set (the recipe's value
-wins). The exporters then come from `srtslurm.yaml` as for any recipe that enables telemetry:
-the GPU exporter from `default_gpu_exporter` (`null` gives a run without GPU power) and the
-NVSwitch exporter from `default_nvswitch_exporter` (unset by default, so no NVSwitch power).
-A row may set any `telemetry` key except `enabled` and `origin`. A row's `cpu_power` must pass
-the checks a recipe's does (a positive `sample_interval_seconds`, no `required` or `source`
-without `enabled`, its own `storage_subdir`); the table is rejected otherwise.
+**What a row adds.** The row is the base and the recipe's values win: srtctl fills the recipe's
+`telemetry` block from the row, adds `enabled: true` and `origin: default`, and keeps every key
+the recipe set. A row may set any `telemetry` key except `enabled` and `origin`. A row's
+`cpu_power` must pass the checks a recipe's does (a positive `sample_interval_seconds`, no
+`required` or `source` without `enabled`, its own `storage_subdir`), and its `storage_subdir`
+must be named `cpu` or `cpu_power`, the two directory names the power energy report counts as
+CPU power; the table is rejected otherwise.
+
+**The cluster's exporters win over the row's.** For the row's `dcgm_exporter` and
+`nvswitch_exporter`, `srtslurm.yaml` has the last word, by what the file itself writes:
+
+| `srtslurm.yaml` | GPU power (`default_gpu_exporter`) | NVSwitch power (`default_nvswitch_exporter`) |
+|---|---|---|
+| key left out | the row's exporter | the row's exporter |
+| an exporter | that exporter, instead of the row's | that exporter, instead of the row's |
+| `null` | no GPU power; CPU power still runs | no NVSwitch power |
+
+A cluster that already runs its own GPU exporter (another image, port or `command`) keeps it by
+setting `default_gpu_exporter`. A row that names no exporter (a site table) leaves the leg to the
+inheritance every enabled recipe gets: the cluster exporter, else the built-in GPU exporter and no
+NVSwitch power. Recipes cannot set an exporter and keep the default: naming a component is the
+recipe's own power choice (below).
+
+**NVSwitch power is on for every GPU type in the row.** The exporter reads the node's root DCGM
+hostengine, and srtctl cannot tell at submit (on a login node) whether a compute node shows
+switches. Where it shows none, the leg writes no rows: the job is unaffected and logs one
+`NVSwitch power on <node>: ...` WARNING per such node at the end. What is known about platforms:
+
+- GB200 / GB300 NVL72 racks: whether compute nodes show their NVLink switches to DCGM is
+  **unverified**. The switches sit in separate switch trays, and DCGM's source names no platforms;
+  expect the warning there until a run shows otherwise.
+- `b200` / `b300`: DCGM reads their switches through NVSDM, added in DCGM 4.6.0, so the **host's**
+  DCGM must be 4.6.0 or later.
+- A GPU type does not say whether the node has switches at all (an `h100` PCIe server has none).
+
+Set `default_nvswitch_exporter: null` on a cluster where the leg can never produce rows.
 
 **Per cluster.** Only a run with an `srtslurm.yaml` gets the default. The cluster key
 `default_telemetry` chooses the table:
@@ -163,45 +199,54 @@ unknown key or a bad value). The table is read only for a recipe that could take
 as written (every cluster default, no telemetry default). A recipe that fails that way gets no
 default and fails exactly as it would without one, with the same error: for example
 `enabled: true` with `collect_interval_ms: 0`, or `enabled: true` with a Tachometer writing to
-the same `storage_subdir`. Only what the default adds is best effort.
+the same `storage_subdir`.
 
-**Each leg is best effort.** A default leg that cannot run never fails a submit; it is dropped
-with a warning and the run goes ahead with less power data:
+**The merged block must be able to run.** The goal is as much power data as possible and no
+silent loss, so what happens when the row merged under the recipe cannot run depends on who can
+fix it.
 
-- **Every leg** (`Power telemetry default skipped: <reason>`): a Tachometer writing to the same
-  `storage_subdir`, or a bad value in a recipe tuning key (`collect_interval_ms`, the timeouts,
-  `storage_subdir`) of a block without `enabled: true`. The recipe's values are kept as
-  written; the run has no power telemetry, as without the default.
-- **GPU power** (`Power telemetry default: GPU power skipped: <reason>`): the cluster
-  `default_gpu_exporter` has no `container_image` (a host-native `binary:` exporter), a local
-  image path that does not exist on the submitting host (only while preflight is on, see below),
-  or a bad port; an unsupported `benchmark.type`, no `benchmark.concurrencies` or a dedicated
-  infra node (GPU power's own checks, as for a recipe that enables it); the Tachometer
-  configures its own `dcgm_exporter`; or its port is a worker port as srtslurm.yaml
-  `port_bases` lays them out.
-- **CPU power** (`Power telemetry default: CPU power skipped: <reason>`): `bin/cpu-power-exporter`
-  is not installed in the srtctl checkout (it is optional in `make setup`), or its port is taken
-  on the worker nodes: by the GPU exporter, a Tachometer exporter, a Dynamo system port, or a
-  worker port, including ports moved by srtslurm.yaml `port_bases`.
-- **NVSwitch power** (`Power telemetry default: NVSwitch power skipped: <reason>`): the
-  cluster `default_nvswitch_exporter` fails its own checks (no image, a host `binary:` without
-  `command`, a GPU-only key), its local image is missing on the submitting host, or its port is
-  taken.
-- In a port clash between two of the default's legs, the earlier leg (GPU, then CPU, then
-  NVSwitch) keeps the port. With neither GPU nor CPU power left, the default is off
-  (`neither GPU nor CPU power can run`); NVSwitch power does not run alone. A default that is
-  off has `enabled: false`, no exporter, and `cpu_power` at its default.
+*The submit fails, naming the fix*, when the submitter can correct the problem and keep the
+telemetry. The error starts `power telemetry default cannot run:` and lists every problem with
+its fix:
+
+| Problem | Fix the message names |
+|---|---|
+| A bad value in a recipe tuning key (`collect_interval_ms: 0`, a timeout, `storage_subdir`, the collector join budget), which was never checked while telemetry was off | set a valid value in the recipe's `telemetry` block |
+| Duplicate, zero or negative `benchmark.concurrencies` while the default brings a GPU exporter | list each value once, and only positive values |
+| The recipe's `telemetry.storage_subdir` is the Tachometer's `storage_subdir`, or the row's `cpu_power.storage_subdir` | set one of them to another directory |
+| The recipe sets `observability.tachometer.dcgm_exporter` while the default brings a GPU exporter | remove it; the Tachometer shares the default's GPU exporter |
+| A default exporter's port (GPU, CPU or NVSwitch) is taken on the worker nodes: by another exporter, a Tachometer exporter, a Dynamo system port, or a worker port as srtslurm.yaml `port_bases` lays them out | move the other port, or the exporter's (`default_gpu_exporter`, `default_nvswitch_exporter`, or a site table for the CPU exporter) |
+| The cluster GPU or NVSwitch exporter is misconfigured (no image, a port outside 1..65535, an NVSwitch host `binary:` without `command`) | fix that `srtslurm.yaml` key |
+| `bin/cpu-power-exporter` is missing from the srtctl checkout, not executable, or built for another architecture | run `make setup ARCH=<compute_arch>` in that checkout |
+| A GPU or NVSwitch exporter image is a local path that does not exist on the submitting host (only while preflight is on, see below) | put the image there, name one that exists, or submit with `--no-preflight` |
+
+Every message then asks for the fix first: "To keep power telemetry, apply the fix above."
+Only a run that must use that configuration as is should set `telemetry.enabled: false`, and
+the message says such a run collects no power data.
+
+*Only GPU power is dropped, with a warning*, when the recipe or cluster shape cannot support it
+and no change to the telemetry block would bring it back. CPU and NVSwitch power still run:
+
+- an unsupported `benchmark.type` (GPU power needs `sa-bench`, `agentic`, `agentx`, `custom` or
+  `manual`);
+- no `benchmark.concurrencies` at all (an empty list);
+- a dedicated infra node (an etcd or NATS service with `placement.node: dedicated`);
+- a cluster `default_gpu_exporter` that is a host binary (`binary:` with no `container_image`).
+
+The warning is `Power telemetry default: GPU power skipped: <reason>`; `srtctl dry-run` shows the
+same reason, and so does the `power_default` record. NVSwitch power does not run alone: with GPU
+power dropped and no CPU leg in the row (a site table), the default is off
+(`Power telemetry default skipped: neither GPU nor CPU power can run`), with `enabled: false`, no
+exporter, and `cpu_power` at its default.
 
 Loading a recipe checks only the config. The checks on the submitting host (a local image, the
 exporter binary, `port_bases`) run once, at submit, in `srtctl apply`, `srtctl dry-run` and
-`srtctl render`; `srtctl preflight` makes the same decision, with preflight on, only to know which
-images to check. Every later step reads that decision: `apply`'s setup check, preflight, the
-launch. The two sets of checks drop legs independently: a leg the config checks dropped for a
-clash with another leg stays dropped when the host checks then drop that other leg too.
+`srtctl render`. `srtctl preflight` reports a missing local exporter image as one of its own
+findings, and any other problem above as that variant's rejection.
 
 **Preflight off.** With `srtctl apply --no-preflight`, or `preflight: false` in
 `srtslurm.yaml` (clusters whose images live only on the compute nodes), a local exporter image
-that is missing on the submitting host does not drop its leg. The telemetry stage checks the
+that is missing on the submitting host does not fail the submit. The telemetry stage checks the
 GPU exporter image on the node that launches it instead: if the local path does not exist
 there, it does not start the exporter, logs a warning, and records `exporter_image_missing` in
 the power manifest, without waiting out `startup_timeout_seconds`. `dry-run` and `--mock`
@@ -217,14 +262,16 @@ comment says so; the exporters' other keys are left out here):
 ```yaml
 telemetry:
   enabled: true
-  dcgm_exporter:            # the cluster exporter resolved at submit; null when the GPU leg was dropped
-    container_image: nvcr.io#nvidia/k8s/dcgm-exporter:3.3.9-3.6.1-ubuntu22.04
+  dcgm_exporter:            # the row's or the cluster's exporter; null when GPU power is off or dropped
+    container_image: nvcr.io#nvidia/k8s/dcgm-exporter:4.6.1-4.8.4-distroless
     port: 9401
   startup_timeout_seconds: 180.0
-  cpu_power_exporter:       # null when the CPU leg was dropped
+  cpu_power_exporter:
     port: 9405
     source: auto
-  nvswitch_exporter: null   # the cluster NVSwitch exporter, or null
+  nvswitch_exporter:        # the row's or the cluster's exporter; null when srtslurm.yaml turns it off
+    container_image: nvcr.io#nvidia/k8s/dcgm-exporter:4.6.1-4.8.4-distroless
+    port: 9403
   origin: default
 ```
 
@@ -238,26 +285,26 @@ job's loader finds a power choice in that block and adds nothing, so a different
 `srtslurm.yaml`, table, checkout or image on the compute node cannot change what runs. A recipe
 that names a power component or sets `enabled: false` runs as written from `config.yaml`.
 
-Submitting a runtime config or a lockfile again decides its legs again on that host and writes
-a new runtime config, so the job runs what that submit decided: a leg the new host cannot run
-is dropped there too. A leg dropped earlier stays dropped.
+Submitting a runtime config or a lockfile again checks its legs again on that host and writes
+a new runtime config: a leg the new host cannot run fails that submit as above. A GPU leg
+dropped earlier stays dropped.
 
 The reader that keeps the recipe's comments rejects a mapping key written twice, so such a
 recipe fails at submit with an error naming the file and the key.
 
 `origin` is internal: `default` marks a block srtctl filled from the table. A block carrying it
-is never filled again, and its legs stay best effort when it is loaded again (the job, a
-resubmitted lockfile). Writing it by hand gives a block that treatment; to get the default,
-leave the power components unset.
+is never filled again, and is judged as above when it is loaded again (the job, a resubmitted
+lockfile). Writing it by hand gives a block that treatment; to get the default, leave the power
+components unset.
 
 **The decision record.** `power_default: {applied, gpu, cpu, nvswitch, reasons}` records the
 decision: `applied` is whether srtctl filled the default, `gpu`, `cpu` and `nvswitch` which legs
-run, `reasons` why a leg or the default was dropped or why it did not apply. It is written to
+run, `reasons` why GPU power or the default was dropped or why it did not apply. It is written to
 `<job_id>.json` (copied into the log directory and sent to the status API), to `render.json` for
 `srtctl render`, and to `lock.resolved.power_default` in `recipe.lock.yaml`. `srtctl dry-run`
 shows it in the Execution Extensions table, and the job logs it once at start in
 `sweep_<job_id>.log`. The lockfile embeds the runtime config, so resubmitting it reproduces the
-decision unless the new host cannot run a leg; the reproduction report compares the two runs'
+decision (a host that cannot run a leg fails the submit); the reproduction report compares the two runs'
 `applied`, `gpu`, `cpu` and `nvswitch`. A lockfile written before the power default has no
 record: the report says so in one line and counts no difference.
 
@@ -444,7 +491,7 @@ and blocks publication even on a fully used node. When the probe cannot run
 used node publishes as before, and a partly used node stays `unexpected_device`
 with `worker_identity_invalid`.
 
-`nvswitch_samples.csv` holds DCGM NVSwitch rail power (fields 705-707) from `telemetry.nvswitch_exporter` (unset inherits the cluster's `default_nvswitch_exporter`), one row per switch per scrape:
+`nvswitch_samples.csv` holds DCGM NVSwitch rail power (fields 705-707) from `telemetry.nvswitch_exporter` (unset inherits the cluster's `default_nvswitch_exporter`; the [power telemetry default](#power-telemetry-default) brings its own on port 9403), one row per switch per scrape:
 
 - Header `schema_version,timestamp_unix,scrape_seq,hostname,switch,gpu_model,vdd_w,dvdd_w,hvdd_w` (version 1); an unreported or 0 W rail is blank. `scrape_seq` counts this collector's cycles and does not match `scrape_seq` in `samples.csv`; align the two files by `hostname` and nearest `timestamp_unix`.
 - `gpu_model` tells NVLink 4 switches (sum VDD, DVDD and HVDD) from NVLink 5 switches (VDD alone).
@@ -453,14 +500,14 @@ with `worker_identity_invalid`.
   - [`configs/dcgm-counters-nvswitch.csv`](https://github.com/NVIDIA/srt-slurm/blob/main/configs/dcgm-counters-nvswitch.csv) lists fields 705-707, which no stock counters file has, plus one GPU field to carry `modelName`. The repo's `configs/` is mounted at `/configs` in every exporter container; a host-native exporter (`binary`) gets no mount, so it must set `command` with a host path to this file.
   - `--collect-interval=1000` matches the default `telemetry.collect_interval_ms`; the exporter otherwise samples every 30 s and consecutive rows repeat one reading.
 - `switch` is the exporter's `nvswitch` label, which depends on the dcgm-exporter version:
-  - up to 4.4.1-4.5.2 (including the default GPU exporter 3.3.9-3.6.1): the bare entity id, `0`, `1` ([pipeline.go](https://github.com/NVIDIA/dcgm-exporter/blob/3.3.9-3.6.1/pkg/dcgmexporter/pipeline.go#L312-L317));
+  - up to 4.4.1-4.5.2 (including the built-in GPU exporter 3.3.9-3.6.1): the bare entity id, `0`, `1` ([pipeline.go](https://github.com/NVIDIA/dcgm-exporter/blob/3.3.9-3.6.1/pkg/dcgmexporter/pipeline.go#L312-L317));
   - 4.4.1-4.6.0 through 4.5.3-4.8.2: `nvswitch0` for every switch ([gpu_collector.go](https://github.com/NVIDIA/dcgm-exporter/blob/4.5.3-4.8.2/internal/pkg/collector/gpu_collector.go#L180)), recorded as `nvswitch0#<n>` in the exporter's switch order ([gpu_collector.go](https://github.com/NVIDIA/dcgm-exporter/blob/4.5.3-4.8.2/internal/pkg/collector/gpu_collector.go#L91)):
     - a scrape with fewer repeats than an earlier one records no rows for that host;
     - limit: until a scrape reports every switch, rows can name the wrong switch, and one where two rails each miss a different switch writes a row mixing both;
   - 4.6.0-4.8.3 is not supported: with two or more switches its renderer rejects the repeated label set and every scrape returns HTTP 500 ([render_metrics.go](https://github.com/NVIDIA/dcgm-exporter/blob/4.6.0-4.8.3/internal/pkg/rendermetrics/render_metrics.go#L180-L183));
-  - 4.8.4 and later: `nvswitch<entity id>`, unique ([gpu_collector.go](https://github.com/NVIDIA/dcgm-exporter/blob/4.8.4/internal/pkg/collector/gpu_collector.go#L750-L755)).
+  - 4.8.4 and later (the power telemetry default's 4.6.1-4.8.4 image): `nvswitch<entity id>`, unique ([gpu_collector.go](https://github.com/NVIDIA/dcgm-exporter/blob/4.8.4/internal/pkg/collector/gpu_collector.go#L750-L755)).
 - Fields 705-707 are defined in [dcgm_fields.h](https://github.com/NVIDIA/DCGM/blob/v4.6.1/dcgmlib/dcgm_fields.h#L1972-L1985). On NVLink 5, DCGM maps only VDD, to the NVSDM platform power counter ([DcgmNvsdmManager.cpp](https://github.com/NVIDIA/DCGM/blob/v4.6.1/modules/nvswitch/DcgmNvsdmManager.cpp#L151-L165)). The NvSwitch module needs a root nv-hostengine ([DCGM modularity](https://docs.nvidia.com/datacenter/dcgm/latest/user-guide/dcgm-modularity.html)).
-- At finalize, the log names each node's rows written, failed scrapes, and scrapes without switch rows, so a wrong port, missing fields or an unsupported exporter shows up there. A node with no rows says instead whether its address did not resolve or collection never started because the exporter launch failed.
+- At finalize, the log names each node's rows written, failed scrapes, and scrapes without switch rows, so a wrong port, missing fields or an unsupported exporter shows up there. A node with no rows says instead whether its address did not resolve or collection never started because the exporter launch failed. A node that wrote rows is logged at INFO; a node with zero rows is a WARNING, since the [power telemetry default](#power-telemetry-default) turns this leg on for every NVIDIA GPU type and a node without visible switches would otherwise pass unnoticed. The job's exit code is never affected.
 - The file is outside `samples_sha256` and the validator.
 
 `manifest.json` records producer identity (version, git commit, exporter image

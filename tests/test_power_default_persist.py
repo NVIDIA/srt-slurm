@@ -41,6 +41,8 @@ from srtctl.core.telemetry_defaults import TABLE_RELATIVE_PATH
 
 REPO_TABLE = Path(__file__).resolve().parents[1] / TABLE_RELATIVE_PATH
 SUBMIT_GPU_IMAGE = "nvcr.io#nvidia/k8s/dcgm-exporter:4.6.0-4.8.3-distroless"
+# The exporter image the shipped row names for the GPU and the NVSwitch leg.
+ROW_IMAGE = "nvcr.io#nvidia/k8s/dcgm-exporter:4.6.1-4.8.4-distroless"
 JOB_IDS = itertools.count(4000)
 
 
@@ -80,7 +82,7 @@ class Host:
         path.write_text(yaml.safe_dump({"srtctl_root": str(root), **cluster}))
         self.monkeypatch.setenv("SRTSLURM_CONFIG", str(path))
 
-    def hostile(self) -> None:
+    def hostile(self, *, binary: bool = False) -> None:
         """A host that would decide otherwise: its own table for every GPU type, no binary, another GPU exporter."""
         table = self.tmp_path / "hostile-table.yaml"
         table.write_text(
@@ -96,7 +98,7 @@ class Host:
                 "default_gpu_type": "gb300",
                 "default_gpu_exporter": {"container_image": "nvcr.io#other/dcgm-exporter:9", "port": 9401},
             },
-            binary=False,
+            binary=binary,
         )
 
 
@@ -165,14 +167,7 @@ SCENARIOS = {
         (True, False, True),
         "GPU power skipped: telemetry requires benchmark.type",
     ),
-    "cpu-dropped": ({}, False, {}, (True, True, False), "CPU power skipped: bin/cpu-power-exporter"),
-    "whole-run-off": (
-        {},
-        True,
-        {"observability": {"tachometer": {"storage_subdir": "power"}}},
-        (True, False, False),
-        "skipped: observability.tachometer.storage_subdir",
-    ),
+    "nvswitch-off": ({"default_nvswitch_exporter": None}, True, {}, (True, True, True), None),
     "no-row": ({}, True, {"resources": {"gpu_type": "mi355x"}}, (False, False, False), "is in no row of"),
     "off": ({"default_telemetry": False}, True, {}, (False, False, False), "default_telemetry: off"),
     "no-srtslurm-yaml": (None, True, {}, (False, False, False), "no srtslurm.yaml"),
@@ -214,6 +209,11 @@ def _assert_job_keeps_the_decision(
                 assert None not in block[key].values(), block[key]
     else:
         assert block == {"enabled": False}
+
+    if applied and (gpu or cpu):
+        # NVSwitch power is on with the row's exporter unless srtslurm.yaml wrote a null.
+        assert record["power_default"]["nvswitch"] == (block["nvswitch_exporter"] is not None)
+        assert block["nvswitch_exporter"] in (None, {"container_image": ROW_IMAGE, "port": 9403, "kind": "dcgm"})
 
     host.hostile()
     job_config = load_config(runtime_config)  # what do_sweep runs, on a host that would decide otherwise
@@ -297,6 +297,72 @@ class TestTheJobRunsTheSubmitDecision:
         _assert_job_keeps_the_decision(render_dir / "config_resolved.yaml", placement, host, expected, reason)
 
 
+# (checkout has the binary, recipe overrides, failure code, message fragments)
+FAILING = {
+    "no-binary": (False, {}, "setup_incomplete", ("bin/cpu-power-exporter", "make setup ARCH=<compute_arch>")),
+    "tachometer-subdir": (
+        True,
+        {"observability": {"tachometer": {"storage_subdir": "power"}}},
+        "recipe_invalid",
+        ("observability.tachometer.storage_subdir and telemetry.storage_subdir must be different",),
+    ),
+    "bad-tuning": (
+        True,
+        {"telemetry": {"collect_interval_ms": 0}},
+        "recipe_invalid",
+        ("telemetry.collect_interval_ms must be positive", "in the recipe's telemetry block"),
+    ),
+}
+
+
+@pytest.mark.parametrize("problem", list(FAILING))
+class TestADefaultThatCannotRunFailsTheSubmit:
+    """What the submitter can fix is an error on every submit path; nothing is submitted or written."""
+
+    def _recipe_file(self, host, tmp_path, problem, **extra) -> tuple[Path, str, tuple[str, ...]]:
+        binary, overrides, code, fragments = FAILING[problem]
+        host.configure({}, binary=binary)
+        path = tmp_path / "recipe.yaml"
+        path.write_text(yaml.safe_dump({**_recipe(), **overrides, **extra}))
+        return path, code, fragments
+
+    @staticmethod
+    def _assert_failure(raised, code, fragments) -> None:
+        message = str(raised.value)
+        assert "power telemetry default cannot run" in message
+        assert all(fragment in message for fragment in fragments), message
+        assert raised.value.code.value == code
+
+    def test_plain_submit(self, problem, host, tmp_path):
+        path, code, fragments = self._recipe_file(host, tmp_path, problem)
+        with pytest.raises(SrtFailure) as raised:
+            _apply(submit.submit_single, config_path=path, output_dir=tmp_path / "out")
+        self._assert_failure(raised, code, fragments)
+        assert not (tmp_path / "out").exists()
+
+    def test_dry_run(self, problem, host, tmp_path):
+        path, code, fragments = self._recipe_file(host, tmp_path, problem)
+        with pytest.raises(SrtFailure) as raised:
+            submit.submit_single(config_path=path, dry_run=True, enforce_preflight=False)
+        self._assert_failure(raised, code, fragments)
+
+    def test_render(self, problem, host, tmp_path):
+        path, code, fragments = self._recipe_file(host, tmp_path, problem)
+        with pytest.raises(SrtFailure) as raised:
+            _apply(submit.submit_single, config_path=path, render_dir=tmp_path / "rendered")
+        self._assert_failure(raised, code, fragments)
+        assert not (tmp_path / "rendered" / "config_resolved.yaml").exists()
+
+    def test_sweep(self, problem, host, tmp_path):
+        path, code, fragments = self._recipe_file(host, tmp_path, problem, sweep={"conc": [4, 8]})
+        document = yaml.safe_load(path.read_text())
+        document["benchmark"]["concurrencies"] = "{conc}"
+        path.write_text(yaml.safe_dump(document))
+        with pytest.raises(SrtFailure) as raised:
+            _apply(submit.submit_sweep, path, output_dir=tmp_path / "out")
+        self._assert_failure(raised, code, fragments)
+
+
 class TestRecipeOwnChoice:
     def test_a_recipe_that_chose_runs_as_written(self, host, tmp_path):
         host.configure({})
@@ -335,43 +401,54 @@ class TestResubmit:
         metadata = json.loads((job_dir / f"{record['slurm_job_id']}.json").read_text())
         return job_dir, runtime, metadata["power_default"]
 
-    def _assert_the_job_runs_without_cpu_power(self, job_dir: Path, power_default: dict) -> None:
-        assert (power_default["applied"], power_default["gpu"], power_default["cpu"]) == (True, True, False)
-        assert any("bin/cpu-power-exporter" in reason for reason in power_default["reasons"])
-        runs = _job_runs(job_dir)
-        text = runs.read_text()
-        assert text.startswith(RUNTIME_CONFIG_HEADER) and text.count(RUNTIME_CONFIG_HEADER) == 1
-        assert "\n  cpu_power_exporter: null\n" in text
-        job_config = load_config(runs)
-        assert job_config.telemetry.from_default
-        assert _legs(job_config) == (True, True, False)
-        assert job_config.telemetry.startup_timeout_seconds == 180.0
+    @staticmethod
+    def _assert_fails_for_the_binary(raised) -> None:
+        assert raised.value.code.value == "setup_incomplete"
+        assert "bin/cpu-power-exporter" in str(raised.value) and "make setup ARCH=<compute_arch>" in str(raised.value)
 
-    def test_a_resubmitted_runtime_config_drops_the_leg_this_host_cannot_run(self, host, tmp_path):
-        _job_dir, runtime, _record = self._first_job(host, tmp_path)
-        host.configure(dict(self.CLUSTER), binary=False)
+    def test_a_resubmitted_runtime_config_runs_the_same_legs(self, host, tmp_path):
+        _job_dir, runtime, first_record = self._first_job(host, tmp_path)
 
         (record,) = _apply(submit.submit_single, config_path=runtime, output_dir=tmp_path / "second")
 
         job_dir = Path(record["output_dir"])
-        assert Path(record["runtime_config_path"]) == _job_runs(job_dir)
+        runs = _job_runs(job_dir)
+        assert Path(record["runtime_config_path"]) == runs
+        text = runs.read_text()
+        assert text.startswith(RUNTIME_CONFIG_HEADER) and text.count(RUNTIME_CONFIG_HEADER) == 1
         metadata = json.loads((job_dir / f"{record['slurm_job_id']}.json").read_text())
-        self._assert_the_job_runs_without_cpu_power(job_dir, metadata["power_default"])
+        assert metadata["power_default"] == first_record
+        assert load_config(runs).telemetry == load_config(runtime).telemetry
 
-    def test_a_rendered_runtime_config_drops_the_leg_this_host_cannot_run(self, host, tmp_path):
+    def test_a_resubmitted_runtime_config_fails_on_a_host_that_cannot_run_a_leg(self, host, tmp_path):
+        """The block is srtctl's (``origin: default``), so this host's checks run on it again."""
         _job_dir, runtime, _record = self._first_job(host, tmp_path)
         host.configure(dict(self.CLUSTER), binary=False)
-        render_dir = tmp_path / "rendered"
 
-        _apply(submit.submit_single, config_path=runtime, render_dir=render_dir)
+        with pytest.raises(SrtFailure) as raised:
+            _apply(submit.submit_single, config_path=runtime, output_dir=tmp_path / "second")
+        self._assert_fails_for_the_binary(raised)
 
-        placement = json.loads((render_dir / "render.json").read_text())
-        self._assert_the_job_runs_without_cpu_power(render_dir, placement["power_default"])
+    def test_a_rendered_runtime_config_fails_on_a_host_that_cannot_run_a_leg(self, host, tmp_path):
+        _job_dir, runtime, _record = self._first_job(host, tmp_path)
+        host.configure(dict(self.CLUSTER), binary=False)
 
-    def test_a_resubmitted_lockfile_drops_the_leg_this_host_cannot_run(self, host, tmp_path):
+        with pytest.raises(SrtFailure) as raised:
+            _apply(submit.submit_single, config_path=runtime, render_dir=tmp_path / "rendered")
+        self._assert_fails_for_the_binary(raised)
+
+    def test_a_resubmitted_lockfile_fails_on_a_host_that_cannot_run_a_leg(self, host, tmp_path):
         first_dir, runtime, first_record = self._first_job(host, tmp_path)
         assert write_lockfile(first_dir, load_config(runtime), recipe_path=runtime, power_default=first_record)
         host.configure(dict(self.CLUSTER), binary=False)
+
+        with pytest.raises(SrtFailure) as raised:
+            _apply(submit.submit_single, config_path=first_dir / "recipe.lock.yaml", output_dir=tmp_path / "second")
+        self._assert_fails_for_the_binary(raised)
+
+    def test_a_resubmitted_lockfile_carries_the_lock_section_over(self, host, tmp_path):
+        first_dir, runtime, first_record = self._first_job(host, tmp_path)
+        assert write_lockfile(first_dir, load_config(runtime), recipe_path=runtime, power_default=first_record)
 
         (record,) = _apply(
             submit.submit_single, config_path=first_dir / "recipe.lock.yaml", output_dir=tmp_path / "second"
@@ -379,7 +456,7 @@ class TestResubmit:
 
         job_dir = Path(record["output_dir"])
         metadata = json.loads((job_dir / f"{record['slurm_job_id']}.json").read_text())
-        self._assert_the_job_runs_without_cpu_power(job_dir, metadata["power_default"])
+        assert metadata["power_default"] == first_record
         # The lock section is carried over untouched: the original run's record, still intact.
         lock = yaml.safe_load(_job_runs(job_dir).read_text())["lock"]
         assert verify_lock_integrity(lock) and lock["resolved"]["power_default"] == first_record
@@ -486,15 +563,18 @@ class TestDuplicateKeyRecipe:
 
 
 class TestPreflightOff:
-    def test_a_missing_local_image_is_kept_for_the_compute_node(self, host, tmp_path):
+    def test_a_missing_local_image_fails_with_preflight_on_and_is_kept_with_it_off(self, host, tmp_path):
         host.configure({"default_gpu_exporter": {"container_image": "/missing/dcgm.sqsh", "port": 9401}})
         path = tmp_path / "recipe.yaml"
         path.write_text(yaml.safe_dump(_recipe()))
 
-        (on,) = _apply(submit.submit_single, config_path=path, output_dir=tmp_path / "on")
+        with pytest.raises(SrtFailure) as raised:
+            _apply(submit.submit_single, config_path=path, output_dir=tmp_path / "on")
+        assert raised.value.code.value == "preflight_failed"
+        assert "'/missing/dcgm.sqsh' is a local container path" in str(raised.value)
+        assert "--no-preflight" in str(raised.value)
         (off,) = _apply(submit.submit_single, config_path=path, output_dir=tmp_path / "off", preflight_on=False)
 
-        assert load_config(on["runtime_config_path"]).telemetry.dcgm_exporter is None
         job_config = load_config(off["runtime_config_path"])
         assert job_config.telemetry.dcgm_exporter.container_image == "/missing/dcgm.sqsh"
 
@@ -537,13 +617,13 @@ class TestDryRun:
 
         output = " ".join(capsys.readouterr().out.split())
         assert "shared with power telemetry" not in output
-        assert "power_default" in output and "GPU power off, CPU power on, NVSwitch power off" in output
-        assert "GPU power skipped" in output
+        assert "power_default" in output and "GPU power off, CPU power on, NVSwitch power on" in output
+        assert "GPU power skipped: telemetry requires benchmark.type" in output
 
     @pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "apply"])
     def test_deciding_does_not_repeat_the_load_warnings(self, dry_run, host, tmp_path, caplog):
-        # Both legs dropped: the GPU leg by the benchmark, the CPU leg by the missing binary.
-        host.configure({}, binary=False)
+        # The GPU leg is dropped by the benchmark, which the load warns about.
+        host.configure({})
         path = tmp_path / "recipe.yaml"
         path.write_text(yaml.safe_dump(_recipe(benchmark={"type": "sglang-bench"})))
 
@@ -553,13 +633,15 @@ class TestDryRun:
             else:
                 (record,) = _apply(submit.submit_single, config_path=path, output_dir=tmp_path / "out")
                 metadata = json.loads((Path(record["output_dir"]) / f"{record['slurm_job_id']}.json").read_text())
-                assert (metadata["power_default"]["gpu"], metadata["power_default"]["cpu"]) == (False, False)
+                assert (metadata["power_default"]["gpu"], metadata["power_default"]["cpu"]) == (False, True)
 
         sidecar = [r for r in caplog.records if "Sidecar mode is recommended" in r.getMessage()]
         assert len(sidecar) == 1
+        dropped = [r for r in caplog.records if "GPU power skipped" in r.getMessage()]
+        assert len(dropped) == 1
 
     def test_a_sweep_dry_run_decides_every_point(self, host, tmp_path, capsys):
-        host.configure({}, binary=False)
+        host.configure({"default_nvswitch_exporter": None})
         recipe = _recipe()
         recipe["benchmark"] = {**recipe["benchmark"], "concurrencies": "{conc}"}
         path = tmp_path / "sweep.yaml"
@@ -568,17 +650,17 @@ class TestDryRun:
         submit.submit_sweep(path, dry_run=True)
 
         output = " ".join(capsys.readouterr().out.split())
-        assert output.count("power default applied (GPU power on, CPU power off, NVSwitch power off)") == 2
+        assert output.count("power default applied (GPU power on, CPU power on, NVSwitch power off)") == 2
         written = sorted((host.cwd / "dry-runs").glob("*/job_*/config_resolved.yaml"))
         assert len(written) == 2
-        assert yaml.safe_load(written[0].read_text())["telemetry"]["cpu_power_exporter"] is None
+        assert yaml.safe_load(written[0].read_text())["telemetry"]["nvswitch_exporter"] is None
 
 
 class TestLockfile:
     def _job(self, host, tmp_path) -> tuple[Path, Path, dict]:
-        host.configure({}, binary=False)
+        host.configure({})
         path = tmp_path / "recipe.yaml"
-        path.write_text(yaml.safe_dump(_recipe()))
+        path.write_text(yaml.safe_dump(_recipe(benchmark={"type": "sglang-bench"})))  # GPU power is dropped
         (record,) = _apply(submit.submit_single, config_path=path, output_dir=tmp_path / "out")
         job_dir = Path(record["output_dir"])
         metadata = json.loads((job_dir / f"{record['slurm_job_id']}.json").read_text())
@@ -597,7 +679,7 @@ class TestLockfile:
         # Resubmitting the lockfile on a host that would decide otherwise reproduces the decision.
         host.hostile()
         resubmitted = load_config(job_dir / "recipe.lock.yaml")
-        assert _legs(resubmitted) == _legs(config) == (True, True, False)
+        assert _legs(resubmitted) == _legs(config) == (True, False, True)
 
     def test_the_reproduction_report_flags_a_different_decision(self):
         fingerprints = {"worker": {"arch": "aarch64"}}
@@ -653,7 +735,12 @@ class TestTheJobLogsAndLocksTheDecision:
     def test_do_sweep_logs_the_decision_once_and_writes_it_into_the_lockfile(self, host, tmp_path, caplog):
         from srtctl.mock import MockOptions, run_mock_sweep
 
-        host.configure({"default_gpu_exporter": {"container_image": SUBMIT_GPU_IMAGE, "port": 9401}}, binary=False)
+        host.configure(
+            {
+                "default_gpu_exporter": {"container_image": SUBMIT_GPU_IMAGE, "port": 9401},
+                "default_nvswitch_exporter": None,
+            }
+        )
         (tmp_path / "model").mkdir()
         (tmp_path / "image.sqsh").touch()
         # A tuning-only block keeps the default; the mock exporters never answer, so do not wait 180 s.
@@ -668,7 +755,7 @@ class TestTheJobLogsAndLocksTheDecision:
         (record,) = _apply(submit.submit_single, config_path=path, output_dir=tmp_path / "out")
         job_dir = Path(record["output_dir"])
 
-        host.hostile()
+        host.hostile(binary=True)  # the mock decides again as apply would, so this host needs the binary too
         with caplog.at_level("INFO", logger="srtctl.cli.do_sweep"):
             run_mock_sweep(
                 config_path=Path(record["runtime_config_path"]),
@@ -683,9 +770,8 @@ class TestTheJobLogsAndLocksTheDecision:
             if r.name == "srtctl.cli.do_sweep" and r.getMessage().startswith("Power telemetry default:")
         ]
         assert len(logged) == 1
-        assert logged[0].startswith(
-            "Power telemetry default: applied (GPU power on, CPU power off, NVSwitch power off); CPU power skipped"
-        )
+        assert logged[0].startswith("Power telemetry default: applied (GPU power on, CPU power on, NVSwitch power off)")
         lock = yaml.safe_load((job_dir / "recipe.lock.yaml").read_text())
-        assert lock["lock"]["resolved"]["power_default"]["cpu"] is False
-        assert lock["telemetry"]["cpu_power_exporter"] is None
+        assert lock["lock"]["resolved"]["power_default"]["nvswitch"] is False
+        assert lock["telemetry"]["nvswitch_exporter"] is None
+        assert lock["telemetry"]["startup_timeout_seconds"] == 0.2  # the submit's block, not the hostile table's

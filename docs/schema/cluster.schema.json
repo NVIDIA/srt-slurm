@@ -117,7 +117,7 @@
           "type": "null"
         }
       ],
-      "description": "Recipe exporter settings win. Explicit null disables the GPU default only."
+      "description": "Recipe exporter settings win. Explicit null disables the GPU default only. For the power telemetry default (docs/power-telemetry.md): unset keeps the table row's GPU exporter, an exporter here replaces it, and null turns GPU power off."
     },
     "default_nvswitch_exporter": {
       "anyOf": [
@@ -128,7 +128,7 @@
           "type": "null"
         }
       ],
-      "description": "NVSwitch power exporter for recipes that enable telemetry without `telemetry.nvswitch_exporter`.",
+      "description": "NVSwitch power exporter for recipes that enable telemetry without `telemetry.nvswitch_exporter`. For the power telemetry default (docs/power-telemetry.md): unset keeps the table row's NVSwitch exporter, an exporter here replaces it, and null turns NVSwitch power off.",
       "default": null
     },
     "default_telemetry": {

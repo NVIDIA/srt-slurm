@@ -37,19 +37,27 @@ default_time_limit: "04:00:00"
 #     temperature:
 #       metric: gpu_junction_temperature
 
-# On HGX nodes with NVSwitches, record switch rail power through a second exporter that
-# reads the host's DCGM hostengine (docs/power-telemetry.md). Recipes with telemetry
-# enabled inherit it; the image's DCGM must match the host's. This tag labels every switch
-# nvswitch0; 4.8.4 and later label them uniquely.
+# NVSwitch rail power comes from a second exporter that reads the host's DCGM hostengine
+# (docs/power-telemetry.md). Recipes with telemetry enabled inherit this one; the image's DCGM
+# must match the host's. Exporters before 4.8.4 label every switch nvswitch0; 4.8.4 and later
+# label them uniquely.
 # default_nvswitch_exporter:
-#   container_image: "nvcr.io#nvidia/k8s/dcgm-exporter:4.5.2-4.8.1-distroless"
-#   port: 9402
+#   container_image: "nvcr.io#nvidia/k8s/dcgm-exporter:4.6.1-4.8.4-distroless"
+#   port: 9403
 
 # Power telemetry default (docs/power-telemetry.md): recipes that leave power to srtctl get the
 # telemetry block of their GPU type's row in configs/telemetry-defaults.yaml. Point this at your
 # own table (same format; it replaces the shipped one) or turn the default off.
 # default_telemetry: off
 # default_telemetry: /shared/site-telemetry-defaults.yaml
+#
+# The shipped row names a GPU exporter (dcgm-exporter 4.6.1-4.8.4, port 9401) and an NVSwitch
+# exporter (same image, port 9403) for every NVIDIA GPU type. For that default, each of
+# default_gpu_exporter and default_nvswitch_exporter above has three states:
+#   left out            -> the row's exporter
+#   an exporter         -> yours replaces the row's (image, port, command)
+#   written as `null`   -> that leg is off
+# default_nvswitch_exporter: null   # e.g. nodes without NVSwitches, to skip the empty leg
 
 # Some clusters see intermittent git smart-HTTP failures negotiating HTTP/2
 # against github.com (stalls, or truncated responses git misreports as
