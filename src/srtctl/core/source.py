@@ -196,7 +196,7 @@ class DynamoSourceConfig:
         return self.sha or self.rev.strip()
 
 
-def pin_source_revs(document: Any, *, resolve=None) -> list[str]:
+def pin_source_revs(document: Any, *, resolve=None, strict: bool = False) -> list[str]:
     """Resolve every unpinned ``source.rev`` in a raw recipe document to a ``sha``, in place.
 
     Walks the whole document (plain, sweep, and override-format files alike),
@@ -214,6 +214,14 @@ def pin_source_revs(document: Any, *, resolve=None) -> list[str]:
     def walk(node: Any, path: tuple[Any, ...]) -> None:
         if isinstance(node, dict):
             for key, value in node.items():
+                if (
+                    strict
+                    and key == "source"
+                    and isinstance(value, dict)
+                    and value.get("rev")
+                    and not re.fullmatch(r"[0-9a-fA-F]{40}", str(value.get("sha") or value["rev"]))
+                ):
+                    raise ValueError("Shared allocation requires a full commit SHA in source.rev or source.sha")
                 if key == "source" and isinstance(value, dict) and value.get("git") and value.get("rev"):
                     if not value.get("sha"):
                         git, rev = str(value["git"]), str(value["rev"])

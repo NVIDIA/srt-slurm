@@ -116,6 +116,7 @@ class SweepOrchestrator(
     serve_only: bool = False
     failures: FailureLog = field(default_factory=FailureLog.disabled)
     events: EventLog = field(default_factory=EventLog.disabled)
+    cleanup_complete: bool = field(default=False, init=False)
 
     @property
     def backend(self):
@@ -1043,7 +1044,7 @@ class SweepOrchestrator(
                 # A signal or an exception during teardown ends the coordinator with 1.
                 cleanup.exit_code = 1
                 stop_event.set()
-                registry.cleanup()
+                reaped = registry.cleanup()
                 # After cleanup so the GPUs are idle before node state is reverted.
                 self._run_host_teardown()
                 # Every step writing a spooled log has stopped. Failure details, post-processing and its own
@@ -1075,6 +1076,7 @@ class SweepOrchestrator(
                 # push logs_url to the status API. Runs before report_completed so
                 # the final PUT can reassert the artifact pointer.
                 self.run_postprocess(exit_code, reporter=reporter, received_signal=registry.received_signal)
+                self.cleanup_complete = reaped and not registry.received_signal
                 cleanup.exit_code = 1 if registry.received_signal else exit_code
             if log_streamer is not None:
                 log_streamer.stop()
@@ -1097,6 +1099,7 @@ def main():
         action="store_true",
         help="Keep the inference endpoint running without launching a benchmark.",
     )
+    parser.add_argument("--shared-render", type=Path, help="Read the inherited allocation contract from this render")
     args = parser.parse_args()
 
     setup_logging()
@@ -1133,11 +1136,26 @@ def main():
 
         # Type narrowing: job_id is str after the check above
         assert job_id is not None
+        if args.shared_render:
+            contract = json.loads((args.shared_render / "render.json").read_text())
+            if contract["schema_version"] != 2 or not job_id.isdecimal() or job_id != os.environ.get("SLURM_JOB_ID"):
+                raise ValueError("Expected a shared render and numeric Slurm allocation ID")
+            if int(os.environ["SLURM_JOB_NUM_NODES"]) != contract["total_nodes"]:
+                raise ValueError("Inherited allocation size differs from render.json")
+            metadata = dict(contract["metadata"], job_id=job_id)
+            with (config_path.parent / f"{job_id}.json").open("x") as output:
+                json.dump(metadata, output, indent=2)
         runtime = RuntimeContext.from_config(config, job_id)
         orchestrator = SweepOrchestrator(
             config=config, runtime=runtime, serve_only=args.serve_only, failures=failures, events=events
         )
         exit_code = orchestrator.run()
+        if args.shared_render:
+            evidence = {"job_id": job_id, "reaped": orchestrator.cleanup_complete}
+            (config_path.parent / "cleanup.json").write_text(json.dumps(evidence))
+            if not orchestrator.cleanup_complete:
+                logger.error("Shared allocation cleanup could not be confirmed")
+                sys.exit(1)
 
         sys.exit(exit_code)
 

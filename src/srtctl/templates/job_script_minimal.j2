@@ -42,13 +42,8 @@
 {% endfor %}
 {% else %}
 #SBATCH --nodes={{ total_nodes }}
-{% if backend_type == "trtllm" %}
-#SBATCH --ntasks={{ gpus_per_node * total_nodes }}
-#SBATCH --ntasks-per-node={{ gpus_per_node }}
-{% else %}
-#SBATCH --ntasks={{ total_nodes }}
-#SBATCH --ntasks-per-node=1
-{% endif %}
+#SBATCH --ntasks={{ tasks_per_node * total_nodes }}
+#SBATCH --ntasks-per-node={{ tasks_per_node }}
 {% if use_gpus_per_node_directive %}
 #SBATCH --gpus-per-node={{ gpus_per_node }}
 {% endif %}
@@ -177,12 +172,12 @@ cd "${SRTCTL_SOURCE}"
 # "Directory not empty" / "Failed to spawn 'python -m'" / missing CACHEDIR.TAG
 # errors. The flock serializes only the venv init; the lock is released
 # before the actual sweep so jobs still run in parallel.
-flock -x "${UV_PROJECT_ENVIRONMENT}.lock" uv sync --python 3.12 --no-dev
+flock -x "${UV_PROJECT_ENVIRONMENT}.lock" uv sync --python 3.12 --no-dev{% if shared_render %} || exit 1{% endif %}
 # scancel signals only this shell: forward SIGTERM so the orchestrator can record it and clean up.
 # Ctrl-C (launcher: docker) already reaches the orchestrator; the INT trap only keeps this shell waiting.
 trap 'kill -TERM "${SWEEP_PID}" 2>/dev/null' TERM
 trap ':' INT
-uv run --python 3.12 --no-dev --no-sync -m srtctl.cli.do_sweep "${OUTPUT_DIR}/{{ runtime_config_filename }}"{% if serve_only %} --serve-only{% endif %} &
+uv run --python 3.12 --no-dev --no-sync -m srtctl.cli.do_sweep "${OUTPUT_DIR}/{{ runtime_config_filename }}"{% if shared_render %} --shared-render {{ shared_render }}{% endif %}{% if serve_only %} --serve-only{% endif %} &
 SWEEP_PID=$!
 wait "${SWEEP_PID}"
 EXIT_CODE=$?

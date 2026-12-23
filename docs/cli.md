@@ -398,6 +398,32 @@ exactly as for `apply`, and are found the same way: `srtslurm.yaml` in the worki
 directory (or its two parents), or the file `SRTSLURM_CONFIG` points at. A launcher
 that runs `render` from somewhere else should set `SRTSLURM_CONFIG`.
 
+#### Sequential runs in an existing allocation
+
+For each concrete recipe, render into a fresh directory and give it a distinct output root.
+
+```bash
+export SRTSLURM_CONFIG="$PWD/srtslurm.yaml"
+srtctl render --shared-allocation -f examples/sglang/sglang-direct-agg.yaml --to a/render -o a/results
+```
+
+This option selects `render.json` schema 2. Ordinary renders still use schema 1.
+The launcher must reconcile each `allocation` (account, partition, time, tasks and GPUs
+per node, GPU, exclusive and segment directives, and extra directives) with the parent
+job. Check `total_nodes`, placement and the launch plan before submitting. Use the same
+cluster config and checkout at execution. Inside the batch shell, run
+`bash a/render/sbatch_script.sh` and redirect its output. Bash ignores the child
+scheduler directives. The launcher owns deadlines and cancellation.
+
+The orchestrator binds `metadata` to the inherited numeric job ID before starting
+workers and writes `<job_id>.json` under the job directory. Require a zero exit,
+`cleanup.json` with `reaped: true` for that ID, no remaining Slurm steps and
+the expected benchmark results before starting another recipe. A missing receipt
+means cleanup is unconfirmed.
+
+Use homogeneous Slurm jobs and full commit SHAs for Git sources. Disable container
+reuse, host setup, log spooling, external reporting and early node release.
+
 Every argument: [CLI Reference](cli-reference.md#srtctl-render).
 
 ### `srtctl resolve-override`
