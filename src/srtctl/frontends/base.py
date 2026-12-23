@@ -146,10 +146,12 @@ class Frontend(ABC):
 
     @abstractmethod
     def worker_endpoint_port(self, process: "Process", config: Any, runtime: "RuntimeContext") -> int | None:
-        """Port a benchmark addresses this worker's HTTP endpoint on, one per logical worker.
+        """Port a benchmark addresses this rank's HTTP server on, one per independently addressable server.
 
-        ``None`` for a rank that is not addressable on its own (followers behind
-        a leader). Feeds the ``PREFILL_IPS``-style benchmark env and custom
+        That is each logical worker's leader, plus each rank the frontend's router
+        reaches on its own port (a vLLM external-LB DP rank, a vLLM Router node-local
+        pool). ``None`` for a rank that is not addressable on its own (followers
+        behind a leader). Feeds the ``PREFILL_IPS``-style benchmark env and custom
         benchmarks' metrics URLs.
         """
         raise NotImplementedError
