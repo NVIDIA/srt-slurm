@@ -32,6 +32,7 @@ from typing import Any
 import yaml
 
 from srtctl.contract.failures import FailureCode, SrtFailure
+from srtctl.core.cluster_settings import ClusterSettings
 
 logger = logging.getLogger(__name__)
 
@@ -84,7 +85,7 @@ def table_path(cluster_config: Mapping[str, Any]) -> Path | None:
         return checkout_dir(cluster_config) / TABLE_RELATIVE_PATH
     path = Path(str(setting)).expanduser()
     if not path.is_absolute():
-        source_path = getattr(cluster_config, "source_path", None)
+        source_path = cluster_config.source_path if isinstance(cluster_config, ClusterSettings) else None
         path = (Path(source_path).parent if source_path else Path.cwd()) / path
     return path
 
