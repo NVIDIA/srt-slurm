@@ -207,6 +207,8 @@ def test_chat_url_detection(backend_module, api_url, expected):
 class FakeTokenizer:
     """Whitespace tokenizer whose chat template costs three tokens."""
 
+    # Template ids sit at/above vocab_size so random prompt bodies
+    # (ids % vocab_size) can never contain them; see #637.
     vocab_size = 1000
 
     def decode(self, token_ids):
