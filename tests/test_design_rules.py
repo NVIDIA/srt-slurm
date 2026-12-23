@@ -193,7 +193,8 @@ RULES = [
         "Do not name a GPU type in Python. Per-GPU-type values belong in a data table keyed by gpu_type "
         "(configs/telemetry-defaults.yaml for the power telemetry default) or in a ClusterConfig field. "
         "If you only added a GPU type to configs/telemetry-defaults.yaml, the rule now flags an existing "
-        "constant with that value: replace it with a table lookup, or add the site to this rule's baseline.",
+        "constant with that value: replace it with a table lookup or a ClusterConfig field. Do not add it to "
+        "this rule's baseline; baselines only shrink.",
         frozenset(
             {
                 ("backends/trtllm.py", "gpu_type 'gb200'"),

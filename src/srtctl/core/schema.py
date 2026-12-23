@@ -2146,6 +2146,16 @@ class TelemetryExporterConfig:
 # host-level exporters there. Air-gapped or version-pinning clusters override
 # the image through the srtslurm.yaml ``containers:`` alias map, which already
 # resolves these fields.
+#
+# This is one of two GPU exporter images srtctl ships, on purpose. It stays the
+# ``ClusterConfig.default_gpu_exporter`` fallback, so the Tachometer and a recipe's
+# own ``telemetry.enabled: true`` block inherit what they did before the power
+# telemetry default existed. The newer image is data, in the rows of
+# configs/telemetry-defaults.yaml, and only a block the default fills takes it
+# (``fill_telemetry_default`` in core/config.py; ``ClusterSettings.written_keys``
+# tells an srtslurm.yaml that left ``default_gpu_exporter`` out from this fallback).
+# Changing the pin here changes every Tachometer run and every recipe-enabled
+# telemetry block; it does not change the power telemetry default.
 DEFAULT_DCGM_EXPORTER = TelemetryExporterConfig(
     container_image="nvcr.io#nvidia/k8s/dcgm-exporter:3.3.9-3.6.1-ubuntu22.04",
     port=9401,

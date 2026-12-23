@@ -16,8 +16,14 @@
 # rows there are the whole table) or turns the default off with `default_telemetry: off`.
 # Each gpu_type may appear in one row only; a malformed table fails the submit.
 
+# Two rows, identical except for NVSwitch power: `nvidia-pcie` lists the GPU types that only
+# exist as PCIe cards, which have no NVSwitch to read. a100 and h100 also ship as PCIe cards but
+# stay in `nvidia`, since the GPU type does not say which form a node has; a cluster of PCIe
+# a100/h100 nodes turns the leg off with srtslurm.yaml `default_nvswitch_exporter: null` (or a
+# site table).
+
 - name: nvidia
-  gpu_types: [a100, h100, h200, h20, b200, b300, gb200, gb300, l4, l40s, rtx5090, rtx6000pro, vr200, vrnvl72]
+  gpu_types: [a100, h100, h200, h20, b200, b300, gb200, gb300, vr200, vrnvl72]
   telemetry:
     storage_subdir: power
     # Exporters on a cold node (image pull, DCGM start) can take minutes to answer.
@@ -27,11 +33,25 @@
     dcgm_exporter:
       container_image: "nvcr.io#nvidia/k8s/dcgm-exporter:4.6.1-4.8.4-distroless"
       port: 9401
-    # NVSwitch rail power, read from the node's root DCGM hostengine. On for every type: a node
-    # that shows no switches writes no rows, and the job logs a warning and carries on.
+    # NVSwitch rail power, read from the node's root DCGM hostengine. On for every type in this
+    # row: a node that shows no switches writes no rows, and the job logs a warning and carries on.
     nvswitch_exporter:
       container_image: "nvcr.io#nvidia/k8s/dcgm-exporter:4.6.1-4.8.4-distroless"
       port: 9403
+    cpu_power_exporter:
+      port: 9405
+      source: auto
+
+# PCIe-only cards: the `nvidia` row without nvswitch_exporter. Keep the other values the same.
+- name: nvidia-pcie
+  gpu_types: [l4, l40s, rtx5090, rtx6000pro]
+  telemetry:
+    storage_subdir: power
+    startup_timeout_seconds: 180
+    # Same image as the `nvidia` row, so a site with both kinds of node pulls one image.
+    dcgm_exporter:
+      container_image: "nvcr.io#nvidia/k8s/dcgm-exporter:4.6.1-4.8.4-distroless"
+      port: 9401
     cpu_power_exporter:
       port: 9405
       source: auto
