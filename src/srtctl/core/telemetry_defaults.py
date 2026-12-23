@@ -70,8 +70,12 @@ def table_path(cluster_config: Mapping[str, Any]) -> Path | None:
     """The table this cluster uses, or None when srtslurm.yaml switches the default off.
 
     ``default_telemetry`` unset: the checkout's ``configs/telemetry-defaults.yaml``. A path:
-    that file, relative paths against the srtslurm.yaml directory. ``off`` (YAML reads a bare
-    ``off`` as false) or ``false``: no default.
+    that file. ``off`` (YAML reads a bare ``off`` as false) or ``false``: no default.
+
+    A relative path is read against the directory of the srtslurm.yaml the cluster config was
+    loaded from, which ``load_cluster_config`` records on its result (``source_path``); the file
+    is not looked up again here. A mapping that was not loaded from a file (one a caller built)
+    has no such directory, so its relative path is used as written, against the working directory.
     """
     setting = cluster_config.get("default_telemetry")
     if setting is False or (isinstance(setting, str) and setting.strip().lower() in ("off", "false")):
@@ -80,10 +84,8 @@ def table_path(cluster_config: Mapping[str, Any]) -> Path | None:
         return checkout_dir(cluster_config) / TABLE_RELATIVE_PATH
     path = Path(str(setting)).expanduser()
     if not path.is_absolute():
-        from srtctl.core.config import find_cluster_config_path
-
-        cluster_path = find_cluster_config_path()
-        path = (cluster_path.parent if cluster_path else Path.cwd()) / path
+        source_path = getattr(cluster_config, "source_path", None)
+        path = (Path(source_path).parent if source_path else Path.cwd()) / path
     return path
 
 

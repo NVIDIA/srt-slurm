@@ -51,13 +51,15 @@ default_time_limit: "04:00:00"
 # default_telemetry: off
 # default_telemetry: /shared/site-telemetry-defaults.yaml
 #
-# The shipped row names a GPU exporter (dcgm-exporter 4.6.1-4.8.4, port 9401) and an NVSwitch
-# exporter (same image, port 9403) for every NVIDIA GPU type. For that default, each of
-# default_gpu_exporter and default_nvswitch_exporter above has three states:
-#   left out            -> the row's exporter
-#   an exporter         -> yours replaces the row's (image, port, command)
+# The shipped table has two rows. `nvidia` names a GPU exporter (dcgm-exporter 4.6.1-4.8.4, port
+# 9401) and an NVSwitch exporter (same image, port 9403); `nvidia-pcie` (l4, l40s, rtx5090,
+# rtx6000pro: PCIe-only cards, no NVSwitch) names the GPU exporter only. For that default, each
+# of default_gpu_exporter and default_nvswitch_exporter above has three states:
+#   left out            -> the row's exporter (none for NVSwitch in the nvidia-pcie row)
+#   an exporter         -> yours, for every GPU type that gets the default (image, port, command)
 #   written as `null`   -> that leg is off
-# default_nvswitch_exporter: null   # e.g. nodes without NVSwitches, to skip the empty leg
+# a100 and h100 are in the `nvidia` row although they also ship as PCIe cards:
+# default_nvswitch_exporter: null   # e.g. PCIe a100/h100 nodes, to skip the empty leg
 
 # Some clusters see intermittent git smart-HTTP failures negotiating HTTP/2
 # against github.com (stalls, or truncated responses git misreports as

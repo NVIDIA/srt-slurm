@@ -24,7 +24,7 @@ from marshmallow import ValidationError
 
 import srtctl.core.config as core_config
 from srtctl.contract.failures import SrtFailure
-from srtctl.core import setup_checks
+from srtctl.core import setup_checks, telemetry_defaults
 from srtctl.core.config import cluster_config_from_raw, generate_override_configs, resolve_config_with_defaults
 from srtctl.core.power_default import decide_power_default
 from srtctl.core.schema import (
@@ -48,6 +48,14 @@ NVSWITCH_EXPORTER = {"container_image": "nvcr.io#nvidia/k8s/dcgm-exporter:4.5.2-
 # The exporter image the shipped row names for both the GPU and the NVSwitch leg.
 ROW_IMAGE = "nvcr.io#nvidia/k8s/dcgm-exporter:4.6.1-4.8.4-distroless"
 CLUSTER_GPU_EXPORTER = {"container_image": "nvcr.io#nvidia/k8s/dcgm-exporter:4.6.0-4.8.3-distroless", "port": 19401}
+# The telemetry block of the shipped `nvidia` row; `nvidia-pcie` is this without nvswitch_exporter.
+SHIPPED_BLOCK = {
+    "storage_subdir": "power",
+    "startup_timeout_seconds": 180,
+    "dcgm_exporter": {"container_image": ROW_IMAGE, "port": 9401},
+    "nvswitch_exporter": {"container_image": ROW_IMAGE, "port": 9403},
+    "cpu_power_exporter": {"port": 9405, "source": "auto"},
+}
 
 # The two blocks InferenceX merges into every recipe that measures power
 # (inferencex-e2e/configs/srt-recipes/telemetry-dcgm.yaml and telemetry-native.yaml).
@@ -238,35 +246,97 @@ class TestTable:
         # No startup_timeout_seconds in this row: nothing of the shipped row leaks in.
         assert telemetry.startup_timeout_seconds == 30.0
 
-    def test_a_relative_table_path_is_read_next_to_srtslurm_yaml(self, tmp_path, monkeypatch):
-        (tmp_path / "srtslurm.yaml").write_text("default_telemetry: site-table.yaml\n")
+    def test_a_relative_table_path_is_read_next_to_the_srtslurm_yaml_that_was_loaded(self, tmp_path, monkeypatch):
+        """The loader records the file it read, so nothing looks srtslurm.yaml up a second time."""
+        site = tmp_path / "site"
+        site.mkdir()
         _table(
-            tmp_path,
+            site,
             "- name: site\n  gpu_types: [gb300]\n  telemetry: {startup_timeout_seconds: 240}\n",
             "site-table.yaml",
         )
-        monkeypatch.setenv("SRTSLURM_CONFIG", str(tmp_path / "srtslurm.yaml"))
-        telemetry = _load(_recipe("gb300"), _cluster(default_telemetry="site-table.yaml")).telemetry
+        cluster = _srtslurm_yaml(site, monkeypatch, "default_telemetry: site-table.yaml\n")
+        assert cluster.source_path == site / "srtslurm.yaml"
+        # Neither the environment nor the working directory leads back to the file any more.
+        monkeypatch.delenv("SRTSLURM_CONFIG")
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        monkeypatch.chdir(elsewhere)
+        assert telemetry_defaults.table_path(cluster) == site / "site-table.yaml"
+        telemetry = _load(_recipe("gb300"), cluster).telemetry
         assert telemetry.startup_timeout_seconds == 240
 
-    def test_a_checkout_without_the_table_gets_no_default(self, tmp_path, caplog):
+    def test_a_relative_table_path_in_a_hand_built_mapping_is_read_from_the_working_directory(
+        self, tmp_path, monkeypatch
+    ):
+        """A mapping that was not loaded from a file has no directory of its own: the path is as written."""
+        site = tmp_path / "site"
+        site.mkdir()
+        (site / "srtslurm.yaml").write_text("default_telemetry: site-table.yaml\n")
+        _table(
+            site, "- name: site\n  gpu_types: [gb300]\n  telemetry: {startup_timeout_seconds: 240}\n", "site-table.yaml"
+        )
+        monkeypatch.setenv("SRTSLURM_CONFIG", str(site / "srtslurm.yaml"))
+        here = tmp_path / "here"
+        here.mkdir()
+        _table(
+            here, "- name: here\n  gpu_types: [gb300]\n  telemetry: {startup_timeout_seconds: 300}\n", "site-table.yaml"
+        )
+        monkeypatch.chdir(here)
+        for cluster in ({"default_telemetry": "site-table.yaml"}, _cluster(default_telemetry="site-table.yaml")):
+            assert telemetry_defaults.table_path(cluster) == here / "site-table.yaml"
+            assert _load(_recipe("gb300"), cluster).telemetry.startup_timeout_seconds == 300
+
+    def test_a_copied_cluster_config_keeps_the_file_it_was_loaded_from(self, tmp_path, monkeypatch):
+        cluster = _srtslurm_yaml(tmp_path, monkeypatch, "default_gpu_type: gb300\n")
+        copied = copy.deepcopy(cluster)
+        assert copied.source_path == tmp_path / "srtslurm.yaml"
+        assert copied.written_keys == frozenset({"default_gpu_type"})
+
+    def test_a_checkout_without_the_table_gets_no_default_and_a_warning_with_the_fix(self, tmp_path, caplog):
+        """A table missing where srtctl looked by itself is easy to miss: say where, and how to get one."""
         cluster = _cluster(srtctl_root=str(tmp_path / "old-checkout"))
-        with caplog.at_level(logging.INFO, logger="srtctl.core.config"):
+        with caplog.at_level(logging.DEBUG, logger="srtctl.core.config"):
             assert "telemetry" not in resolve_config_with_defaults(_recipe("gb300"), cluster)
-        assert "no power telemetry default table at" in caplog.text
+        (record,) = [r for r in caplog.records if "Power telemetry default off" in r.getMessage()]
+        message = record.getMessage()
+        assert record.levelno == logging.WARNING
+        assert f"no power telemetry default table at {tmp_path / 'old-checkout' / TABLE_RELATIVE_PATH}" in message
+        for fix in ("srtctl_root", "default_telemetry: <path>", "default_telemetry: off"):
+            assert fix in message
+        # The fixes come before the opt-out.
+        assert message.index("srtctl_root") < message.index("default_telemetry: off")
+
+    @pytest.mark.parametrize("setting", ["off", False])
+    def test_a_missing_table_is_not_warned_about_when_the_default_is_off(self, setting, tmp_path, caplog):
+        cluster = _cluster(srtctl_root=str(tmp_path / "old-checkout"), default_telemetry=setting)
+        with caplog.at_level(logging.DEBUG, logger="srtctl.core.config"):
+            assert "telemetry" not in resolve_config_with_defaults(_recipe("gb300"), cluster)
+        (record,) = [r for r in caplog.records if "Power telemetry default off" in r.getMessage()]
+        assert record.levelno == logging.DEBUG
+        assert "default_telemetry: off" in record.getMessage()
+
+    def test_a_recipe_with_its_own_power_choice_is_not_warned_about_a_missing_table(self, tmp_path, caplog):
+        cluster = _cluster(srtctl_root=str(tmp_path / "old-checkout"))
+        with caplog.at_level(logging.DEBUG, logger="srtctl.core.config"):
+            resolve_config_with_defaults(_recipe("gb300", telemetry={"enabled": False}), cluster)
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+    def test_a_gpu_type_in_no_row_stays_an_info_line(self, caplog):
+        with caplog.at_level(logging.DEBUG, logger="srtctl.core.config"):
+            resolve_config_with_defaults(_recipe("mi355x"), _cluster())
+        (record,) = [r for r in caplog.records if "Power telemetry default off" in r.getMessage()]
+        assert record.levelno == logging.INFO
 
     @pytest.mark.parametrize("setting", ["missing/site-table.yaml", "disabled", "none"])
     def test_a_named_table_that_does_not_exist_fails_naming_the_path(self, setting, tmp_path, monkeypatch):
         """Only the unset key falls back to "no default"; a path the cluster wrote must exist."""
-        (tmp_path / "srtslurm.yaml").write_text(f"default_telemetry: {setting}\n")
-        monkeypatch.setenv("SRTSLURM_CONFIG", str(tmp_path / "srtslurm.yaml"))
+        cluster = _srtslurm_yaml(tmp_path, monkeypatch, f"default_telemetry: {setting}\n")
         with pytest.raises(TelemetryDefaultsError) as raised:
-            resolve_config_with_defaults(_recipe("gb300"), _cluster(default_telemetry=setting))
+            resolve_config_with_defaults(_recipe("gb300"), cluster)
         assert str(tmp_path / setting) in str(raised.value) and "does not exist" in str(raised.value)
         # A recipe that makes its own power choice never asks for the table.
-        resolve_config_with_defaults(
-            _recipe("gb300", telemetry={"enabled": False}), _cluster(default_telemetry=setting)
-        )
+        resolve_config_with_defaults(_recipe("gb300", telemetry={"enabled": False}), cluster)
 
     def test_the_table_comes_from_the_srtctl_root_checkout(self, tmp_path):
         root = tmp_path / "checkout"
@@ -548,23 +618,38 @@ class TestRecipeAsWrittenFirst:
 
 
 class TestShippedRow:
-    def test_the_shipped_table_is_one_row_with_the_three_exporters(self):
+    def test_the_shipped_table_is_two_rows_and_only_nvswitch_differs(self):
+        """PCIe-only cards have no NVSwitch, so their row is the other one minus that exporter."""
+        without_nvswitch = {key: value for key, value in SHIPPED_BLOCK.items() if key != "nvswitch_exporter"}
         assert yaml.safe_load(REPO_TABLE.read_text()) == [
             {
                 "name": "nvidia",
-                "gpu_types": [
-                    *("a100", "h100", "h200", "h20", "b200", "b300", "gb200", "gb300"),
-                    *("l4", "l40s", "rtx5090", "rtx6000pro", "vr200", "vrnvl72"),
-                ],
-                "telemetry": {
-                    "storage_subdir": "power",
-                    "startup_timeout_seconds": 180,
-                    "dcgm_exporter": {"container_image": ROW_IMAGE, "port": 9401},
-                    "nvswitch_exporter": {"container_image": ROW_IMAGE, "port": 9403},
-                    "cpu_power_exporter": {"port": 9405, "source": "auto"},
-                },
-            }
+                "gpu_types": ["a100", "h100", "h200", "h20", "b200", "b300", "gb200", "gb300", "vr200", "vrnvl72"],
+                "telemetry": SHIPPED_BLOCK,
+            },
+            {
+                "name": "nvidia-pcie",
+                "gpu_types": ["l4", "l40s", "rtx5090", "rtx6000pro"],
+                "telemetry": without_nvswitch,
+            },
         ]
+
+    @pytest.mark.parametrize("gpu_type", ["l4", "l40s", "rtx5090", "rtx6000pro", " L40S "])
+    def test_a_pcie_only_gpu_type_gets_gpu_and_cpu_power_and_no_nvswitch(self, gpu_type):
+        resolved = resolve_config_with_defaults(_recipe(gpu_type), _cluster())
+        assert "nvswitch_exporter" not in resolved["telemetry"]
+        config = _load(_recipe(gpu_type), _cluster())
+        assert config.telemetry.from_default
+        assert config.telemetry_legs() == ["GPU", "CPU"]
+        assert _exporter(config.telemetry.dcgm_exporter) == (ROW_IMAGE, 9401)
+        assert config.telemetry.nvswitch_exporter is None
+        assert config.telemetry.cpu_power_exporter.port == 9405
+        assert config.telemetry.startup_timeout_seconds == 180.0
+
+    def test_a_cluster_nvswitch_exporter_still_reaches_a_pcie_only_gpu_type(self):
+        """As for a site row that names no exporter: an NVSwitch exporter srtslurm.yaml writes is the cluster's word."""
+        config = _load(_recipe("l40s"), _cluster(default_nvswitch_exporter=NVSWITCH_EXPORTER))
+        assert _exporter(config.telemetry.nvswitch_exporter) == tuple(NVSWITCH_EXPORTER.values())
 
 
 class TestClusterExporterStates:
@@ -692,8 +777,8 @@ class TestNvSwitch:
         assert config.telemetry_legs() == ["GPU", "CPU", "NVSwitch"]
         assert _exporter(config.telemetry.nvswitch_exporter) == tuple(NVSWITCH_EXPORTER.values())
 
-    @pytest.mark.parametrize("gpu_type", ["gb300", "h100", "a100", "l40s"])
-    def test_a_cluster_that_sets_no_nvswitch_exporter_gets_the_rows_on_every_type(self, gpu_type):
+    @pytest.mark.parametrize("gpu_type", ["gb300", "h100", "a100", "b200", "vr200"])
+    def test_a_cluster_that_sets_no_nvswitch_exporter_gets_the_rows_on_every_type_of_the_nvidia_row(self, gpu_type):
         config = _load(_recipe(gpu_type), _cluster())
         assert config.telemetry_legs() == ["GPU", "CPU", "NVSwitch"]
         assert _exporter(config.telemetry.nvswitch_exporter) == (ROW_IMAGE, 9403)

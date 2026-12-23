@@ -105,19 +105,35 @@ row names GPU types and the `telemetry` block they get:
 
 ```yaml
 - name: nvidia            # used in logs only
-  gpu_types: [a100, h100, h200, h20, b200, b300, gb200, gb300, l4, l40s, rtx5090, rtx6000pro, vr200, vrnvl72]
+  gpu_types: [a100, h100, h200, h20, b200, b300, gb200, gb300, vr200, vrnvl72]
   telemetry:
     storage_subdir: power
     startup_timeout_seconds: 180
     dcgm_exporter: {container_image: "nvcr.io#nvidia/k8s/dcgm-exporter:4.6.1-4.8.4-distroless", port: 9401}
     nvswitch_exporter: {container_image: "nvcr.io#nvidia/k8s/dcgm-exporter:4.6.1-4.8.4-distroless", port: 9403}
     cpu_power_exporter: {port: 9405, source: auto}
+
+- name: nvidia-pcie       # PCIe-only cards: the same block without nvswitch_exporter
+  gpu_types: [l4, l40s, rtx5090, rtx6000pro]
+  telemetry:
+    storage_subdir: power
+    startup_timeout_seconds: 180
+    dcgm_exporter: {container_image: "nvcr.io#nvidia/k8s/dcgm-exporter:4.6.1-4.8.4-distroless", port: 9401}
+    cpu_power_exporter: {port: 9405, source: auto}
 ```
 
-The shipped table is that one row: GPU power, NVSwitch power and CPU power for every NVIDIA GPU
-type srtctl knows. GPU power on a cluster that sets no `default_gpu_exporter` therefore uses the
-4.6.1-4.8.4 exporter image; a recipe that enables telemetry itself still inherits the built-in
-3.3.9-3.6.1 one.
+The shipped table is those two rows. `nvidia` gives GPU power, NVSwitch power and CPU power.
+`nvidia-pcie` lists the GPU types that only exist as PCIe cards, which have no NVSwitch, and is
+the same block without the NVSwitch exporter: GPU power and CPU power. `a100` and `h100` also
+ship as PCIe cards but stay in `nvidia`, because the GPU type does not say which form a node
+has; a cluster of PCIe `a100` / `h100` nodes turns the leg off with
+`default_nvswitch_exporter: null` (below) or a site table.
+
+GPU power on a cluster that sets no `default_gpu_exporter` uses the rows' 4.6.1-4.8.4 exporter
+image. srtctl keeps a second, older built-in GPU exporter image (3.3.9-3.6.1) on purpose: the
+Tachometer and a recipe that enables telemetry itself (`enabled: true` with its own components)
+still inherit that one, so they run exactly what they ran before the default existed. Only a
+block the default fills takes the row's image.
 
 **Matching.** The recipe's `resources.gpu_type`, else the cluster `default_gpu_type`, trimmed
 and lower-cased, must equal an entry of one row's `gpu_types`. A GPU type in no row, or no GPU
@@ -147,7 +163,7 @@ inheritance every enabled recipe gets: the cluster exporter, else the built-in G
 NVSwitch power. Recipes cannot set an exporter and keep the default: naming a component is the
 recipe's own power choice (below).
 
-**NVSwitch power is on for every GPU type in the row.** The exporter reads the node's root DCGM
+**NVSwitch power is on for every GPU type in the `nvidia` row.** The exporter reads the node's root DCGM
 hostengine, and srtctl cannot tell at submit (on a login node) whether a compute node shows
 switches. Where it shows none, the leg writes no rows: the job is unaffected and logs one
 `NVSwitch power on <node>: ...` WARNING per such node at the end. What is known about platforms:
@@ -157,16 +173,24 @@ switches. Where it shows none, the leg writes no rows: the job is unaffected and
   expect the warning there until a run shows otherwise.
 - `b200` / `b300`: DCGM reads their switches through NVSDM, added in DCGM 4.6.0, so the **host's**
   DCGM must be 4.6.0 or later.
-- A GPU type does not say whether the node has switches at all (an `h100` PCIe server has none).
+- A GPU type does not say whether the node has switches at all: an `h100` or `a100` PCIe server
+  has none, yet both types are in the `nvidia` row.
 
-Set `default_nvswitch_exporter: null` on a cluster where the leg can never produce rows.
+Set `default_nvswitch_exporter: null` on a cluster where the leg can never produce rows. An
+NVSwitch exporter that `srtslurm.yaml` writes is used for every GPU type that gets the default,
+the `nvidia-pcie` ones included.
 
 **Per cluster.** Only a run with an `srtslurm.yaml` gets the default. The cluster key
 `default_telemetry` chooses the table:
 
-- unset: the checkout's `configs/telemetry-defaults.yaml`. A checkout without that file (an
-  older one) gives no default, and an INFO line says so.
-- a path (relative to the `srtslurm.yaml`): that table, in the same format. It **replaces**
+- unset: the checkout's `configs/telemetry-defaults.yaml`. Where that file is missing (an older
+  checkout, or srtctl installed as a package with no `srtctl_root`, so that there is no checkout
+  to look in) there is no default, and every recipe that would have asked the table logs a
+  WARNING naming the path srtctl looked at and the ways out: set `srtctl_root` to the checkout
+  that holds the table, name a table with `default_telemetry: <path>`, or set
+  `default_telemetry: off` to run without the default and without the warning.
+- a path: that table, in the same format. A relative path is read against the directory of the
+  `srtslurm.yaml` srtctl loaded. It **replaces**
   the shipped one; rows are not merged, so a site table lists every GPU type it wants. The
   file must exist: a path that is missing fails the submit. Any value other than `off` and
   `false` is read as a path.
@@ -507,7 +531,7 @@ with `worker_identity_invalid`.
   - 4.6.0-4.8.3 is not supported: with two or more switches its renderer rejects the repeated label set and every scrape returns HTTP 500 ([render_metrics.go](https://github.com/NVIDIA/dcgm-exporter/blob/4.6.0-4.8.3/internal/pkg/rendermetrics/render_metrics.go#L180-L183));
   - 4.8.4 and later (the power telemetry default's 4.6.1-4.8.4 image): `nvswitch<entity id>`, unique ([gpu_collector.go](https://github.com/NVIDIA/dcgm-exporter/blob/4.8.4/internal/pkg/collector/gpu_collector.go#L750-L755)).
 - Fields 705-707 are defined in [dcgm_fields.h](https://github.com/NVIDIA/DCGM/blob/v4.6.1/dcgmlib/dcgm_fields.h#L1972-L1985). On NVLink 5, DCGM maps only VDD, to the NVSDM platform power counter ([DcgmNvsdmManager.cpp](https://github.com/NVIDIA/DCGM/blob/v4.6.1/modules/nvswitch/DcgmNvsdmManager.cpp#L151-L165)). The NvSwitch module needs a root nv-hostengine ([DCGM modularity](https://docs.nvidia.com/datacenter/dcgm/latest/user-guide/dcgm-modularity.html)).
-- At finalize, the log names each node's rows written, failed scrapes, and scrapes without switch rows, so a wrong port, missing fields or an unsupported exporter shows up there. A node with no rows says instead whether its address did not resolve or collection never started because the exporter launch failed. A node that wrote rows is logged at INFO; a node with zero rows is a WARNING, since the [power telemetry default](#power-telemetry-default) turns this leg on for every NVIDIA GPU type and a node without visible switches would otherwise pass unnoticed. The job's exit code is never affected.
+- At finalize, the log names each node's rows written, failed scrapes, and scrapes without switch rows, so a wrong port, missing fields or an unsupported exporter shows up there. A node with no rows says instead whether its address did not resolve or collection never started because the exporter launch failed. A node that wrote rows is logged at INFO; a node with zero rows is a WARNING, since the [power telemetry default](#power-telemetry-default) turns this leg on for every GPU type in its `nvidia` row and a node without visible switches would otherwise pass unnoticed. The job's exit code is never affected.
 - The file is outside `samples_sha256` and the validator.
 
 `manifest.json` records producer identity (version, git commit, exporter image
