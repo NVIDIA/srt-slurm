@@ -1437,6 +1437,17 @@ def _write_launch_plan(
         console.print(f"[yellow]⚠ {LAUNCH_PLAN_FILENAME} not written:[/] {exc}")
 
 
+def _is_rendered_runtime_config(path: Path) -> bool:
+    """``path`` starts with the line srtctl puts at the top of every runtime config it renders."""
+    from srtctl.core.power_default import RUNTIME_CONFIG_MARKER
+
+    try:
+        with path.open(encoding="utf-8", errors="replace") as handle:
+            return handle.readline().startswith(RUNTIME_CONFIG_MARKER)
+    except OSError:
+        return False
+
+
 def _render_to_dir(
     render_dir: Path,
     script_content: str,
@@ -1462,18 +1473,23 @@ def _render_to_dir(
         GIT_STATE_FILENAME,
         git_snapshot_sources_from_extra_mounts,
     )
+    from srtctl.core.power_default import RUNTIME_CONFIG_MARKER
 
     console = _get_console()
 
     render_dir.mkdir(parents=True, exist_ok=True)
     staged_recipe = render_dir / "config.yaml"
     # The job copies every *.yaml here: a runtime config an earlier render left would ship too.
+    # Only files srtctl wrote go; render_dir may be a directory of the user's own recipes.
     for stale in render_dir.glob("config_*.yaml"):
-        if not stale.samefile(source_config_path):
+        if _is_rendered_runtime_config(stale) and not stale.samefile(source_config_path):
             stale.unlink()
     if not (staged_recipe.exists() and staged_recipe.samefile(source_config_path)):
         shutil.copy(source_config_path, staged_recipe)
     if runtime_config_text is not None:
+        if not runtime_config_text.startswith(RUNTIME_CONFIG_MARKER):
+            # An override variant that made its own power choice: mark it as srtctl's as well.
+            runtime_config_text = f"{RUNTIME_CONFIG_MARKER}\n{runtime_config_text}"
         (render_dir / runtime_config_filename).write_text(runtime_config_text)
     git_sources = git_snapshot_sources_from_extra_mounts(config)
     if git_sources:
@@ -1528,8 +1544,8 @@ def submit_with_orchestrator(
         source_config_path: If set, saved as config.yaml instead of config_path (the
                             override file a variant came from).
         runtime_config_text: The config the job runs, written under OUTPUT_DIR beside
-                             config.yaml: an override variant, or a recipe with the NVIDIA
-                             power default decided. None: the job runs config.yaml.
+                             config.yaml: an override variant, or a recipe with the power
+                             telemetry default decided. None: the job runs config.yaml.
         serve_only: Keep the inference endpoint running without launching a benchmark.
         render_dir: Write the sbatch script and staged recipe here instead of submitting.
             The script is self-contained: whoever runs ``sbatch`` on it gets the same
@@ -1847,7 +1863,7 @@ def submit_single(
 
     with reraise_as(FailureCode.RECIPE_INVALID, *_recipe_errors()):
         config, power_default, decided_text = prepare_power_default(
-            recipe_text, config, preflight=preflight_on, cluster_config=load_cluster_config()
+            recipe_text, config, preflight=preflight_on, cluster_config=load_cluster_config(), source=config_path
         )
     if decided_text is not None:
         runtime_config_text = decided_text

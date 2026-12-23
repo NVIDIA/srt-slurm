@@ -29,6 +29,7 @@ from srtctl.core.power_default import decide_power_default
 from srtctl.core.schema import (
     DEFAULT_DCGM_EXPORTER,
     ClusterConfig,
+    CpuPowerConfig,
     SrtConfig,
     power_telemetry_runs,
 )
@@ -167,8 +168,8 @@ class TestDetection:
             resolved = resolve_config_with_defaults(_recipe(gpu_type), _cluster())
         assert "telemetry" not in resolved
         assert not _load(_recipe(gpu_type), _cluster()).telemetry.enabled
-        if gpu_type:
-            assert "is in no row of" in caplog.text
+        assert ("is in no row of" if gpu_type else "no gpu_type") in caplog.text
+        assert str(REPO_TABLE) in caplog.text
 
     def test_no_srtslurm_yaml_means_no_default(self):
         assert "telemetry" not in resolve_config_with_defaults(_recipe("gb300"), None)
@@ -229,9 +230,22 @@ class TestTable:
 
     def test_a_checkout_without_the_table_gets_no_default(self, tmp_path, caplog):
         cluster = _cluster(srtctl_root=str(tmp_path / "old-checkout"))
-        with caplog.at_level(logging.DEBUG, logger="srtctl.core.config"):
+        with caplog.at_level(logging.INFO, logger="srtctl.core.config"):
             assert "telemetry" not in resolve_config_with_defaults(_recipe("gb300"), cluster)
         assert "no power telemetry default table at" in caplog.text
+
+    @pytest.mark.parametrize("setting", ["missing/site-table.yaml", "disabled", "none"])
+    def test_a_named_table_that_does_not_exist_fails_naming_the_path(self, setting, tmp_path, monkeypatch):
+        """Only the unset key falls back to "no default"; a path the cluster wrote must exist."""
+        (tmp_path / "srtslurm.yaml").write_text(f"default_telemetry: {setting}\n")
+        monkeypatch.setenv("SRTSLURM_CONFIG", str(tmp_path / "srtslurm.yaml"))
+        with pytest.raises(TelemetryDefaultsError) as raised:
+            resolve_config_with_defaults(_recipe("gb300"), _cluster(default_telemetry=setting))
+        assert str(tmp_path / setting) in str(raised.value) and "does not exist" in str(raised.value)
+        # A recipe that makes its own power choice never asks for the table.
+        resolve_config_with_defaults(
+            _recipe("gb300", telemetry={"enabled": False}), _cluster(default_telemetry=setting)
+        )
 
     def test_the_table_comes_from_the_srtctl_root_checkout(self, tmp_path):
         root = tmp_path / "checkout"
@@ -260,6 +274,26 @@ class TestTable:
             ("- name: a\n  gpus: [h100]\n  telemetry: {}\n", "unknown keys gpus; missing keys gpu_types"),
             ("- name: a\n  gpu_types: []\n  telemetry: {}\n", "gpu_types must be a non-empty list"),
             ("- name: a\n  gpu_types: [h100]\n  telemetry: []\n", "telemetry must be a mapping"),
+            (
+                "- name: a\n  gpu_types: [h100]\n  telemetry:\n    cpu_power: {enabled: true, sample_interval_seconds: 0}\n",
+                "row 'a': telemetry.cpu_power.sample_interval_seconds must be finite and positive",
+            ),
+            (
+                "- name: a\n  gpu_types: [h100]\n  telemetry:\n    cpu_power: {required: true}\n",
+                "row 'a': telemetry.cpu_power.required has no effect unless telemetry.cpu_power.enabled",
+            ),
+            (
+                "- name: a\n  gpu_types: [h100]\n  telemetry:\n    cpu_power: {enabled: true, storage_subdir: power}\n",
+                "row 'a': telemetry.cpu_power.storage_subdir must differ from telemetry.storage_subdir",
+            ),
+            (
+                "- name: a\n  gpu_types: [gb300, ' GB300']\n  telemetry: {}\n",
+                "row 'a': gpu_types lists 'gb300' more than once",
+            ),
+            (
+                "- name: a\n  gpu_types: [h100]\n  telemetry: {}\n- name: a\n  gpu_types: [h200]\n  telemetry: {}\n",
+                "row 2: name 'a' is already used by row 1",
+            ),
         ],
         ids=[
             "bad-yaml",
@@ -272,6 +306,11 @@ class TestTable:
             "row-keys",
             "empty-gpu-types",
             "telemetry-not-mapping",
+            "cpu_power-bad-interval",
+            "cpu_power-required-not-enabled",
+            "cpu_power-shared-subdir",
+            "gpu-type-twice-in-a-row",
+            "duplicate-row-name",
         ],
     )
     def test_a_malformed_table_fails_naming_the_file(self, text, problem, tmp_path):
@@ -280,6 +319,13 @@ class TestTable:
             resolve_config_with_defaults(_recipe("gb300"), _cluster(default_telemetry=str(table)))
         assert str(table) in str(raised.value) and problem in str(raised.value)
         assert raised.value.code.value == "setup_incomplete"
+
+    def test_a_table_that_is_not_utf8_fails_naming_the_file(self, tmp_path):
+        table = tmp_path / "telemetry-defaults.yaml"
+        table.write_bytes("- name: caf\xe9\n  gpu_types: [h100]\n  telemetry: {}\n".encode("latin-1"))
+        with pytest.raises(TelemetryDefaultsError) as raised:
+            resolve_config_with_defaults(_recipe("gb300"), _cluster(default_telemetry=str(table)))
+        assert str(table) in str(raised.value) and "is not UTF-8 text" in str(raised.value)
 
     def test_a_recipe_that_makes_its_own_choice_never_reads_the_table(self, tmp_path):
         table = _table(tmp_path, "not: [a, list\n")
@@ -321,6 +367,19 @@ class TestRecipeTelemetryWins:
         recipe = _recipe("gb300", telemetry=copy.deepcopy(block))
         resolved = resolve_config_with_defaults(recipe, _cluster(default_gpu_exporter=None))
         assert resolved["telemetry"] == block
+
+    @pytest.mark.parametrize("value", ["false", "no", "off", "False", "0", 0, "true", "yes", 1])
+    def test_enabled_is_read_as_the_schema_reads_it(self, value):
+        """A quoted 'false' / 'no' / 'off' is off on main; it must not be taken for "no choice"."""
+        block = {"enabled": value}
+        off = _load(_recipe("gb300", telemetry=dict(block)), _cluster(default_telemetry=False)).telemetry.enabled
+        resolved = resolve_config_with_defaults(_recipe("gb300", telemetry=dict(block)), _cluster())
+        telemetry = _load(_recipe("gb300", telemetry=dict(block)), _cluster()).telemetry
+        if off:
+            assert resolved["telemetry"]["origin"] == "default" and telemetry.from_default
+        else:
+            assert "origin" not in resolved["telemetry"] and "cpu_power_exporter" not in resolved["telemetry"]
+            assert not telemetry.enabled and telemetry.origin is None
 
     def test_an_honored_block_loads_with_the_schema_defaults(self):
         """A component key keeps the block as main loads it: 30 s startup, no CPU leg added."""
@@ -531,6 +590,45 @@ class TestBlockedDefaultWarnsAndTurnsOff:
             _load(_recipe("gb300", telemetry=block) | overrides, _cluster())
 
 
+class TestRowCpuPower:
+    """A site row may set ``cpu_power``; a default that is turned off must not leave it behind."""
+
+    ROW = "- name: site\n  gpu_types: [gb300]\n  telemetry:\n    cpu_power: {enabled: true}\n"
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {"telemetry": {"collect_interval_ms": 0}},
+            {"observability": {"tachometer": {"enabled": True, "storage_subdir": "power"}}},
+        ],
+        ids=["bad-tuning", "tachometer-subdir"],
+    )
+    def test_a_whole_run_blocker_turns_the_rows_cpu_power_off_too(self, overrides, tmp_path, caplog):
+        cluster = _cluster(default_telemetry=str(_table(tmp_path, self.ROW)))
+        recipe = _recipe("gb300") | overrides
+        # The recipe loads without the default, so it must load with it.
+        assert not _load(copy.deepcopy(recipe), _cluster(default_telemetry=False)).telemetry.enabled
+        with caplog.at_level(logging.WARNING):
+            telemetry = _load(copy.deepcopy(recipe), cluster).telemetry
+        assert SKIP_WARNING in caplog.text
+        assert not telemetry.enabled and telemetry.cpu_power == CpuPowerConfig()
+
+    def test_the_row_runs_when_nothing_blocks_it(self, tmp_path):
+        cluster = _cluster(default_telemetry=str(_table(tmp_path, self.ROW)))
+        config = _load(_recipe("gb300"), cluster)
+        assert config.telemetry.cpu_power.enabled and config.telemetry_legs() == ["GPU", "CPU"]
+
+    def test_a_default_the_host_turns_off_resets_cpu_power(self, srtslurm, tmp_path):
+        row = (
+            "- name: site\n  gpu_types: [gb300]\n  telemetry:\n"
+            "    cpu_power: {sample_interval_seconds: 0.5}\n    cpu_power_exporter: {port: 9405}\n"
+        )
+        srtslurm(srtctl_root=str(_checkout(tmp_path / "bare", cpu_power_exporter=False)))
+        cluster = _cluster(default_telemetry=str(_table(tmp_path, row)), default_gpu_exporter=None)
+        telemetry = _load(_recipe("gb300"), cluster).telemetry
+        assert not telemetry.enabled and telemetry.cpu_power == CpuPowerConfig()
+
+
 class TestResolvedConfigRoundTrip:
     @pytest.mark.parametrize("benchmark_type", ["sa-bench", "sglang-bench"])
     def test_a_dumped_resolved_config_reloads_to_the_same_telemetry(self, benchmark_type):
@@ -636,6 +734,16 @@ class TestOneLegDropped:
             telemetry = _load(recipe, _cluster(port_bases={"http": 9405})).telemetry
         assert telemetry.enabled and telemetry.cpu_power_exporter is None and telemetry.dcgm_exporter is not None
         assert CPU_SKIP_WARNING in caplog.text and "worker http ports" in caplog.text
+
+    def test_worker_ports_moved_onto_the_gpu_exporter_drop_gpu_power(self, srtslurm, caplog):
+        """Review finding: the GPU exporter port was not checked against port_bases; CPU and NVSwitch were."""
+        srtslurm(port_bases={"http": 9401})
+        recipe = _recipe("gb300", roles={"agg": {"nodes": 1, "workers": 1, "gpus": 4}})
+        with caplog.at_level(logging.WARNING):
+            telemetry = _load(recipe, _cluster(port_bases={"http": 9401})).telemetry
+        assert telemetry.dcgm_exporter is None
+        assert GPU_SKIP_WARNING in caplog.text
+        assert "telemetry.dcgm_exporter.port=9401 falls in the worker http ports" in caplog.text
 
     def test_a_dynamo_system_port_collision_is_reported_once(self, caplog):
         """Review finding 3: the system port showed up twice, from both port checks."""

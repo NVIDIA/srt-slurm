@@ -29,6 +29,7 @@ import yaml
 
 from srtctl.core.config import cluster_port_bases, recipe_power_choice, telemetry_default_row
 from srtctl.core.schema import (
+    TELEMETRY_DEFAULT_OFF,
     TELEMETRY_LEG_FIELDS,
     TELEMETRY_ORIGIN_DEFAULT,
     TelemetryConfig,
@@ -39,9 +40,13 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Heads a runtime config whose telemetry block srtctl wrote (config_resolved.yaml, config_<variant>.yaml).
+# Starts every runtime config srtctl writes into a render directory (config_resolved.yaml,
+# config_<variant>.yaml). `srtctl render` removes an earlier render's runtime configs by this
+# line, so a file of the user's in that directory is never taken for one.
+RUNTIME_CONFIG_MARKER = "# Written by srtctl at submit."
+# Heads a runtime config whose telemetry block srtctl wrote.
 RUNTIME_CONFIG_HEADER = (
-    "# Written by srtctl at submit. The telemetry block is srtctl's power telemetry default decision\n"
+    f"{RUNTIME_CONFIG_MARKER} The telemetry block is srtctl's power telemetry default decision\n"
     "# (docs/power-telemetry.md); everything else is the recipe as submitted.\n"
 )
 
@@ -164,7 +169,11 @@ def _host_blockers(config: SrtConfig, leg: str, *, preflight: bool) -> list[str]
     """Why a leg of a default-filled block cannot run on the job, from this submit host."""
     telemetry = config.telemetry
     if leg == "GPU":
-        return _local_image_blockers("telemetry.dcgm_exporter", telemetry.dcgm_exporter, preflight=preflight)
+        exporter = telemetry.dcgm_exporter
+        return [
+            *_local_image_blockers("telemetry.dcgm_exporter", exporter, preflight=preflight),
+            *_port_base_blockers(config, "telemetry.dcgm_exporter", exporter),
+        ]
     if leg == "CPU":
         if telemetry.cpu_power_exporter is None:
             return []
@@ -214,7 +223,7 @@ def decide_power_default(config: SrtConfig, *, preflight: bool) -> tuple[SrtConf
         # NVSwitch power rides on a GPU or CPU leg (_validate_telemetry), so it goes too.
         logger.warning("Power telemetry default skipped: neither GPU nor CPU power can run")
         reasons.append("skipped: neither GPU nor CPU power can run")
-        decided = dataclasses.replace(decided, enabled=False, nvswitch_exporter=None)
+        decided = dataclasses.replace(decided, **TELEMETRY_DEFAULT_OFF)
     config = _with_telemetry(config, decided)
     object.__setattr__(config, "_telemetry_default_reasons", tuple(reasons))
     return config, PowerDefaultDecision(True, tuple(config.telemetry_legs()), tuple(reasons))
@@ -223,24 +232,31 @@ def decide_power_default(config: SrtConfig, *, preflight: bool) -> tuple[SrtConf
 def decided_telemetry_block(
     recipe_telemetry: Mapping[str, Any] | None, config: SrtConfig, decision: PowerDefaultDecision
 ) -> dict[str, Any]:
-    """The ``telemetry`` block a runtime config carries for a recipe that made no power choice.
+    """The ``telemetry`` block a runtime config carries, so the job's loader adds nothing to it.
 
     Applied: the recipe's own keys, every value the table row set (anything that differs from
     the ``TelemetryConfig`` defaults), ``enabled``, each leg's exporter as resolved at submit, and
     ``origin: default``. A dropped leg is an explicit null, which keeps the job's loader from adding
-    the cluster exporter back; the job never reads the table. Not applied: the recipe's keys with
-    ``enabled: false``, so the job's loader does not fill the default either.
+    the cluster exporter back; the job never reads the table.
+
+    Not applied, and the recipe wrote ``enabled: true``: the recipe's keys plus each leg as
+    resolved at submit (a leg that does not run is an explicit null) and no ``origin``. Naming the
+    legs makes the block the recipe's own power choice, so the job's loader does not look the
+    default up again. Not applied otherwise: the recipe's keys with ``enabled: false``.
     """
     tuning = copy.deepcopy(dict(recipe_telemetry or {}))
-    if not decision.applied:
-        return {**tuning, "enabled": False}
     telemetry = config.telemetry
+    if not decision.applied and not telemetry.enabled:
+        return {**tuning, "enabled": False}
     dumped = TelemetryConfig.Schema().dump(telemetry)
+    legs = {
+        attr: None if dumped.get(attr) is None else _set_fields(dumped[attr]) for attr in TELEMETRY_LEG_FIELDS.values()
+    }
+    if not decision.applied:
+        return {**tuning, **legs}
     defaults = TelemetryConfig.Schema().dump(TelemetryConfig())
     block: dict[str, Any] = {key: value for key, value in dumped.items() if key in tuning or value != defaults.get(key)}
-    for attr in TELEMETRY_LEG_FIELDS.values():
-        exporter = dumped.get(attr)
-        block[attr] = None if exporter is None else _set_fields(exporter)
+    block.update(legs)
     block["enabled"] = telemetry.enabled
     block["origin"] = TELEMETRY_ORIGIN_DEFAULT
     return block
@@ -256,14 +272,18 @@ def _set_fields(exporter: Mapping[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in exporter.items() if value is not None}
 
 
-def runtime_config_text(recipe_text: str, config: SrtConfig, decision: PowerDefaultDecision) -> str:
+def runtime_config_text(
+    recipe_text: str, config: SrtConfig, decision: PowerDefaultDecision, *, source: Path | str | None = None
+) -> str:
     """``recipe_text`` with its ``telemetry`` key replaced by the decided block, comments kept.
 
     A null in the block (a dropped leg) is written as a literal ``null``, not an empty value.
+    ``source`` names the recipe in the error for one the comment-keeping reader cannot take.
     """
-    from srtctl.core.yaml_utils import EXPLICIT_NULL, dump_yaml_with_comments, load_yaml_text_with_comments
+    from srtctl.core.yaml_utils import EXPLICIT_NULL, dump_yaml_with_comments
 
-    document = load_yaml_text_with_comments(recipe_text)
+    # A runtime config submitted again already starts with the header.
+    document = _load_recipe_with_comments(recipe_text.removeprefix(RUNTIME_CONFIG_HEADER), source)
     recipe_telemetry = document.get("telemetry")
     block = decided_telemetry_block(
         recipe_telemetry if isinstance(recipe_telemetry, Mapping) else None, config, decision
@@ -272,37 +292,68 @@ def runtime_config_text(recipe_text: str, config: SrtConfig, decision: PowerDefa
     return RUNTIME_CONFIG_HEADER + (dump_yaml_with_comments(document) or "")
 
 
+def _load_recipe_with_comments(recipe_text: str, source: Path | str | None) -> Any:
+    """The recipe as the comment-keeping reader loads it, or a recipe error that names the problem.
+
+    The recipe itself was loaded with PyYAML, which keeps the last of two equal keys; the
+    comment-keeping reader rejects them, and its own message is a multi-line parser trace.
+    """
+    from ruamel.yaml.constructor import DuplicateKeyError
+    from ruamel.yaml.error import MarkedYAMLError
+    from ruamel.yaml.error import YAMLError as RuamelYAMLError
+
+    from srtctl.contract.failures import RecipeInvalidError
+    from srtctl.core.yaml_utils import load_yaml_text_with_comments
+
+    where = f"recipe {source}" if source is not None else "recipe"
+    try:
+        return load_yaml_text_with_comments(recipe_text)
+    except RuamelYAMLError as exc:
+        problem = (exc.problem if isinstance(exc, MarkedYAMLError) else None) or str(exc).splitlines()[0]
+        mark = exc.problem_mark if isinstance(exc, MarkedYAMLError) else None
+        line = f" at line {mark.line + 1}" if mark is not None else ""
+        if isinstance(exc, DuplicateKeyError):
+            raise RecipeInvalidError(
+                f"{where}: {problem}{line}; a key may be set once in a mapping, remove one of the two"
+            ) from exc
+        raise RecipeInvalidError(
+            f"{where}: cannot be rewritten with the decided telemetry block: {problem}{line}"
+        ) from exc
+
+
 def prepare_power_default(
     recipe_text: str | None,
     config: SrtConfig,
     *,
     preflight: bool,
     cluster_config: Mapping[str, Any] | None,
+    source: Path | str | None = None,
 ) -> tuple[SrtConfig, PowerDefaultDecision, str | None]:
     """Decide the power default for one submitted job and build its runtime config text.
 
     ``recipe_text`` is the recipe that would run (the file, an override variant, a sweep
-    point). Returns the decided config, the decision, and the runtime config text, which is
-    None when the recipe made its own power choice (the recipe runs as written).
-    ``cluster_config`` is the srtslurm.yaml the config was loaded with; it names why a
-    default was not applied.
+    point, a runtime config or lockfile submitted again) and ``source`` the file it came from,
+    for error messages. Returns the decided config, the decision, and the runtime config text.
+    That text is None when the recipe names its own power components or turns telemetry off:
+    the recipe then runs as written. Every other recipe gets one, so the job's loader finds a
+    decided block and never looks the default up: a block srtctl filled (``origin: default``,
+    also when it is submitted again, so the job runs the legs this host decided), a bare
+    ``enabled: true`` the default does not apply to, and a recipe with no power at all.
+    ``cluster_config`` is the srtslurm.yaml the config was loaded with; it names why a default
+    was not applied.
     """
+    filled = config.telemetry.from_default
     config, decision = decide_power_default(config, preflight=preflight)
     if recipe_text is None:
         return config, decision, None
     raw = yaml.safe_load(recipe_text)
     chosen = recipe_power_choice(raw) if isinstance(raw, Mapping) else None
-    if chosen is None or chosen:
-        if not decision.applied and chosen:
-            decision = dataclasses.replace(decision, reasons=(f"recipe telemetry sets {', '.join(chosen)}",))
-        return config, decision, None
-    if not decision.applied:
-        telemetry = raw.get("telemetry")
-        if isinstance(telemetry, Mapping) and telemetry.get("enabled"):
-            # `enabled: true` where the default does not apply (no row, no srtslurm.yaml, ...):
-            # the recipe's own telemetry, run as written.
+    if not filled:
+        if chosen is None or chosen:
+            if chosen:
+                decision = dataclasses.replace(decision, reasons=(f"recipe telemetry sets {', '.join(chosen)}",))
             return config, decision, None
         _row, reason = telemetry_default_row(raw, cluster_config)
         if reason is not None:
             decision = dataclasses.replace(decision, reasons=(reason,))
-    return config, decision, runtime_config_text(recipe_text, config, decision)
+    return config, decision, runtime_config_text(recipe_text, config, decision, source=source)
