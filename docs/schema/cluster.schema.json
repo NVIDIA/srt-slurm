@@ -131,6 +131,21 @@
       "description": "NVSwitch power exporter for recipes that enable telemetry without `telemetry.nvswitch_exporter`.",
       "default": null
     },
+    "default_telemetry": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Power telemetry default table (docs/power-telemetry.md). Unset: configs/telemetry-defaults.yaml in the srtctl checkout. A path: that table instead (it replaces the shipped one). `off`/false: no default.",
+      "default": null
+    },
     "use_gpus_per_node_directive": {
       "type": "boolean",
       "description": "Emit `#SBATCH --gpus-per-node`. Set false on clusters that reject or ignore it.",

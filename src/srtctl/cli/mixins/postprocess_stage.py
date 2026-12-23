@@ -14,6 +14,7 @@ AI analysis uses Claude Code in headless mode (-p flag) with OpenRouter for auth
 See: https://openrouter.ai/docs/guides/claude-code-integration
 """
 
+import functools
 import json
 import logging
 import os
@@ -32,6 +33,7 @@ from srtctl.core.config import load_cluster_config
 from srtctl.core.git_state import GIT_STATE_FILENAME
 from srtctl.core.launcher import setup_script_preamble
 from srtctl.core.lockfile import collect_worker_fingerprints, generate_reproduction_report, write_lockfile
+from srtctl.core.power_default import load_power_default_record
 from srtctl.core.processes import terminate_and_reap
 from srtctl.core.schema import (
     DEFAULT_S3_ARCHIVE,
@@ -129,6 +131,13 @@ class PostProcessStageMixin:
     # Type hints for mixin dependencies
     config: "SrtConfig"
     runtime: "RuntimeContext"
+    # The config file the job runs (do_sweep's argument); the lockfile embeds it.
+    config_path: Path | None = None
+
+    @functools.cached_property
+    def power_default_record(self) -> dict[str, Any]:
+        """The power telemetry default decision for this job (``<job_id>.json``, else the config's legs)."""
+        return load_power_default_record(self.runtime.log_dir.parent, self.runtime.job_id, self.config)
 
     # Node the allocation was shrunk to by release_idle_nodes(); None while the job keeps every node.
     _retained_node: str | None = None
@@ -374,6 +383,8 @@ class PostProcessStageMixin:
             self.config,
             self.runtime.log_dir,
             verification=verification,
+            recipe_path=self.config_path,
+            power_default=self.power_default_record,
         )
 
         # Compare against previous lockfile if this was a lockfile re-run
@@ -642,6 +653,7 @@ class PostProcessStageMixin:
             summary_lines, report_lines, _issues = generate_reproduction_report(
                 lock_data,
                 new_fps,
+                new_power_default=self.power_default_record,
             )
 
             # Log summary to sweep log

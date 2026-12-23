@@ -4098,6 +4098,20 @@
           ],
           "description": "DCGM exporter for NVSwitch rail power (fields 705-707), apart from `dcgm_exporter` so a host hostengine restart loses only switch rows. Unset inherits the cluster default.",
           "default": null
+        },
+        "origin": {
+          "anyOf": [
+            {
+              "enum": [
+                "default"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Internal: `default` marks a block srtctl filled from the power telemetry default table (docs/power-telemetry.md). Its legs are best effort: one that cannot run is dropped with a warning. Unset: the recipe's own block, validated as written.",
+          "default": null
         }
       },
       "description": "DCGM power telemetry for benchmark measurement windows."

@@ -16,12 +16,40 @@ from typing import IO, Any
 
 from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedMap
+from ruamel.yaml.representer import RoundTripRepresenter
 
 from srtctl.contract.failures import RecipeInvalidError
 
 
+class ExplicitNull:
+    """A value :func:`dump_yaml_with_comments` writes as a literal ``null``.
+
+    The round-trip dumper writes ``None`` in a mapping as an empty value (``key:``); use
+    :data:`EXPLICIT_NULL` where a reader should see the ``null`` spelled out.
+    """
+
+    def __repr__(self) -> str:
+        return "EXPLICIT_NULL"
+
+
+EXPLICIT_NULL = ExplicitNull()
+
+
+class _Representer(RoundTripRepresenter):
+    def ignore_aliases(self, data: Any) -> bool:
+        # EXPLICIT_NULL is one shared object; never write it as an anchor and alias.
+        return isinstance(data, ExplicitNull) or super().ignore_aliases(data)
+
+    def represent_explicit_null(self, data: ExplicitNull) -> Any:
+        return self.represent_scalar("tag:yaml.org,2002:null", "null")
+
+
+_Representer.add_representer(ExplicitNull, _Representer.represent_explicit_null)
+
+
 def _make_yaml() -> YAML:
     y = YAML()
+    y.Representer = _Representer
     y.preserve_quotes = True
     y.width = 120
     # Block sequences nested under a key render as `key:\n  - item` (the style the

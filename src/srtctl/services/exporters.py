@@ -20,7 +20,8 @@ backend rank when the frontend is head-placed or dedicated. Declaring it with a
 ``container`` switches back to the container launch.
 
 The power-telemetry path (``telemetry.enabled``) owns its own DCGM exporter and
-is untouched; the implicit ``dcgm-exporter`` service steps aside when it is on.
+is untouched; the implicit ``dcgm-exporter`` service steps aside when power
+telemetry runs (not on an ``EVAL_ONLY=true`` run, which skips it).
 """
 
 from __future__ import annotations

@@ -7,9 +7,10 @@ Lockfile generation for reproducible benchmark runs.
 The lockfile is the original recipe YAML with a `lock:` section appended.
 It captures everything needed to understand and reproduce a run:
 
-- The recipe (unchanged, with aliases and identity block)
+- The recipe the job ran (with aliases and identity block; for a recipe that left power to
+  the power telemetry default, the telemetry block srtctl decided at submit)
 - lock.slurm: where and how the job ran (job ID, cluster, nodes)
-- lock.resolved: what aliases mapped to (local paths)
+- lock.resolved: what aliases mapped to (local paths) and the power default decision
 - lock.verification: identity checks (did runtime match declarations?)
 - lock.fingerprints: per-worker runtime environment (GPU, frameworks, packages)
 - lock.results: benchmark metrics (throughput, latency)
@@ -58,7 +59,8 @@ _LOCK_COMMENT = """\
 #   2. Run: srtctl apply -f this-file.lock.yaml
 #   3. srtctl will compare your runtime against the original fingerprints
 #
-# The recipe above is unchanged from what the author wrote.
+# The recipe above is the config the job ran: the author's recipe, plus the telemetry
+# block srtctl decided at submit when the recipe left power to the power telemetry default.
 # ============================================================================
 """
 
@@ -148,6 +150,7 @@ def build_lock_section(
     resolved_log_dir: Path | None = None,
     verification: list[Any] | None = None,
     results: dict[str, Any] | None = None,
+    power_default: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the lock: section dict.
 
@@ -157,6 +160,8 @@ def build_lock_section(
         resolved_log_dir: Actual log directory path (resolved from template).
         verification: List of IdentityCheckResult from verify_identity().
         results: Benchmark results from rollup (if available).
+        power_default: The power telemetry default decision record
+            (``PowerDefaultDecision.to_dict()``), stored as ``lock.resolved.power_default``.
     """
     # Build verification summary
     verification_dict = None
@@ -193,6 +198,8 @@ def build_lock_section(
     }
     if resolved_log_dir:
         resolved["log_dir"] = str(resolved_log_dir)
+    if power_default is not None:
+        resolved["power_default"] = power_default
 
     lock: dict[str, Any] = {
         "version": _LOCKFILE_VERSION,
@@ -222,18 +229,24 @@ def write_lockfile(
     log_dir: Path | None = None,
     verification: list[Any] | None = None,
     results: dict[str, Any] | None = None,
+    recipe_path: Path | None = None,
+    power_default: dict[str, Any] | None = None,
 ) -> bool:
-    """Write recipe.lock.yaml — the original recipe with a lock: section appended.
+    """Write recipe.lock.yaml — the recipe the job ran with a lock: section appended.
 
     Called twice per job:
     1. At job start (log_dir=None) — writes recipe + lock with SLURM context
     2. At job end (log_dir set) — rewrites with fingerprints + verification + results
 
+    ``recipe_path`` is the config the job ran (``do_sweep``'s argument: the runtime config
+    with the decided telemetry block, or ``config.yaml``); resubmitting the lockfile then
+    reproduces the power default decision instead of deciding again.
+
     Returns True on success, False on any failure. Never raises.
     """
     try:
-        # Read the original recipe from the output directory
-        recipe_path = output_dir / "config.yaml"
+        # Read the recipe the job ran from the output directory
+        recipe_path = recipe_path or output_dir / "config.yaml"
         if recipe_path.exists():
             recipe_text = recipe_path.read_text()
             # Strip any existing lock: section (from re-runs of lockfiles)
@@ -258,6 +271,7 @@ def write_lockfile(
             resolved_log_dir=log_dir,
             verification=verification,
             results=results,
+            power_default=power_default,
         )
 
         # Compute integrity hash over the lock content (before adding the hash itself)
@@ -277,21 +291,49 @@ def write_lockfile(
         return False
 
 
+def compare_power_default(prev: Any, new: Any) -> tuple[list[str], list[str]]:
+    """Compare two runs' power telemetry default records (``lock.resolved.power_default``).
+
+    Returns ``(report_lines, issues)``. Reasons are reported but not compared: a run
+    reproduced from a lockfile reuses the decision, so only applied and the legs count.
+    """
+    if not isinstance(prev, dict) and not isinstance(new, dict):
+        return [], []
+    prev = prev if isinstance(prev, dict) else {}
+    new = new if isinstance(new, dict) else {}
+    lines = ["Power default:"]
+    issues: list[str] = []
+    for key in ("applied", "gpu", "cpu"):
+        prev_value, new_value = prev.get(key, "?"), new.get(key, "?")
+        if prev_value == new_value:
+            lines.append(f"  OK  {key}: {prev_value} == {new_value}")
+        else:
+            lines.append(f"  !!  {key}: {prev_value} != {new_value}")
+            issues.append(f"power_default.{key}: {prev_value} -> {new_value}")
+    for label, record in (("previous", prev), ("current", new)):
+        for reason in record.get("reasons") or ():
+            lines.append(f"      {label} reason: {reason}")
+    return lines, issues
+
+
 def generate_reproduction_report(
     prev_lock: dict[str, Any],
     new_fingerprints: dict[str, Any],
     new_results: dict[str, Any] | None = None,
+    new_power_default: dict[str, Any] | None = None,
 ) -> tuple[list[str], list[str], list[str]]:
     """Compare a new run's fingerprints against a previous lockfile's data.
 
     Compares per-worker: each worker in the previous run is matched against
     the same worker key in the new run. Detects added/removed workers and
-    per-worker environment differences.
+    per-worker environment differences, and compares the two runs' NVIDIA
+    power default records.
 
     Args:
         prev_lock: The lock: section from the previous lockfile.
         new_fingerprints: Per-worker fingerprints from the new run.
         new_results: Benchmark rollup from the new run (optional).
+        new_power_default: The new run's power default record (optional).
 
     Returns:
         Tuple of (summary_lines, report_lines, issues).
@@ -304,13 +346,20 @@ def generate_reproduction_report(
     from srtctl.core.fingerprint import _parse_pip_packages
 
     prev_fps = prev_lock.get("fingerprints", {})
+    prev_resolved = prev_lock.get("resolved")
+    power_lines, power_issues = compare_power_default(
+        prev_resolved.get("power_default") if isinstance(prev_resolved, dict) else None, new_power_default
+    )
     # TODO: prev_results = prev_lock.get("results") — once rollup format is standardized
     if not prev_fps or not new_fingerprints:
-        return [], ["No fingerprints available for comparison."], []
+        report = ["No fingerprints available for comparison."]
+        if power_lines:
+            report += ["", *power_lines]
+        return [line for line in power_lines if line.startswith("  !!")], report, power_issues
 
     report_lines: list[str] = []
     summary_lines: list[str] = []
-    issues: list[str] = []
+    issues: list[str] = list(power_issues)
 
     def _short(key: str, val: Any) -> str:
         if key == "cuda_version" and isinstance(val, str) and "release" in val:
@@ -453,6 +502,12 @@ def generate_reproduction_report(
         report_lines.append("")
         report_lines.append(f"[{worker}] ADDED (not in previous run)")
         issues.append(f"Worker {worker} added")
+
+    # --- Power default ---
+    if power_lines:
+        report_lines.append("")
+        report_lines.extend(power_lines)
+        summary_lines.extend(line for line in power_lines if line.startswith("  !!"))
 
     # --- Results ---
     # TODO: compare benchmark results once rollup format is standardized.

@@ -10,12 +10,13 @@ This module provides:
 - get_srtslurm_setting(): Get cluster-wide settings
 """
 
+import contextlib
 import copy
 import fnmatch
 import logging
 import os
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Generator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -27,7 +28,11 @@ from srtctl.ports import validate_port_bases
 
 from .lockfile import verify_lock_integrity
 from .roles import ROLE_NAMES
-from .schema import ClusterConfig, SrtConfig
+from .schema import TELEMETRY_ORIGIN_DEFAULT, ClusterConfig, SrtConfig
+from .telemetry_defaults import TelemetryDefaultRow, normalize_gpu_type
+from .telemetry_defaults import find_row as find_telemetry_row
+from .telemetry_defaults import load_table as load_telemetry_table
+from .telemetry_defaults import table_path as telemetry_table_path
 
 logger = logging.getLogger(__name__)
 
@@ -195,7 +200,125 @@ def require_current_schema(config: Mapping[str, Any]) -> None:
         )
 
 
-def resolve_config_with_defaults(user_config: dict[str, Any], cluster_config: dict[str, Any] | None) -> dict[str, Any]:
+# Keys that name a power component. A `telemetry` block that sets any of them (even to null) is
+# the recipe's own power choice and is honored exactly as written. The other keys (timeouts,
+# interval, storage_subdir, required, clock_sync_check) are tuning: a block with only those, or with
+# `enabled: true`, still gets the power telemetry default, and its values win.
+POWER_COMPONENT_KEYS: tuple[str, ...] = ("dcgm_exporter", "cpu_power_exporter", "cpu_power", "nvswitch_exporter")
+
+
+def recipe_power_choice(config: Mapping[str, Any]) -> list[str] | None:
+    """What a recipe's ``telemetry`` block decides about power itself; None when it is not a mapping.
+
+    The :data:`POWER_COMPONENT_KEYS` it sets, ``enabled: false``, and ``origin`` (a block srtctl
+    already filled, e.g. a runtime config or lockfile being submitted again). An empty list means
+    the recipe left power to the power telemetry default.
+    """
+    telemetry = config.get("telemetry", {})
+    if not isinstance(telemetry, Mapping):
+        return None
+    chosen = [key for key in POWER_COMPONENT_KEYS if key in telemetry]
+    if "enabled" in telemetry and not telemetry["enabled"]:
+        chosen.append("enabled: false")
+    if "origin" in telemetry:
+        chosen.append("origin")
+    return chosen
+
+
+def telemetry_default_row(
+    config: Mapping[str, Any], cluster_config: Mapping[str, Any] | None
+) -> tuple[TelemetryDefaultRow | None, str | None]:
+    """The default table row this recipe gets, else None and why not.
+
+    The row is looked up by the resolved ``resources.gpu_type`` (else the cluster
+    ``default_gpu_type``) in the cluster's table (core/telemetry_defaults.py). A recipe
+    ``telemetry`` block that makes its own power choice (:func:`recipe_power_choice`) is left as
+    written, and a run without srtslurm.yaml gets no default. The table is read only when the
+    recipe could take a row; a malformed one raises ``TelemetryDefaultsError``.
+    """
+    if cluster_config is None:
+        return None, "no srtslurm.yaml was found"
+    chosen = recipe_power_choice(config)
+    if chosen is None:
+        # `telemetry: null` or a malformed value is the recipe's own; the schema reports it.
+        return None, "recipe telemetry is not a mapping"
+    if chosen:
+        return None, f"recipe telemetry sets {', '.join(chosen)}"
+    path = telemetry_table_path(cluster_config)
+    if path is None:
+        return None, "srtslurm.yaml sets default_telemetry: off"
+    rows = load_telemetry_table(path)
+    if rows is None:
+        return None, f"no power telemetry default table at {path}"
+    resources = config.get("resources")
+    recipe_gpu_type = resources.get("gpu_type") if isinstance(resources, Mapping) else None
+    gpu_type = normalize_gpu_type(recipe_gpu_type or cluster_config.get("default_gpu_type"))
+    if not gpu_type:
+        return None, "no gpu_type (recipe resources.gpu_type or srtslurm.yaml default_gpu_type)"
+    row = find_telemetry_row(rows, gpu_type)
+    if row is None:
+        return None, f"gpu_type {gpu_type!r} is in no row of {path}"
+    return row, None
+
+
+def fill_telemetry_default(config: dict[str, Any], row: TelemetryDefaultRow) -> None:
+    """Fill the recipe's ``telemetry`` block from ``row``: the recipe's keys win.
+
+    Adds ``enabled: true`` and ``origin: default``; the block's legs are best effort
+    (``SrtConfig._apply_telemetry_default_gate``). Runs before the cluster exporters are inherited,
+    which needs ``enabled`` already set.
+    """
+    telemetry = config.get("telemetry") or {}
+    config["telemetry"] = {
+        **copy.deepcopy(dict(row.telemetry)),
+        **telemetry,
+        "enabled": True,
+        "origin": TELEMETRY_ORIGIN_DEFAULT,
+    }
+    logger.debug(
+        "Applied power telemetry default %r (kept recipe keys: %s)", row.name, ", ".join(sorted(telemetry)) or "none"
+    )
+
+
+@contextlib.contextmanager
+def _quiet_logs() -> Generator[None]:
+    """Silence warnings while the recipe is loaded as written: the real load repeats them."""
+    previous = logging.root.manager.disable
+    logging.disable(logging.WARNING)
+    try:
+        yield
+    finally:
+        logging.disable(previous)
+
+
+def _apply_telemetry_default(
+    user_config: dict[str, Any], config: dict[str, Any], cluster_config: dict[str, Any]
+) -> None:
+    """Fill the power telemetry default into ``config`` when the recipe gets a table row.
+
+    First the recipe is loaded as written (every cluster default, no telemetry default). A
+    recipe that fails that way gets no default, so the caller's own load fails with the same
+    error it would without the default; only what the default adds is ever best effort.
+    """
+    row, reason = telemetry_default_row(config, cluster_config)
+    if row is None:
+        level = logging.INFO if reason is not None and "is in no row" in reason else logging.DEBUG
+        logger.log(level, "Power telemetry default off: %s", reason)
+        return
+    as_written = resolve_config_with_defaults(user_config, cluster_config, telemetry_default=False)
+    expand_engine_config_defaults(as_written)
+    try:
+        with _quiet_logs():
+            SrtConfig.Schema().load(as_written)
+    except Exception as exc:  # noqa: BLE001 - the caller's load reports the recipe's own error
+        logger.debug("Power telemetry default off: the recipe as written does not load: %s", exc)
+        return
+    fill_telemetry_default(config, row)
+
+
+def resolve_config_with_defaults(
+    user_config: dict[str, Any], cluster_config: dict[str, Any] | None, *, telemetry_default: bool = True
+) -> dict[str, Any]:
     """
     Resolve user config by applying cluster defaults and aliases.
 
@@ -208,6 +331,8 @@ def resolve_config_with_defaults(user_config: dict[str, Any], cluster_config: di
     Args:
         user_config: User's YAML config as dict
         cluster_config: Cluster defaults from srtslurm.yaml (or None)
+        telemetry_default: Fill the power telemetry default (core/telemetry_defaults.py) when the
+            recipe gets a row. Off only to load the recipe as written first.
 
     Returns:
         Resolved config dict with all defaults applied
@@ -255,6 +380,10 @@ def resolve_config_with_defaults(user_config: dict[str, Any], cluster_config: di
         if "gpus_per_node" not in resources_defaults and cluster_config.get("gpus_per_node") is not None:
             resources_defaults["gpus_per_node"] = cluster_config["gpus_per_node"]
             logger.debug("Applied cluster gpus_per_node: %s", resources_defaults["gpus_per_node"])
+
+    # Before the exporter steps below, so a default-filled block inherits the cluster exporters.
+    if telemetry_default:
+        _apply_telemetry_default(user_config, config, cluster_config)
 
     default_sbatch_directives = cluster_config.get("default_sbatch_directives")
     if isinstance(default_sbatch_directives, dict):
