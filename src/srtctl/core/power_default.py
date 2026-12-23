@@ -101,15 +101,11 @@ class PowerDefaultDecision:
         return f"{'applied' if self.applied else 'not applied'} ({legs})"
 
 
-def _gate_reasons(config: SrtConfig) -> tuple[str, ...]:
-    return tuple(getattr(config, "_telemetry_default_reasons", ()))
-
-
 def describe_power_default(config: SrtConfig) -> PowerDefaultDecision:
     """The decision a loaded config carries; reads nothing from the host."""
     legs = tuple(config.telemetry_legs())
     if config.telemetry.from_default:
-        return PowerDefaultDecision(True, legs, _gate_reasons(config))
+        return PowerDefaultDecision(True, legs, config._telemetry_default_reasons)
     return PowerDefaultDecision(False, legs)
 
 
