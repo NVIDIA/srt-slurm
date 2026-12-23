@@ -27,6 +27,7 @@ from ruamel.yaml.comments import CommentedMap
 from srtctl.contract.failures import InvocationError, RecipeInvalidError, UnsupportedRecipeSchemaError
 from srtctl.ports import validate_port_bases
 
+from .cluster_settings import ClusterSettings
 from .lockfile import verify_lock_integrity
 from .roles import ROLE_NAMES
 from .schema import TELEMETRY_ORIGIN_DEFAULT, ClusterConfig, SrtConfig
@@ -64,42 +65,6 @@ def find_cluster_config_path() -> Path | None:
     return None
 
 
-class ClusterSettings(dict[str, Any]):
-    """srtslurm.yaml as :func:`load_cluster_config` returns it, plus what the dump loses about the file.
-
-    The mapping is the ``ClusterConfig`` dump, so every field is present with its built-in value
-    whether or not the file set it: an unset ``default_gpu_exporter`` reads as the built-in DCGM
-    exporter, and an unset ``default_nvswitch_exporter`` reads ``None`` exactly as a written
-    ``null`` does. ``written_keys`` keeps the keys the file itself wrote; :func:`cluster_wrote`
-    reads it. ``source_path`` is the file the mapping was loaded from (None for one that was not
-    loaded from a file), so a path the file names is resolved against that file without looking
-    srtslurm.yaml up a second time. Both are attributes, not keys, so the mapping still holds
-    ``ClusterConfig`` fields only.
-
-    Why ``written_keys`` exists: srtctl has two built-in GPU exporter images on purpose. The
-    ``ClusterConfig`` fallback (``DEFAULT_DCGM_EXPORTER`` in core/schema.py) stays what the
-    Tachometer and a recipe's own ``telemetry.enabled: true`` block inherit, so they run what
-    they ran before the power telemetry default existed. Only a block the default fills takes the
-    exporter of its table row, and it may do so only when srtslurm.yaml left
-    ``default_gpu_exporter`` out. The dump cannot show that (the fallback is always there), so the
-    raw keys are recorded here.
-    """
-
-    written_keys: frozenset[str]
-    source_path: Path | None
-
-    def __init__(
-        self,
-        values: Mapping[str, Any] | None = None,
-        *,
-        written_keys: frozenset[str] = frozenset(),
-        source_path: Path | None = None,
-    ) -> None:
-        super().__init__(values or {})
-        self.written_keys = written_keys
-        self.source_path = source_path
-
-
 def cluster_config_from_raw(raw_config: Any, *, source_path: Path | None = None) -> ClusterSettings:
     """A parsed srtslurm.yaml as the cluster config srtctl works with.
 
@@ -119,8 +84,9 @@ def cluster_wrote(cluster_config: Mapping[str, Any], key: str) -> bool:
     A plain mapping with no record of the file (a caller that built one by hand) is read as
     written: the keys it holds are the keys that were set.
     """
-    written = getattr(cluster_config, "written_keys", None)
-    return key in cluster_config if written is None else key in written
+    if isinstance(cluster_config, ClusterSettings):
+        return key in cluster_config.written_keys
+    return key in cluster_config
 
 
 def load_cluster_config() -> dict[str, Any] | None:

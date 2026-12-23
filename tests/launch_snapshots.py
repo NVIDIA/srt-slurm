@@ -47,17 +47,22 @@ NOT_A_JOB = {"examples/features/override.yaml", "examples/features/sweep.yaml"}
 
 # Examples rendered a second time with an srtslurm.yaml (``power_default_cluster``), so the
 # exporters the power telemetry default launches show in a golden file.
+# Every example here sets its own resources.gpu_type, so each picks its table row from the recipe;
+# the cluster's default_gpu_type (POWER_DEFAULT_GPU_TYPE) is never the one that decides. That
+# fallback is covered in tests/test_power_default.py
+# (test_the_cluster_default_gpu_type_counts_when_the_recipe_sets_none).
 POWER_DEFAULT_EXAMPLES = (
-    # GPU, NVSwitch and CPU power.
+    # `nvidia` row, all three legs (GPU, NVSwitch, CPU): h100, h100, gb300.
     "examples/vllm/dynamo-agg.yaml",
     "examples/sglang/dynamo-disagg.yaml",
     "examples/trtllm/dynamo-sidecar-disagg.yaml",
-    # A custom benchmark with no concurrencies: GPU power is dropped, the other two legs run.
+    # `nvidia` row (h100), custom benchmark with no concurrencies: GPU power is dropped with a
+    # warning, NVSwitch and CPU power run.
     "examples/features/file-readiness.yaml",
-    # A PCIe-only GPU type: its table row has no NVSwitch exporter.
+    # `nvidia-pcie` row (l4): no NVSwitch exporter, GPU and CPU power run.
     "examples/docker/vllm-agg-1gpu.yaml",
 )
-# The GPU type the stand-in srtslurm.yaml gives a recipe that names none.
+# The GPU type the stand-in srtslurm.yaml gives a recipe that names none (none of the above).
 POWER_DEFAULT_GPU_TYPE = "h100"
 
 # Environment required to exercise an example's documented launch mode.

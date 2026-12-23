@@ -702,6 +702,21 @@ class TestClusterExporterStates:
         assert not core_config.cluster_wrote(cluster, "default_nvswitch_exporter")
         assert not core_config.cluster_wrote(copy.deepcopy(cluster), "default_nvswitch_exporter")
 
+    def test_the_file_record_is_read_by_type_not_by_attribute_name(self, tmp_path):
+        """ClusterSettings is checked with isinstance: a plain mapping is read as written, and never probed."""
+        from srtctl.core.cluster_settings import ClusterSettings
+
+        loaded = cluster_config_from_raw(
+            {"default_gpu_type": "h100", "default_telemetry": "site.yaml"}, source_path=tmp_path / "srtslurm.yaml"
+        )
+        assert isinstance(loaded, ClusterSettings)
+        assert loaded is not None and core_config.ClusterSettings is ClusterSettings
+        assert not core_config.cluster_wrote(loaded, "default_gpu_exporter")
+        assert telemetry_defaults.table_path(loaded) == tmp_path / "site.yaml"
+        plain = dict(loaded)
+        assert core_config.cluster_wrote(plain, "default_gpu_exporter")
+        assert telemetry_defaults.table_path(plain) == Path.cwd() / "site.yaml"
+
     def test_the_built_in_exporter_stays_for_the_tachometer(self, tmp_path, monkeypatch):
         cluster = _srtslurm_yaml(tmp_path, monkeypatch, "default_gpu_type: gb300\n")
         resolved = resolve_config_with_defaults(_recipe("gb300"), cluster)
