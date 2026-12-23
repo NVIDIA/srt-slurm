@@ -43,6 +43,7 @@ from srtctl.core.telemetry import (
     generate_tachometer_config,
     sidecar_worker_metrics_targets,
 )
+from srtctl.core.validation import local_container_file_missing
 
 if TYPE_CHECKING:
     from srtctl.core.runtime import RuntimeContext
@@ -193,7 +194,9 @@ class TelemetryStageMixin:
 
         Every provider-originated startup failure becomes session state once the
         session exists, so the orchestrator can still finalize artifacts and
-        decide the exit code after the benchmark stage.
+        decide the exit code after the benchmark stage. An exporter image that is a
+        local path missing on this node is one: the exporter is not started and the
+        manifest records ``exporter_image_missing`` instead of a startup timeout.
         """
         telemetry = self.config.telemetry
         if not telemetry.enabled:
@@ -242,6 +245,18 @@ class TelemetryStageMixin:
         session.record_clock_sync_failures(getattr(self, "_clock_sync_failures", ()))
         session.initialize()
         logger.info("Starting GPU power telemetry (%s, artifacts under %s)", mapping.power_metric, power_dir)
+
+        if local_container_file_missing(exporter_config.container_image):
+            # Submit checks the image only with preflight on; a cluster whose images live on the
+            # compute nodes is checked here, without waiting out startup_timeout_seconds.
+            logger.warning(
+                "GPU power exporter not started: container image %r is a local path that does not exist on this "
+                "node; the power manifest records %s",
+                exporter_config.container_image,
+                Reason.EXPORTER_IMAGE_MISSING,
+            )
+            session.record_reason(Reason.EXPORTER_IMAGE_MISSING)
+            return session
 
         def own(process: ManagedProcess) -> None:
             registry.add_process(process)

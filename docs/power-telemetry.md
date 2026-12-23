@@ -89,11 +89,164 @@ not require the top-level `container_image` or a `node_exporter`, because the
 collector runs inside srtctl. Config loading validates the block and rejects
 inconsistent values with actionable messages; in particular
 `collect_interval_ms` must not exceed the 3-second max sample gap the validator
-accepts, or every window would fail `sample_gap_exceeded`. Telemetry stays
-disabled by default.
+accepts, or every window would fail `sample_gap_exceeded`. Telemetry is off by
+default, except where the [power telemetry default](#power-telemetry-default) applies.
 The collector join timeout must exceed two complete request-cycle budgets
 (`2 * (2 * request_timeout_seconds + 1 second)`), covering a scrape already in
 flight when shutdown starts plus the final bracketing scrape.
+
+## Power telemetry default
+
+srtctl turns power telemetry on for a recipe that has not chosen its power components itself,
+using a table of GPU types. The table is data, not code:
+[`configs/telemetry-defaults.yaml`](https://github.com/NVIDIA/srt-slurm/blob/main/configs/telemetry-defaults.yaml)
+in the srtctl checkout (srtslurm.yaml `srtctl_root`, else the checkout srtctl runs from). Each
+row names GPU types and the `telemetry` block they get:
+
+```yaml
+- name: nvidia            # used in logs only
+  gpu_types: [a100, h100, h200, h20, b200, b300, gb200, gb300, l4, l40s, rtx5090, rtx6000pro, vr200, vrnvl72]
+  telemetry:
+    startup_timeout_seconds: 180
+    cpu_power_exporter: {port: 9405, source: auto}
+```
+
+**Matching.** The recipe's `resources.gpu_type`, else the cluster `default_gpu_type`, trimmed
+and lower-cased, must equal an entry of one row's `gpu_types`. A GPU type in no row, or no GPU
+type at all, gets nothing (an INFO line names the GPU type and the table). A GPU type may appear
+in one row only, so row order never matters.
+
+**What a row adds.** srtctl fills the recipe's `telemetry` block from the row, adds
+`enabled: true` and `origin: default`, and keeps every key the recipe set (the recipe's value
+wins). The exporters then come from `srtslurm.yaml` as for any recipe that enables telemetry:
+the GPU exporter from `default_gpu_exporter` (`null` gives a run without GPU power) and the
+NVSwitch exporter from `default_nvswitch_exporter` (unset by default, so no NVSwitch power).
+A row may set any `telemetry` key except `enabled` and `origin`.
+
+**Per cluster.** Only a run with an `srtslurm.yaml` gets the default. The cluster key
+`default_telemetry` chooses the table:
+
+- unset: the checkout's `configs/telemetry-defaults.yaml`. A checkout without that file (an
+  older one) gives no default.
+- a path (relative to the `srtslurm.yaml`): that table, in the same format. It **replaces**
+  the shipped one; rows are not merged, so a site table lists every GPU type it wants.
+- `off` (or `false`): no default.
+
+An srtctl older than this key rejects an `srtslurm.yaml` that sets it, and then runs with no
+cluster defaults at all; set it only once every srtctl that reads the file knows it.
+
+A table srtctl cannot use fails the submit with an error naming the file: invalid YAML, a row
+without `name`, `gpu_types` or `telemetry` (or with another key), a GPU type in two rows, or a
+`telemetry` block that is not a valid recipe block (an unknown key or a bad value). The table
+is read only for a recipe that could take a row.
+
+**Recipe telemetry wins.** The `telemetry` keys come in two kinds:
+
+- *Components*: `dcgm_exporter`, `cpu_power_exporter`, `cpu_power`, `nvswitch_exporter`. A
+  block that sets any of them (`null` included) is the recipe's own power choice and is used
+  exactly as written: srtctl adds nothing from the table and checks it as strictly as any recipe
+  that enables telemetry. The cluster exporters are still inherited for components the block
+  leaves out, as for any recipe with `enabled: true`.
+- *Tuning*: `collect_interval_ms`, `storage_subdir`, `required`, `clock_sync_check` and the
+  timeouts. A block with only tuning keys, with or without `enabled: true`, gets the default,
+  and its own values win. So `telemetry: {enabled: true}` gets every leg the row and the cluster
+  provide.
+
+`telemetry: {enabled: false}` opts a recipe out.
+
+**The recipe as written is checked first.** Before filling the block, srtctl loads the recipe
+as written (every cluster default, no telemetry default). A recipe that fails that way gets no
+default and fails exactly as it would without one, with the same error: for example
+`enabled: true` with `collect_interval_ms: 0`, or `enabled: true` with a Tachometer writing to
+the same `storage_subdir`. Only what the default adds is best effort.
+
+**Each leg is best effort.** A default leg that cannot run never fails a submit; it is dropped
+with a warning and the run goes ahead with less power data:
+
+- **Every leg** (`Power telemetry default skipped: <reason>`): a Tachometer writing to the same
+  `storage_subdir`, or a bad value in a recipe tuning key (`collect_interval_ms`, the timeouts,
+  `storage_subdir`) of a block without `enabled: true`. The recipe's values are kept as
+  written; the run has no power telemetry, as without the default.
+- **GPU power** (`Power telemetry default: GPU power skipped: <reason>`): the cluster
+  `default_gpu_exporter` has no `container_image` (a host-native `binary:` exporter), a local
+  image path that does not exist on the submitting host (only while preflight is on, see below),
+  or a bad port; an unsupported `benchmark.type`, no `benchmark.concurrencies` or a dedicated
+  infra node (GPU power's own checks, as for a recipe that enables it); or the Tachometer
+  configures its own `dcgm_exporter`.
+- **CPU power** (`Power telemetry default: CPU power skipped: <reason>`): `bin/cpu-power-exporter`
+  is not installed in the srtctl checkout (it is optional in `make setup`), or its port is taken
+  on the worker nodes: by the GPU exporter, a Tachometer exporter, a Dynamo system port, or a
+  worker port, including ports moved by srtslurm.yaml `port_bases`.
+- **NVSwitch power** (`Power telemetry default: NVSwitch power skipped: <reason>`): the
+  cluster `default_nvswitch_exporter` fails its own checks (no image, a host `binary:` without
+  `command`, a GPU-only key), its local image is missing on the submitting host, or its port is
+  taken.
+- In a port clash between two of the default's legs, the earlier leg (GPU, then CPU, then
+  NVSwitch) keeps the port. With neither GPU nor CPU power left, the default is off
+  (`neither GPU nor CPU power can run`); NVSwitch power does not run alone. A default that is
+  off has `enabled: false` and no exporter.
+
+Loading a recipe checks only the config. The checks on the submitting host (a local image, the
+exporter binary, `port_bases`) run once, at submit, in `srtctl apply`, `srtctl dry-run` and
+`srtctl render`; `srtctl preflight` makes the same decision, with preflight on, only to know which
+images to check. Every later step reads that decision: `apply`'s setup check, preflight, the
+launch.
+
+**Preflight off.** With `srtctl apply --no-preflight`, or `preflight: false` in
+`srtslurm.yaml` (clusters whose images live only on the compute nodes), a local exporter image
+that is missing on the submitting host does not drop its leg. The telemetry stage checks the
+GPU exporter image on the node that launches it instead: if the local path does not exist
+there, it does not start the exporter, logs a warning, and records `exporter_image_missing` in
+the power manifest, without waiting out `startup_timeout_seconds`. `dry-run` and `--mock`
+decide as `apply` would with the same flags.
+
+**The job runs the decision.** Whenever the recipe makes no power choice of its own
+(including when the default does not apply: a GPU type in no row, `default_telemetry: off`, no
+`srtslurm.yaml`), the submit writes a runtime config next to `config.yaml`, and that is the
+file the job runs: `config_resolved.yaml`, or `config_<variant>.yaml` for an override variant.
+It is the recipe as submitted, with comments, and a `telemetry` block srtctl wrote (a header
+comment says so; the exporters' other keys are left out here):
+
+```yaml
+telemetry:
+  enabled: true
+  dcgm_exporter:            # the cluster exporter resolved at submit; null when the GPU leg was dropped
+    container_image: nvcr.io#nvidia/k8s/dcgm-exporter:3.3.9-3.6.1-ubuntu22.04
+    port: 9401
+  startup_timeout_seconds: 180.0
+  cpu_power_exporter:       # null when the CPU leg was dropped
+    port: 9405
+    source: auto
+  nvswitch_exporter: null   # the cluster NVSwitch exporter, or null
+  origin: default
+```
+
+It holds the recipe's own keys, every value the row set, `enabled`, each leg and
+`origin: default`, so the job never reads a table. A default that does not apply is written as
+`telemetry: {enabled: false}` (plus the recipe's tuning keys); a recipe that wrote
+`enabled: true` where the default does not apply runs as written from `config.yaml`. The job's
+loader finds a power choice in that block and adds nothing, so a different `srtslurm.yaml`,
+table, checkout or image on the compute node cannot change what runs. A recipe that makes its
+own power choice runs as written from `config.yaml`.
+
+`origin` is internal: `default` marks a block srtctl filled from the table. A block carrying it
+is never filled again, and its legs stay best effort when it is loaded again (the job, a
+resubmitted lockfile). Writing it by hand gives a block that treatment; to get the default,
+leave the power components unset.
+
+**The decision record.** `power_default: {applied, gpu, cpu, nvswitch, reasons}` records the
+decision: `applied` is whether srtctl filled the default, `gpu`, `cpu` and `nvswitch` which legs
+run, `reasons` why a leg or the default was dropped or why it did not apply. It is written to
+`<job_id>.json` (copied into the log directory and sent to the status API), to `render.json` for
+`srtctl render`, and to `lock.resolved.power_default` in `recipe.lock.yaml`. `srtctl dry-run`
+shows it in the Execution Extensions table, and the job logs it once at start in
+`sweep_<job_id>.log`. The lockfile embeds the runtime config, so resubmitting it reproduces the
+decision; the reproduction report compares the two runs' `applied`, `gpu`, `cpu` and
+`nvswitch`.
+
+**`EVAL_ONLY=true`.** Eval-only runs skip power telemetry at runtime (there is no benchmark
+window to measure). The Tachometer then keeps its own DCGM exporter, so GPU metrics are still
+collected. This holds for any enabled telemetry, not only the default.
 
 ## GPU exporter labels and metrics
 

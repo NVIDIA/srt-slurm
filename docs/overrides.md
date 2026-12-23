@@ -308,12 +308,17 @@ Each submitted job gets its own directory under `outputs/<job_id>/`:
 ```text
 outputs/6717/
 ├── config.yaml            # original override YAML (for reference)
-├── config_tp_sweep_0.yaml # resolved config for this specific variant
+├── config_tp_sweep_0.yaml # resolved config for this specific variant: what the job runs
 ├── sbatch_script.sh       # generated SLURM script
 ├── 6717.json              # job metadata
 └── logs/
     └── sweep_6717.log
 ```
+
+When the variant makes no power choice in its `telemetry` block, the job's
+`config_<variant>.yaml` also carries the telemetry block srtctl decided at submit (see
+[power telemetry default](power-telemetry.md#power-telemetry-default)), with a header comment
+saying so; that is the one way it differs from what `srtctl resolve-override` writes.
 
 ---
 

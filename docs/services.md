@@ -184,7 +184,8 @@ services:
 ```
 
 The power-telemetry path (`telemetry.enabled`) launches and owns its own DCGM exporter; the implied
-`dcgm-exporter` steps aside when it is on.
+`dcgm-exporter` steps aside when power telemetry runs. An `EVAL_ONLY=true` run skips power
+telemetry, so the implied `dcgm-exporter` stays.
 
 The v1 layout (`infra:` and `backend.mooncake_kv_store`) is documented in [legacy-v1.md](legacy-v1.md); `srtctl migrate` rewrites it into the entries above.
 

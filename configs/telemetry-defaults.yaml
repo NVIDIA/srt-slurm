@@ -1,0 +1,22 @@
+# Power telemetry default table (docs/power-telemetry.md).
+#
+# A recipe that leaves power to srtctl (no telemetry block, only tuning keys, or a bare
+# `enabled: true`) gets the `telemetry` block of the row listing its GPU type
+# (resources.gpu_type, else srtslurm.yaml default_gpu_type; compared trimmed and lower-cased).
+# The recipe's own keys win, and every leg is best effort: one that cannot run is dropped with a
+# warning. A GPU type in no row gets no default. The GPU exporter itself comes from srtslurm.yaml
+# default_gpu_exporter and the NVSwitch exporter from default_nvswitch_exporter, as for any
+# recipe with telemetry enabled.
+#
+# A cluster replaces this file with srtslurm.yaml `default_telemetry: <path>` (same format; the
+# rows there are the whole table) or turns the default off with `default_telemetry: off`.
+# Each gpu_type may appear in one row only; a malformed table fails the submit.
+
+- name: nvidia
+  gpu_types: [a100, h100, h200, h20, b200, b300, gb200, gb300, l4, l40s, rtx5090, rtx6000pro, vr200, vrnvl72]
+  telemetry:
+    # Exporters on a cold node (image pull, DCGM start) can take minutes to answer.
+    startup_timeout_seconds: 180
+    cpu_power_exporter:
+      port: 9405
+      source: auto
