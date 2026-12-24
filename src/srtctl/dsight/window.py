@@ -10,8 +10,6 @@ import json
 import sqlite3
 from typing import TYPE_CHECKING
 
-import pyarrow.compute as pc
-
 from .engines import parse_engine_log
 from .identities import log_fields
 from .log_metrics import GENERATORS
@@ -41,6 +39,8 @@ def source_window(run: Importer) -> tuple[int, int]:
     for path in capture_files(root):
         run.source(path, "tachometer_raw")
         for batch in batches(path):
+            import pyarrow.compute as pc
+
             if "timestamp_ns" not in batch.schema.names:
                 raise ValueError(f"{path}: raw metrics require timestamp_ns for UTC alignment")
             bounds = pc.call_function("min_max", [batch["timestamp_ns"]]).as_py()

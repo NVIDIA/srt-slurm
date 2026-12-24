@@ -15,10 +15,10 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
-import tomli
 import yaml
 from marshmallow import ValidationError
 
+from srtctl._toml import tomllib
 from srtctl.backends import TokenSpeedBackend
 from srtctl.cli.do_sweep import SweepOrchestrator
 from srtctl.cli.mixins.frontend_stage import FrontendTopology
@@ -282,7 +282,7 @@ def test_smg_runs_headless_engines_on_gateway_zmq_sockets(tmp_path: Path, gatewa
     assert len(metrics_urls) == len(workers)
     benchmark = next(launch for launch in launches if launch["command"] == ["bash", "-lc", "echo done"])
     assert metrics_urls.issubset(set(benchmark["env_to_set"]["AIPERF_SERVER_METRICS_URLS"].split(",")))
-    telemetry = tomli.loads((tmp_path / "outputs/4243/logs/tachometer_config.toml").read_text())
+    telemetry = tomllib.loads((tmp_path / "outputs/4243/logs/tachometer_config.toml").read_text())
     assert metrics_urls.issubset({endpoint["url"] for endpoint in telemetry["endpoints"]})
 
 

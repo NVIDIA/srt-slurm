@@ -12,12 +12,8 @@ from itertools import groupby
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import pyarrow as pa
-import pyarrow.compute as pc
-import pyarrow.parquet as pq
-import tomli as tomllib
-from pyarrow import ipc
-
+from srtctl._optional import MissingExtraError
+from srtctl._toml import tomllib
 from srtctl.analysis.metric_catalog import describe_metric
 
 from .engines import MetricDefinition, engine_metrics
@@ -25,6 +21,8 @@ from .point_buffer import PointBuffer
 from .sources import canonical_role
 
 if TYPE_CHECKING:
+    import pyarrow as pa
+
     from .importer import Importer
 
 ENGINE_METRICS = engine_metrics()
@@ -122,6 +120,15 @@ def capture_files(root: Path) -> list[Path]:
 
 
 def batches(path: Path) -> Iterator[pa.RecordBatch]:
+    try:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        from pyarrow import ipc
+    except ModuleNotFoundError as exc:
+        if exc.name != "pyarrow":
+            raise
+        raise MissingExtraError("Reading Parquet or Arrow metrics with PyArrow", "dsight") from exc
+
     # Some historical captures use the .parquet extension for Arrow IPC files.
     with path.open("rb") as stream:
         magic = stream.read(6)
@@ -187,6 +194,9 @@ def _shape(encoded: str, upper: float | None, cache: dict) -> tuple[str, dict[st
 
 def _inventory(batch: pa.RecordBatch, families: dict, parsed: dict) -> None:
     """Catalog full-capture names with Arrow grouping, without expanding every row."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
     if not batch.num_rows:
         return
     if batch["metric_name"].null_count:
@@ -266,6 +276,9 @@ def read_metrics(run: Importer) -> list[dict[str, Any]]:
         sid = run.source(path, "tachometer_raw")
         offset = 0
         for batch in batches(path):
+            import pyarrow as pa
+            import pyarrow.compute as pc
+
             required = {"timestamp_ns", "metric_name", "metric_value", "scraper_endpoint"}
             if not required.issubset(batch.schema.names):
                 raise ValueError(f"{path}: raw metrics require {sorted(required)}; UTC alignment cannot be inferred")

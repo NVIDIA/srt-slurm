@@ -87,7 +87,7 @@ def test_windowed_energy_matches_manual_trapezoid() -> None:
 
     result = windowed_energy("label", times, watts, start=1.0, end=3.0)
 
-    assert result.joules == pytest.approx(np.trapezoid(watts[1:4], x=times[1:4]))
+    assert result.joules == pytest.approx(35.0)
     assert result.avg_power_w == pytest.approx(result.joules / 2.0)
 
 
@@ -98,7 +98,7 @@ def test_windowed_energy_snaps_to_nearest_sample_on_each_side() -> None:
     # start=1.0 is nearer 0.9 than 2.1; end=2.0 is nearer 2.1 than 0.9.
     result = windowed_energy("label", times, watts, start=1.0, end=2.0)
 
-    assert result.joules == pytest.approx(np.trapezoid([10.0, 10.0], x=[0.9, 2.1]))
+    assert result.joules == pytest.approx(12.0)
 
 
 def test_windowed_energy_errors_when_start_gap_exceeds_threshold() -> None:

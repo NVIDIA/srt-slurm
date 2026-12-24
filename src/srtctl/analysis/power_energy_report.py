@@ -7,7 +7,7 @@ Reads the CPU (``power/cpu/samples.csv`` from the head-node scraper, or
 ``cpu_power/samples.csv`` from the host-side collector) and GPU
 (``power/samples.csv``) power-telemetry CSVs, joins them against the profiling
 window and token counts of each concurrency point in a sa-bench or
-aiperf/AgentX sweep, and integrates power into energy with ``numpy.trapz``.
+aiperf/AgentX sweep, and integrates power into energy with the trapezoidal rule.
 
 Utilization columns are optional on both CSVs (``gpu_util_pct``/``sm_active``
 per GPU; ``cpu_util_*`` per socket from the DCGM host collector). When present
@@ -35,13 +35,19 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import TextIO, TypeVar
+from typing import TYPE_CHECKING, TextIO, TypeVar
 
 import numpy as np
 
 from srtctl.core.cpu_power import UTILIZATION_COLUMNS as CPU_UTILIZATION_COLUMNS
 from srtctl.core.power.contract import MAX_SAMPLE_GAP_SECONDS, UTILIZATION_METRICS
 from srtctl.core.power.cpu_rails import COMPONENT_RAIL_COLUMN_NAMES, DCGM_PRIMARY_FIELD_ID, legacy_rail_rank
+
+try:
+    from numpy import trapezoid
+except ImportError:  # NumPy 1.x
+    if not TYPE_CHECKING:
+        from numpy import trapz as trapezoid
 
 # DCGM-mode CPU power is field 1130 = the ACPI "CPU Power Socket N" rail read
 # through DCGM, not the "Grace Power Socket N" envelope (DCGM has no field for
@@ -719,7 +725,7 @@ def windowed_energy(label: str, times: np.ndarray, watts: np.ndarray, start: flo
         raise PowerReportError(f"{label}: window narrower than the sample spacing")
 
     inside = watts[start_i : end_i + 1]
-    joules = float(np.trapezoid(inside, x=times[start_i : end_i + 1]))
+    joules = float(trapezoid(inside, x=times[start_i : end_i + 1]))
     duration = end - start
     p5, p50, p95, p99 = (float(v) for v in np.percentile(inside, (5, 50, 95, 99)))
     return EnergyBreakdown(

@@ -4,6 +4,7 @@
 
 - [Prerequisites](#prerequisites)
 - [Clone and Install](#clone-and-install)
+  - [Optional features](#optional-features)
 - [Gather your cluster user and target partition](#gather-your-cluster-user-and-target-partition)
 - [Run Setup](#run-setup)
 - [Configure srtslurm.yaml](#configure-srtslurmyaml)
@@ -29,8 +30,27 @@
 ```bash
 git clone https://github.com/NVIDIA/srt-slurm.git
 cd srt-slurm
+uv venv
+source .venv/bin/activate
 uv pip install -e .
 ```
+
+### Optional features
+
+The core install supports job submission, dry runs, rendering, power reports,
+and DSight queries. Add extras to the environment where you use each feature.
+
+| Feature | Install from a checkout |
+| --- | --- |
+| Read raw Parquet or Arrow metrics in [DSight](dsight.md) | `uv pip install -e '.[dsight]'` |
+| Run the [MCP server](cli.md#srtctl-mcp) with `srtctl-mcp` | `uv pip install -e '.[mcp]'` |
+| Open the interactive menu with `srtctl-i` or bare `srtctl` | `uv pip install -e '.[interactive]'` |
+| Install all three features | `uv pip install -e '.[all]'` |
+
+For a project environment managed by `uv sync`, use `uv sync --no-dev --extra all`
+or replace `all` with the extra you need. Include the same flags with `uv run`,
+for example `uv run --no-dev --extra interactive srtctl-i`. Developers get all
+three features with `uv sync --dev`.
 
 ## Gather your cluster user and target partition
 

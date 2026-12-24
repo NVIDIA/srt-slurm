@@ -13,7 +13,7 @@ This provides a user-friendly interactive mode for:
 
 Usage:
     srtctl                          # Launch interactive mode
-    srtctl -i                       # Explicit interactive flag
+    srtctl-i                        # Interactive entry point
     srtctl apply -f config.yaml     # Non-interactive (unchanged)
 """
 
@@ -21,14 +21,22 @@ import contextlib
 from pathlib import Path
 from typing import Any
 
-import questionary
 import yaml
-from questionary import Style
 from rich.console import Console
 from rich.panel import Panel
 from rich.syntax import Syntax
 from rich.table import Table
 from rich.tree import Tree
+
+from srtctl._optional import MissingExtraError
+
+try:
+    import questionary
+    from questionary import Style
+except ModuleNotFoundError as exc:
+    if exc.name != "questionary":
+        raise
+    raise MissingExtraError("Interactive mode", "interactive") from exc
 
 console = Console()
 

@@ -2772,9 +2772,9 @@ def main():
 def _run():
     # If no args at all, launch interactive mode
     if len(sys.argv) == 1:
-        from srtctl.cli.interactive import run_interactive
+        from srtctl._optional import interactive
 
-        sys.exit(run_interactive())
+        return interactive()
 
     setup_logging()
 

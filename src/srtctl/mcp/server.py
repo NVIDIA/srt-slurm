@@ -6,11 +6,16 @@ from __future__ import annotations
 import os
 from typing import Any
 
+from srtctl._optional import MissingExtraError
+
 try:  # mcp 1.x
     from mcp.server.fastmcp import FastMCP as _Server  # ty: ignore[unresolved-import]
 
     _V1 = True
-except ImportError:  # mcp 2.x renamed FastMCP to MCPServer and moved host/port to run()
+except ImportError as exc:
+    if exc.name in ("mcp", "mcp.server"):
+        raise MissingExtraError("srtctl-mcp", "mcp") from exc
+    # mcp 2.x renamed FastMCP to MCPServer and moved host/port to run()
     from mcp.server.mcpserver import MCPServer as _Server
 
     _V1 = False

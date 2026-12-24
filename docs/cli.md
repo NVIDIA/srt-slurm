@@ -569,6 +569,8 @@ The JSON Schema checks shape only (unknown keys, types, enums, required keys). C
 
 ### `srtctl-mcp`
 
+Run `uv run --no-dev --extra mcp srtctl-mcp` in a checkout or install the [MCP extra](installation.md#optional-features).
+
 The MCP server (`srtctl-mcp`, stdio by default, `SRTCTL_MCP_TRANSPORT=streamable-http` with `SRTCTL_MCP_HOST` / `SRTCTL_MCP_PORT` for HTTP) exposes the schema tools anywhere and the job lifecycle tools (`submit_job`, `dry_run`, `job_status`, `job_logs`, `list_jobs`, `cancel_job`) when it runs on a Slurm login node in a checkout with `srtslurm.yaml`. `job_status` returns the Slurm accounting row, the job metadata, the orchestrator's current stage, any `[ERROR]` lines, the benchmark rollup, and the sweep-log tail; `job_logs` lists `outputs/<job_id>/logs` or tails one file.
 
 ## Machine-readable output (`--json`)
@@ -713,16 +715,17 @@ independent of the benchmark job workflow. Run manually in a Bash shell on a
 cluster login node with `uv` on `PATH`, Python 3.10+, a writable checkout that
 includes DSight, readable run artifacts, and a writable report parent directory.
 No Slurm allocation, GPU, running deployment, or container is required.
+The build examples include the `dsight` extra for raw Parquet and Arrow captures. Queries use the core install.
 
 Replace the quoted placeholders with your paths; relative paths resolve from
 the current working directory.
 
 ```bash
 cd "<path_to_srt_slurm_checkout>"
-uv run --no-dev srtctl dsight build "<path_to_run_directory>" \
+uv run --no-dev --extra dsight srtctl dsight build "<path_to_run_directory>" \
   --output "<path_to_report_directory>"
 # Optional: skip OTel processing and lifecycle breakdowns.
-uv run --no-dev srtctl dsight build "<path_to_run_directory>" \
+uv run --no-dev --extra dsight srtctl dsight build "<path_to_run_directory>" \
   --output "<path_to_report_directory>" --no-otel
 uv run --no-dev srtctl dsight query "<path_to_report_directory>" summary
 uv run --no-dev srtctl dsight query "<path_to_report_directory>" requests \
