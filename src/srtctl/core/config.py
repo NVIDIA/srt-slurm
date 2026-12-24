@@ -29,7 +29,7 @@ from srtctl.ports import validate_port_bases
 from .lockfile import verify_lock_integrity
 from .roles import ROLE_NAMES
 from .schema import ClusterConfig, SrtConfig, cached_schema
-from .yaml_io import yaml_load
+from .yaml_io import named_yaml_stream, yaml_load
 
 logger = logging.getLogger(__name__)
 
@@ -62,7 +62,7 @@ def find_cluster_config_path() -> Path | None:
 @lru_cache(maxsize=8)
 def _validated_cluster_config(path: Path, raw_bytes: bytes) -> dict[str, Any]:
     """Cache only successful parses and validations of the exact file contents."""
-    raw_config = yaml_load(raw_bytes)
+    raw_config = yaml_load(named_yaml_stream(raw_bytes, str(path)))
     schema = cached_schema(ClusterConfig)
     validated = schema.load(raw_config)
     logger.debug("Loaded cluster config from %s", path)
@@ -85,7 +85,7 @@ def load_cluster_config() -> dict[str, Any] | None:
         # A same-size edit or atomic replacement can preserve the modification time.
         return copy.deepcopy(_validated_cluster_config(path, path.read_bytes()))
     except Exception as e:  # noqa: BLE001
-        logger.warning(f"Failed to load or validate srtslurm.yaml: {e}")
+        logger.warning("Failed to load or validate %s: %s", path, e)
         return None
 
 

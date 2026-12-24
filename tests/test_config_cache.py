@@ -91,6 +91,30 @@ def test_cluster_cache_retries_failed_loads(tmp_path: Path, monkeypatch: pytest.
     assert config.get_srtslurm_setting("cluster") == "working"
 
 
+def test_malformed_cluster_warning_names_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = tmp_path / "srtslurm.yaml"
+    path.write_text("containers: [\n")
+    monkeypatch.setenv("SRTSLURM_CONFIG", str(path))
+
+    assert config.load_cluster_config() is None
+    assert f"Failed to load or validate {path}:" in caplog.text
+    assert f'in "{path}"' in caplog.text
+
+
+@pytest.mark.parametrize("pure_python", [False, True])
+def test_malformed_recipe_error_names_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pure_python: bool) -> None:
+    path = tmp_path / "bad.yaml"
+    path.write_text("roles: [\n")
+    if pure_python:
+        monkeypatch.setattr(yaml_io, "SafeLoader", yaml.SafeLoader)
+
+    with pytest.raises(yaml.YAMLError) as exc:
+        config.load_config(path)
+    assert f'in "{path}"' in str(exc.value)
+
+
 def test_default_schemas_are_reused() -> None:
     for model in (SrtConfig, ClusterConfig):
         assert cached_schema(model) is cached_schema(model)
