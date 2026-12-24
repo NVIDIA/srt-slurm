@@ -43,6 +43,7 @@ from marshmallow_dataclass import dataclass
 from srtctl.backends import (
     AtomBackend,
     BackendConfig,
+    CustomBackend,
     MockerBackend,
     SGLangBackend,
     TileRTBackend,
@@ -883,7 +884,8 @@ class BackendConfigField(fields.Field):
             | TokenSpeedBackend
             | TRTLLMBackend
             | VLLMBackend
-            | MockerBackend,
+            | MockerBackend
+            | CustomBackend,
         ):
             return value
 
@@ -921,9 +923,12 @@ class BackendConfigField(fields.Field):
         elif backend_type == "mocker":
             schema = MockerBackend.Schema()
             return schema.load(value)
+        elif backend_type == "custom":
+            return CustomBackend.Schema().load(value)
         else:
             raise ValidationError(
-                f"Unknown engine type: {backend_type!r}. Supported types: atom, sglang, tilert, tokenspeed, trtllm, vllm, mocker"
+                f"Unknown engine type: {backend_type!r}. "
+                "Supported types: atom, sglang, tilert, tokenspeed, trtllm, vllm, mocker, custom"
             )
 
     def _serialize(self, value: Any | None, attr: str | None, obj: Any, **kwargs) -> Any:
@@ -950,6 +955,8 @@ class BackendConfigField(fields.Field):
             return VLLMBackend.Schema().dump(value)
         if isinstance(value, MockerBackend):
             return MockerBackend.Schema().dump(value)
+        if isinstance(value, CustomBackend):
+            return CustomBackend.Schema().dump(value)
         return value
 
 
@@ -3106,6 +3113,93 @@ DEDICATED_NODE_ADDITIONAL_FRONTENDS = 1
 
 
 @dataclass(frozen=True)
+class CustomReadinessConfig:
+    """How ``frontend.type: custom`` decides that the server is ready.
+
+    At most one probe: ``openai``, ``http``, ``tcp``, ``log``, ``file`` or ``command``.
+    With none, or without the block, the probe is ``openai``. ``health_check`` sets how
+    often it runs and for how long.
+
+    Attributes:
+        openai: ``true``: ``GET /v1/models`` lists at least one model and, unless
+            ``smoke_prompt`` is ``false``, a one-token ``POST /v1/chat/completions``
+            returns 200.
+        http: Path on the server, such as ``/health``, that must return 200.
+        tcp: ``true``: the public port accepts a connection.
+        log: Regular expression searched for in the worker's log.
+        file: Path relative to the run's logs directory (``$SRT_LOG_DIR`` in the
+            worker) of a file the server creates once it is ready. A file left by an earlier attempt
+            of the same job is removed before the worker starts.
+        command: Probe command, run on the orchestrator's host rather than in the worker's
+            container, with ``SRT_FRONTEND_HOST`` and ``SRT_FRONTEND_PORT`` set. Exit code 0 means ready;
+            an attempt is killed after 60 seconds. A string runs under ``bash -c``, a list as is.
+        smoke_prompt: Whether the ``openai`` probe also generates a token. A server can
+            list its model before the weights are loaded.
+    """
+
+    openai: bool | None = None
+    http: str | None = None
+    tcp: bool | None = None
+    log: str | None = None
+    file: str | None = None
+    command: str | list[str] | None = None
+    smoke_prompt: bool = True
+
+    Schema: ClassVar[builtins.type[Schema]] = Schema
+
+    PROBES: ClassVar[tuple[str, ...]] = ("openai", "http", "tcp", "log", "file", "command")
+
+    def __post_init__(self) -> None:
+        where = "frontend.readiness"
+        probes = [name for name in self.PROBES if getattr(self, name) is not None]
+        if len(probes) > 1:
+            raise ValidationError(f"{where} takes one probe of {', '.join(self.PROBES)}; got {', '.join(probes)}")
+        for name in ("openai", "tcp"):
+            if getattr(self, name) is False:
+                raise ValidationError(f"{where}.{name}: false selects no probe; set it to true or name another probe")
+        if not self.smoke_prompt and not self.uses_openai:
+            raise ValidationError(f"{where}.smoke_prompt only applies to the openai probe, not {probes[0]}")
+        if self.http is not None and not self.http.startswith("/"):
+            raise ValidationError(f"{where}.http must be a path starting with '/'; got {self.http!r}")
+        if self.log is not None:
+            if not self.log:
+                raise ValidationError(f"{where}.log must not be empty")
+            try:
+                re.compile(self.log)
+            except re.error as exc:
+                raise ValidationError(f"{where}.log is not a valid regular expression: {exc}") from None
+        if self.file is not None:
+            path = Path(self.file)
+            if not path.name or path.is_absolute() or ".." in path.parts:
+                raise ValidationError(f"{where}.file must be a relative path within the run's logs directory")
+        if self.command is not None and not (
+            self.command.strip() if isinstance(self.command, str) else self.command and self.command[0].strip()
+        ):
+            raise ValidationError(f"{where}.command must not be empty")
+
+    @property
+    def uses_openai(self) -> bool:
+        """The ``openai`` probe, chosen or by default."""
+        return all(probe is None for probe in (self.http, self.tcp, self.log, self.file, self.command))
+
+    def describe(self) -> str:
+        if self.http is not None:
+            return f"GET {self.http} returns 200"
+        if self.tcp:
+            return "the public port accepts a connection"
+        if self.log is not None:
+            return f"the worker log matches /{self.log}/"
+        if self.file is not None:
+            return f"{self.file} exists in the logs directory"
+        if self.command is not None:
+            shown = self.command if isinstance(self.command, str) else shlex.join(self.command)
+            return f"command exits 0: {shown}"
+        return "GET /v1/models lists a model" + (
+            ", then a one-token chat completion returns 200" if self.smoke_prompt else ""
+        )
+
+
+@dataclass(frozen=True)
 class FrontendConfig:
     """Frontend/router configuration.
 
@@ -3118,7 +3212,7 @@ class FrontendConfig:
             (llm-d Endpoint Picker behind Envoy, vLLM), "atomesh", and
             "tilert-router" (static routers); "sglang", "vllm", and
             "trtllm_serve" (direct: the single aggregate worker binds the public
-            port, no router process); "none" (services-only job: no router, no
+            port, no router process); "custom" (direct, for ``engine.type: custom``); "none" (services-only job: no router, no
             OpenAI endpoint, no worker-count health gate; requires no engine
             roles). Pre-2.0 recipes spelled the router "sglang"; ``srtctl migrate``
             rewrites that to "sglang-router".
@@ -3187,6 +3281,8 @@ class FrontendConfig:
             the endpoints file srtctl renders. Omitted, srtctl runs the scorers of
             llm-d's no-Kubernetes guide (in prefill and decode profiles for a
             prefill/decode job).
+        readiness: When the server of ``frontend.type: custom`` counts as ready. Omitted, it must
+            list a model and answer a one-token chat completion.
         args: CLI arguments passed to the frontend/router process
         env: Environment variables for frontend processes
         container_image: Optional router-specific image. Static routers use the
@@ -3214,6 +3310,7 @@ class FrontendConfig:
     nginx_request_buffering: bool = True
     router_policy_config: dict[str, Any] | str | None = None
     epp_config: dict[str, Any] | None = None
+    readiness: CustomReadinessConfig | None = None
     args: dict[str, Any] | None = None
     env: dict[str, str] | None = None
     container_image: str | None = None
@@ -4195,6 +4292,8 @@ class SrtConfig:
             ) from None
         if self.frontend.epp_config is not None and (frontend is None or not frontend.accepts_epp_config):
             raise ValidationError(f"frontend.epp_config is not supported with frontend.type: {self.frontend.type}")
+        if self.frontend.readiness is not None and (frontend is None or not frontend.accepts_readiness):
+            raise ValidationError(f"frontend.readiness is not supported with frontend.type: {self.frontend.type}")
         if self.frontend.router_policy_config is not None and (frontend is None or not frontend.runs_dynamo):
             raise ValidationError(
                 "frontend.router_policy_config requires a Dynamo frontend (frontend.type: dynamo or dynamo-direct)"
@@ -4210,6 +4309,11 @@ class SrtConfig:
             if self.frontend.client_side_load_balancing:
                 raise ValidationError("frontend.load_balancer: client requires a serving frontend")
             return
+        for role, backend in self.active_role_backends():
+            if backend.required_frontend is not None and self.frontend.type != backend.required_frontend:
+                raise ValidationError(
+                    f"engine {backend.type} ({role}) requires frontend.type: {backend.required_frontend}"
+                )
         required = frontend.required_backend
         incompatible = [
             f"{role}={backend.type}" for role, backend in self.active_role_backends() if backend.type != required

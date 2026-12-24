@@ -1900,3 +1900,20 @@ class TestOutputSpoolDir:
 
         with pytest.raises(ValidationError, match=message):
             _make_config({"output": {"spool_dir": spool_dir}})
+
+
+def test_custom_engine_command_and_readiness_are_shown(capsys):
+    """Brackets in a shell command are text, not Rich markup."""
+    config = SrtConfig.Schema().load(
+        {
+            **BASE_CONFIG,
+            "engine": {"type": "custom", "command": "[ -d /m ] && serve [red]", "metrics_path": "/stats"},
+            "frontend": {"type": "custom", "enable_multiple_frontends": False, "readiness": {"log": "up [0-9]+"}},
+            "roles": {"agg": {"nodes": 1, "workers": 1}},
+        }
+    )
+    show_config_details(config)
+    output = capsys.readouterr().out
+    assert "[ -d /m ] && serve [red]" in output
+    assert "/stats" in output
+    assert "Ready when: the worker log matches /up [0-9]+/" in output

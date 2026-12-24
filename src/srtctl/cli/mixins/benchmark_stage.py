@@ -345,6 +345,8 @@ class BenchmarkStageMixin:
         poll_interval = float(hc.interval_seconds)
         timeout = float(hc.max_attempts * hc.interval_seconds)
         deadline = time.monotonic() + timeout
+        frontend = get_frontend(self.config.frontend.type)
+        probe = frontend.readiness_probe(self.config, self.runtime, self.backend_processes, stop_event)
         for node in [self._public_api_node(), *self._additional_public_api_nodes()]:
             if not wait_for_model(
                 host=node,
@@ -358,12 +360,12 @@ class BenchmarkStageMixin:
                 stop_event=stop_event,
                 config=self.config,
                 abort_when=exited_before_ready,
+                probe=probe,
             ):
                 return False
             # Give each remaining replica time for its first probe.
             timeout = max(poll_interval, deadline - time.monotonic())
 
-        frontend = get_frontend(self.config.frontend.type)
         backend_health_urls = frontend.get_backend_health_urls(
             self.config.backend,
             self.backend_processes,

@@ -45,6 +45,7 @@ from marshmallow import validate
 
 from srtctl.backends import (
     AtomBackend,
+    CustomBackend,
     MockerBackend,
     SGLangBackend,
     TileRTBackend,
@@ -83,6 +84,7 @@ BACKEND_TYPES: tuple[tuple[str, type], ...] = (
     ("trtllm", TRTLLMBackend),
     ("vllm", VLLMBackend),
     ("mocker", MockerBackend),
+    ("custom", CustomBackend),
 )
 _BACKEND_CLASSES: set[type] = {cls for _, cls in BACKEND_TYPES}
 
@@ -105,7 +107,7 @@ _ENGINE_ROW = FieldDoc(
     type_label="str \\| mapping",
     default="optional when every role sets `engine`",
     description=(
-        "The engine type (`atom`, `sglang`, `tilert`, `tokenspeed`, `trtllm`, `vllm`, `mocker`) as a string, or a mapping with `type` "
+        "The engine type (`atom`, `sglang`, `tilert`, `tokenspeed`, `trtllm`, `vllm`, `mocker`, `custom`) as a string, or a mapping with `type` "
         "plus the engine-wide knobs listed under [Engine types](#engine-types)."
     ),
 )

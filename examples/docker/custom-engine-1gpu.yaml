@@ -1,0 +1,46 @@
+# An engine srtctl has no integration for, on one GPU: Ollama's official image, started by a
+# command in the recipe. Written for `launcher: docker` (a single GPU VM without Slurm); set it in
+# srtslurm.yaml, then `srtctl apply -f` this file. It also runs under Slurm with an image alias.
+#
+# engine.command is run as written. srtctl exports SRT_HOST, SRT_PORT, SRT_MODEL_NAME and the other
+# variables of docs/custom-engine.md; the server must listen on $SRT_HOST:$SRT_PORT.
+
+schema: 2
+name: "qwen3-0.6b-ollama-custom-engine"
+
+model:
+  path: "hf:Qwen/Qwen3-0.6B"   # tokenizer for benchmark clients; Ollama pulls its own weights
+  container: "ollama/ollama:0.13.5"
+  precision: "q4_K_M"
+
+resources:
+  gpu_type: "l4"
+  gpus_per_node: 1
+
+engine:
+  type: custom
+  served_model_name: "qwen3:0.6b"   # the name in client requests, and $SRT_MODEL_NAME below
+  command: |
+    export OLLAMA_HOST="$SRT_HOST:$SRT_PORT"
+    (until ollama list >/dev/null 2>&1; do sleep 1; done; ollama pull "$SRT_MODEL_NAME") &
+    exec ollama serve
+
+frontend:
+  type: custom
+  enable_multiple_frontends: false
+  # The default probe, spelled out: /v1/models must list a model and a one-token chat completion
+  # must succeed. Ollama answers HTTP before the pull ends and loads weights on the first request.
+  readiness:
+    openai: true
+
+roles:
+  agg:
+    nodes: 1
+    workers: 1
+    gpus: 1
+    env:
+      CUDA_VISIBLE_DEVICES: "0"
+      OLLAMA_CONTEXT_LENGTH: "4096"
+
+benchmark:
+  type: manual

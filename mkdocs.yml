@@ -68,6 +68,7 @@ nav:
   - Write a Recipe:
       - Recipe Guide: config-reference.md
       - Engines: engines.md
+      - Custom Engine: custom-engine.md
       - Topology and Placement: topology.md
       - Frontends:
           - Frontends and Dynamo: frontends.md

@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeVar
 
 if TYPE_CHECKING:
     from srtctl.backends.base import WorkerMode
-    from srtctl.core.health import WorkerHealthResult
+    from srtctl.core.health import ReadinessProbe, WorkerHealthResult
     from srtctl.core.processes import ManagedProcess
     from srtctl.core.runtime import RuntimeContext
     from srtctl.core.topology import Process
@@ -66,6 +66,9 @@ class Frontend(ABC):
 
     #: Whether ``frontend.epp_config`` configures this frontend; ``_validate_frontend`` rejects it otherwise.
     accepts_epp_config: ClassVar[bool] = False
+
+    #: Whether ``frontend.readiness`` selects this frontend's probe; ``_validate_frontend`` rejects it otherwise.
+    accepts_readiness: ClassVar[bool] = False
 
     #: Role that accepts the public request's model name; None uses decode/agg/prefill order.
     model_name_role: ClassVar[str | None] = None
@@ -123,16 +126,15 @@ class Frontend(ABC):
         """
         raise NotImplementedError
 
-    #: Path where this frontend's router (or its direct endpoint) serves Prometheus metrics.
-    metrics_path: ClassVar[str] = "/metrics"
+    #: Frontend Prometheus path; None when only the worker supplies metrics.
+    metrics_path: ClassVar[str | None] = "/metrics"
 
     def worker_metrics_path(self, backend: Any, mode: "WorkerMode") -> str | None:
         """Path a worker of ``mode`` serves Prometheus metrics at on ``worker_metrics_port``.
 
-        A direct worker is the engine's own server, so ``backend.prometheus_metrics_path``,
-        or ``backend.grpc_metrics_path`` when the mode's workers serve gRPC.
+        The backend resolves the effective path, including transport and metrics opt-out.
         """
-        return backend.grpc_metrics_path if backend.is_grpc_mode(mode) else backend.prometheus_metrics_path
+        return backend.get_metrics_path(mode)
 
     @abstractmethod
     def worker_metrics_port(self, process: "Process", runtime: "RuntimeContext") -> int | None:
@@ -199,6 +201,24 @@ class Frontend(ABC):
         vLLM Router in discovery mode).
         """
         raise NotImplementedError
+
+    def before_workers(self, config: Any, runtime: "RuntimeContext") -> None:  # noqa: B027 - optional hook
+        """Prepare the run on the orchestrator before any worker starts."""
+
+    def readiness_probe(
+        self,
+        config: Any,
+        runtime: "RuntimeContext",
+        processes: list["Process"],
+        stop_event: "threading.Event | None" = None,
+    ) -> "ReadinessProbe | None":
+        """A readiness check bound to this run, or ``None`` when ``probe_ready`` is all there is.
+
+        For a frontend whose check needs more than the endpoint's address: the run's
+        log directory, or ``stop_event`` to abandon a long request. ``wait_for_model``
+        then calls it instead of ``probe_ready``, under the same contract.
+        """
+        return None
 
     def validate(self, config: Any) -> None:  # noqa: B027 - optional recipe validation hook
         """Recipe-level rules for this frontend.

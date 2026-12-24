@@ -32,6 +32,7 @@ from typing import Any, NoReturn, cast
 import yaml
 from marshmallow import ValidationError
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.syntax import Syntax
@@ -81,9 +82,10 @@ from srtctl.core.launcher import get_launcher
 from srtctl.core.lockfile import load_lockfile_fingerprints
 from srtctl.core.log_spool import SYNC_INTERVAL_SECONDS as SPOOL_SYNC_INTERVAL_SECONDS
 from srtctl.core.runtime import Nodes, resolve_local_model_mount, resolve_model_path
-from srtctl.core.schema import SrtConfig, installs_dynamo
+from srtctl.core.schema import CustomReadinessConfig, SrtConfig, installs_dynamo
 from srtctl.core.status import create_job_record
 from srtctl.core.validation import preflight_config_variants
+from srtctl.frontends import FRONTEND_NONE, get_frontend
 from srtctl.frontends.dynamo import router_policy_config_path
 from srtctl.launch_plan import LAUNCH_PLAN_FILENAME, write_launch_plan
 from srtctl.ports import FRONTEND_PUBLIC_PORT, MOONCAKE_MASTER_PORT
@@ -317,6 +319,24 @@ def show_config_details(config: SrtConfig) -> None:
     if config.role_backends or config.role_containers:
         for role, backend in config.active_role_backends():
             console.print(f"{role}: engine={backend.type}, container={config.worker_container_for_role(role)}")
+
+    launch_settings = [
+        (role, key, value)
+        for role, backend in config.active_role_backends()
+        for key, value in backend.launch_settings().items()
+    ]
+    if launch_settings:
+        settings = Table(title="Engine Launch Settings", show_lines=False, pad_edge=False)
+        settings.add_column("Role", style="dim")
+        settings.add_column("Setting", style="yellow")
+        settings.add_column("Value", style="white")
+        for role, key, value in launch_settings:
+            # A command may hold [brackets], which rich would read as markup.
+            settings.add_row(role, key, escape(value))
+        console.print(settings)
+    if config.frontend.type != FRONTEND_NONE and get_frontend(config.frontend.type).accepts_readiness:
+        readiness = config.frontend.readiness or CustomReadinessConfig()
+        console.print(f"Ready when: {escape(readiness.describe())}", crop=False)
 
     if config.frontend.type == "dynamo" and not config.dynamo.sidecar:
         from srtctl.backends.trtllm import TRTLLMBackend

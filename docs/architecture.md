@@ -354,6 +354,7 @@ Inherits `Backend` for TRTLLM with MPI-style launching. Its fields are the per-m
 src/srtctl/frontends/
 |-- __init__.py     # Exports Frontend
 |-- base.py         # Frontend definition
+|-- custom.py       # CustomFrontend (direct, readiness from the recipe)
 |-- dynamo.py       # DynamoFrontend (NATS/etcd)
 |-- sglang.py       # SGLangFrontend (direct router)
 |-- trtllm_serve.py # TRTLLMServeFrontend (disagg TRT-LLM orchestrator)
@@ -907,12 +908,14 @@ src/srtctl/
 |-- backends/                # Backend implementations
 |   |-- __init__.py          # Exports BackendConfig, backend classes
 |   |-- base.py              # Backend definition
+|   |-- custom.py            # CustomBackend (any server, from engine.command)
 |   |-- sglang.py            # SGLangBackend implementation
 |   |-- trtllm.py            # TRTLLMBackend implementation
 |
 |-- frontends/               # Frontend implementations
 |   |-- __init__.py          # Exports Frontend
 |   |-- base.py              # Frontend definition
+|   |-- custom.py            # CustomFrontend (direct, readiness from the recipe)
 |   |-- dynamo.py            # DynamoFrontend (NATS/etcd)
 |   |-- sglang.py            # SGLangFrontend (direct router)
 |   |-- trtllm_serve.py      # TRTLLMServeFrontend (disagg orchestrator)

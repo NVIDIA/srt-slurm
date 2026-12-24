@@ -19,11 +19,16 @@ fails at once instead of after the full timeout.
 
 from __future__ import annotations
 
+import contextlib
 import logging
+import os
 import re
+import signal
 import socket
+import subprocess
+import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -74,6 +79,50 @@ def probe_file(log_file: Path | None, path: str) -> bool:
         return (log_file.parent / path).is_file()
     except OSError:
         return False
+
+
+def probe_command(
+    command: Sequence[str],
+    env: Mapping[str, str],
+    *,
+    cwd: Path | None = None,
+    timeout: float = 60.0,
+    stop_event: threading.Event | None = None,
+) -> tuple[bool, str]:
+    """Run ``command`` on this host: whether it exited 0, and what happened.
+
+    ``env`` is added to this process's environment. The command and everything it
+    started are killed after ``timeout`` seconds or once ``stop_event`` is set.
+    """
+    try:
+        proc = subprocess.Popen(
+            list(command),
+            env={**os.environ, **env},
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            start_new_session=True,
+        )
+    except OSError as exc:
+        return False, f"could not start: {exc}"
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            output, _ = proc.communicate(timeout=0.2)
+            break
+        except subprocess.TimeoutExpired:
+            stopped = stop_event is not None and stop_event.is_set()
+            if not stopped and time.monotonic() < deadline:
+                continue
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.communicate()
+            return False, "killed: the run stopped" if stopped else f"killed after {timeout:g}s"
+    last_line = output.strip().rsplit("\n", 1)[-1][-200:]
+    return proc.returncode == 0, f"exit code {proc.returncode}" + (f": {last_line}" if last_line else "")
 
 
 def run_probe(probe: TcpProbe | HttpProbe | LogProbe | FileProbe, *, host: str, log_file: Path | None) -> bool:

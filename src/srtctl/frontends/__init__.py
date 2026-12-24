@@ -9,6 +9,7 @@ importing it from here is what makes ``frontend.type: <type>`` resolvable.
 ``list_frontend_types()`` is the registry, ``none`` included.
 
 Supported frontend types:
+- custom: Any single server that binds the public port, with a configurable readiness probe
 - dynamo: Dynamo frontend with NATS/etcd communication
 - dynamo-direct: Dynamo frontend dialing native SGLang gRPC engines itself (--direct)
 - infera: Infera router discovering self-registering SGLang workers through etcd
@@ -31,6 +32,7 @@ from srtctl.frontends.base import (
     list_frontend_types,
     register_frontend,
 )
+from srtctl.frontends.custom import CustomFrontend
 from srtctl.frontends.dynamic_frontend import DynamicFrontend
 from srtctl.frontends.dynamo import DynamoFrontend
 from srtctl.frontends.dynamo_direct import DynamoDirectFrontend
@@ -48,6 +50,7 @@ from srtctl.frontends.vllm_router import VLLMRouterFrontend
 __all__ = [
     "FRONTEND_NONE",
     "AtomeshFrontend",
+    "CustomFrontend",
     "DynamicFrontend",
     "DynamoDirectFrontend",
     "DynamoFrontend",

@@ -14,14 +14,17 @@ This module provides:
 """
 
 import logging
+import queue
 import socket
 import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypeAlias
 
 import requests
+
+from srtctl.core.ip_utils import url_host
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +44,10 @@ class WorkerHealthResult:
     prefill_expected: int = 0
     decode_ready: int = 0
     decode_expected: int = 0
+
+
+# One readiness check of the endpoint at (host, port). Raises requests.RequestException while it is unreachable.
+ReadinessProbe: TypeAlias = Callable[[str, int], WorkerHealthResult]
 
 
 # ============================================================================
@@ -265,6 +272,77 @@ def probe_direct_server(host: str, port: int) -> WorkerHealthResult:
     return check_vllm_health(host, port, health_url)
 
 
+def probe_openai_server(
+    host: str,
+    port: int,
+    choose_model: Callable[[list[str]], str],
+    *,
+    smoke_prompt: bool,
+    generation_timeout: float,
+    stop_event: threading.Event | None = None,
+) -> WorkerHealthResult:
+    """Readiness of an OpenAI-compatible server that may have no ``/health``, or one that answers too early.
+
+    ``/v1/models`` must list a model. With ``smoke_prompt``, the model ``choose_model``
+    picks from the listed IDs must also generate one token. Connection errors propagate.
+    """
+    base_url = f"http://{url_host(host)}:{port}"
+    response = requests.get(f"{base_url}/v1/models", timeout=5.0)
+    if response.status_code != 200:
+        return WorkerHealthResult(ready=False, message=f"/v1/models returned HTTP {response.status_code}")
+    try:
+        entries = response.json()["data"] or []  # some servers answer null until a model exists
+        models = [entry["id"] for entry in entries]
+    except (ValueError, KeyError, TypeError):
+        return WorkerHealthResult(ready=False, message="/v1/models did not return an OpenAI model list")
+    if not models:
+        return WorkerHealthResult(ready=False, message="/v1/models lists no models yet")
+    model = choose_model(models)
+    if not smoke_prompt:
+        return WorkerHealthResult(ready=True, message=f"OpenAI server ready at {base_url}; it lists {models}")
+
+    payload = {"model": model, "messages": [{"role": "user", "content": "Hi"}], "max_tokens": 1, "stream": False}
+    completion = _post_until_stopped(f"{base_url}/v1/chat/completions", payload, generation_timeout, stop_event)
+    if completion is None:
+        return WorkerHealthResult(ready=False, message="the one-token chat completion was abandoned: the run stopped")
+    if completion.status_code != 200:
+        return WorkerHealthResult(
+            ready=False,
+            message=f"a one-token chat completion with model {model!r} returned HTTP {completion.status_code}: "
+            f"{completion.text[:200]}",
+        )
+    return WorkerHealthResult(ready=True, message=f"OpenAI server ready at {base_url}; model {model!r} generates")
+
+
+def _post_until_stopped(
+    url: str, payload: dict[str, Any], timeout: float, stop_event: threading.Event | None
+) -> requests.Response | None:
+    """POST ``payload``; None as soon as ``stop_event`` is set.
+
+    The first request can take as long as loading the weights, so a short timeout would
+    keep cancelling the load it waits for. The request runs on a daemon thread, which
+    neither delays an abort nor holds up the orchestrator's exit.
+    """
+    outcome: queue.Queue[requests.Response | Exception] = queue.Queue()
+
+    def post() -> None:
+        try:
+            outcome.put(requests.post(url, json=payload, timeout=(5.0, timeout)))
+        except Exception as exc:  # noqa: BLE001 - re-raised by the waiting thread
+            outcome.put(exc)
+
+    threading.Thread(target=post, name="readiness-smoke-prompt", daemon=True).start()
+    while not (stop_event is not None and stop_event.is_set()):
+        try:
+            result = outcome.get(timeout=0.2)
+        except queue.Empty:
+            continue
+        if isinstance(result, Exception):
+            raise result
+        return result
+    return None
+
+
 def wait_for_port(
     host: str,
     port: int,
@@ -478,6 +556,7 @@ def wait_for_model(
     *,
     config: Any,
     abort_when: Callable[[], str | None] | None = None,
+    probe: ReadinessProbe | None = None,
 ) -> bool:
     """Wait for the public endpoint to report every expected worker.
 
@@ -501,6 +580,7 @@ def wait_for_model(
         abort_when: Asked before every poll; a non-empty string is the reason the
             wait is pointless (a worker that already exited, say) and ends it with
             False at once instead of at ``timeout``
+        probe: ``Frontend.readiness_probe`` of this run, called instead of ``frontend.probe_ready``
 
     Returns:
         True if model is ready with expected workers, False if timeout/aborted
@@ -540,7 +620,10 @@ def wait_for_model(
             return False
 
         try:
-            result = frontend.probe_ready(host, port, n_prefill, n_decode, config)
+            if probe is not None:
+                result = probe(host, port)
+            else:
+                result = frontend.probe_ready(host, port, n_prefill, n_decode, config)
             if result.ready:
                 logger.info(result.message)
                 return True
