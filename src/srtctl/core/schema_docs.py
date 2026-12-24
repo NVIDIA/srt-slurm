@@ -747,6 +747,7 @@ def _json_type(annotation: Any, defs: dict[str, Any]) -> dict[str, Any]:
 _JSON_SHORTHANDS: dict[tuple[str, str], dict[str, Any]] = {
     ("RoleConfig", "restart"): {"enum": ["never", "on-failure", "always"]},
     ("ServiceConfig", "metrics"): {"$ref": "#/$defs/ServiceMetricsConfig"},
+    ("RuntimeConfig", "archives"): {"$ref": "#/$defs/ArchiveAsset"},
 }
 
 

@@ -27,9 +27,12 @@ from collections.abc import Sequence
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .ip_utils import get_node_ip
+
+if TYPE_CHECKING:
+    from .schema import RuntimeConfig
 
 logger = logging.getLogger(__name__)
 
@@ -639,6 +642,7 @@ def start_srun_process(
     cpu_bind: str | None = None,
     het_group: int | None = None,
     step_name: str | None = None,
+    runtime: "RuntimeConfig | None" = None,
 ) -> subprocess.Popen:
     """Start a process through the selected launcher (``srun`` by default; see ``core/launcher.py``).
 
@@ -680,6 +684,8 @@ def start_srun_process(
         mpi: MPI type (e.g., "pmix" for TRTLLM)
         oversubscribe: Use --oversubscribe flag (for MPI jobs)
         cpu_bind: CPU binding mode (e.g., "verbose,none" for TRTLLM)
+        runtime: What this launch runs from under ``launcher: host`` (default: the job's
+            ``runtime:``). Launchers that run container images ignore it.
 
     Returns:
         subprocess.Popen object for the srun process
@@ -723,6 +729,7 @@ def start_srun_process(
             cpu_bind=cpu_bind,
             het_group=het_group,
             step_name=step_name,
+            runtime=runtime,
         )
     )
 

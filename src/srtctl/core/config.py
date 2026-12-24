@@ -17,7 +17,7 @@ import os
 import re
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from ruamel.yaml.comments import CommentedMap
@@ -25,6 +25,7 @@ from ruamel.yaml.comments import CommentedMap
 from srtctl.contract.failures import InvocationError, RecipeInvalidError, UnsupportedRecipeSchemaError
 from srtctl.ports import validate_port_bases
 
+from .host_lease import ALLOW_SHARED_ENV
 from .lockfile import verify_lock_integrity
 from .roles import ROLE_NAMES
 from .schema import ClusterConfig, SrtConfig
@@ -315,7 +316,7 @@ def resolve_config_with_defaults(user_config: dict[str, Any], cluster_config: di
     ):
         telemetry["nvswitch_exporter"] = copy.deepcopy(cluster_nvswitch_exporter)
 
-    # Resolve every container alias in one pass (model.container,
+    # Resolve every container alias in one pass (runtime.container, model.container,
     # frontend.container_image / nginx_container, benchmark.container_image,
     # exporter images, mooncake_kv_store.container, services, ...).
     containers = cluster_config.get("containers")
@@ -745,6 +746,19 @@ def get_srtslurm_setting(key: str, default: Any = None) -> Any:
 def cluster_port_bases() -> dict[str, int]:
     """srtslurm.yaml ``port_bases`` as ``NodePortAllocator`` bases; empty when unset, ``ValueError`` when invalid."""
     return validate_port_bases(get_srtslurm_setting("port_bases") or {})
+
+
+def cluster_host_isolation() -> Literal["inherit", "strict"]:
+    """``host_isolation`` of srtslurm.yaml. A job reads it once, into ``RuntimeContext.host_isolation``."""
+    return get_srtslurm_setting("host_isolation", "strict")
+
+
+def cluster_host_exclusive() -> bool:
+    """``host_exclusive`` of srtslurm.yaml, unless ``srtctl apply --shared-host`` lifted it for this run.
+
+    A job reads it once, into ``RuntimeContext.host_exclusive``.
+    """
+    return bool(get_srtslurm_setting("host_exclusive", True)) and os.environ.get(ALLOW_SHARED_ENV) != "1"
 
 
 def git_clone_command_prefix() -> list[str]:

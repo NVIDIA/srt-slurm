@@ -64,6 +64,7 @@ from srtctl.core.git_state import (
     git_snapshot_sources_from_extra_mounts,
     write_git_state_snapshot,
 )
+from srtctl.core.host_lease import ALLOW_SHARED_ENV
 from srtctl.core.image_bake import (
     DEFAULT_TIME_LIMIT as BAKE_DEFAULT_TIME_LIMIT,
 )
@@ -275,6 +276,29 @@ def _metrics_suffix(service) -> str:
     return " metrics=" + ",".join(parts)
 
 
+def _show_runtime(config: SrtConfig) -> None:
+    """What `runtime:` and `benchmark.runtime` install for `launcher: host`, and where from the cache it runs."""
+    from srtctl.core.provision import expected_prefix, find_provisioner
+
+    blocks = {"runtime": config.runtime, "benchmark.runtime": config.benchmark.runtime}
+    lines = []
+    for name, spec in blocks.items():
+        if spec is None or (provisioner := find_provisioner(spec)) is None:
+            continue
+        prefix, state = expected_prefix(spec)
+        lifetime = "cached" if spec.cache else "this job only"
+        lines.append(f"{name}: {provisioner.source} ({lifetime}): {provisioner.summary(spec)}")
+        lines.append(f"  {prefix} ({state})" if prefix else f"  {state}")
+        if spec.binaries:
+            lines.append(f"  must provide: {', '.join(spec.binaries)}")
+        lines.extend(f"  NOTE: {note}" for note in provisioner.notes(spec))
+    if not lines:
+        return
+    if get_launcher().uses_container_images:
+        lines.append(f"Not used: launcher: {get_launcher().name} runs the container image")
+    console.print(Panel(Text("\n".join(lines)), title="Host Runtime", border_style="cyan"))
+
+
 def show_config_details(config: SrtConfig) -> None:
     """Display container mounts and environment variables for dry-run verification.
 
@@ -282,7 +306,10 @@ def show_config_details(config: SrtConfig) -> None:
     environment variables (global and backend per-mode) so users can verify their
     config is correct before submitting.
     """
-    console.print(f"Launcher: {get_launcher().name}")
+    launcher = get_launcher()
+    console.print(f"Launcher: {launcher.name}")
+    for line in launcher.describe():
+        console.print(line, crop=False, soft_wrap=True, markup=False)
     if config.output.spool_dir is None:
         console.print("Step logs: written into the log directory directly", crop=False)
     else:
@@ -588,6 +615,8 @@ def show_config_details(config: SrtConfig) -> None:
                 "outlives this allocation and is inherited by the next job on these nodes."
             )
 
+    _show_runtime(config)
+
     # --- Chaos fault injection (runs concurrently alongside the benchmark) ---
     if config.chaos.enabled:
         chaos_table = Table(title="Chaos Fault Injection", show_lines=False, pad_edge=False)
@@ -773,7 +802,7 @@ def show_config_details(config: SrtConfig) -> None:
 
     show_extensions = (
         config.benchmark.type == "custom"
-        or config.benchmark.container_image
+        or config.benchmark.effective_container
         or config.benchmark.target_service is not None
         or config.observability.enabled
         or config.observability.tachometer.enabled
@@ -802,8 +831,8 @@ def show_config_details(config: SrtConfig) -> None:
         # benchmarks like AIME (run via type: custom + the NeMo Skills container)
         # need this visible at submit time so operators can verify the alias
         # resolved to the expected sqsh / URI.
-        if config.benchmark.container_image:
-            details.add_row("benchmark", "container_image", config.benchmark.container_image)
+        if config.benchmark.effective_container:
+            details.add_row("benchmark", "container_image", config.benchmark.effective_container)
 
         profiling = config.profiling
         # Other extensions can enable this section without enabling profiling.
@@ -1157,7 +1186,7 @@ def generate_minimal_sbatch_script(
     timestamp = datetime.now(tz=timezone.utc).strftime("%Y%m%d_%H%M%S")
 
     # Resolve container image path (expand aliases from srtslurm.yaml)
-    container_image = os.path.expandvars(config.model.container) if config.model.container else "none"
+    container_image = os.path.expandvars(config.effective_container or "none")
 
     job_name = get_job_name(config)
     config_environment = config.dynamo.get_wheel_environment()
@@ -1196,7 +1225,7 @@ def _print_running_summary(config: SrtConfig, console: Console, *, serve_only: b
     console.print()
     console.print("[bold]Running:[/]")
     console.print(f"  Model:     {config.model.path}")
-    console.print(f"  Container: {config.model.container or 'none'}")
+    console.print(f"  Container: {config.effective_container or 'none'}")
     worker_counts = {
         "prefill": config.topology.num_prefill,
         "decode": config.topology.num_decode,
@@ -1204,7 +1233,7 @@ def _print_running_summary(config: SrtConfig, console: Console, *, serve_only: b
     }
     for mode, count in worker_counts.items():
         image = config.worker_container_for_role(mode)
-        if count and (image != config.model.container or config.role_backends):
+        if count and (image != config.effective_container or config.role_backends):
             console.print(f"  {mode.capitalize()}: {config.backend_for_role(mode).type} in {image or 'no container'}")
     console.print(f"  Backend:   {config.backend_type}")
     if serve_only:
@@ -1522,7 +1551,7 @@ def submit_with_orchestrator(
         try:
             job_id = launcher.submit(Path(script_path))
         except SrtFailure as e:
-            console.print(f"[bold red]❌ sbatch failed:[/] {e.cause.message if e.cause else e.message}")
+            console.print(f"[bold red]❌ Submission failed:[/] {e.cause.message if e.cause else e.message}")
             keep_script = True
             raise
         job_output_dir = output_base / job_id
@@ -1553,7 +1582,7 @@ def submit_with_orchestrator(
             # Model info
             "model": {
                 "path": config.model.path,
-                "container": config.model.container,
+                "container": config.effective_container,
                 "precision": config.model.precision,
             },
             # Resource allocation
@@ -2022,9 +2051,10 @@ def materialize_config_path(config_path: Path, overrides: Sequence[Any] = (), *,
     Overrides are applied to the raw document (comments preserved) before any
     reader sees it, so they take effect identically for plain, sweep, and
     override-format files and end up in the config.yaml copied into the job
-    output directory. With ``pin_sources`` (submit only), every ``source.rev``
-    that is not already a commit is resolved with ``git ls-remote`` and recorded
-    as ``source.sha`` in that same document, so the job builds exactly the
+    output directory. With ``pin_sources`` (submit only), every ``source.rev``,
+    and every ``runtime.rev`` under a launcher that builds ``runtime:``, that
+    is not already a full commit SHA is resolved with ``git ls-remote`` and recorded as
+    ``sha`` beside it in that same document, so the job builds exactly the
     commit the lockfile names. The source file is never modified.
     """
     from_stdin = str(config_path) in {"-", "/dev/stdin"}
@@ -2057,10 +2087,13 @@ def materialize_config_path(config_path: Path, overrides: Sequence[Any] = (), *,
             for entry in applied:
                 logger.info("Applied override: %s", entry)
             changed = True
-        if pin_sources and "source" in payload:
+        if pin_sources and ("source" in payload or "runtime" in payload):
             from srtctl.core.source import pin_source_revs
 
-            pinned = pin_source_revs(document)
+            # An image holds the software where the launcher runs one, and `runtime.git` is not built.
+            pin_runtime = "runtime" in payload and not get_launcher().uses_container_images
+            with reraise_as(FailureCode.RECIPE_INVALID, *_RECIPE_ERRORS):
+                pinned = pin_source_revs(document, pin_runtime=pin_runtime)
             for entry in pinned:
                 logger.info("Pinned source: %s", entry)
             _pinned_sources.extend(pinned)
@@ -2402,6 +2435,12 @@ def build_parser() -> argparse.ArgumentParser:
         )
     )
 
+    from srtctl.cli.runtime import add_commands as add_runtime_commands
+
+    add_runtime_commands(
+        subparsers.add_parser("runtime", help="List, inspect and delete what runtime: blocks installed on this machine")
+    )
+
     def add_override_args(p):
         p.add_argument(
             "--set",
@@ -2483,11 +2522,21 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         dest="no_preflight",
         help=(
-            "Skip the pre-submit model.path / model.container / telemetry filesystem "
+            "Skip the pre-submit model.path / container image / telemetry filesystem "
             "checks. Useful when those paths only exist on compute nodes (e.g. node-local "
             "NVMe like /scratch/models/...) and not on the node invoking srtctl. The "
             "framework itself will still fail loudly at runtime if a path is genuinely "
             "missing on the compute node."
+        ),
+    )
+
+    apply_parser.add_argument(
+        "--shared-host",
+        action="store_true",
+        help=(
+            "launcher: host: start even though another host job is running on this machine "
+            "(the same as host_exclusive: false in srtslurm.yaml, for this run). Its ports must still be free, and "
+            "while it runs, jobs without this flag are refused."
         ),
     )
 
@@ -2514,7 +2563,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-preflight",
         action="store_true",
         dest="no_preflight",
-        help="Skip the pre-render model.path / model.container / telemetry filesystem checks.",
+        help="Skip the pre-render model.path / container image / telemetry filesystem checks.",
     )
 
     preflight_parser = subparsers.add_parser(
@@ -2760,9 +2809,14 @@ def main():
     """Run the CLI; on every exit path restore the console and reset the report to an inactive one."""
     global console, _report
     original_console = console
+    allow_shared = os.environ.get(ALLOW_SHARED_ENV)
     try:
         _run()
     finally:
+        if allow_shared is None:
+            os.environ.pop(ALLOW_SHARED_ENV, None)
+        else:
+            os.environ[ALLOW_SHARED_ENV] = allow_shared
         console = original_console
         _report = ApplyReport()
 
@@ -2783,6 +2837,14 @@ def _run():
         from srtctl.dsight.cli import run as run_dashboard
 
         raise SystemExit(run_dashboard(args))
+
+    if args.command == "runtime":
+        from srtctl.cli.runtime import run as run_runtime
+
+        raise SystemExit(run_runtime(args))
+
+    if getattr(args, "shared_host", False):
+        os.environ[ALLOW_SHARED_ENV] = "1"  # the launcher, the job script and the orchestrator read it
 
     json_mode = bool(getattr(args, "json_output", False))
     render_dir: Path | None = getattr(args, "render_dir", None)
@@ -3038,7 +3100,7 @@ def _run():
                     icon = "[green]✓[/]" if result.ok else "[red]✗[/]"
                     console.print(f"{icon} {result.variant}")
                     console.print(f"  model.path: {result.model.message}")
-                    console.print(f"  model.container: {result.container.message}")
+                    console.print(f"  {result.container.field}: {result.container.message}")
                 if any(not result.ok for result in results):
                     raise ValueError(
                         _format_preflight_error(

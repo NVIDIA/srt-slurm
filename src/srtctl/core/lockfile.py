@@ -11,6 +11,7 @@ It captures everything needed to understand and reproduce a run:
 - lock.slurm: where and how the job ran (job ID, cluster, nodes)
 - lock.resolved: what aliases mapped to (local paths)
 - lock.verification: identity checks (did runtime match declarations?)
+- lock.runtime: what a `runtime:` block installed for `launcher: host` (hashes, versions)
 - lock.fingerprints: per-worker runtime environment (GPU, frameworks, packages)
 - lock.results: benchmark metrics (throughput, latency)
 
@@ -34,6 +35,7 @@ from typing import TYPE_CHECKING, Any
 import yaml
 
 from srtctl.core.fingerprint import load_fingerprint
+from srtctl.core.provision import load_job_runtime
 from srtctl.core.resource_snapshot import load_resource_snapshot
 from srtctl.core.supervisor import load_worker_restarts
 
@@ -189,7 +191,7 @@ def build_lock_section(
     # Record what aliases resolved to
     resolved = {
         "model_path": config.model.path,
-        "container_path": config.model.container,
+        "container_path": config.effective_container,
     }
     if resolved_log_dir:
         resolved["log_dir"] = str(resolved_log_dir)
@@ -207,6 +209,9 @@ def build_lock_section(
         lock["fingerprints"] = worker_fingerprints
     if resolved_log_dir and (resource_snapshot := load_resource_snapshot(resolved_log_dir)):
         lock["resource_snapshot"] = resource_snapshot
+    # What `launcher: host` ran from in place of a container image.
+    if resolved_log_dir and (installed := load_job_runtime(resolved_log_dir)):
+        lock["runtime"] = installed
     # A result produced through worker relaunches is a different result; say so.
     if resolved_log_dir and (worker_restarts := load_worker_restarts(resolved_log_dir)):
         lock["worker_restarts"] = worker_restarts

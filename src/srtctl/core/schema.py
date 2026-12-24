@@ -37,7 +37,7 @@ from typing import (
 )
 
 import yaml
-from marshmallow import Schema, ValidationError, fields, validate
+from marshmallow import Schema, ValidationError, fields, pre_load, validate
 from marshmallow_dataclass import dataclass
 
 from srtctl.backends import (
@@ -350,7 +350,7 @@ class PostEvalConfig:
             the placeholders ``{endpoint}`` (the frontend URL) and
             ``{infmax_workspace}`` (the InferenceMAX workspace mount). Not
             shell-interpreted; wrap in ``bash -lc`` yourself if you need a shell.
-        container_image: Image the eval process runs in; unset uses ``model.container``.
+        container_image: Image the eval process runs in; unset uses the job's image.
     """
 
     passthrough_env: list[str] = field(default_factory=list)
@@ -817,6 +817,14 @@ class ClusterConfig:
     # on a shared or partly faulty machine. Docker renumbers the listed devices from 0, so the per-worker
     # `CUDA_VISIBLE_DEVICES` masks the orchestrator computes stay valid.
     docker_gpus: str | None = None
+    # What a process under `launcher: host` inherits from this machine. `strict`: an allowlist of variables, the
+    # recipe's `runtime:` installation first on a system-only PATH, and a private HOME, XDG directories and TMPDIR
+    # per run. `inherit`: the environment and PATH of the shell that ran `srtctl apply`.
+    host_isolation: Literal["inherit", "strict"] = "strict"
+    # Under `launcher: host`, refuse a job while another host job of yours is running on this machine.
+    # `false`, or `srtctl apply --shared-host` for one run, starts it anyway; an exclusive job is
+    # then refused until it ends.
+    host_exclusive: bool = True
 
     Schema: ClassVar[type[Schema]] = Schema
 
@@ -1046,7 +1054,8 @@ class ModelConfig:
     precision: str
     # Container image (`.sqsh` path or registry URI), or a `containers` alias from srtslurm.yaml. Required under
     # `launcher: slurm` and `launcher: docker`, which run every step in it; optional under `launcher: host`, which
-    # runs no containers and ignores it. A blank value is the same as leaving it out.
+    # runs no containers and ignores it. A blank value is the same as leaving it out. The older spelling of
+    # `runtime.container`: either one is enough, and when both are set they must agree.
     container: str | None = None
     # Optional: stage the model from shared storage to this node-local dir
     # before workers start (e.g. "/raid/scratch/models"). None = use path directly.
@@ -1234,7 +1243,7 @@ class RoleConfig(RoleSettings):
     # `engine` is declared; the two forms cannot be mixed, and role engines do not inherit
     # options from each other.
     engine: Annotated[BackendConfig | None, BackendConfigField(allow_none=True, reject_per_role_keys=True)] = None
-    # Optional role image; accepts cluster container aliases. Defaults to `model.container`.
+    # Optional role image; accepts cluster container aliases. Defaults to the job's image (`runtime.container`).
     container: str | None = None
     # `true` for the default ZMQ publisher, or a mapping with `publisher` / `topic`.
     kv_events: bool | dict[str, Any] | None = None
@@ -1564,6 +1573,112 @@ class PlacementConfig:
 
 
 @dataclass(frozen=True)
+class ArchiveAsset:
+    """One pinned release archive of a ``runtime:`` block.
+
+    Attributes:
+        url: Where to download it: ``https://``, ``http://`` or ``file://``. Tar (gz, bz2, xz) and zip archives.
+        sha256: SHA-256 of the archive file. Checked before anything is extracted.
+    """
+
+    url: str
+    sha256: str
+
+    Schema: ClassVar[builtins.type[Schema]] = Schema
+
+    def __post_init__(self) -> None:
+        from srtctl.core.provision import check_archive
+
+        check_archive(self.url, self.sha256, where="runtime.archives[]")
+
+
+class _RuntimeSchema(Schema):
+    """``archives: {url: .., sha256: ..}`` is sugar for a one-archive list."""
+
+    @pre_load
+    def _archives_as_list(self, data, **kwargs):
+        if isinstance(data, dict) and isinstance(data.get("archives"), dict):
+            data = {**data, "archives": [data["archives"]]}
+        return data
+
+
+@dataclass(frozen=True, base_schema=_RuntimeSchema)
+class RuntimeConfig:
+    """The software a job's processes run from: a container image, a host installation, or one of each.
+
+    ``launcher: slurm`` and ``launcher: docker`` run ``container``. ``launcher: host`` installs from at most one of
+    ``archives``, ``packages``, ``git`` (with ``build_command``) or a ``build_command`` alone, and caches the result
+    by the hash of what the block pins. A recipe with both runs under every launcher. See docs/cluster-config.md.
+
+    Attributes:
+        container: Container image (``.sqsh`` path, registry URI or ``containers`` alias) for ``launcher: slurm`` and
+            ``launcher: docker``. At the top level the same setting as ``model.container``, in ``benchmark.runtime``
+            the same as ``benchmark.container_image``; when both spellings are set they must agree.
+        archives: Prebuilt release archives, installed in order into one ``bin/`` and ``lib/``, such as an engine and
+            the CUDA libraries published next to it. A single ``{url, sha256}`` mapping is a list of one.
+        packages: Python packages for a virtualenv of their own, installed with ``uv``: pinned requirements
+            (``vllm==0.11.0``), wheel files on this machine (a path or ``name @ file:///...``),
+            ``name @ https://...#sha256=<digest>``, or ``name @ git+https://...@<commit>``.
+        python: Python version of the ``packages`` virtualenv, e.g. ``3.12``. Unset uses the one ``uv`` picks.
+        index_url: Package index for ``packages`` instead of PyPI.
+        extra_index_url: Package index for ``packages`` searched before ``index_url``.
+        git: Git repository to clone and build with ``build_command``.
+        rev: Immutable ref of ``git``: a commit SHA, a tag, or ``refs/pull/<n>/head``. Branch names are rejected.
+        sha: The commit ``rev`` resolved to. Filled in by ``srtctl apply`` at submit time.
+        path: Subdirectory of the clone to run ``build_command`` in.
+        patches: Patch files applied to the clone in order with ``git apply``. Relative paths start at the
+            srt-slurm checkout.
+        build_command: What installs into ``$SRT_PREFIX`` (``bin/``, ``lib/``): a string run by bash, or an argv list
+            run without a shell. With ``git`` it runs in the clone. Alone it is any installer (``pixi``, ``brew``, a
+            vendor script) and runs in a scratch directory; the scripts of the srt-slurm checkout it names are there
+            under the same relative path, and their contents are part of the cache ID.
+        cache: ``true`` keeps the installation, read-only, for later jobs; ``false`` builds a writable one in the
+            job's scratch directory and deletes it with the job.
+        binaries: Commands the installation must provide in its ``bin/``; the job fails before it starts anything
+            when one is missing. Unset checks for the engine's own command where the engine has a known one.
+    """
+
+    container: str | None = None
+    archives: list[ArchiveAsset] = field(default_factory=list)
+    packages: list[str] = field(default_factory=list)
+    python: str | None = None
+    index_url: str | None = None
+    extra_index_url: str | None = None
+    git: str | None = None
+    rev: str | None = None
+    sha: str | None = None
+    path: str | None = None
+    patches: list[str] = field(default_factory=list)
+    build_command: str | list[str] | None = None
+    cache: bool = True
+    binaries: list[str] = field(default_factory=list)
+
+    Schema: ClassVar[builtins.type[Schema]] = Schema
+
+    def __post_init__(self) -> None:
+        from srtctl.core.provision import check_runtime
+
+        if self.container is not None and not self.container.strip():
+            object.__setattr__(self, "container", None)
+        check_runtime(self)
+
+    @property
+    def installs(self) -> bool:
+        """Whether ``launcher: host`` has something to install; False for a block that only names an image."""
+        from srtctl.core.provision import find_provisioner
+
+        return find_provisioner(self) is not None
+
+
+def _one_container(first: tuple[str, str | None], second: tuple[str, str | None]) -> str | None:
+    """The image two spellings of one setting name; each is ``(dotted key, value)``, and they must agree."""
+    named = {value: key for key, value in (second, first) if value}
+    if len(named) > 1:
+        raise ValidationError(f"{first[0]} ({first[1]}) and {second[0]} ({second[1]}) name different images; keep one")
+    return next(iter(named), None)
+
+
+@dataclass(frozen=True)
 class BenchmarkConfig:
     """Benchmark configuration."""
 
@@ -1645,8 +1760,12 @@ class BenchmarkConfig:
     # Render any parameters when generating the recipe. See
     # srtctl.benchmarks.custom.CustomBenchmarkRunner for details.
     command: str | None = None
-    # Image the benchmark client runs in (custom, agentperf); unset uses `model.container`.
+    # Image the benchmark client runs in (custom, agentperf); unset uses the job's image. The same setting as
+    # `benchmark.runtime.container`.
     container_image: str | None = None
+    # Software of the benchmark client: an installation of its own under `launcher: host`, and with `container`
+    # its image under the others. Unset uses the recipe's `runtime:`.
+    runtime: RuntimeConfig | None = None
     # Extra environment variables for the benchmark client (custom, agentperf). A value of $SRT_FRONTEND_URLS
     # or ${SRT_FRONTEND_URLS} resolves to the discovered endpoint list and requires frontend.load_balancer: client.
     env: dict[str, str] = field(default_factory=dict)
@@ -1662,6 +1781,14 @@ class BenchmarkConfig:
     # SA-Bench: optional SGLang /slow_down on decode workers (sglang frontend only; see benchmark_stage)
     slow_down_sleep_time: float | None = None  # forward_sleep_time (seconds); unset = feature off
     slow_down_wait_time: float | None = None  # seconds until POST clears slow_down; unset = feature off
+
+    @property
+    def effective_container(self) -> str | None:
+        """The client's own image: ``runtime.container``, or ``container_image``; None runs it in the job's."""
+        return _one_container(
+            ("benchmark.runtime.container", self.runtime.container if self.runtime else None),
+            ("benchmark.container_image", self.container_image),
+        )
 
     def get_concurrency_list(self) -> list[int]:
         if self.concurrencies is None:
@@ -3420,6 +3547,10 @@ class SrtConfig:
     # default_host_setup; a recipe that sets this block replaces that default.
     host_setup: HostSetupConfig = field(default_factory=HostSetupConfig)
 
+    # The software the engine, frontend and services run from: a container image for
+    # `launcher: slurm` and `docker`, an installation srtctl builds for `launcher: host`, or both.
+    runtime: RuntimeConfig | None = None
+
     # Concurrent fault injection timeline (kill/freeze/rolling_restart) run
     # alongside the benchmark; recorded in `chaos_events.json`. See docs/chaos.md.
     chaos: ChaosConfig = field(default_factory=ChaosConfig)
@@ -3461,6 +3592,11 @@ class SrtConfig:
                 raise ValueError("model.hf_snapshot_path must end with identity.model.revision (a pinned commit SHA)")
             if self.identity.model.repo and self.identity.model.repo != model_id:
                 raise ValueError("identity.model.repo must match model.path when model.hf_snapshot_path is set")
+        # Reading them rejects two different images, which only a second spelling can name.
+        if self.runtime is not None:
+            _ = self.effective_container
+        if self.benchmark.runtime is not None:
+            _ = self.benchmark.effective_container
         self._validate_roles()
         _ = self.backend  # bind the roles onto the engine now, so a bad role setting fails at load
         self._validate_role_backends()
@@ -3513,6 +3649,14 @@ class SrtConfig:
         return _bind_roles(self.engine if self.engine is not None else SGLangBackend(), self.roles)
 
     @property
+    def effective_container(self) -> str | None:
+        """The job's image: ``runtime.container``, or ``model.container``, its older spelling; None when neither is set."""
+        return _one_container(
+            ("runtime.container", self.runtime.container if self.runtime else None),
+            ("model.container", self.model.container),
+        )
+
+    @property
     def role_containers(self) -> dict[str, str]:
         """Role images from ``roles.<role>.container``."""
         return {role: spec.container for role, spec in self.roles.items() if spec.container is not None}
@@ -3528,10 +3672,10 @@ class SrtConfig:
         return self.role_backends.get(role_name(mode), self.backend)
 
     def worker_container_for_role(self, mode: str) -> str | None:
-        """Role-specific worker image, or the shared model image; None when the recipe names neither."""
+        """Role-specific worker image, or the job's image; None when the recipe names neither."""
         from srtctl.core.worker_backends import role_name
 
-        named = self.role_containers.get(role_name(mode), self.model.container)
+        named = self.role_containers.get(role_name(mode), self.effective_container)
         if named is None:
             return None
         image = os.path.expandvars(named)
@@ -3916,6 +4060,10 @@ class SrtConfig:
             raise ValueError(
                 f"benchmark.type {btype!r} does not use {', '.join(stray)}; fields it accepts: "
                 f"{', '.join(sorted(accepted))}"
+            )
+        if self.benchmark.runtime and self.benchmark.runtime.container and "container_image" not in accepted:
+            raise ValueError(
+                f"benchmark.type {btype!r} runs in the job's own image and does not use benchmark.runtime.container"
             )
 
     def _validate_host_setup(self) -> None:

@@ -59,13 +59,13 @@ The keys are the port kinds of [Port Allocation Strategy](architecture.md#port-a
 
 **output_dir**: When set, job logs are written to `output_dir/{job_id}/logs` instead of `srtctl_root/outputs/{job_id}/logs`. Useful for CI/CD and ephemeral environments.
 
-**containers**: A map from alias to image path or registry URI. One resolver replaces image aliases in `model.container`, `roles.<role>.container`, frontend/benchmark images, exporter images and `services[].container`. Literal paths and registry URIs pass through untouched. Free-form maps (`environment`, `roles.<role>.env`, `roles.<role>.args`, `services[].env`, `container_mounts`) and the `identity` block are never rewritten.
+**containers**: A map from alias to image path or registry URI. One resolver replaces image aliases in `runtime.container`, `model.container`, `roles.<role>.container`, frontend/benchmark images, exporter images and `services[].container`. Literal paths and registry URIs pass through untouched. Free-form maps (`environment`, `roles.<role>.env`, `roles.<role>.args`, `services[].env`, `container_mounts`) and the `identity` block are never rewritten.
 
 **default_bash_preamble**: A shell snippet (e.g. `"ulimit -n 1048576 -s unlimited -u 1048576"`) prepended to every container srun launched by srtctl: workers, frontends, telemetry, benchmark, postprocess. Runs before per-call `bash_preamble` and the main command, so cluster-wide ulimits apply to everything downstream. Silently dropped for distroless containers (e.g. `prom/node-exporter`) that bypass the bash wrapper; a WARNING log is emitted in that case.
 
 **default_host_setup**: A [`host_setup`](runtime-env.md#host_setup) block applied to every job on the cluster, for node state that has to be set outside the container, such as locking GPU clocks. A recipe that sets its own `host_setup:` block replaces it entirely; `host_setup: {commands: []}` opts a single run out.
 
-**preflight**: `srtctl apply` normally stats `model.path`, `model.container` and the telemetry images on the submitting node before calling sbatch. On clusters where those live only on compute nodes (node-local NVMe such as `/raid/models`), that check can never pass from the login node; set `preflight: false` and every `apply` behaves as if `--no-preflight` had been passed, with an INFO line saying so. Paths are still resolved at runtime and the framework fails loudly on the compute node if one is genuinely missing. Under `launcher: host`, which runs no container images, `model.container` is optional: preflight still checks `model.path` and the topology, but neither requires `model.container` nor looks for the `model.container` or exporter image files, and the job does not require the image file to exist, so a recipe with no image, or one whose image exists only on a cluster, needs neither `preflight: false` nor `--no-preflight`. `slurm` and `docker` reject a recipe without `model.container` in preflight (`container-missing`), in `srtctl dry-run` and at job start.
+**preflight**: `srtctl apply` normally stats `model.path`, the image (`runtime.container` or `model.container`) and the telemetry images on the submitting node before calling sbatch. On clusters where those live only on compute nodes (node-local NVMe such as `/raid/models`), that check can never pass from the login node; set `preflight: false` and every `apply` behaves as if `--no-preflight` had been passed, with an INFO line saying so. Paths are still resolved at runtime and the framework fails loudly on the compute node if one is genuinely missing. Under `launcher: host`, which runs no container images, the image is optional: preflight still checks `model.path` and the topology, but neither requires an image nor looks for its file or those of the exporters, and the job does not require the image file to exist, so a recipe with no image, or one whose image exists only on a cluster, needs neither `preflight: false` nor `--no-preflight`. `slurm` and `docker` reject a recipe without one in preflight (`container-missing`), in `srtctl dry-run` and at job start.
 
 **nginx_raise_ulimit**: When set to `true` or `false`, this value is applied to jobs that omit `frontend.nginx_raise_ulimit` in the recipe. Use `true` on clusters where raising the nginx container's open-file limit is allowed; leave unset if each job should rely on the frontend default (`false`). A recipe that sets `frontend.nginx_raise_ulimit` always wins.
 
@@ -107,11 +107,13 @@ launcher: host
 | | `docker` | `host` |
 |---|---|---|
 | Process launch | `docker run ... <image> bash -c <wrapper>` | `bash -c <wrapper>` on this machine, in its own process group |
-| Image (`model.container`, `roles.<role>.container`, the exporter images under `observability.tachometer` and `telemetry`) | the container each process runs in | ignored (logged once), and neither preflight nor the job checks that an image file exists, so a Slurm recipe whose `.sqsh` is only on the cluster runs here unchanged. `model.container` can be left out, which makes the recipe `host`-only; one that names a Docker image (as `examples/host/` does) also runs under `docker` and `slurm`, while `docker` refuses a `.sqsh` |
-| Engine, benchmark client, tools | inside the image | on the `PATH` of the shell that ran `srtctl apply`, typically the engine installed in a virtualenv |
+| Image (`runtime.container` or its alias `model.container`, `roles.<role>.container`, the exporter images under `observability.tachometer` and `telemetry`) | the container each process runs in | ignored (logged once), and neither preflight nor the job checks that an image file exists, so a Slurm recipe whose `.sqsh` is only on the cluster runs here unchanged. `model.container` can be left out, which makes the recipe `host`-only; one that names a Docker image (as `examples/host/` does) also runs under `docker` and `slurm`, while `docker` refuses a `.sqsh` |
+| Engine, benchmark client, tools | inside the image | what the recipe's [`runtime:`](#runtime) block installs, then the system's `PATH`; with `host_isolation: inherit`, the `PATH` of the shell that ran `srtctl apply` |
+| Environment variables | the image's, plus what the recipe sets | an allowlist, plus what the recipe sets ([isolation](#isolation)) |
+| Other jobs on the machine | share it | refused while one runs, and a taken port stops the job ([lease and ports](#lease-and-ports)) |
 | Container mounts (`/logs`, `/model`, `/configs`, `extra_mount`, ...) | bind mounts | container paths in the command line, the exported environment and `container-workdir` are rewritten to the host directories behind them; mount options such as `:ro` are not enforced |
 | Graceful stop of a named step | `docker kill --signal=TERM` | `killpg` on the step's process group |
-| What a process leaves running when it exits | killed with the container | its process group is SIGKILLed; groups still running when the orchestrator finishes get SIGTERM, then SIGKILL. A child that moved to a session of its own (`setsid`) is outside the group, see below |
+| What a process leaves running when it exits | killed with the container | everything in its systemd scope is SIGKILLed, daemons included; without a systemd user manager, its process group is ([below](#stopping-processes)). Steps still running when the orchestrator finishes get SIGTERM, then SIGKILL |
 | Working directory | the image's `WORKDIR` (or `container-workdir`) | a private scratch directory for the job (or `container-workdir`, when it is a directory on this machine); srtctl's own host commands start in the checkout |
 | A binary that is not installed | the step fails | the process fails with exit 127 and `not found` in its log |
 | Node and address | this host, `127.0.0.1` | same |
@@ -120,18 +122,107 @@ Since nothing is mounted, the launcher rewrites each mount's container path to i
 
 A `srun_options: container-workdir` that names a directory only the image has, such as `/workspace`, does not stop the job: the process starts where it would without the option and the log says so once. For a container process that is the scratch directory, which is removed when the job ends, so mount a host directory at that path with `extra_mount` if the job writes relative paths there.
 
-Processes are stopped by process group, so a child that starts a session of its own with `setsid` is not signalled with its step and can outlive the job if its parent is killed before stopping it. srtctl's Nsight Systems wrapper (`src/srtctl/core/nsys_keepalive.py`) runs `nsys` and the profiled engine this way: it stops them itself on SIGTERM, but a SIGKILL of the wrapper leaves them running with their GPU memory. After a profiled run that was killed, check for leftovers with `nvidia-smi` or `ps`. A `custom` command or service that calls `setsid` or daemonizes needs the same care.
+##### Runtime
+
+`runtime:` names what a job runs from. `container` is the image for `slurm` and `docker`; one of the other fields says how to install the same software on a machine without images. srtctl installs it before the job's first process starts, puts its `bin/` first on `PATH`, and caches it under `~/.cache/srtctl/runtimes/<source>/<id>` (`SRTCTL_RUNTIME_CACHE_DIR` moves the root), so the next job with the same block starts at once:
+
+```yaml
+runtime:
+  container: vllm/vllm-openai:v0.11.0    # slurm, docker
+  python: "3.12"                         # host
+  packages: ["vllm[bench]==0.11.0"]
+```
+
+A block takes at most one way to install, and only the fields that belong to it ([field reference](schema-reference.md#runtimeconfig)):
+
+| Field | Installs | Result |
+|---|---|---|
+| `packages` | the packages, with `uv pip install`, into a virtualenv with `python` (unset: the version `uv` picks). It runs the `uv` executable `SRTCTL_UV_BIN` names, if that variable is set, else the one on `PATH` or in `~/.local/bin` | the virtualenv; `VIRTUAL_ENV` names it |
+| `archives` | each archive in order, after checking its `sha256`; a mismatch stops the job before anything is extracted, and so does an archive with a path or a symlink that leaves the installation | `bin/` and `lib/`. An archive without either directory, such as a llama.cpp release, goes into `bin/` whole, with its shared libraries linked from `lib/` |
+| `git` | the repository at `rev`, with `patches` applied, by running `build_command` in the clone, or in its subdirectory `path` | whatever `build_command` installs into `$SRT_PREFIX` |
+| `build_command` alone | whatever the command does: a vendor script, `pixi`, `brew`. It runs in an empty scratch directory | whatever it installs into `$SRT_PREFIX` |
+
+A llama.cpp release and the CUDA runtime published next to it (a single archive can be written without the list):
+
+```yaml
+runtime:
+  archives:
+    - url: https://github.com/ggml-org/llama.cpp/releases/download/b12464/llama-b12464-bin-ubuntu-cuda-13.5-x64.tar.gz
+      sha256: e7656d43e84ee45e493e5aa0714d50a34ad698d9e2dac116b79233678e2b7ebe
+    - url: https://github.com/ggml-org/llama.cpp/releases/download/b12464/cudart-llama-b12464-bin-ubuntu-cuda-13.5-x64.tar.gz
+      sha256: f9cb16c7f99055d823df09c478e5af04d131e928a70ac4af8724a121b0e773ff
+```
+
+The same engine from source, and any other installer:
+
+```yaml
+runtime:
+  git: https://github.com/ggml-org/llama.cpp
+  rev: b12464
+  build_command: |
+    cmake -B build -DGGML_CUDA=ON -DCMAKE_INSTALL_PREFIX="$SRT_PREFIX"
+    cmake --build build -j --target install
+```
+
+```yaml
+runtime:
+  build_command: bash configs/install-engine.sh v1.4.2
+```
+
+- `runtime.container` and `model.container` are one setting. Recipes that use `model.container` keep working; a recipe that sets both to different images is rejected. Under `host` the image is ignored, and under `slurm` and `docker` everything but `container` is: `srtctl apply` does not resolve `rev` for them. `srtctl dry-run` prints the block, where its installation is or will be, and whether the launcher uses it.
+- `rev` is a tag, a commit SHA or `refs/pull/<n>/head`; `srtctl apply` resolves it and records the commit as `sha` in the job's recipe, as it does for a [`source`](services.md). A tag that looks like an abbreviated SHA, such as `b12464`, is resolved as the tag.
+- `build_command` is a string, run by `bash` with `-euo pipefail`, or a list, run without a shell. A `build_command` alone can name scripts: an absolute path is used in place, and a path relative to the srt-slurm checkout is copied to the scratch directory under the same name. Files that such a script reads itself are not copied.
+- The cache ID is a hash of the operating system, the architecture and what the block pins: the contents of local wheels and patches, the archives' digests, the commit, the text of `build_command` and, for a `build_command` alone, the contents of the scripts it names. A local wheel counts by its contents however `packages` names it (a path, or `name @ file:///...`). A Python requirement without `==`, or a URL without `#sha256=<digest>`, is allowed with a warning: the cached virtualenv keeps what was current when it was first built, and so do unpinned dependencies. What an installer downloads is not covered either, so pin versions in its command. The manifest lists what was installed.
+- What a cached installation contains is read-only, so a job that installs into it fails (`Permission denied`) instead of changing it for the jobs after it. `cache: false` builds a writable installation in the job's scratch directory and deletes it with the job. Files that are hard-linked from elsewhere, such as a package manager's cache, keep their permissions, and root can write to all of them.
+- `binaries` names the commands the installation must provide; a missing one stops the job before it starts anything. Without it the engine's own command (`vllm`, `trtllm-llmapi-launch`) must be in the installation or on the system's `PATH`.
+- The `lib/` of an installation other than `packages` comes first on `LD_LIBRARY_PATH` (`DYLD_LIBRARY_PATH` on macOS), before a value the recipe sets.
+- Jobs that need the same installation at once build it once: the others wait for the build, not for the job that runs it. A build that a killed job left behind keeps its lock until its last process has exited, and the next job waits for that, then builds from nothing. The log names the lock file, and `fuser -v` on it lists the processes.
+- A cached installation whose commands are missing, or whose `binaries` have changed since they were installed, is built again. The job stops instead if another job is running from it.
+- Build commands run with the system `PATH`, the [strict](#isolation) variable allowlist and your real `HOME` (for git and `~/.netrc` credentials). A toolchain elsewhere, such as `/usr/local/cuda/bin` or `~/.pixi/bin`, has to be added inside `build_command`. URLs with credentials in them are rejected, because the recipe is copied into the job's output. Build output is in `logs/runtime_<source>_<id>.log`.
+- `benchmark.runtime` gives the benchmark client a runtime of its own; without one that installs something the client uses the job's. Its `container` is the same setting as `benchmark.container_image`. It is not installed for a job that runs no client (`--serve-only`, `benchmark.type: manual`, `EVAL_ONLY`). srtctl's own host commands (`host_setup`, a service's git clone) use neither.
+- What a job ran from is in `logs/runtime.json` and under `lock.runtime` in `recipe.lock.yaml`: the ID, resolved versions or commit, and the SHA-256 of every command. [`srtctl runtime`](cli.md#srtctl-runtime) lists and deletes cached installations; one a running job uses is never deleted.
+
+##### Isolation
+
+`host_isolation: strict`, the default, keeps the shell you ran `srtctl apply` in out of the measurement. A variable such as `LLAMA_ARG_CTX_SIZE` or `PYTHONPATH`, a file under `~/.config` or a package in your user site-packages would otherwise change a result without a trace in the run's files. Under `strict` a process gets:
+
+- From your environment only the locale, `TERM`, `TZ`, `USER` and `LOGNAME`, the GPU visibility masks (`CUDA_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`, `ROCR_VISIBLE_DEVICES`), the Hugging Face cache and token variables, and the proxy and CA certificate variables, plus everything the recipe sets. The log lists the names of the variables that were left out.
+- A `PATH` of the `bin/` that `runtime:` installed, then `/usr/local/bin:/usr/bin:/bin` (after `/opt/homebrew/bin` on a Mac that has it). Login shells (`benchmark.type: custom` runs `bash -lc`) keep it, and what `default_bash_preamble` adds to it.
+- A `HOME`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME` and `TMPDIR` of the job's own, removed when it ends. `HF_HOME` still names your Hugging Face cache, so models are not downloaded again. Any other cache a tool keeps in the home directory starts empty in every job.
+- `PYTHONNOUSERSITE=1`.
+
+Cloning a service's [`source`](services.md) is the exception: git gets your real `HOME`, `SSH_AUTH_SOCK` and `GIT_SSH_COMMAND`, so a private repository works as it does in your shell.
+
+The job's scratch directory (`srtctl-<job_id>-*` in the temporary directory, with these private directories and any runtime with `cache: false`) is deleted when the orchestrator exits. An orchestrator that is SIGKILLed, by the kernel's out-of-memory killer for one, cannot delete it, and nothing does later: remove it yourself once no process of that job is left (`rm -rf /tmp/srtctl-<job_id>-*`, after `chmod -R u+w` if a build left read-only directories).
+
+An engine you installed yourself, in a virtualenv or elsewhere outside the system directories, is not found under `strict`. Describe it with `runtime:`, or set `host_isolation: inherit` in `srtslurm.yaml` to give every process the environment and `PATH` of your shell. What `runtime:` installs still comes first on `PATH` then, also in a login shell (`benchmark.type: custom` runs `bash -lc`) whose profile sets `PATH`. A job reads both host settings once, when it starts, so an edit of `srtslurm.yaml` applies to the next one.
+
+This is an environment, not a sandbox: a process can still read any file you can. srtctl warns when `/etc/llama.cpp/config.ini` exists, because llama.cpp [reads that file](https://github.com/ggml-org/llama.cpp/blob/d3c3e242c16b8cbf51400fad410cd69b22d64f35/common/arg.cpp) before its environment and command line.
+
+##### Lease and ports
+
+A job holds a lock on the machine while it runs (`~/.cache/srtctl/leases/<hostname>.lock`, or under `SRTCTL_LEASE_DIR`), and `srtctl apply` refuses a second `host` job, naming the ID and PID of the running one. The kernel releases the lock when the orchestrator exits, however it exits. Set `host_exclusive: false`, or pass `srtctl apply --shared-host` for one run, when two jobs use different GPUs and ports. Such a job starts beside any other and holds a shared lease: more of them can join it, and a job without the setting is refused until the last one has ended. The lock covers your own `launcher: host` jobs, not other users' and not `launcher: docker` ones.
+
+Before anything starts, the job checks that nothing listens on its public port, its workers' API ports, the port of `benchmark.target_service` and the ports its critical services are probed on. A server left on port 8000 would otherwise answer the health check and be benchmarked in the new one's place. A taken port stops the job with the port and an `lsof` command that finds its owner; this check also applies with `--shared-host`. A taken port among the job's others is logged as a warning. After teardown all of them are checked again, except those that were taken before, and one still in use is reported as a surviving process.
+
+##### Stopping processes
+
+Where your user has a systemd manager, each process runs in a transient scope named `srtctl-<job_id>-<step>-<id>-<n>.scope` (`systemd-run --user --scope`; `<id>` is random for each orchestrator), and stopping the step ends everything in it, including a child that called `setsid` or daemonized. A daemon that a `host_setup` command starts therefore ends with that command, as it does in a Slurm step.
+
+Containers, most CI runners and macOS have no such manager, and there processes are stopped by process group. A child that starts a session of its own is then not signalled with its step and can outlive the job if its parent is killed before stopping it. srtctl's Nsight Systems wrapper (`src/srtctl/core/nsys_keepalive.py`) runs `nsys` and the profiled engine this way: it stops them itself on SIGTERM, but a SIGKILL of the wrapper leaves them running with their GPU memory. After a profiled run that was killed on such a machine, check for leftovers with `nvidia-smi` or `ps`.
+
+##### Installs
 
 A container also keeps whatever a step installs off the machine; on the host nothing does, so `host` guards installs instead:
 
-- Every process starts with `PIP_REQUIRE_VIRTUALENV=1` (unless your environment sets it). `pip install`, with `--user` or `--break-system-packages` too, then refuses any Python that is not a virtualenv, and `uv pip install` already refuses one without `--system`. A step can install into the virtualenv its `pip` belongs to (the one active when you ran `srtctl apply`), never into the system or Homebrew Python.
-- Every process gets the `PATH` of the shell that ran `srtctl apply`. What the job script and `uv run` put in front of it for the orchestrator (the checkout's `bin/`, `~/.local/bin`, srtctl's own virtualenv) follows it instead, srtctl's virtualenv last. `VIRTUAL_ENV` names your virtualenv: the one that shell had active or, under `uv run srtctl apply` (which replaces it with srtctl's), the virtualenv of the first `python3` on that `PATH`; `UV_PROJECT_ENVIRONMENT` no longer names srtctl's. So `python3` is your engine's interpreter, `pip` and `uv pip` install into the same virtualenv, and a process that would have run in a container starts in the job's scratch directory rather than the checkout.
-- Three steps are refused before the job starts. The Dynamo install (`frontend.type: dynamo` with `dynamo.install: true`) marks itself done inside the Python it installed into, so a later job would skip its own install: install `ai-dynamo` where your engine runs and set `dynamo.install: false`. `reporting.ai_analysis` installs Claude Code and the GitHub CLI into your home directory with curl: set `reporting.ai_analysis.enabled: false`. `reporting.s3` runs `pip install awscli` after the benchmark, which would change your engine's virtualenv or fail without one: remove it and upload `outputs/<job_id>/logs` yourself.
-- A recipe's `setup_script` and `host_setup` run on this machine as you. `host_setup` starts in the srt-slurm checkout, as it does on a Slurm node, so with no virtualenv active a `uv pip install` there finds srtctl's own `.venv`; activate your engine's virtualenv before `srtctl apply`.
+- Every process starts with `PIP_REQUIRE_VIRTUALENV=1` (under `inherit`, unless your environment sets it). `pip install`, with `--user` or `--break-system-packages` too, then refuses any Python that is not a virtualenv, and `uv pip install` already refuses one without `--system`. A step can install into the virtualenv its `pip` belongs to, never into the system or Homebrew Python. A cached [`runtime:`](#runtime) virtualenv is read-only: list packages in `runtime.packages` instead of installing them from a script, or set `cache: false`.
+- Under `host_isolation: inherit`, every process gets the `PATH` of the shell that ran `srtctl apply`. What the job script and `uv run` put in front of it for the orchestrator (the checkout's `bin/`, `~/.local/bin`, srtctl's own virtualenv) follows it instead, srtctl's virtualenv last. `VIRTUAL_ENV` names your virtualenv: the one that shell had active or, under `uv run srtctl apply` (which replaces it with srtctl's), the virtualenv of the first `python3` on that `PATH`; `UV_PROJECT_ENVIRONMENT` no longer names srtctl's. So `python3` is your engine's interpreter, `pip` and `uv pip` install into the same virtualenv, and a process that would have run in a container starts in the job's scratch directory rather than the checkout.
+- Three steps are refused before the job starts. The Dynamo install (`frontend.type: dynamo` with `dynamo.install: true`) marks itself done inside the Python it installed into, so a later job would skip its own install: add `ai-dynamo` to `runtime.packages`, or install it where your engine runs, and set `dynamo.install: false`. `reporting.ai_analysis` installs Claude Code and the GitHub CLI into your home directory with curl: set `reporting.ai_analysis.enabled: false`. `reporting.s3` runs `pip install awscli` after the benchmark, which would change your engine's virtualenv or fail without one: remove it and upload `outputs/<job_id>/logs` yourself.
+- A recipe's `setup_script` and `host_setup` run on this machine as you. `host_setup` starts in the srt-slurm checkout, as it does on a Slurm node, so a `uv pip install` there finds srtctl's own `.venv` unless a virtualenv is active, which under `strict` none is; put packages in `runtime.packages`.
 
 Do not run `make setup` on a Mac: it downloads Linux binaries into `bin/`, which the job script puts first on `PATH`. `srtctl apply` under `host` checks only for `uv` (from Homebrew or the standalone installer, on `PATH` or in `~/.local/bin`), plus the checkout files the recipe's services run, built for this machine: `configs/etcd` and `configs/nats-server` for the etcd/NATS discovery plane and `configs/otelcol-contrib` for the OTel collector (both implied by a Dynamo frontend, unless they are external or disabled). Without the Tachometer scraper, `dcgm-exporter` or `node_exporter`, which are not critical, those processes fail with exit 127 and the run goes ahead without their telemetry; set `observability.tachometer.enabled: false` to skip them. Closing the terminal `srtctl apply` runs in stops the job and its processes; run it under `nohup` to keep the job going after you log out. The job script locks its `uv sync` with `flock` where it exists; macOS has none and syncs without the lock. Under `docker` and `host` it syncs the checkout's `.venv`, the one `uv run srtctl` uses, and keeps that venv's Python version and extra packages; only a Slurm job builds its own `.venv-compute` on Python 3.12.
 
-[`examples/host/vllm-agg-1gpu.yaml`](https://github.com/NVIDIA/srt-slurm/blob/main/examples/host/vllm-agg-1gpu.yaml) is a one-GPU vLLM recipe for `host`, benchmarked with a custom `vllm bench serve` command; it sets nothing launcher-specific, so the same file is a valid `docker` or `slurm` recipe.
+[`examples/host/vllm-agg-1gpu.yaml`](https://github.com/NVIDIA/srt-slurm/blob/main/examples/host/vllm-agg-1gpu.yaml) is a one-GPU vLLM recipe for `host`: `runtime:` installs a pinned vLLM, and a custom `vllm bench serve` command benchmarks it. The other launchers run its `runtime.container`, so the same file is a valid `docker` or `slurm` recipe.
 
 ### Running without `srtslurm.yaml`
 

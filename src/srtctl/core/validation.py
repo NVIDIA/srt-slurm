@@ -192,26 +192,36 @@ def _preflight_model(
     )
 
 
+def named_container(recipe: dict[str, Any]) -> tuple[str, str | None]:
+    """The dotted key a raw recipe names its image under, and the image (``SrtConfig.effective_container``).
+
+    ``model.container``, None when it names none. Two different images are the schema's to reject.
+    """
+    if image := (recipe.get("runtime") or {}).get("container"):
+        return "runtime.container", image
+    return "model.container", (recipe.get("model") or {}).get("container")
+
+
 def _preflight_container(
     raw_config: dict[str, Any],
     resolved_config: dict[str, Any],
     cluster_config: dict[str, Any] | None,
     launcher: type[Launcher],
 ) -> tuple[PreflightResolution, list[PreflightIssue]]:
-    raw = raw_config.get("model", {}).get("container")
-    resolved = resolved_config.get("model", {}).get("container")
+    field, raw = named_container(raw_config)
+    _, resolved = named_container(resolved_config)
     aliases = (cluster_config or {}).get("containers") or {}
     source = "srtslurm.yaml:containers" if raw in aliases else "literal"
 
     if missing := launcher.missing_container(resolved):
         issue = PreflightIssue(
             code="container-missing",
-            field="model.container",
+            field=field,
             message=missing,
         )
         return (
             PreflightResolution(
-                field="model.container",
+                field=field,
                 raw=raw,
                 resolved=resolved,
                 source=source,
@@ -225,7 +235,7 @@ def _preflight_container(
         # The recipe may name one (it then also runs under slurm and docker); this launcher never opens it.
         return (
             PreflightResolution(
-                field="model.container",
+                field=field,
                 raw=raw,
                 resolved=resolved,
                 source=f"launcher:{launcher.name}",
@@ -242,7 +252,7 @@ def _preflight_container(
     if isinstance(resolved, str) and _is_registry_uri(resolved):
         return (
             PreflightResolution(
-                field="model.container",
+                field=field,
                 raw=raw,
                 resolved=resolved,
                 source="container-uri" if raw == resolved else source,
@@ -252,11 +262,12 @@ def _preflight_container(
             [],
         )
 
+    assert resolved is not None  # missing_container
     ok, detail = _check_path(_expand_path(resolved), expect="file")
     if ok:
         return (
             PreflightResolution(
-                field="model.container",
+                field=field,
                 raw=raw,
                 resolved=str(Path(_expand_path(resolved)).resolve()),
                 source=source,
@@ -278,12 +289,12 @@ def _preflight_container(
         )
     issue = PreflightIssue(
         code="container-not-available",
-        field="model.container",
+        field=field,
         message=message,
     )
     return (
         PreflightResolution(
-            field="model.container",
+            field=field,
             raw=raw,
             resolved=resolved,
             source=source,
@@ -661,10 +672,10 @@ def run_all_validations(config: SrtConfig) -> list[ValidationResult]:
 
     # Local container path
     try:
-        if config.model.container is None:
-            results.append(ValidationResult("container_path", True, "skipped (no model.container)"))
+        if config.effective_container is None:
+            results.append(ValidationResult("container_path", True, "skipped (the recipe names no image)"))
         else:
-            results.append(validate_local_path("container_path", config.model.container))
+            results.append(validate_local_path("container_path", config.effective_container))
     except Exception as e:  # noqa: BLE001
         results.append(ValidationResult("container_path", False, f"check failed: {e}"))
 

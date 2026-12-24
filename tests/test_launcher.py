@@ -5,29 +5,48 @@
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import shlex
 import socket
 import subprocess
 import sys
+import tempfile
+import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 import yaml
+from marshmallow import ValidationError
 
+from srtctl.benchmarks import get_runner
 from srtctl.cli.do_sweep import SweepOrchestrator
 from srtctl.cli.submit import validate_setup
 from srtctl.contract.failures import FailureCode, SrtFailure
 from srtctl.core import launcher as launcher_mod
+from srtctl.core.config import cluster_host_exclusive, load_config
 from srtctl.core.docker import DockerLauncher
-from srtctl.core.host import HOST_PATH_ENV, HOST_VIRTUAL_ENV_ENV, ContainerPaths, HostLauncher, host_environment
-from srtctl.core.launcher import LaunchSpec, SlurmLauncher, get_launcher, launchers
+from srtctl.core.host import (
+    HOST_PATH_ENV,
+    HOST_VIRTUAL_ENV_ENV,
+    ContainerPaths,
+    HostLauncher,
+    after_login,
+    host_environment,
+    scope_options,
+)
+from srtctl.core.host_lease import acquire_host_lease, host_lease_holder
+from srtctl.core.launcher import JobClaim, LaunchSpec, SlurmLauncher, get_launcher, launchers
+from srtctl.core.provision import cache_root
 from srtctl.core.runtime import Nodes
-from srtctl.core.schema import SrtConfig
+from srtctl.core.schema import RuntimeConfig, SrtConfig
 from srtctl.core.slurm import get_hostname_ip, start_srun_process
 from srtctl.mock import MockOptions, run_mock_sweep
+from tests.test_provision import _tarball
 
 SINGLE_NODE_DISAGG = {
     "schema": 2,
@@ -413,12 +432,15 @@ def test_mock_sweep_under_docker_launcher_places_everything_on_this_host(tmp_pat
 
 
 @pytest.fixture
-def host(monkeypatch, tmp_path) -> HostLauncher:
-    """A host launcher whose scratch directory lands under ``tmp_path / "tmp"``."""
+def host(monkeypatch, tmp_path) -> Iterator[HostLauncher]:
+    """A host launcher whose scratch directory lands under ``tmp_path / "tmp"``, on a machine without user scopes."""
     monkeypatch.setenv("SRTCTL_JOB_ID", "host-test")
     (tmp_path / "tmp").mkdir()
     monkeypatch.setattr("srtctl.core.host.tempfile.gettempdir", lambda: str(tmp_path / "tmp"))
-    return HostLauncher()
+    monkeypatch.setattr("srtctl.core.host.scope_options", lambda: None)
+    launcher = HostLauncher()
+    yield launcher
+    launcher._at_exit()
 
 
 class TestHostSelection:
@@ -515,6 +537,7 @@ class TestHostCommand:
         assert cmd[2] == (
             "mkdir -p /home/me/outputs/7/logs/cache && export CUDA_VISIBLE_DEVICES=0 && export HF_HOME=/data/qwen/.hf"
             " && unset -- NCCL_DEBUG && cd /home/me/outputs/7/logs"
+            ' && export SRTCTL_LOGIN_PATH="$PATH"'
             " && exec vllm serve /data/qwen --log-file /home/me/outputs/7/logs/worker.log"
         )
         # Where the container's process would have started: the job's scratch directory, not the checkout.
@@ -587,7 +610,7 @@ class TestHostCommand:
         assert f"container-workdir: {workdir}" in warning and "extra_mount" in warning
 
     def test_bash_wrapper_matches_slurm_without_mounts(self, cluster):
-        cluster(default_bash_preamble="ulimit -n 4096")
+        cluster(default_bash_preamble="ulimit -n 4096", host_isolation="inherit")
         spec = LaunchSpec(command=["python", "-m", "x"], env_to_set={"A": "a b"}, bash_preamble="echo hi")
         assert HostLauncher().host_command(spec)[0] == SlurmLauncher().build_task_command(spec)
 
@@ -599,7 +622,7 @@ class TestHostCommand:
         ):
             for step in ("a", "b"):
                 host.launch(LaunchSpec(command=["true"], container_image="img:1", step_name=step))
-        assert all(call.args[0][0] == "bash" for call in popen.call_args_list)
+        assert [call.args[0][0] for call in popen.call_args_list] == ["bash", "bash"]
         ignored = [r for r in caplog.records if "ignores container image img:1" in r.getMessage()]
         assert len(ignored) == 1
         assert any("host launcher command: bash -c" in r.getMessage() for r in caplog.records)
@@ -1090,7 +1113,7 @@ IGNORED_IMAGES = {
 
 def _recipe_with_missing_images(tmp_path: Path, case: str = "model", **model) -> Path:
     """The host example with ``model.container`` (and ``case``'s exporter images) on no machine here."""
-    data = yaml.safe_load(HOST_EXAMPLE.read_text())
+    data = _without_container(yaml.safe_load(HOST_EXAMPLE.read_text()))
     data["model"].update(container=MISSING_IMAGE, **model)
     for key, value in IGNORED_IMAGES[case][0].items():
         data[key] = {**data.get(key, {}), **value}
@@ -1195,7 +1218,69 @@ class TestHostIgnoresImages:
 
 
 def _without_container(data: dict) -> dict:
-    return {**data, "model": {key: value for key, value in data["model"].items() if key != "container"}}
+    """``data`` with neither ``runtime.container`` nor its alias ``model.container``."""
+    without = {
+        name: {k: v for k, v in data[name].items() if k != "container"} for name in ("model", "runtime") if name in data
+    }
+    return {**data, **without}
+
+
+class TestRuntimeContainer:
+    """``runtime.container`` and ``model.container`` are two spellings of one setting, wherever an image is read."""
+
+    IMAGE = "vllm/vllm-openai:v0.11.0"
+
+    def _recipe(self, runtime: str | None = None, model: str | None = None) -> dict:
+        data = _without_container(SINGLE_NODE_DISAGG)
+        data["model"] = {**data["model"], **({"container": model} if model is not None else {})}
+        return {**data, **({"runtime": {"container": runtime}} if runtime is not None else {})}
+
+    @pytest.mark.parametrize(
+        ("runtime", "model"), [(IMAGE, None), (None, IMAGE), (IMAGE, IMAGE), (IMAGE, " "), ("", IMAGE)]
+    )
+    def test_either_spelling_is_the_jobs_image(self, runtime, model, tmp_path, cluster):
+        from srtctl.core.config import load_cluster_config
+        from srtctl.core.runtime import RuntimeContext
+        from srtctl.core.validation import preflight_config_variants
+
+        cluster(launcher="docker")
+        data = self._recipe(runtime, model)
+        config = _config(tmp_path, data)
+        assert config.effective_container == self.IMAGE
+        for launcher in (SlurmLauncher(), DockerLauncher(), HostLauncher()):
+            assert launcher.missing_container(config.effective_container) is None
+        context = RuntimeContext.from_config(config, job_id="1", log_dir_base=tmp_path / "out")
+        assert str(context.container_image) == self.IMAGE
+        (result,) = preflight_config_variants(data, cluster_config=load_cluster_config())
+        assert not {issue.code for issue in result.errors} & {"container-missing", "recipe-rejected"}
+
+    def test_two_different_images_are_rejected(self, tmp_path):
+        with pytest.raises(
+            ValidationError, match=r"runtime.container \(a:1\) and model.container \(b:1\) name different"
+        ):
+            _config(tmp_path, self._recipe("a:1", "b:1"))
+
+    def test_an_alias_is_resolved_in_either_spelling(self, tmp_path, cluster):
+        cluster(launcher="docker", containers={"engine": self.IMAGE, "client": "client:2"})
+        data = self._recipe("engine", "engine")
+        data["benchmark"] = {"type": "custom", "command": "true", "runtime": {"container": "client"}}
+        path = tmp_path / "recipe.yaml"
+        path.write_text(yaml.safe_dump(data))
+        config = load_config(path)
+        assert config.effective_container == self.IMAGE and config.benchmark.effective_container == "client:2"
+
+    def test_the_benchmark_client_can_have_its_own_image(self, tmp_path, cluster):
+        cluster(launcher="docker")
+        client = {"type": "custom", "command": "true"}
+        data = self._recipe(self.IMAGE)
+        orchestrator = _orchestrator(tmp_path, {**data, "benchmark": {**client, "runtime": {"container": "client:2"}}})
+        runner = get_runner("custom")
+        assert runner.get_container_image(orchestrator.config, orchestrator.runtime) == "client:2"
+        both = {**client, "container_image": "x:1", "runtime": {"container": "client:2"}}
+        with pytest.raises(ValidationError, match="benchmark.runtime.container .* name different images"):
+            _config(tmp_path, {**data, "benchmark": both})
+        with pytest.raises(ValueError, match="does not use benchmark.runtime.container"):
+            _config(tmp_path, {**data, "benchmark": {"type": "manual", "runtime": {"container": "client:2"}}})
 
 
 # Host-valid recipes that mix application steps (workers, routers, services, exporters, the benchmark) with
@@ -1458,3 +1543,740 @@ def test_silent_sbatch_failure_omits_cause_message():
     failure = launcher_mod.sbatch_failure(1, "", "")
     assert failure.message == "sbatch failed"
     assert "message" not in failure.record()["cause"]
+
+
+def _output(launcher: HostLauncher, tmp_path: Path, script: str, **spec) -> str:
+    """What ``script`` prints when launched as a step that would have run in a container."""
+    out = tmp_path / "step.out"
+    command = spec.pop("command", ["bash", "-c", script])
+    spec.setdefault("container_image", "ignored:1")
+    proc = launcher.launch(LaunchSpec(command=command, output=str(out), **spec))
+    assert proc.wait(timeout=20) == 0, out.read_text()
+    return out.read_text()
+
+
+def _tool(tmp_path: Path, name: str, says: str, **settings) -> RuntimeConfig:
+    """An archive whose command ``name`` prints ``says``, with one shared library."""
+    files = {name: f"#!/bin/sh\necho {says}\n", f"lib{name}.so": "elf"}
+    url, sha256 = _tarball(tmp_path / f"{name}-{says}.tar.gz", files)
+    return RuntimeConfig.Schema().load({"archives": {"url": url, "sha256": sha256}, **settings})
+
+
+class TestHostIsolation:
+    """``host_isolation: strict``, the default: nothing of the shell reaches a process but an allowlist."""
+
+    def test_leaked_engine_and_python_settings_do_not_reach_a_worker(self, host, cluster, tmp_path, monkeypatch):
+        cluster(launcher="host")
+        monkeypatch.setenv("LLAMA_ARG_HF_REPO", "someone/else")
+        monkeypatch.setenv("PYTHONPATH", "/leak")
+        monkeypatch.setenv("LD_LIBRARY_PATH", "/leak")
+        monkeypatch.setenv("LC_ALL", "C.UTF-8")
+        monkeypatch.setenv("HF_TOKEN", "hf_test")
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "3")
+        script = (
+            'echo "${LLAMA_ARG_HF_REPO-} ${PYTHONPATH-} ${LD_LIBRARY_PATH-}|$LC_ALL $HF_TOKEN $CUDA_VISIBLE_DEVICES"'
+        )
+        assert _output(host, tmp_path, script).strip() == "|C.UTF-8 hf_test 3"
+
+    def test_what_the_recipe_sets_still_arrives(self, host, cluster, tmp_path, monkeypatch):
+        cluster(launcher="host")
+        monkeypatch.setenv("PASSED", "through")
+        script = 'echo "$LLAMA_ARG_CTX_SIZE $PASSED"'
+        env = {"LLAMA_ARG_CTX_SIZE": "4096"}
+        assert _output(host, tmp_path, script, env_to_set=env, env_to_pass_through=["PASSED"]) == "4096 through\n"
+
+    def test_home_and_xdg_directories_are_the_jobs_own(self, host, cluster, tmp_path):
+        cluster(launcher="host")
+        script = 'touch "$HOME/x" "$TMPDIR/x"; echo "$HOME $XDG_CONFIG_HOME $XDG_CACHE_HOME $TMPDIR $PYTHONNOUSERSITE"'
+        home, config, cache, tmp, no_user_site = _output(host, tmp_path, script).split()
+        assert Path(home) == host.scratch_dir() / "home"
+        assert Path(config).parent == Path(cache).parent == Path(home)
+        assert tmp != tempfile.gettempdir() and len(tmp) <= 60  # room for a Unix socket's name
+        assert no_user_site == "1"
+        host._at_exit()
+        assert not Path(home).exists() and not Path(tmp).exists()
+
+    def test_the_model_cache_is_kept(self, host, cluster, tmp_path, monkeypatch):
+        cluster(launcher="host")
+        monkeypatch.setenv("HF_HOME", "/models/hf")
+        assert _output(host, tmp_path, 'echo "$HF_HOME"') == "/models/hf\n"
+        # Unset, it was in the home directory the process no longer sees.
+        monkeypatch.delenv("HF_HOME")
+        monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+        monkeypatch.setenv("HOME", "/home/me")
+        assert _output(host, tmp_path, 'echo "$HF_HOME"') == "/home/me/.cache/huggingface\n"
+
+    def test_path_has_only_system_directories(self, host, cluster, monkeypatch):
+        cluster(launcher="host")
+        monkeypatch.setattr("srtctl.core.isolation.sys.platform", "linux")
+        _, env, _ = host.host_command(LaunchSpec(command=["true"], container_image="i"))
+        assert env["PATH"] == "/usr/local/bin:/usr/bin:/bin"
+        # srtctl's own probes run python3, which a bare machine may not have.
+        _, env, _ = host.host_command(LaunchSpec(command=["true"]))
+        assert env["PATH"].startswith("/usr/local/bin:/usr/bin:/bin")
+
+    def test_homebrew_is_a_system_directory_on_a_mac(self, monkeypatch):
+        from srtctl.core.isolation import system_path
+
+        monkeypatch.setattr("srtctl.core.isolation.sys.platform", "darwin")
+        monkeypatch.setattr("srtctl.core.isolation.os.path.isdir", lambda path: path == "/opt/homebrew/bin")
+        assert system_path() == ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+
+    def test_a_machine_wide_llama_cpp_config_is_reported(self, host, cluster, tmp_path, monkeypatch, caplog):
+        cluster(launcher="host")
+        config = tmp_path / "config.ini"
+        config.write_text("ctx-size = 1\n")
+        monkeypatch.setattr("srtctl.core.host.SYSTEM_CONFIG_FILES", (config,))
+        monkeypatch.setenv("SECRET_SETTING", "do-not-print")
+        with caplog.at_level("INFO"):
+            host.begin_job(JobClaim(recipe_name="r", log_dir=tmp_path))
+        assert f"{config} exists" in caplog.text
+        assert "The recipe has no runtime: that installs anything" in caplog.text
+        assert "SECRET_SETTING" in caplog.text and "do-not-print" not in caplog.text
+
+    def test_inherit_keeps_the_shells_environment(self, host, cluster, tmp_path, monkeypatch):
+        cluster(launcher="host", host_isolation="inherit")
+        monkeypatch.setenv("LLAMA_ARG_HF_REPO", "mine/model")
+        monkeypatch.setenv("HOME", "/home/me")
+        assert _output(host, tmp_path, 'echo "$LLAMA_ARG_HF_REPO $HOME"') == "mine/model /home/me\n"
+
+    @pytest.mark.parametrize(("started", "edited"), [("strict", "inherit"), ("inherit", "strict")])
+    def test_an_edit_of_the_cluster_file_does_not_reach_a_running_job(
+        self, host, cluster, tmp_path, monkeypatch, started, edited
+    ):
+        cluster(launcher="host", host_isolation=started, host_exclusive=False)
+        monkeypatch.setenv("LLAMA_ARG_HF_REPO", "mine/model")
+        claim = _orchestrator(tmp_path, SINGLE_NODE_DISAGG)._job_claim()
+        assert (claim.host_isolation, claim.host_exclusive) == (started, False)
+        cluster(launcher="host", host_isolation=edited, host_exclusive=True)
+        host.begin_job(claim)
+        script = 'echo "${LLAMA_ARG_HF_REPO-unset}"'
+        assert _output(host, tmp_path, script) == ("unset\n" if started == "strict" else "mine/model\n")
+        assert host.describe()[0].startswith(f"host_isolation: {started}")
+        assert acquire_host_lease(job_id="b", recipe_name="b", gpus=(), exclusive=False).release() is None
+
+    def test_an_unknown_mode_is_rejected(self, cluster):
+        from marshmallow import ValidationError
+
+        from srtctl.core.schema import ClusterConfig
+
+        with pytest.raises(ValidationError, match="host_isolation"):
+            ClusterConfig.Schema().load({"host_isolation": "loose"})
+
+
+class TestHostRuntime:
+    def test_a_launch_runs_from_the_provisioned_environment(self, host, cluster, tmp_path, monkeypatch):
+        cluster(launcher="host")
+        monkeypatch.setattr("srtctl.core.host.library_path_variable", lambda: "LD_LIBRARY_PATH")
+        spec = _tool(tmp_path, "engine", "provisioned")
+        host.begin_job(JobClaim(recipe_name="r", log_dir=tmp_path, runtime=spec))
+        assert _output(host, tmp_path, "engine") == "provisioned\n"
+        prefix = Path(json.loads((tmp_path / "runtime.json").read_text())["server"]["prefix"])
+        path, libraries = _output(
+            host, tmp_path, 'echo "$PATH $LD_LIBRARY_PATH"', env_to_set={"LD_LIBRARY_PATH": "/recipe/lib"}
+        ).split()
+        assert path.split(":")[0] == str(prefix / "bin")
+        assert libraries == f"{prefix / 'lib'}:/recipe/lib"
+        # srtctl's own host commands are not the job's software.
+        _, env, _ = host.host_command(LaunchSpec(command=["true"]))
+        assert str(prefix) not in env["PATH"] and "LD_LIBRARY_PATH" not in env
+
+    def test_a_login_shell_keeps_the_provisioned_path(self, host, cluster, tmp_path):
+        """`benchmark.type: custom` runs `bash -lc`, and /etc/profile resets PATH on Debian and macOS."""
+        cluster(launcher="host")
+        host.begin_job(JobClaim(recipe_name="r", log_dir=tmp_path, runtime=_tool(tmp_path, "engine", "found")))
+        assert _output(host, tmp_path, "", command=["bash", "-lc", "engine"]) == "found\n"
+        _, env, _ = host.host_command(LaunchSpec(command=["true"], container_image="i"))
+        restored = subprocess.run(
+            ["bash", "-c", "PATH=/reset; . ~/.bash_profile; echo $PATH"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert restored.stdout.strip() == env["PATH"]
+
+    @pytest.mark.parametrize("where", ["default_bash_preamble", "bash_preamble"])
+    def test_a_login_shell_keeps_what_a_preamble_puts_on_path(self, host, cluster, tmp_path, where):
+        """The private .bash_profile restores PATH after /etc/profile; it must not restore the one before the preamble."""
+        tools = tmp_path / "tools"
+        tools.mkdir()
+        (tools / "from-preamble").write_text("#!/bin/sh\necho preamble\n")
+        (tools / "from-preamble").chmod(0o755)
+        preamble = f"export PATH={tools}:$PATH"
+        cluster(launcher="host", **({where: preamble} if where == "default_bash_preamble" else {}))
+        host.begin_job(JobClaim(recipe_name="r", log_dir=tmp_path, runtime=_tool(tmp_path, "engine", "found")))
+        spec = {"bash_preamble": preamble} if where == "bash_preamble" else {}
+        script = "from-preamble; engine"
+        worker = _output(host, tmp_path, "", command=["bash", "-c", script], **spec)
+        client = _output(host, tmp_path, "", command=["bash", "-lc", script], **spec)
+        assert worker == client == "preamble\nfound\n"
+
+    def test_a_step_without_an_image_runs_from_it(self, host, cluster, tmp_path):
+        """`model.container` is optional under `host`: `uses_runtime`, not an image, marks an application step."""
+        cluster(launcher="host")
+        host.begin_job(JobClaim(recipe_name="r", log_dir=tmp_path, runtime=_tool(tmp_path, "engine", "found")))
+        assert _output(host, tmp_path, "engine", container_image=None, uses_runtime=True) == "found\n"
+        _, env, _ = host.host_command(LaunchSpec(command=["engine"], uses_runtime=False))
+        assert str(host._envs[0][1].bin) not in env["PATH"]
+
+    def test_a_recipe_without_any_container_runs_its_benchmark_from_runtime(self, host, cluster, tmp_path):
+        """The whole way: recipe, orchestrator, launch specs. No key of the recipe names an image."""
+        cluster(launcher="host")
+        url, sha256 = _tarball(tmp_path / "client.tar.gz", {"client": "#!/bin/sh\necho measured\n"})
+        data = _without_container(SINGLE_NODE_DISAGG)
+        data["runtime"] = {"archives": {"url": url, "sha256": sha256}, "binaries": ["client"]}
+        data["benchmark"] = {"type": "custom", "command": "client"}
+        orchestrator = _orchestrator(tmp_path, data)
+        assert orchestrator.config.effective_container is None and orchestrator.runtime.container_image is None
+        host.begin_job(orchestrator._job_claim())
+        worker = LaunchSpec(
+            command=["client"], container_image=orchestrator._worker_container_image("prefill"), uses_runtime=True
+        )
+        assert host.host_command(worker)[1]["PATH"].startswith(str(cache_root() / "archives"))
+        with patch("srtctl.core.launcher.get_launcher", return_value=host):
+            proc = orchestrator._run_benchmark_script(
+                get_runner("custom"), orchestrator.runtime.log_dir / "b.out", threading.Event()
+            )
+        assert proc == 0
+        assert "measured" in (orchestrator.runtime.log_dir / "b.out").read_text()
+
+    def test_a_block_that_only_names_an_image_installs_nothing(self, host, cluster, tmp_path, caplog):
+        cluster(launcher="host")
+        image_only = RuntimeConfig(container="vllm/vllm-openai:v0.11.0")
+        host.begin_job(JobClaim(recipe_name="r", log_dir=tmp_path, runtime=image_only))
+        assert "The recipe has no runtime: that installs anything" in caplog.text
+        assert _output(host, tmp_path, "echo system") == "system\n" and not (tmp_path / "runtime.json").exists()
+
+    def test_a_client_that_only_names_an_image_runs_from_the_jobs_runtime(self, host, cluster, tmp_path):
+        cluster(launcher="host")
+        host.begin_job(JobClaim(recipe_name="r", log_dir=tmp_path, runtime=_tool(tmp_path, "tool", "server")))
+        assert _output(host, tmp_path, "tool", runtime=RuntimeConfig(container="client:1")) == "server\n"
+
+    @pytest.mark.parametrize(
+        ("executables", "binaries", "missing"),
+        [
+            (("engine",), [], False),
+            (("sh",), [], False),  # on the system's PATH
+            (("vllm-not-there",), [], True),
+            (("vllm-not-there",), ["engine"], False),  # what the recipe declares replaces the check
+        ],
+    )
+    def test_the_engines_command_is_checked_unless_binaries_are_declared(
+        self, host, cluster, tmp_path, executables, binaries, missing
+    ):
+        cluster(launcher="host")
+        spec = _tool(tmp_path, "engine", "x", binaries=binaries)
+        claim = JobClaim(recipe_name="r", log_dir=tmp_path, runtime=spec, executables=executables)
+        if not missing:
+            return host.begin_job(claim)
+        with pytest.raises(SrtFailure, match=r"the engine needs vllm-not-there.*it has: engine") as excinfo:
+            host.begin_job(claim)
+        assert excinfo.value.subcode == "RUNTIME_BUILD_FAILED"
+
+    def test_the_benchmark_client_can_have_its_own(self, host, cluster, tmp_path):
+        cluster(launcher="host")
+        server, client = _tool(tmp_path, "tool", "server"), _tool(tmp_path, "tool", "client")
+        host.begin_job(JobClaim(recipe_name="r", log_dir=tmp_path, runtime=server, benchmark_runtime=client))
+        assert _output(host, tmp_path, "tool") == "server\n"
+        assert _output(host, tmp_path, "tool", runtime=client) == "client\n"
+        assert set(json.loads((tmp_path / "runtime.json").read_text())) == {"server", "benchmark"}
+
+    def test_it_comes_first_under_inherit_too(self, host, cluster, tmp_path):
+        cluster(launcher="host", host_isolation="inherit")
+        spec = _tool(tmp_path, "bash", "shadowed")
+        host.begin_job(JobClaim(recipe_name="r", log_dir=tmp_path, runtime=spec, host_isolation="inherit"))
+        assert _output(host, tmp_path, "", command=["sh", "-c", "bash"]) == "shadowed\n"
+
+    @pytest.mark.parametrize("flags", [["-lc"], ["-l", "-c"], ["--login", "-eo", "pipefail", "-c"]])
+    def test_a_login_profile_cannot_hide_it_under_inherit(self, host, cluster, tmp_path, monkeypatch, flags):
+        """The profile is the user's own there, and `export PATH=/usr/bin:/bin` in one is common."""
+        cluster(launcher="host", host_isolation="inherit")
+        monkeypatch.setattr("srtctl.core.host.library_path_variable", lambda: "LD_LIBRARY_PATH")
+        home = tmp_path / "home"
+        home.mkdir()
+        (home / ".bash_profile").write_text("export PATH=/usr/bin:/bin\nunset LD_LIBRARY_PATH\n")
+        monkeypatch.setenv("HOME", str(home))
+        spec = _tool(tmp_path, "engine", "found")
+        host.begin_job(JobClaim(recipe_name="r", log_dir=tmp_path, runtime=spec, host_isolation="inherit"))
+        script = 'engine; echo "$PATH|$LD_LIBRARY_PATH"'
+        found, variables = _output(host, tmp_path, "", command=["bash", *flags, script]).splitlines()
+        path, libraries = variables.split("|")
+        prefix = Path(path.split(":")[0]).parent
+        assert found == "found" and path == f"{prefix}/bin:/usr/bin:/bin" and libraries == f"{prefix}/lib"
+
+    def test_only_a_login_shell_that_runs_a_script_is_changed(self):
+        assert after_login(["/bin/bash", "-lc", "run", "arg0"], "x") == ["/bin/bash", "-lc", "x\nrun", "arg0"]
+        for command in (["bash", "-c", "run"], ["bash", "-l", "run.sh"], ["bash", "-l"], ["env", "-lc", "run"], []):
+            assert after_login(command, "x") == command
+
+    def test_the_library_path_survives_a_shell_that_macos_strips_it_from(self, host, cluster, tmp_path, monkeypatch):
+        """/bin/bash loses inherited DYLD_* variables, so the script it runs has to set them again."""
+        cluster(launcher="host")
+        monkeypatch.setattr("srtctl.core.host.library_path_variable", lambda: "DYLD_LIBRARY_PATH")
+        host.begin_job(JobClaim(recipe_name="r", log_dir=tmp_path, runtime=_tool(tmp_path, "engine", "x")))
+        prefix = json.loads((tmp_path / "runtime.json").read_text())["server"]["prefix"]
+        spec = LaunchSpec(
+            command=["printenv", "DYLD_LIBRARY_PATH"],
+            container_image="i",
+            use_bash_wrapper=False,
+            srun_export_env={"DYLD_LIBRARY_PATH": "/recipe lib"},
+        )
+        cmd, env, _ = host.host_command(spec)
+        assert env["DYLD_LIBRARY_PATH"] == f"{prefix}/lib:/recipe lib"
+        stripped = {name: value for name, value in env.items() if name != "DYLD_LIBRARY_PATH"}
+        assert subprocess.check_output(cmd, env=stripped, text=True) == f"{prefix}/lib:/recipe lib\n"
+
+    def test_a_recipe_path_is_rewritten_for_login_shells_too(self, host, cluster, tmp_path):
+        cluster(launcher="host")
+        tools = tmp_path / "tools"
+        tools.mkdir()
+        (tools / "mounted").write_text("#!/bin/sh\necho mounted\n")
+        (tools / "mounted").chmod(0o755)
+        settings = {"container_mounts": {tools: Path("/tools")}, "env_to_set": {"PATH": "/tools:/usr/bin:/bin"}}
+        assert _output(host, tmp_path, "", command=["bash", "-lc", "mounted"], **settings) == "mounted\n"
+
+    def test_an_ephemeral_environment_ends_with_the_job(self, host, cluster, tmp_path):
+        cluster(launcher="host")
+        spec = _tool(tmp_path, "engine", "brief", cache=False)
+        host.begin_job(JobClaim(recipe_name="r", log_dir=tmp_path, runtime=spec))
+        prefix = Path(json.loads((tmp_path / "runtime.json").read_text())["server"]["prefix"])
+        assert prefix.is_relative_to(host.scratch_dir()) and _output(host, tmp_path, "engine") == "brief\n"
+        host.end_job()
+        assert not prefix.exists()
+
+    @pytest.mark.parametrize("end", ["end_job", "_at_exit"])
+    def test_an_ephemeral_environment_with_read_only_directories_ends_too(self, host, cluster, tmp_path, end):
+        """A Go module cache, for one, is read-only all the way down."""
+        cluster(launcher="host")
+        spec = _tool(tmp_path, "engine", "brief", cache=False)
+        host.begin_job(JobClaim(recipe_name="r", log_dir=tmp_path, runtime=spec))
+        module = host.scratch_dir() / "runtimes" / "archives" / "module"
+        module.mkdir()
+        (module / "source.go").write_text("x")
+        (module / "source.go").chmod(0o444)
+        module.chmod(0o500)
+        if end == "_at_exit":
+            (host.scratch_dir() / "tmp" / "ro").mkdir(parents=True)
+            (host.scratch_dir() / "tmp" / "ro" / "f").write_text("")
+            (host.scratch_dir() / "tmp" / "ro").chmod(0o500)
+        getattr(host, end)()
+        assert not module.parent.parent.exists()
+        assert end == "end_job" or not list((tmp_path / "tmp").iterdir())
+
+    def test_a_cached_environment_is_held_until_the_job_ends(self, host, cluster, tmp_path):
+        from srtctl.core.provision import collect_garbage
+
+        cluster(launcher="host")
+        host.begin_job(JobClaim(recipe_name="r", log_dir=tmp_path, runtime=_tool(tmp_path, "engine", "x")))
+        assert collect_garbage(unused_before=None).removed == []
+        host.end_job()
+        assert len(collect_garbage(unused_before=None).removed) == 1
+
+
+@pytest.fixture
+def busy_port() -> Iterator[int]:
+    with socket.socket() as server:
+        server.bind(("127.0.0.1", 0))
+        server.listen()
+        yield server.getsockname()[1]
+
+
+class TestHostClaim:
+    """What Slurm's allocation gives a job and a bare machine does not: nobody else on it."""
+
+    def test_a_leftover_server_on_a_required_port_stops_the_job(self, host, cluster, tmp_path, busy_port):
+        cluster(launcher="host")
+        claim = JobClaim(recipe_name="r", log_dir=tmp_path, required_ports={busy_port: "public endpoint"})
+        with pytest.raises(SrtFailure, match=rf"port {busy_port} \(public endpoint\)") as excinfo:
+            host.begin_job(claim)
+        assert excinfo.value.subcode == "PORT_IN_USE"
+        host.end_job()
+        assert host_lease_holder() is None
+
+    def test_an_optional_port_only_warns(self, host, cluster, tmp_path, busy_port, caplog):
+        cluster(launcher="host")
+        host.begin_job(JobClaim(recipe_name="r", log_dir=tmp_path, optional_ports={busy_port: "services[grafana]"}))
+        assert f"Port {busy_port}, allocated for services[grafana], is already in use" in caplog.text
+        host.stop_leftovers()
+        assert "still in use after the job" not in caplog.text  # it was not this job's
+
+    @pytest.mark.parametrize("ports", ["required_ports", "optional_ports"])
+    def test_a_survivor_on_a_port_is_reported_once_after_teardown(
+        self, host, cluster, tmp_path, monkeypatch, caplog, ports
+    ):
+        cluster(launcher="host")
+        monkeypatch.setattr("srtctl.core.host._PORT_RELEASE_SECONDS", 0)
+        with socket.socket() as server:
+            server.bind(("127.0.0.1", 0))
+            port = server.getsockname()[1]
+            server.close()
+        host.begin_job(JobClaim(recipe_name="r", log_dir=tmp_path, **{ports: {port: "public endpoint"}}))
+        with socket.socket() as survivor:
+            survivor.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            survivor.bind(("127.0.0.1", port))
+            survivor.listen()
+            host.stop_leftovers()
+            host.stop_leftovers()
+        assert caplog.text.count(f"Port {port} (public endpoint) is still in use after the job stopped") == 1
+
+    def test_a_second_job_is_refused_before_it_is_staged_and_again_when_it_starts(self, host, cluster, tmp_path):
+        cluster(launcher="host")
+        lease = acquire_host_lease(job_id="host-running", recipe_name="other", gpus=(0,))
+        for refused in (
+            lambda: host.submit(tmp_path / "job.sh"),
+            lambda: host.begin_job(JobClaim(recipe_name="r", log_dir=tmp_path)),
+        ):
+            with pytest.raises(SrtFailure, match=rf"job host-running \(pid {os.getpid()}") as excinfo:
+                refused()
+            assert excinfo.value.subcode == "HOST_BUSY"
+        lease.release()
+        assert host.submit(tmp_path / "job.sh").startswith("host-")
+
+    @pytest.mark.parametrize("how", ["cluster setting", "flag"])
+    def test_sharing_the_machine_is_a_choice(self, host, cluster, tmp_path, monkeypatch, how):
+        cluster(launcher="host", host_exclusive=how != "cluster setting")
+        if how == "flag":
+            monkeypatch.setenv("SRTCTL_SHARED_HOST", "1")
+        lease = acquire_host_lease(job_id="host-running", recipe_name="other", gpus=())
+        assert host.submit(tmp_path / "job.sh").startswith("host-")
+        host.begin_job(JobClaim(recipe_name="r", log_dir=tmp_path, host_exclusive=cluster_host_exclusive()))
+        lease.release()
+        # Its own lease keeps a job that wants the machine for itself from starting now.
+        with pytest.raises(SrtFailure, match=rf"job host-test \(pid {os.getpid()}, recipe r"):
+            acquire_host_lease(job_id="host-3", recipe_name="exclusive", gpus=())
+        host.end_job()
+        assert host_lease_holder() is None
+
+    def test_the_lease_lasts_from_begin_to_end(self, host, cluster, tmp_path):
+        cluster(launcher="host")
+        host.begin_job(JobClaim(recipe_name="qwen", log_dir=tmp_path, gpus=(0, 1)))
+        holder = host_lease_holder() or {}
+        assert (holder["job_id"], holder["recipe_name"], holder["gpus"]) == ("host-test", "qwen", [0, 1])
+        host.end_job()
+        assert host_lease_holder() is None
+
+    def test_shared_host_reaches_the_job_and_not_the_next_command(self, tmp_path, cluster, monkeypatch, capsys):
+        from srtctl.cli import submit
+
+        cluster(launcher="host")
+        recipe = tmp_path / "recipe.yaml"
+        recipe.write_text(yaml.safe_dump(SINGLE_NODE_DISAGG))
+        seen = []
+        monkeypatch.setattr(submit, "submit_single", lambda **_: seen.append(os.environ["SRTCTL_SHARED_HOST"]))
+        monkeypatch.setattr("sys.argv", ["srtctl", "apply", "-f", str(recipe), "--shared-host"])
+        submit.main()
+        assert seen == ["1"] and "SRTCTL_SHARED_HOST" not in os.environ
+
+
+def _orchestrator(tmp_path: Path, data: dict):
+    from srtctl.cli.do_sweep import SweepOrchestrator
+    from srtctl.core.runtime import RuntimeContext
+
+    config = _config(tmp_path, data)
+    runtime = RuntimeContext.from_config(config, job_id="host-test", log_dir_base=tmp_path / "out")
+    return SweepOrchestrator(config=config, runtime=runtime)
+
+
+class TestJobClaim:
+    def test_it_covers_the_endpoint_the_workers_and_critical_services(self, tmp_path, cluster, host):
+        cluster(launcher="host")
+        services = [
+            {"name": "router", "command": ["x"], "critical": True, "readiness": {"tcp": {"port": 7001}}},
+            {
+                "name": "dash",
+                "command": ["x"],
+                "critical": False,
+                "readiness": {"tcp": {"port": 7002}},
+            },
+        ]
+        provisioned = {"python": "3.12", "packages": ["vllm==0.11.0"]}
+        orchestrator = _orchestrator(tmp_path, {**SINGLE_NODE_DISAGG, "services": services, "runtime": provisioned})
+        claim = orchestrator._job_claim()
+        assert claim.required_ports[8000] == "public endpoint"
+        workers = {process.http_port for process in orchestrator.backend_processes}
+        assert len(workers) == 2 and workers <= set(claim.required_ports)
+        assert claim.required_ports[7001] == "services[router]"
+        assert claim.optional_ports[7002] == "services[dash]"
+        assert not set(claim.required_ports) & set(claim.optional_ports)
+        assert claim.gpus == (0, 1)
+        assert claim.runtime is not None and claim.benchmark_runtime is None
+        assert claim.executables == ("vllm",)
+
+    def test_every_port_of_a_process_is_enumerated(self):
+        from dataclasses import fields
+
+        from srtctl.core.topology import Process
+
+        names = [field.name for field in fields(Process) if field.name.endswith("_port")]
+        ports = {name: 9000 + index for index, name in enumerate(names)}
+        process = Process(node="n", gpu_indices=frozenset(), endpoint_mode="agg", endpoint_index=0, **ports)
+        assert process.ports == ports
+
+    def test_the_benchmark_target_port_is_claimed(self, tmp_path, cluster, host, monkeypatch):
+        """`target_port` need not be the port the service is probed on; a server left there would be measured."""
+        cluster(launcher="host")
+        services = [{"name": "gateway", "command": ["x"], "critical": False, "readiness": {"tcp": {"port": 7001}}}]
+        benchmark = {"type": "custom", "command": "x", "target_service": "gateway", "target_port": 7005}
+        orchestrator = _orchestrator(tmp_path, {**SINGLE_NODE_DISAGG, "services": services, "benchmark": benchmark})
+        claim = orchestrator._job_claim()
+        assert claim.required_ports[7005] == "benchmark target services[gateway]"
+        assert claim.optional_ports[7001] == "services[gateway]"
+        monkeypatch.setenv("EVAL_ONLY", "true")  # the eval sends its requests there too
+        assert 7005 in orchestrator._job_claim().required_ports
+        orchestrator.serve_only = True
+        assert 7005 not in orchestrator._job_claim().required_ports
+
+    def test_ports_that_only_a_launch_resolves_are_claimed(self, tmp_path, cluster, host):
+        """LMCache and OTel pick their probe per instance, and the kind lists no default port for them."""
+        from srtctl.ports import LMCACHE_HTTP_PORT
+
+        cluster(launcher="host")
+        services = [
+            {"name": "cache", "type": "lmcache-server", "critical": True},
+            {"name": "otel", "type": "otel-collector", "critical": False, "options": {"port": 14317}},
+            {"name": "elsewhere", "type": "etcd", "external": "http://10.0.0.9:2379"},
+        ]
+        claim = _orchestrator(tmp_path, {**SINGLE_NODE_DISAGG, "services": services})._job_claim()
+        assert claim.required_ports[LMCACHE_HTTP_PORT] == "services[cache]"
+        assert claim.optional_ports[14317] == "services[otel]"
+        assert 2379 not in {**claim.required_ports, **claim.optional_ports}
+
+    @pytest.mark.parametrize("how", ["runs", "serve-only", "manual", "eval-only"])
+    def test_the_client_environment_is_built_only_for_a_client(self, tmp_path, cluster, host, monkeypatch, how):
+        cluster(launcher="host")
+        client = {"python": "3.12", "packages": ["client==1"]}
+        benchmark = {"type": "custom", "command": "x", "runtime": client}
+        if how == "manual":
+            benchmark = {"type": "manual", "runtime": client}
+        orchestrator = _orchestrator(tmp_path, {**SINGLE_NODE_DISAGG, "benchmark": benchmark})
+        orchestrator.serve_only = how == "serve-only"
+        if how == "eval-only":
+            monkeypatch.setenv("EVAL_ONLY", "true")
+        assert (orchestrator._job_claim().benchmark_runtime is not None) is (how == "runs")
+
+    def test_a_service_clone_uses_the_users_git_credentials(self, tmp_path, cluster, host, monkeypatch):
+        """`strict` gives everything else a private HOME, where git finds neither ~/.netrc nor ~/.ssh."""
+        cluster(launcher="host")
+        home = tmp_path / "me"
+        home.mkdir()
+        repo = tmp_path / "private"
+        git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        (repo / "file").write_text("cloned")
+        subprocess.run([*git, "add", "."], cwd=repo, check=True)
+        subprocess.run([*git, "commit", "-qm", "one"], cwd=repo, check=True)
+        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+        # Only the user's own configuration knows how to reach the repository.
+        (home / ".gitconfig").write_text(f'[url "{repo.as_uri()}"]\n\tinsteadOf = https://private.invalid/repo\n')
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("SSH_AUTH_SOCK", "/run/agent")
+        monkeypatch.setenv("GIT_SSH_COMMAND", "ssh -i key")
+        monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+        source = {"git": "https://private.invalid/repo", "rev": commit}
+        orchestrator = _orchestrator(
+            tmp_path, {**SINGLE_NODE_DISAGG, "services": [{"name": "side", "command": ["x"], "source": source}]}
+        )
+        (service,) = [item for item in orchestrator.config.services if item.name == "side"]
+        launched = []
+        launch = host.host_command
+
+        def record(spec):
+            launched.append(launch(spec))
+            return launched[-1]
+
+        monkeypatch.setattr(host, "host_command", record)
+        with patch("srtctl.core.launcher.get_launcher", return_value=host):
+            work_dir = orchestrator._clone_service_source(service, socket.gethostname(), None)
+        assert work_dir is not None and (work_dir / "file").read_text() == "cloned"
+        ((_, env, _),) = launched
+        assert (env["HOME"], env["SSH_AUTH_SOCK"], env["GIT_SSH_COMMAND"]) == (str(home), "/run/agent", "ssh -i key")
+        assert "XDG_CONFIG_HOME" not in env
+        # Nothing else gets them.
+        _, env, _ = launch(LaunchSpec(command=["true"]))
+        assert env["HOME"] != str(home) and "SSH_AUTH_SOCK" not in env
+
+    def test_a_refused_job_changes_nothing_and_fails(self, tmp_path, cluster, host, restore_signal_handlers):
+        """The machine's own state (host_setup) and the other job's processes are left as they are."""
+        cluster(launcher="host")
+        setup = {"commands": [f"touch {tmp_path / 'setup'}"], "teardown": [f"touch {tmp_path / 'teardown'}"]}
+        orchestrator = _orchestrator(tmp_path, {**SINGLE_NODE_DISAGG, "host_setup": setup})
+        lease = acquire_host_lease(job_id="host-running", recipe_name="other", gpus=())
+        with patch("srtctl.cli.do_sweep.get_launcher", return_value=host):
+            assert orchestrator.run() == 1
+        assert (host_lease_holder() or {})["job_id"] == "host-running"
+        lease.release()
+        assert not (tmp_path / "setup").exists() and not (tmp_path / "teardown").exists()
+
+
+def _wait_until_scope_is_active(unit: str) -> None:
+    show = ["systemctl", "--user", "show", "--property=ActiveState", "--value", unit]
+    deadline = time.monotonic() + 10
+    while subprocess.check_output(show, text=True).strip() != "active":
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+
+
+class TestScopes:
+    """A step runs in a systemd scope where the user has a manager, and in a process group where not."""
+
+    @pytest.fixture
+    def scoped(self, monkeypatch, tmp_path) -> Iterator[HostLauncher]:
+        monkeypatch.setenv("SRTCTL_JOB_ID", f"test-{os.getpid()}")
+        launcher = HostLauncher()
+        yield launcher
+        launcher._at_exit()
+
+    def test_the_command_names_the_job_and_step(self, scoped, cluster, monkeypatch):
+        cluster(launcher="host")
+        monkeypatch.setenv("SRTCTL_JOB_ID", "host-7")
+        monkeypatch.setenv("XDG_RUNTIME_DIR", "/run/user/1000")
+        monkeypatch.setattr("srtctl.core.host.shutil.which", lambda name: f"/usr/bin/{name}")
+        monkeypatch.setattr("srtctl.core.host.scope_options", lambda: ("--user", "--scope"))
+        started = MagicMock(return_value=None)
+        with (
+            patch("srtctl.core.local.subprocess.Popen.__init__", started),
+            patch("srtctl.core.host._ScopedProcessGroup._end_group"),
+        ):
+            for _ in range(2):
+                scoped._start_group(
+                    ["bash", "-c", "x"], LaunchSpec(command=["x"], step_name="worker/0"), env={"A": "1"}
+                )
+        scoped._groups.clear()
+        first, second = (call.args[0] for call in started.call_args_list)
+        assert first[:3] == ["/usr/bin/systemd-run", "--user", "--scope"]
+        unit = re.fullmatch(r"--unit=srtctl-host-7-worker_0-([0-9a-f]{8})-1\.scope", first[3])
+        assert unit is not None and first[4] == "--"
+        # The manager's address is for systemd-run; the step was not given it.
+        hidden = ["/usr/bin/env", "-u", "XDG_RUNTIME_DIR", "-u", "DBUS_SESSION_BUS_ADDRESS"]
+        assert first[-8:] == [*hidden, "bash", "-c", "x"]
+        assert f"--unit=srtctl-host-7-worker_0-{unit[1]}-2.scope" in second  # a relaunch does not collide
+        assert HostLauncher()._scope_nonce != unit[1]  # nor does another orchestrator with the same job ID
+        environment = started.call_args.kwargs["env"]
+        assert environment["XDG_RUNTIME_DIR"] == "/run/user/1000" and environment["A"] == "1"
+
+    def test_without_a_user_manager_steps_are_process_groups(self, host, cluster, tmp_path):
+        from srtctl.core.host import _ScopedProcessGroup
+
+        cluster(launcher="host")
+        proc = host.launch(LaunchSpec(command=["true"], output=str(tmp_path / "o")))
+        assert proc.wait(timeout=10) == 0
+        assert not isinstance(proc, _ScopedProcessGroup)
+
+    @pytest.mark.parametrize(
+        ("platform", "exit_codes", "extra"),
+        [
+            ("linux", [0], ["--expand-environment=no"]),
+            ("linux", [1, 0], []),  # systemd before 254 does not know the option
+            ("linux", [1, 1], None),  # no user manager
+            ("darwin", [], None),
+        ],
+    )
+    def test_availability_is_probed_once(self, monkeypatch, platform, exit_codes, extra):
+        monkeypatch.setattr("srtctl.core.host.sys.platform", platform)
+        monkeypatch.setattr("srtctl.core.host.shutil.which", lambda name: f"/usr/bin/{name}")
+        probe = MagicMock(side_effect=[MagicMock(returncode=code) for code in exit_codes])
+        monkeypatch.setattr("srtctl.core.host.subprocess.run", probe)
+        scope_options.cache_clear()
+        try:
+            expected = None if extra is None else ("--user", "--scope", "--quiet", "--collect", *extra)
+            assert [scope_options(), scope_options()] == [expected, expected]
+        finally:
+            scope_options.cache_clear()
+        assert probe.call_count == len(exit_codes)
+
+    @pytest.mark.parametrize("created", [True, False])
+    def test_only_a_scope_the_step_got_into_is_stopped(self, tmp_path, monkeypatch, caplog, created):
+        """A refused ``systemd-run`` exits non-zero, and the unit of that name is another job's."""
+        from srtctl.core.host import _ScopedProcessGroup
+
+        systemd_run = tmp_path / "systemd-run"
+        systemd_run.write_text('#!/bin/bash\nwhile [ "$1" != -- ]; do shift; done; shift\nexec "$@"\n')
+        if not created:
+            systemd_run.write_text("#!/bin/sh\necho 'Unit x.scope was already loaded' >&2\nexit 1\n")
+        systemd_run.chmod(0o755)
+        monkeypatch.setattr("srtctl.core.host.shutil.which", lambda name: str(systemd_run))
+        stopped = MagicMock()
+        monkeypatch.setattr("srtctl.core.host.stop_scope", stopped)
+        proc = _ScopedProcessGroup(["true"], scope=("--user",), unit="x.scope", env=dict(os.environ))
+        assert (proc.wait(timeout=10) == 0) is created
+        assert [call.args for call in stopped.call_args_list] == ([("x.scope",)] if created else [])
+        assert ("did not create the scope x.scope" in caplog.text) is not created
+
+    @pytest.mark.parametrize(
+        ("codes", "state", "warned"),
+        [
+            ({"kill": 0, "stop": 0}, "", False),
+            ({"kill": 0, "stop": 5}, "inactive", False),  # collected in between
+            ({"kill": 1}, "inactive", False),
+            ({"kill": 1, "stop": 1}, "active", True),
+        ],
+    )
+    def test_a_systemctl_failure_is_told_from_a_scope_that_is_gone(self, monkeypatch, caplog, codes, state, warned):
+        from srtctl.core.host import stop_scope
+
+        def run(cmd, **_):
+            return MagicMock(returncode=codes.get(cmd[2], 0), stdout=f"{state}\n", stderr="Access denied")
+
+        monkeypatch.setattr("srtctl.core.host.subprocess.run", run)
+        stop_scope("x.scope")
+        assert ("may still be running: Access denied" in caplog.text) is warned
+
+    @pytest.mark.skipif(scope_options() is None, reason="no systemd user manager")
+    def test_a_name_collision_does_not_kill_the_scope_that_has_the_name(self, scoped, cluster):
+        from srtctl.core.host import _ScopedProcessGroup
+
+        cluster(launcher="host")
+        options = scope_options()
+        assert options is not None
+        settings = {"scope": options, "unit": f"srtctl-test-{os.getpid()}-taken.scope", "env": dict(os.environ)}
+        with _ScopedProcessGroup(["sleep", "60"], start_new_session=True, **settings) as owner:
+            try:
+                _wait_until_scope_is_active(settings["unit"])
+                intruder = _ScopedProcessGroup(["true"], stderr=subprocess.DEVNULL, start_new_session=True, **settings)
+                assert intruder.wait(timeout=20) != 0
+                time.sleep(0.2)
+                assert owner.poll() is None
+            finally:
+                owner.kill()
+
+    @pytest.mark.parametrize("ask", ["list_step_ids", "stop_leftovers"])
+    def test_a_slow_scope_stop_does_not_hold_up_other_launches(self, host, cluster, tmp_path, monkeypatch, ask):
+        cluster(launcher="host")
+        proc = host.launch(LaunchSpec(command=["true"], step_name="w", output=str(tmp_path / "o")))
+        polling, free = threading.Event(), threading.Event()
+
+        def poll():
+            polling.set()
+            assert free.wait(timeout=10)
+            return 0
+
+        monkeypatch.setattr(proc, "poll", poll)
+        asking = threading.Thread(target=getattr(host, ask))
+        asking.start()
+        assert polling.wait(timeout=10)
+        acquired = host._lock.acquire(timeout=5)
+        free.set()
+        asking.join(timeout=10)
+        assert acquired
+        host._lock.release()
+
+    @pytest.mark.skipif(scope_options() is None, reason="no systemd user manager")
+    def test_a_daemonized_descendant_ends_with_its_step(self, scoped, cluster, tmp_path):
+        """``setsid`` leaves the process group, which is all ``killpg`` reaches; it cannot leave the scope."""
+        cluster(launcher="host")
+        pid = tmp_path / "daemon.pid"
+        script = f"setsid bash -c 'echo $$ > {pid}; exec sleep 300' & while [ ! -s {pid} ]; do sleep 0.05; done"
+        out = tmp_path / "o.out"
+        proc = scoped.launch(LaunchSpec(command=["bash", "-c", script], step_name="engine", output=str(out)))
+        assert proc.wait(timeout=20) == 0, out.read_text()
+        assert _gone_within(int(pid.read_text()))
+
+    @pytest.mark.skipif(scope_options() is None, reason="no systemd user manager")
+    def test_a_scoped_step_is_signalled_and_sees_its_own_environment(self, scoped, cluster, tmp_path):
+        cluster(launcher="host")
+        assert _output(scoped, tmp_path, 'echo "${XDG_RUNTIME_DIR-unset} $0 100%"') == "unset bash 100%\n"
+        proc = scoped.launch(LaunchSpec(command=["sleep", "60"], step_name="w", output=str(tmp_path / "w.out")))
+        time.sleep(0.5)
+        assert scoped.signal_step("w", "TERM")
+        assert proc.wait(timeout=10) == -15

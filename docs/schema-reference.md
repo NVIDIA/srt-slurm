@@ -34,6 +34,7 @@ Top-level keys of a recipe YAML.
 | `enable_config_dump` | bool | `True` | Accepted for compatibility; srtctl does not read it. Workers dump their config where the engine supports it. |
 | `setup_script` | str \| None | `None` | Custom setup script (runs before dynamo install and worker startup) e.g. "custom-setup.sh" -> runs /configs/custom-setup.sh |
 | `host_setup` | [HostSetupConfig](#hostsetupconfig) | `HostSetupConfig()` | Commands run on each node's bare host, outside the container, before any worker starts. Cluster-wide default lives in srtslurm.yaml as default_host_setup; a recipe that sets this block replaces that default. |
+| `runtime` | [RuntimeConfig](#runtimeconfig) \| None | `None` | The software the engine, frontend and services run from: a container image for `launcher: slurm` and `docker`, an installation srtctl builds for `launcher: host`, or both. |
 | `chaos` | [ChaosConfig](#chaosconfig) | `ChaosConfig()` | Concurrent fault injection timeline (kill/freeze/rolling_restart) run alongside the benchmark; recorded in `chaos_events.json`. See docs/chaos.md. |
 | `services` | list[[ServiceConfig](#serviceconfig)] | `[]` | Long-running processes launched next to the job: generic sidecars (an experimental router built from a PR) and typed ones (a standalone Mooncake store per worker node). See docs/services.md. |
 | `post_eval` | [PostEvalConfig](#postevalconfig) | `PostEvalConfig()` | Post-benchmark / eval-only evaluation dispatch: extra env forwarded into the eval process and an optional command override. Replaces the downstream source patch that used to extend the passthrough list in do_sweep.py. |
@@ -73,7 +74,7 @@ Model configuration.
 |---|---|---|---|
 | `path` | str | required | Model weights directory, model_paths alias, or hf:<repo-id>. Local paths are mounted at /model. |
 | `precision` | str | required | Weight precision (`fp4`, `fp8`, `fp16`, `bf16`). Recorded with results; engine flags set the actual dtype. |
-| `container` | str \| None | `None` | Container image (`.sqsh` path or registry URI), or a `containers` alias from srtslurm.yaml. Required under `launcher: slurm` and `launcher: docker`, which run every step in it; optional under `launcher: host`, which runs no containers and ignores it. A blank value is the same as leaving it out. |
+| `container` | str \| None | `None` | Container image (`.sqsh` path or registry URI), or a `containers` alias from srtslurm.yaml. Required under `launcher: slurm` and `launcher: docker`, which run every step in it; optional under `launcher: host`, which runs no containers and ignores it. A blank value is the same as leaving it out. The older spelling of `runtime.container`: either one is enough, and when both are set they must agree. |
 | `stage_dir` | str \| None | `None` | Optional: stage the model from shared storage to this node-local dir before workers start (e.g. "/raid/scratch/models"). None = use path directly. |
 | `hf_snapshot_path` | str \| None | `None` | TRT-LLM container path to an HF cache snapshot; pins weights and benchmark tokenizer. |
 
@@ -113,7 +114,7 @@ One worker role of the recipe: `roles.prefill`, `roles.decode`, or `roles.agg`.
 | `args` | dict[str, Any] | `{}` | The engine's own CLI flags for this role, as a mapping (`tensor-parallel-size: 4`). |
 | `extra_args` | list[str] | `[]` | Raw extra CLI arguments (TRT-LLM only). |
 | `engine` | str \| mapping | `None` | Engine type or mapping with engine options. Set on every role when no top-level `engine` is declared; the two forms cannot be mixed, and role engines do not inherit options from each other. |
-| `container` | str \| None | `None` | Optional role image; accepts cluster container aliases. Defaults to `model.container`. |
+| `container` | str \| None | `None` | Optional role image; accepts cluster container aliases. Defaults to the job's image (`runtime.container`). |
 | `kv_events` | bool \| dict[str, Any] \| None | `None` | `true` for the default ZMQ publisher, or a mapping with `publisher` / `topic`. |
 | `mooncake_store_config` | dict[str, Any] | `{}` | TRT-LLM and vLLM: Mooncake store config keys for this role's workers (`global_segment_size`, `local_buffer_size`, TRT-LLM's `role`, ...), layered over the `mooncake-master` service's `options.store_config`, so prefill and decode can differ. Pool-wide keys stay there. |
 | `sidecar` | bool \| None | `None` | Run the native engine with a Dynamo sidecar (turns on `dynamo.sidecar`); every role must agree. |
@@ -213,7 +214,8 @@ Benchmark configuration.
 | `endpoint` | str \| None | `None` | SA-Bench API path (see benchmark_serving.py --endpoint). |
 | `reuse_http_connections` | bool | `False` | SA-Bench Dynamo adapter: reuse a benchmark-scoped HTTP connection pool. Opt-in to preserve the historical per-request ClientSession behavior. |
 | `command` | str \| None | `None` | Custom benchmark hook. ``command`` is passed to ``bash -lc`` verbatim; srtctl does NOT substitute placeholders like ``{nginx_url}`` or ``{slurm_job_id}``. Render any parameters when generating the recipe. See srtctl.benchmarks.custom.CustomBenchmarkRunner for details. |
-| `container_image` | str \| None | `None` | Image the benchmark client runs in (custom, agentperf); unset uses `model.container`. |
+| `container_image` | str \| None | `None` | Image the benchmark client runs in (custom, agentperf); unset uses the job's image. The same setting as `benchmark.runtime.container`. |
+| `runtime` | [RuntimeConfig](#runtimeconfig) \| None | `None` | Software of the benchmark client: an installation of its own under `launcher: host`, and with `container` its image under the others. Unset uses the recipe's `runtime:`. |
 | `env` | dict[str, str] | `{}` | Extra environment variables for the benchmark client (custom, agentperf). A value of $SRT_FRONTEND_URLS or ${SRT_FRONTEND_URLS} resolves to the discovered endpoint list and requires frontend.load_balancer: client. |
 | `target_service` | str \| None | `None` | Name of a services[] entry the benchmark client sends requests to instead of the frontend (targets instance 0). |
 | `target_port` | int \| None | `None` | Port on target_service to send benchmark requests to; defaults to that service's tcp/http readiness port. |
@@ -224,7 +226,7 @@ Benchmark configuration.
 
 #### Benchmark types
 
-`benchmark.type` selects a runner. Every type accepts the shared keys `aiperf_args`, `aiperf_package`, `colocate_with_frontend`, `concurrencies`, `placement`, `stream_output`, `sweep`, `target_port`, `target_service`, `type` plus the keys in its row; a recipe that sets any other `benchmark` key fails to load. Generated from the benchmark registry.
+`benchmark.type` selects a runner. Every type accepts the shared keys `aiperf_args`, `aiperf_package`, `colocate_with_frontend`, `concurrencies`, `placement`, `runtime`, `stream_output`, `sweep`, `target_port`, `target_service`, `type` plus the keys in its row; a recipe that sets any other `benchmark` key fails to load. Generated from the benchmark registry.
 
 | Type | Description | Keys beyond the shared ones |
 |---|---|---|
@@ -335,6 +337,27 @@ Commands run on the bare host of each allocated node, outside the container.
 | `ignore_failure` | bool | `False` | When True, a failing node logs a warning instead of failing the job. |
 | `timeout_seconds` | int | `300` | Per-node wall-clock budget for commands and for teardown. |
 
+### RuntimeConfig
+
+The software a job's processes run from: a container image, a host installation, or one of each.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `container` | str \| None | `None` | Container image (``.sqsh`` path, registry URI or ``containers`` alias) for ``launcher: slurm`` and ``launcher: docker``. At the top level the same setting as ``model.container``, in ``benchmark.runtime`` the same as ``benchmark.container_image``; when both spellings are set they must agree. |
+| `archives` | list[[ArchiveAsset](#archiveasset)] | `[]` | Prebuilt release archives, installed in order into one ``bin/`` and ``lib/``, such as an engine and the CUDA libraries published next to it. A single ``{url, sha256}`` mapping is a list of one. |
+| `packages` | list[str] | `[]` | Python packages for a virtualenv of their own, installed with ``uv``: pinned requirements (``vllm==0.11.0``), wheel files on this machine (a path or ``name @ file:///...``), ``name @ https://...#sha256=<digest>``, or ``name @ git+https://...@<commit>``. |
+| `python` | str \| None | `None` | Python version of the ``packages`` virtualenv, e.g. ``3.12``. Unset uses the one ``uv`` picks. |
+| `index_url` | str \| None | `None` | Package index for ``packages`` instead of PyPI. |
+| `extra_index_url` | str \| None | `None` | Package index for ``packages`` searched before ``index_url``. |
+| `git` | str \| None | `None` | Git repository to clone and build with ``build_command``. |
+| `rev` | str \| None | `None` | Immutable ref of ``git``: a commit SHA, a tag, or ``refs/pull/<n>/head``. Branch names are rejected. |
+| `sha` | str \| None | `None` | The commit ``rev`` resolved to. Filled in by ``srtctl apply`` at submit time. |
+| `path` | str \| None | `None` | Subdirectory of the clone to run ``build_command`` in. |
+| `patches` | list[str] | `[]` | Patch files applied to the clone in order with ``git apply``. Relative paths start at the srt-slurm checkout. |
+| `build_command` | str \| list[str] \| None | `None` | What installs into ``$SRT_PREFIX`` (``bin/``, ``lib/``): a string run by bash, or an argv list run without a shell. With ``git`` it runs in the clone. Alone it is any installer (``pixi``, ``brew``, a vendor script) and runs in a scratch directory; the scripts of the srt-slurm checkout it names are there under the same relative path, and their contents are part of the cache ID. |
+| `cache` | bool | `True` | ``true`` keeps the installation, read-only, for later jobs; ``false`` builds a writable one in the job's scratch directory and deletes it with the job. |
+| `binaries` | list[str] | `[]` | Commands the installation must provide in its ``bin/``; the job fails before it starts anything when one is missing. Unset checks for the engine's own command where the engine has a known one. |
+
 ### ChaosConfig
 
 Concurrent fault injection timeline executed while the benchmark runs.
@@ -388,7 +411,7 @@ How the post-benchmark (or eval-only) accuracy evaluation is dispatched.
 |---|---|---|---|
 | `passthrough_env` | list[str] | `[]` | Extra environment variable names forwarded from the orchestrator's environment into the eval process when set (on top of the built-in list: RUN_EVAL, EVAL_ONLY, MODEL, ISL, OSL, ...). |
 | `command` | list[str] \| None | `None` | Argv that replaces the built-in lm-eval runner command. May use the placeholders ``{endpoint}`` (the frontend URL) and ``{infmax_workspace}`` (the InferenceMAX workspace mount). Not shell-interpreted; wrap in ``bash -lc`` yourself if you need a shell. |
-| `container_image` | str \| None | `None` | Image the eval process runs in; unset uses ``model.container``. |
+| `container_image` | str \| None | `None` | Image the eval process runs in; unset uses the job's image. |
 
 ### IdentityConfig
 
@@ -535,6 +558,15 @@ Host-side CPU power collection on every worker node.
 | `startup_timeout_seconds` | float | `30.0` | How long to wait for every node's collector to publish its ready marker before giving up on readiness. |
 | `required` | bool | `False` | Fail the job when the leg does not become ready or does not produce a valid publication. |
 | `storage_subdir` | str | `'cpu_power'` | Directory below the run log directory that holds the CPU samples and manifest. Must differ from ``telemetry.storage_subdir``. |
+
+### ArchiveAsset
+
+One pinned release archive of a ``runtime:`` block.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `url` | str | required | Where to download it: ``https://``, ``http://`` or ``file://``. Tar (gz, bz2, xz) and zip archives. |
+| `sha256` | str | required | SHA-256 of the archive file. Checked before anything is extracted. |
 
 ### ChaosEventConfig
 
@@ -937,3 +969,5 @@ Top-level keys of `srtslurm.yaml`. Recipes inherit these defaults and resolve al
 | `launcher` | one of `'slurm'`, `'docker'`, `'host'` | `'slurm'` | Where processes run: `slurm` (srun steps inside an sbatch allocation), `docker` (one job on this machine, containers under `docker run`) or `host` (one job on this machine, every process on the host without containers). See docs/cluster-config.md#launcher. |
 | `docker_args` | list[str] \| None | `None` | Extra `docker run` arguments for every container under `launcher: docker`, e.g. `["--user", "1000:1000"]`. |
 | `docker_gpus` | str \| None | `None` | The `--gpus` value for every container under `launcher: docker` (default `all`), e.g. `"device=2,3,4,5"` on a shared or partly faulty machine. Docker renumbers the listed devices from 0, so the per-worker `CUDA_VISIBLE_DEVICES` masks the orchestrator computes stay valid. |
+| `host_isolation` | one of `'inherit'`, `'strict'` | `'strict'` | What a process under `launcher: host` inherits from this machine. `strict`: an allowlist of variables, the recipe's `runtime:` installation first on a system-only PATH, and a private HOME, XDG directories and TMPDIR per run. `inherit`: the environment and PATH of the shell that ran `srtctl apply`. |
+| `host_exclusive` | bool | `True` | Under `launcher: host`, refuse a job while another host job of yours is running on this machine. `false`, or `srtctl apply --shared-host` for one run, starts it anyway; an exclusive job is then refused until it ends. |

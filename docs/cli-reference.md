@@ -75,6 +75,35 @@ Query the generated dataset as JSON without a browser
 | `--limit LIMIT` | `100` |  |
 | `--points` |  | Include up to 1000 raw points per metric series |
 
+## `srtctl runtime`
+
+List, inspect and delete what runtime: blocks installed on this machine
+
+### `srtctl runtime list`
+
+List the cached runtimes, most recently used first
+
+| Argument | Default | Description |
+| --- | --- | --- |
+| `--json` |  | Print a JSON array |
+
+### `srtctl runtime inspect`
+
+Print the manifest of one runtime as JSON
+
+| Argument | Default | Description |
+| --- | --- | --- |
+| `id` | required | Runtime ID from `srtctl runtime list`, or a unique prefix of one |
+
+### `srtctl runtime gc`
+
+Delete unused runtimes and unfinished builds; one a job holds is kept
+
+| Argument | Default | Description |
+| --- | --- | --- |
+| `--unused-days N` | `30` | Delete runtimes no job has used for N days (default: 30); 0 deletes every one |
+| `--dry-run` |  | Print what would be deleted and delete nothing |
+
 ## `srtctl apply`
 
 Submit job(s) to SLURM
@@ -94,7 +123,8 @@ Submit job(s) to SLURM
 | `--failures-file FAILURES_FILE` |  | Append every failure record of this run, as JSON lines, to this file. |
 | `--mock` |  | Stub sbatch and spawn a detached mock worker that runs the full SweepOrchestrator locally. For testing external harnesses without cluster access. |
 | `--mock-tick-s MOCK_TICK_S` | `0.2` | Per-phase wall time used by the detached mock worker. |
-| `--no-preflight` |  | Skip the pre-submit model.path / model.container / telemetry filesystem checks. Useful when those paths only exist on compute nodes (e.g. node-local NVMe like /scratch/models/...) and not on the node invoking srtctl. The framework itself will still fail loudly at runtime if a path is genuinely missing on the compute node. |
+| `--no-preflight` |  | Skip the pre-submit model.path / container image / telemetry filesystem checks. Useful when those paths only exist on compute nodes (e.g. node-local NVMe like /scratch/models/...) and not on the node invoking srtctl. The framework itself will still fail loudly at runtime if a path is genuinely missing on the compute node. |
+| `--shared-host` |  | launcher: host: start even though another host job is running on this machine (the same as host_exclusive: false in srtslurm.yaml, for this run). Its ports must still be free, and while it runs, jobs without this flag are refused. |
 
 ## `srtctl dry-run`
 
@@ -124,7 +154,7 @@ Render the exact sbatch script `srtctl apply` would submit, plus the staged reci
 | `--to RENDER_DIR` | required | Directory to render into |
 | `--setup-script SETUP_SCRIPT` |  | Custom setup script in configs/ |
 | `--serve-only` |  | Render a serve-only job: deploy the endpoint and keep serving until the job is cancelled. |
-| `--no-preflight` |  | Skip the pre-render model.path / model.container / telemetry filesystem checks. |
+| `--no-preflight` |  | Skip the pre-render model.path / container image / telemetry filesystem checks. |
 
 ## `srtctl preflight`
 

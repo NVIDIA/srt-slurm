@@ -4,7 +4,7 @@ Rules for `src/srtctl/core/` (schema, runtime, topology, processes, health). Sta
 
 ## Launches
 
-Every process goes through `start_srun_process` (`LaunchSpec`, `core/launcher.py`). A worker, frontend, benchmark client or containerized service passes `uses_runtime=True` next to its `container_image`; srtctl's own steps on the bare host (`host_setup`, source clones, host-native collectors) pass neither. Do not read `container_image is not None` as "this is an application step", and do not wrap `runtime.container_image` in `str()`: under `launcher: host` `model.container` is optional and the image is `None`. `Launcher.missing_container` is the one rule for where it is required.
+Every process goes through `start_srun_process` (`LaunchSpec`, `core/launcher.py`). A worker, frontend, benchmark client or containerized service passes `uses_runtime=True` next to its `container_image`; srtctl's own steps on the bare host (`host_setup`, source clones, host-native collectors) pass neither. Do not read `container_image is not None` as "this is an application step", and do not wrap `runtime.container_image` in `str()`: under `launcher: host` naming an image is optional and the image is `None`. `Launcher.missing_container` is the one rule for where it is required.
 
 ## Ports
 
@@ -21,6 +21,10 @@ Liveness is the process registry's (`core/processes.py`). `check_failures()` fai
 ## Process cleanup and graceful shutdown
 
 Every long-running `srun` (workers, frontends, nginx, services, tachometer) is launched with a `step_name` and tracked as a `ManagedProcess` carrying the same name. `ProcessRegistry.cleanup()` stops processes by `shutdown_tier`: tier 0 (workers, frontends, sidecars) is SIGTERMed all at once through `scancel --signal=TERM --full <job>.<step>`, waited for up to each process's `terminate_timeout`, and killed if still up; then tier 1 (Mooncake master, stores), then tier 2 (etcd, NATS). SIGTERM aimed at the `srun` client itself aborts the step and SIGKILLs the task, which is why the step name matters: it is the only way the engine, router, or scraper sees the signal and gets to deregister, drain, or flush. New launch sites must pass `step_name` to both `start_srun_process` and `ManagedProcess`.
+
+## Host jobs
+
+`launcher: host` has no scheduler and no image, so `HostLauncher` (`core/host.py`) stands in for both; what it guarantees is in `docs/cluster-config.md`, "`launcher: host`". `do_sweep` describes the job once in a `JobClaim` and calls `Launcher.begin_job` / `end_job`; a new port the job cannot run without belongs in `SweepOrchestrator._job_claim`, and a new `*_port` field of `Process` in `Process.ports`. `host_isolation` and `host_exclusive` reach the launcher through `RuntimeContext` and the claim, so an edit of `srtslurm.yaml` cannot change a running job. Each way `runtime:` can install is a `Provisioner` in the registry of `core/provision.py`, named by the `RuntimeConfig` field that selects it: a field only it reads goes in its `reads`, and whatever changes what it builds must be in `identity()`, or two different installations share a cache key. What a cached one contains is made read-only before it counts as complete, so nothing may write into it afterwards. Code that needs the image asks `SrtConfig.effective_container`, never `model.container`. Its build commands go through `BuildContext.run`, which hands them the build lock's descriptor; a command started any other way could still write into the prefix after the lock is gone. A variable of the user's shell that processes need under `host_isolation: strict` is added to the allowlist in `core/isolation.py`, only if it cannot change how an engine behaves; one that a single launch needs is named in its `env_to_pass_through`, as the git credentials of a service clone are.
 
 ## Step logs
 

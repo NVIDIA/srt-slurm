@@ -389,6 +389,7 @@ class VLLMBackend(Backend):
     # EngineCore, Worker, APIServer and DPCoordinator retitle themselves under vLLM's
     # default "VLLM::" prefix. vllm_serve is anchored at argv[0] so the srun client and
     # profiler wrappers that carry "vllm serve" as an argument stay out.
+    executable: ClassVar[str | None] = "vllm"
     process_exporter_groups: ClassVar[tuple[ProcessGroup, ...]] = (
         ProcessGroup("vllm_engine_core", cmdline=("VLLM::EngineCore",)),
         ProcessGroup("vllm_worker", cmdline=("VLLM::Worker",)),

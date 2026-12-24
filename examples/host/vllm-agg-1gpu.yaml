@@ -1,11 +1,11 @@
 # vLLM aggregated on one GPU, for `launcher: host` (a machine with neither Slurm nor a
 # container runtime).
 #
-# Install vLLM so `vllm` is on the PATH of the shell you run srtctl from (a virtualenv
-# is fine), set `launcher: host` in srtslurm.yaml, then `srtctl apply -f` this file; see
-# docs/cluster-config.md#launcher-host. `host` ignores `model.container` and does not
-# need it: it is here so the same recipe also runs under `launcher: docker` and Slurm,
-# which do. Leave it out of a recipe meant only for `host`.
+# Set `launcher: host` in srtslurm.yaml, then `srtctl apply -f` this file; see
+# docs/cluster-config.md#launcher-host. `runtime:` says what the job runs from: `host` installs
+# `packages` into a virtualenv of their own on the first run (several GB) and later runs reuse
+# it, while `launcher: docker` and Slurm run `container`. Leave `container` out of a recipe
+# meant only for `host`.
 #
 # Most bundled benchmark scripts write their results to a fixed /logs directory, which
 # `launcher: host` cannot mount, so it refuses those benchmark types. This recipe
@@ -17,8 +17,13 @@ name: "qwen3-0.6b-vllm-host-agg"
 
 model:
   path: "hf:Qwen/Qwen3-0.6B"
-  container: "vllm/vllm-openai:v0.11.0"
   precision: "bf16"
+
+runtime:
+  container: "vllm/vllm-openai:v0.11.0"
+  python: "3.12"
+  packages:
+    - "vllm[bench]==0.11.0"  # the bench extra is what `vllm bench serve` imports
 
 resources:
   gpu_type: "l4"

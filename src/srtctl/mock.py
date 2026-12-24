@@ -337,6 +337,8 @@ def mock_infrastructure(*, options: MockOptions, output_dir: Path):
         _srun_target("srtctl.frontends.sglang"),
         _srun_target("srtctl.frontends.static_router"),
         _srun_target("srtctl.frontends.trtllm_serve"),
+        # Nothing real runs, so the machine is not leased and no `runtime:` is installed.
+        ("srtctl.core.host.HostLauncher.begin_job", lambda self, claim: None),
         # Hostname / IP resolution.
         ("srtctl.core.slurm.get_hostname_ip", _fake_hostname_ip),
         ("srtctl.core.slurm.get_slurm_nodelist", _fake_nodelist),

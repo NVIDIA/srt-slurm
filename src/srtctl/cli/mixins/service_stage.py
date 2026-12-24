@@ -43,9 +43,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from srtctl.contract.failures import Cause, FailureCode, SrtFailure
+from srtctl.core.isolation import GIT_CREDENTIAL_VARIABLES
 from srtctl.core.processes import ManagedProcess, ProcessRegistry, terminate_and_reap
 from srtctl.core.readiness import ProcessDied, wait_until_ready
 from srtctl.core.slurm import get_hostname_ip, start_srun_process
+from srtctl.core.source import redact_credentials
 from srtctl.services.config import ServiceReadinessConfig, TcpProbe
 from srtctl.services.implicit import discovery_env, effective_services
 from srtctl.services.registry import ServiceLaunchContext, get_service_kind
@@ -252,12 +254,14 @@ class ServiceStageMixin:
             f"{git} -C {root} checkout FETCH_HEAD; "
             "fi"
         )
-        logger.info("Cloning service %s source %s@%s on %s", service.name, source.git, source.checkout, node)
+        repository = redact_credentials(source.git)
+        logger.info("Cloning service %s source %s@%s on %s", service.name, repository, source.checkout, node)
         popen = start_srun_process(
             command=["bash", "-c", clone_script],
             nodelist=[node],
             output=str(clone_log),
             container_image=None,  # bare host: git and network access are host concerns
+            env_to_pass_through=list(GIT_CREDENTIAL_VARIABLES),  # a private repository needs the user's own
             het_group=self.runtime.nodes.het_group_for(node),
         )
         step = ManagedProcess(
@@ -330,6 +334,52 @@ class ServiceStageMixin:
                 file=replace(readiness.file, path=render_placeholders(readiness.file.path, ctx.template_vars())),
             )
         return readiness
+
+    def instance_ports(self, service: ServiceConfig) -> list[int]:
+        """The ports the job will probe the instances of ``service`` on, as ``_wait_service_ready`` picks them.
+
+        Empty for a service this job does not launch.
+        """
+        kind = get_service_kind(service.type)
+        if service.external or kind.skip_reason(service, self.runtime):
+            return []
+        ports: dict[int, None] = {}
+        for ctx in self._launch_contexts(service, self.service_instances(service)):
+            readiness = self._instance_readiness(service, ctx)
+            if readiness is None:
+                ports.update(dict.fromkeys(kind.default_readiness_ports))
+            elif readiness.probe_port is not None:
+                ports[readiness.probe_port] = None
+        return list(ports)
+
+    def _launch_contexts(
+        self, service: ServiceConfig, placed: list[tuple[str, Process | None]]
+    ) -> list[ServiceLaunchContext]:
+        """What each of the instances ``placed`` (``service_instances``) is launched with."""
+        nodes = self.service_nodes(service)
+        node_ips = tuple(get_hostname_ip(node, self.runtime.network_interface) for node in nodes)
+        ip_of = dict(zip(nodes, node_ips, strict=True))
+        worker_order = {node: i for i, node in enumerate(self.runtime.nodes.compute)}
+        frontend_node, frontend_ip, frontend_port = self._public_api_endpoint
+        return [
+            ServiceLaunchContext(
+                runtime=self.runtime,
+                node=node,
+                node_ip=ip_of[node],
+                node_id=worker_order.get(node, index),
+                index=index,
+                role=service.effective_placement,
+                nodes=tuple(nodes),
+                node_ips=node_ips,
+                process=process,
+                processes=tuple(self.backend_processes),
+                config=self.config,
+                frontend_node=frontend_node,
+                frontend_ip=frontend_ip,
+                frontend_port=frontend_port,
+            )
+            for index, (node, process) in enumerate(placed)
+        ]
 
     def _service_environment(self, service: ServiceConfig, ctx: ServiceLaunchContext) -> dict[str, str]:
         kind = get_service_kind(service.type)
@@ -500,8 +550,6 @@ class ServiceStageMixin:
             return []
         self._check_port_collisions([entry.service for entry in effective])
 
-        worker_order = {node: i for i, node in enumerate(self.runtime.nodes.compute)}
-        frontend_node, frontend_ip, frontend_port = self._public_api_endpoint
         started: list[ManagedProcess] = []
         try:
             for entry in phase:
@@ -531,27 +579,7 @@ class ServiceStageMixin:
                         "workers" if service.effective_per == "worker" else "nodes",
                     )
                     continue
-                node_ips = tuple(get_hostname_ip(node, self.runtime.network_interface) for node in nodes)
-                ip_of = dict(zip(nodes, node_ips, strict=True))
-                contexts = [
-                    ServiceLaunchContext(
-                        runtime=self.runtime,
-                        node=node,
-                        node_ip=ip_of[node],
-                        node_id=worker_order.get(node, index),
-                        index=index,
-                        role=service.effective_placement,
-                        nodes=tuple(nodes),
-                        node_ips=node_ips,
-                        process=process,
-                        processes=tuple(self.backend_processes),
-                        config=self.config,
-                        frontend_node=frontend_node,
-                        frontend_ip=frontend_ip,
-                        frontend_port=frontend_port,
-                    )
-                    for index, (node, process) in enumerate(placed)
-                ]
+                contexts = self._launch_contexts(service, placed)
                 work_dir = self._clone_service_source(service, nodes[0], registry)
                 if work_dir is not None:
                     self._build_service_source(service, contexts[0], work_dir, registry)

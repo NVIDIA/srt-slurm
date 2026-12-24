@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import subprocess
+import traceback
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -13,7 +14,14 @@ import yaml
 from marshmallow import ValidationError
 
 from srtctl.core.schema import DynamoConfig, SrtConfig
-from srtctl.core.source import DynamoSourceConfig, SourceConfig, is_commit_sha, pin_source_revs, resolve_rev
+from srtctl.core.source import (
+    DynamoSourceConfig,
+    SourceConfig,
+    is_commit_sha,
+    pin_source_revs,
+    redact_credentials,
+    resolve_rev,
+)
 from srtctl.core.yaml_utils import dump_yaml_with_comments, load_yaml_text_with_comments
 
 SHA = "2ecbdfdf192c69c02c6d21e931d20d3b4a0bb64a"
@@ -60,6 +68,38 @@ def test_resolve_rev_returns_sha_unchanged_without_network() -> None:
     with patch("srtctl.core.source.subprocess.run") as run:
         assert resolve_rev(UPSTREAM, SHA) == SHA
     run.assert_not_called()
+
+
+@pytest.fixture
+def tagged_repo(tmp_path) -> tuple[str, str, str]:
+    """A repository whose first commit is tagged ``b12464``, as llama.cpp tags its releases: ``(url, tagged, head)``."""
+    path = tmp_path / "engine"
+    path.mkdir()
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
+
+    def commit(message: str) -> str:
+        subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", message], cwd=path, check=True)
+        return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=path, text=True).strip()
+
+    subprocess.run(["git", "init", "-q"], cwd=path, check=True)
+    tagged = commit("release")
+    subprocess.run([*git, "tag", "b12464"], cwd=path, check=True)
+    return path.as_uri(), tagged, commit("later")
+
+
+def test_a_tag_that_looks_like_a_short_sha_is_resolved(tagged_repo) -> None:
+    url, tagged, head = tagged_repo
+    assert is_commit_sha("b12464")  # the shape alone cannot tell
+    assert resolve_rev(url, "b12464") == tagged
+    assert resolve_rev(url, head[:9]) == head[:9]  # no such tag: an abbreviated SHA, as before
+    document = {"runtime": {"git": url, "rev": "b12464"}, "dynamo": {"source": {"git": url, "rev": head[:9]}}}
+    assert pin_source_revs(document) == [f"runtime: b12464 -> {tagged}"]
+    assert document["runtime"]["sha"] == tagged and "sha" not in document["dynamo"]["source"]
+
+
+def test_a_short_sha_is_not_guessed_when_the_repository_cannot_be_asked(tmp_path) -> None:
+    with pytest.raises(RuntimeError, match="git ls-remote"):
+        resolve_rev((tmp_path / "gone").as_uri(), "b12464")
 
 
 def test_resolve_rev_prefers_peeled_tag_and_handles_pr_refs() -> None:
@@ -155,6 +195,88 @@ def test_pin_source_revs_pins_every_unpinned_source_and_keeps_comments() -> None
     assert document["dynamo"]["source"]["rev"] == "refs/pull/14000/head"
     text = dump_yaml_with_comments(document)
     assert "# the PR under test" in text  # ruamel round-trip keeps the recipe's comments
+
+
+def test_pin_source_revs_pins_the_repository_of_a_runtime_block() -> None:
+    document = {
+        "runtime": {"container": "img", "git": "https://example.com/engine", "rev": "v3"},
+        "benchmark": {"runtime": {"packages": ["client==1"]}},
+    }
+    notes = pin_source_revs(document, resolve=lambda git, rev: SHA if git == "https://example.com/engine" else "")
+    assert notes == [f"runtime: v3 -> {SHA}"]
+    assert document["runtime"]["sha"] == SHA and "sha" not in document["benchmark"]["runtime"]
+
+
+TOKEN_URL = "https://user:s3cret@example.com/engine"
+
+
+def test_a_runtime_url_with_credentials_is_rejected_before_git_sees_it() -> None:
+    """The document is raw here: the schema rejects such a URL, but only after the pinning."""
+    document = {"base": {"runtime": {"git": TOKEN_URL, "rev": "v3"}}}
+    with pytest.raises(ValidationError, match="base.runtime.git must not contain credentials") as excinfo:
+        pin_source_revs(document, resolve=lambda git, rev: pytest.fail("ran git"))
+    assert "s3cret" not in str(excinfo.value)
+
+
+def test_runtime_blocks_are_skipped_for_a_launcher_that_does_not_build_them() -> None:
+    document = {"runtime": {"git": TOKEN_URL, "rev": "v3"}}
+    assert pin_source_revs(document, resolve=lambda git, rev: pytest.fail("ran git"), pin_runtime=False) == []
+    assert "sha" not in document["runtime"]
+
+
+@pytest.mark.parametrize("url", [TOKEN_URL, "https://s3cret@example.com/r", "https://u:s3cret@x@example.com/r"])
+@pytest.mark.parametrize("how", ["exit code", "timeout", "unknown ref"])
+def test_git_failures_name_no_credentials(url, how) -> None:
+    result = MagicMock(returncode=128, stdout="", stderr=f"fatal: unable to access '{url}/'")
+    if how == "unknown ref":
+        result = MagicMock(returncode=0, stdout="", stderr="")
+    effect = subprocess.TimeoutExpired(["git", "ls-remote", url], 60) if how == "timeout" else None
+    with (
+        patch("srtctl.core.source.subprocess.run", return_value=result, side_effect=effect),
+        pytest.raises(RuntimeError, match=r"https://\*\*\*@example.com") as excinfo,
+    ):
+        resolve_rev(url, "v3")
+    assert "s3cret" not in "".join(traceback.format_exception(excinfo.value))
+
+
+def test_an_ssh_user_is_no_credential() -> None:
+    assert (
+        redact_credentials("ssh://git@github.com/o/r and https://h/a@v1")
+        == "ssh://git@github.com/o/r and https://h/a@v1"
+    )
+
+
+@pytest.mark.parametrize(("launcher", "resolved"), [("slurm", False), ("docker", False), ("host", True)])
+def test_submission_resolves_runtime_only_where_it_is_built(tmp_path, monkeypatch, launcher, resolved) -> None:
+    from srtctl.cli.submit import materialize_config_path
+
+    (tmp_path / "srtslurm.yaml").write_text(f"launcher: {launcher}\n")
+    monkeypatch.setenv("SRTSLURM_CONFIG", str(tmp_path / "srtslurm.yaml"))
+    recipe = tmp_path / "recipe.yaml"
+    recipe.write_text("runtime:\n  git: https://example.com/engine\n  rev: v3\n")
+    with (
+        patch("srtctl.core.source.resolve_rev", return_value=SHA) as resolve,
+        materialize_config_path(recipe, pin_sources=True) as path,
+    ):
+        assert (SHA in path.read_text()) is resolved
+    assert resolve.called is resolved
+
+
+def test_submission_reports_credentials_as_an_invalid_recipe(tmp_path, monkeypatch) -> None:
+    from srtctl.cli.submit import materialize_config_path
+    from srtctl.contract.failures import FailureCode, SrtFailure
+
+    (tmp_path / "srtslurm.yaml").write_text("launcher: host\n")
+    monkeypatch.setenv("SRTSLURM_CONFIG", str(tmp_path / "srtslurm.yaml"))
+    recipe = tmp_path / "recipe.yaml"
+    recipe.write_text(f"runtime:\n  git: {TOKEN_URL}\n  rev: v3\n")
+    with (
+        patch("srtctl.core.source.subprocess.run", side_effect=AssertionError("ran git")),
+        pytest.raises(SrtFailure, match="must not contain credentials") as excinfo,
+        materialize_config_path(recipe, pin_sources=True),
+    ):
+        pass
+    assert excinfo.value.code is FailureCode.RECIPE_INVALID
 
 
 def test_pin_source_revs_walks_override_format_and_leaves_failures_unpinned(caplog) -> None:

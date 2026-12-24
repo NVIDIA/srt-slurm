@@ -24,7 +24,7 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from srtctl.core.launcher import Launcher, LaunchSpec
 
@@ -76,6 +76,8 @@ class _ProcessGroup(subprocess.Popen):
     """
 
     _group_ended = False
+    # Two threads can see the exit at once. Reentrant for a signal handler that polls on the same thread.
+    _ending: ClassVar[threading.RLock] = threading.RLock()
 
     def poll(self) -> int | None:
         returncode = super().poll()
@@ -89,9 +91,14 @@ class _ProcessGroup(subprocess.Popen):
         return returncode
 
     def _end_group(self) -> None:
-        if self._group_ended:
-            return
-        self._group_ended = True
+        with self._ending:
+            if self._group_ended:
+                return
+            self._group_ended = True
+        self._kill_group()
+
+    def _kill_group(self) -> None:
+        """End what the exited process left behind. Called once."""
         _killpg(self.pid, signal.SIGKILL)
 
 
@@ -112,6 +119,7 @@ class LocalLauncher(Launcher):
         self._steps: dict[str, _LocalStep] = {}
         # Every host process this launcher started, named or not, for stop_leftovers.
         self._groups: list[subprocess.Popen] = []
+        self._exit_hooked = False
         # Reentrant: a signal handler cleans up on the main thread, which may already hold it.
         self._lock = threading.RLock()
         self._counter = 0
@@ -166,28 +174,43 @@ class LocalLauncher(Launcher):
         A host process (no ``container``) is a ``_ProcessGroup``: its group ends with it.
         """
         logger.info("%s launcher command: %s", self.name, shlex.join(cmd))
-        popen_class = subprocess.Popen if container is not None else _ProcessGroup
+
+        def start(cmd: list[str], **options: Any) -> subprocess.Popen:
+            if container is not None:
+                return subprocess.Popen(cmd, **options)
+            return self._start_group(cmd, spec, **options)
+
         if spec.output:
             Path(spec.output).parent.mkdir(parents=True, exist_ok=True)
             with open(spec.output, "w") as out:
                 # start_new_session: a host process gets its own process group so the
                 # whole tree can be signalled; docker run forwards signals itself.
-                popen = popen_class(cmd, stdout=out, stderr=subprocess.STDOUT, env=env, cwd=cwd, start_new_session=True)
+                popen = start(cmd, stdout=out, stderr=subprocess.STDOUT, env=env, cwd=cwd, start_new_session=True)
         else:
-            popen = popen_class(
+            popen = start(
                 cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, cwd=cwd, start_new_session=True
             )
         with self._lock:
             if container is None:
-                if not self._groups:
-                    atexit.register(self._at_exit)
+                self._hook_exit()
                 self._groups.append(popen)
             if spec.step_name:
                 self._steps[spec.step_name] = _LocalStep(popen=popen, container=container)
         return popen
 
+    def _start_group(self, cmd: list[str], spec: LaunchSpec, **options: Any) -> subprocess.Popen:
+        """Start a host process whose descendants end with it."""
+        return _ProcessGroup(cmd, **options)
+
+    def _hook_exit(self) -> None:
+        """Have ``_at_exit`` run when the orchestrator exits; there is now something to clean up."""
+        with self._lock:
+            if not self._exit_hooked:
+                self._exit_hooked = True
+                atexit.register(self._at_exit)
+
     def _at_exit(self) -> None:
-        """When the orchestrator exits, once this launcher has started a host process.
+        """When the orchestrator exits, once this launcher has started or created something on the host.
 
         The run's finally calls stop_leftovers, but the host teardown and post-processing
         launch after it, and a signal can end the orchestrator while they run.
@@ -203,7 +226,9 @@ class LocalLauncher(Launcher):
         ends what is left of it (``_ProcessGroup``).
         """
         with self._lock:
-            running = [popen for popen in self._groups if popen.poll() is None]
+            groups = list(self._groups)
+        # Not under the lock: a poll that sees an exit ends the group, which can take a systemctl call.
+        running = [popen for popen in groups if popen.poll() is None]
         if not running:
             return
         logger.warning(
@@ -231,11 +256,11 @@ class LocalLauncher(Launcher):
     ) -> dict[str, str] | None:
         # Step names are the registry keys, so they are unique by construction.
         with self._lock:
-            return {
-                name: step.container or str(step.popen.pid)
-                for name, step in self._steps.items()
-                if step.popen.poll() is None
-            }
+            steps = dict(self._steps)
+        # Not under the lock, as in stop_leftovers.
+        return {
+            name: step.container or str(step.popen.pid) for name, step in steps.items() if step.popen.poll() is None
+        }
 
     def _signal_container(self, container: str, sig: str) -> bool:
         """Deliver ``sig`` to a container this launcher started; only container launchers start any."""

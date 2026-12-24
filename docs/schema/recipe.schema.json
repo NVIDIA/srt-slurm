@@ -95,6 +95,25 @@
       },
       "description": "AI-powered failure analysis configuration."
     },
+    "ArchiveAsset": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "url": {
+          "type": "string",
+          "description": "Where to download it: ``https://``, ``http://`` or ``file://``. Tar (gz, bz2, xz) and zip archives."
+        },
+        "sha256": {
+          "type": "string",
+          "description": "SHA-256 of the archive file. Checked before anything is extracted."
+        }
+      },
+      "description": "One pinned release archive of a ``runtime:`` block.",
+      "required": [
+        "url",
+        "sha256"
+      ]
+    },
     "AtomBackend": {
       "type": "object",
       "additionalProperties": false,
@@ -587,7 +606,19 @@
               "type": "null"
             }
           ],
-          "description": "Image the benchmark client runs in (custom, agentperf); unset uses `model.container`.",
+          "description": "Image the benchmark client runs in (custom, agentperf); unset uses the job's image. The same setting as `benchmark.runtime.container`.",
+          "default": null
+        },
+        "runtime": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RuntimeConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Software of the benchmark client: an installation of its own under `launcher: host`, and with `container` its image under the others. Unset uses the recipe's `runtime:`.",
           "default": null
         },
         "env": {
@@ -1906,7 +1937,7 @@
               "type": "null"
             }
           ],
-          "description": "Container image (`.sqsh` path or registry URI), or a `containers` alias from srtslurm.yaml. Required under `launcher: slurm` and `launcher: docker`, which run every step in it; optional under `launcher: host`, which runs no containers and ignores it. A blank value is the same as leaving it out.",
+          "description": "Container image (`.sqsh` path or registry URI), or a `containers` alias from srtslurm.yaml. Required under `launcher: slurm` and `launcher: docker`, which run every step in it; optional under `launcher: host`, which runs no containers and ignores it. A blank value is the same as leaving it out. The older spelling of `runtime.container`: either one is enough, and when both are set they must agree.",
           "default": null
         },
         "stage_dir": {
@@ -2094,7 +2125,7 @@
               "type": "null"
             }
           ],
-          "description": "Image the eval process runs in; unset uses ``model.container``.",
+          "description": "Image the eval process runs in; unset uses the job's image.",
           "default": null
         }
       },
@@ -2481,6 +2512,18 @@
           "$ref": "#/$defs/HostSetupConfig",
           "description": "Commands run on each node's bare host, outside the container, before any worker starts. Cluster-wide default lives in srtslurm.yaml as default_host_setup; a recipe that sets this block replaces that default."
         },
+        "runtime": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RuntimeConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The software the engine, frontend and services run from: a container image for `launcher: slurm` and `docker`, an installation srtctl builds for `launcher: host`, or both.",
+          "default": null
+        },
         "chaos": {
           "$ref": "#/$defs/ChaosConfig",
           "description": "Concurrent fault injection timeline (kill/freeze/rolling_restart) run alongside the benchmark; recorded in `chaos_events.json`. See docs/chaos.md."
@@ -2709,6 +2752,18 @@
         "host_setup": {
           "$ref": "#/$defs/HostSetupConfig",
           "description": "Commands run on each node's bare host, outside the container, before any worker starts. Cluster-wide default lives in srtslurm.yaml as default_host_setup; a recipe that sets this block replaces that default."
+        },
+        "runtime": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RuntimeConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The software the engine, frontend and services run from: a container image for `launcher: slurm` and `docker`, an installation srtctl builds for `launcher: host`, or both.",
+          "default": null
         },
         "chaos": {
           "$ref": "#/$defs/ChaosConfig",
@@ -3132,7 +3187,7 @@
               "type": "null"
             }
           ],
-          "description": "Optional role image; accepts cluster container aliases. Defaults to `model.container`.",
+          "description": "Optional role image; accepts cluster container aliases. Defaults to the job's image (`runtime.container`).",
           "default": null
         },
         "kv_events": {
@@ -3189,6 +3244,171 @@
         }
       },
       "description": "One worker role of the recipe: `roles.prefill`, `roles.decode`, or `roles.agg`."
+    },
+    "RuntimeConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "container": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Container image (``.sqsh`` path, registry URI or ``containers`` alias) for ``launcher: slurm`` and ``launcher: docker``. At the top level the same setting as ``model.container``, in ``benchmark.runtime`` the same as ``benchmark.container_image``; when both spellings are set they must agree.",
+          "default": null
+        },
+        "archives": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ArchiveAsset"
+            },
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ArchiveAsset"
+              }
+            }
+          ],
+          "description": "Prebuilt release archives, installed in order into one ``bin/`` and ``lib/``, such as an engine and the CUDA libraries published next to it. A single ``{url, sha256}`` mapping is a list of one.",
+          "default": []
+        },
+        "packages": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Python packages for a virtualenv of their own, installed with ``uv``: pinned requirements (``vllm==0.11.0``), wheel files on this machine (a path or ``name @ file:///...``), ``name @ https://...#sha256=<digest>``, or ``name @ git+https://...@<commit>``.",
+          "default": []
+        },
+        "python": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Python version of the ``packages`` virtualenv, e.g. ``3.12``. Unset uses the one ``uv`` picks.",
+          "default": null
+        },
+        "index_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Package index for ``packages`` instead of PyPI.",
+          "default": null
+        },
+        "extra_index_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Package index for ``packages`` searched before ``index_url``.",
+          "default": null
+        },
+        "git": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Git repository to clone and build with ``build_command``.",
+          "default": null
+        },
+        "rev": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Immutable ref of ``git``: a commit SHA, a tag, or ``refs/pull/<n>/head``. Branch names are rejected.",
+          "default": null
+        },
+        "sha": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The commit ``rev`` resolved to. Filled in by ``srtctl apply`` at submit time.",
+          "default": null
+        },
+        "path": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Subdirectory of the clone to run ``build_command`` in.",
+          "default": null
+        },
+        "patches": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Patch files applied to the clone in order with ``git apply``. Relative paths start at the srt-slurm checkout.",
+          "default": []
+        },
+        "build_command": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What installs into ``$SRT_PREFIX`` (``bin/``, ``lib/``): a string run by bash, or an argv list run without a shell. With ``git`` it runs in the clone. Alone it is any installer (``pixi``, ``brew``, a vendor script) and runs in a scratch directory; the scripts of the srt-slurm checkout it names are there under the same relative path, and their contents are part of the cache ID.",
+          "default": null
+        },
+        "cache": {
+          "type": "boolean",
+          "description": "``true`` keeps the installation, read-only, for later jobs; ``false`` builds a writable one in the job's scratch directory and deletes it with the job.",
+          "default": true
+        },
+        "binaries": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Commands the installation must provide in its ``bin/``; the job fails before it starts anything when one is missing. Unset checks for the engine's own command where the engine has a known one.",
+          "default": []
+        }
+      },
+      "description": "The software a job's processes run from: a container image, a host installation, or one of each."
     },
     "S3Config": {
       "type": "object",

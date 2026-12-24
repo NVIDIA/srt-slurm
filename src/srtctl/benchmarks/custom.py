@@ -65,7 +65,7 @@ class CustomBenchmarkRunner(BenchmarkRunner):
         return ["bash", "-lc", config.benchmark.command]
 
     def get_container_image(self, config: SrtConfig, runtime: RuntimeContext) -> str | Path | None:
-        return config.benchmark.container_image or runtime.container_image
+        return config.benchmark.effective_container or runtime.container_image
 
     def get_environment(self, config: SrtConfig, runtime: RuntimeContext) -> dict[str, str]:
         del runtime

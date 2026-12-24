@@ -683,6 +683,7 @@ class BenchmarkStageMixin:
             env_to_set=env_to_set,
             srun_options=self.runtime.srun_options,
             het_group=self.runtime.nodes.het_group_for(bench_node),
+            runtime=self.config.benchmark.runtime,
         )
 
         # The signal handler raises SystemExit, so only finally can establish

@@ -13,12 +13,12 @@ import os
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from srtctl.core.power.contract import CONTAINER_LOG_DIR
 from srtctl.ports import FRONTEND_PUBLIC_PORT
 
-from .config import cluster_port_bases, get_srtslurm_setting
+from .config import cluster_host_exclusive, cluster_host_isolation, cluster_port_bases, get_srtslurm_setting
 from .launcher import get_launcher
 from .slurm import (
     DEFAULT_CONTAINER_PREPARE_TIMEOUT_SECONDS,
@@ -361,7 +361,7 @@ def resolve_model_path(path: str) -> tuple[Path, bool]:
 
 
 def resolve_container_image(image: str, *, must_exist: bool = True) -> Path:
-    """Resolve ``model.container`` into a path or a registry image name.
+    """Resolve ``runtime.container`` (or ``model.container``) into a path or a registry image name.
 
     Only file-like values (starting with "/" or "./") are validated; registry
     names such as "nvcr.io/nvidia/pytorch:23.12" are returned as-is, wrapped in
@@ -466,6 +466,9 @@ class RuntimeContext:
     release_nodes_before_postprocess: bool = False
     # srtslurm.yaml port_bases: first port per port kind, merged into the job's NodePortAllocator bases.
     port_bases: dict[str, int] = field(default_factory=dict)
+    # srtslurm.yaml host_isolation and host_exclusive (with --shared-host), for `launcher: host`.
+    host_isolation: Literal["inherit", "strict"] = "strict"
+    host_exclusive: bool = True
     # output.spool_dir: this attempt's directory on the orchestrator's node that srun writes step logs to.
     log_spool_dir: Path | None = None
 
@@ -550,13 +553,10 @@ class RuntimeContext:
         log_dir.mkdir(parents=True, exist_ok=True)
 
         model_path, is_hf_model = resolve_model_path(config.model.path)
-        if missing := launcher.missing_container(config.model.container):
+        image = config.effective_container
+        if missing := launcher.missing_container(image):
             raise ValueError(missing)
-        container_image = (
-            resolve_container_image(config.model.container, must_exist=launcher.uses_container_images)
-            if config.model.container
-            else None
-        )
+        container_image = resolve_container_image(image, must_exist=launcher.uses_container_images) if image else None
 
         # Build container mounts
         container_mounts: dict[Path, Path] = {
@@ -720,6 +720,8 @@ class RuntimeContext:
             dynamo=config.dynamo,
             release_nodes_before_postprocess=release_nodes_before_postprocess,
             port_bases=port_bases,
+            host_isolation=cluster_host_isolation(),
+            host_exclusive=cluster_host_exclusive(),
             log_spool_dir=log_spool_dir,
         )
 
@@ -743,7 +745,7 @@ class RuntimeContext:
         Available placeholders:
             {job_id}, {run_name}, {head_node_ip}, {log_dir},
             {model_path}, {container_image}, plus any extra_kwargs.
-            {container_image} does not exist for a recipe without ``model.container``.
+            {container_image} does not exist for a recipe that names no image.
         """
         format_dict = {
             "job_id": self.job_id,

@@ -60,6 +60,7 @@ SHARED_BENCHMARK_FIELDS: frozenset[str] = frozenset(
         "type",
         "stream_output",
         "placement",
+        "runtime",
         "colocate_with_frontend",
         "sweep",
         "aiperf_package",
