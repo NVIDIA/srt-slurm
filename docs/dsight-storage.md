@@ -90,7 +90,7 @@ It is read-only and does not build reports or start profiling.
 | --- | --- |
 | `nsys` | Indexed interval overlap; `profile`, `worker`, recorded `rank`, case-insensitive name substring. Returns exact total, bounded rows, provenance and `partial` when any selected profile was truncated at import. |
 | `cpu` | Indexed inclusive sample window; `profile`, `worker`, recorded `rank`. Aggregates inclusive symbol hits, counting a symbol once per sample; returns `total_samples` and sorted hotspots. |
-| `metrics` | Indexed inclusive point window for selected series; `worker`, recorded `rank`, exact metric `name`. Aggregates statistics in SQL and optionally returns raw points. Windows containing integers beyond ±2^53 are aggregated from payloads with exact integer arithmetic. |
+| `metrics` | Indexed inclusive point window for selected series; `worker`, recorded `rank`, exact metric `name`. Aggregates statistics in SQL and optionally returns raw points. When the window's largest magnitude times its sample count exceeds 2^53, or a value was not exactly representable, payloads are decoded and summed in source order instead, so integer sums stay exact and duplicate timestamps cannot change the result. |
 | `profiles` | Catalog metadata and imported counts; `profile`, `worker`, recorded `rank`. |
 | `summary`, `requests`, `request`, `lifecycle`, `iterations`, `server_spans`, `sources` | Existing catalog queries. Request filters include `session`, `agent`, `worker`, `search`, `min_ttft_ms`; `request` and `lifecycle` require `request_id`. These collections have not been moved into relational tables. |
 
@@ -123,8 +123,9 @@ interval indexing, source references, validation and response compatibility.
 `index.html` embeds UI assets plus compressed catalog metadata, a 512-bin NVTX
 density overview per profile, and indexes of exact detail shards. Each shard has
 at most 8,192 rows and targets at most 512 KiB of decoded JSON (a single oversized
-row is kept intact). Shards and embedded payloads use gzip level 1, which builds
-faster and is slightly larger than the default. Names are the SHA-256 of compressed content. Descriptors
+row is kept intact). Shards, embedded payloads and the
+`--single-file` `trace-data.json.gz` use gzip level 1, which builds faster and is
+slightly larger than the default. Names are the SHA-256 of compressed content. Descriptors
 retain compressed/decoded byte sizes, both hashes, row count and
 `[min_start, min_end, max_start, max_end]`. Point bounds repeat their timestamps.
 

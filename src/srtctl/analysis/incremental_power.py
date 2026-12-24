@@ -72,10 +72,13 @@ class SampleTail(Generic[S]):
     guard) rather than relying on the integrator to reject it, since an empty
     series integrates to zero rather than raising.
 
-    The file is reloaded from the start when it is no longer an extension of
-    what was consumed. Inode and size alone cannot tell: filesystems reuse
-    inodes, and a file rewritten in place may already have outgrown the old
-    offset. The header and the last consumed row are therefore compared too.
+    This relies on collectors only ever appending. As a safeguard, the file is
+    reloaded from the start when its device, inode, size, header or last
+    consumed row shows that it is not an extension of what was read. Inode and
+    size alone cannot tell: filesystems reuse inodes, and a file rewritten in
+    place may already have outgrown the old offset. The check is a constant-cost
+    heuristic, not a hash of the consumed bytes, so an in-place edit of an
+    earlier row goes unnoticed; the terminal report still reads the whole file.
     """
 
     def __init__(self, path: Path, new_accumulator: Callable[[], SampleAccumulator[S]]) -> None:
@@ -152,7 +155,7 @@ def _newest_sample_timestamp(cpu_samples: CpuSamples | None, gpu_samples: GpuSam
     """The newest ``timestamp_unix`` across every loaded series, or None if nothing was loaded.
 
     Each series in ``CpuSamples``/``GpuSamples`` is already sorted ascending
-    by ``_sorted_series``, so the newest sample per series is its last point.
+    by the sample accumulators, so the newest sample per series is its last point.
     """
     newest: float | None = None
 

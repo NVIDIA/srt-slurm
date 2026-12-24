@@ -153,11 +153,19 @@ class TraceStore:
                 f"max(CASE WHEN value IS NOT NULL THEN ordinal END) {window}",
                 args,
             ).fetchone()
-            nulls = conn.execute(f"SELECT payload {window} AND value IS NULL", args) if total > samples else ()
-            if all(json.loads(payload)[1] is None for (payload,) in nulls):
-                if not samples:
-                    return {"samples": 0, "min": None, "max": None, "mean": None, "last": None}
-
+            # A NULL beside a non-null payload is an integer a double could round.
+            inexact = (
+                total > samples
+                and conn.execute(
+                    f"SELECT 1 {window} AND value IS NULL AND json_extract(payload,'$[1]') IS NOT NULL LIMIT 1", args
+                ).fetchone()
+            )
+            if not samples and not inexact:
+                return {"samples": 0, "min": None, "max": None, "mean": None, "last": None}
+            # Within this bound a sum of integers is exact and no partial sum can
+            # overflow. Beyond it SQL could round or return infinity or NULL, also
+            # because the index adds equal timestamps in value order, not ordinal.
+            if not inexact and max(abs(low), abs(high)) * samples <= EXACT_INTEGER:
                 # Resolve the ordinal inside the index first: selecting payload
                 # beside a value filter would visit the table for every row.
                 def recorded(ordinal: str, *key: float) -> float:
@@ -172,8 +180,8 @@ class TraceStore:
                     "mean": summed / samples,
                     "last": recorded("?", last),
                 }
-        # A version 1 store, or integers that only the payload holds exactly.
-        # Starting from an integer keeps an all-integer sum exact.
+        # A version 1 store, or values SQL cannot sum exactly. Starting from an
+        # integer keeps an all-integer sum exact.
         samples = summed = 0
         low = high = last = None
         for (payload,) in conn.execute(f"SELECT payload {window} ORDER BY ordinal", args):
@@ -198,12 +206,14 @@ class TraceStore:
             "SELECT count(*),min(ordinal) FROM points INDEXED BY point_window WHERE series=? AND time>=? AND time<=?",
             (series, lo, hi),
         ).fetchone()
+        if not total:
+            return {"points": [], "points_total": 0, "points_truncated": False}
         # Unary plus keeps the time filter off point_window, so rows arrive in
         # primary-key order and the scan stops at the limit without a sort.
         rows = conn.execute(
             "SELECT payload FROM points WHERE series=? AND ordinal>=? AND +time>=? AND +time<=? "
             "ORDER BY ordinal LIMIT ?",
-            (series, first, lo, hi, min(total, MAX_POINTS)),
+            (series, first, lo, hi, MAX_POINTS),
         )
         return {
             "points": [json.loads(payload) for (payload,) in rows],

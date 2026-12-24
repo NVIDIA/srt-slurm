@@ -222,12 +222,7 @@ METRIC_VALUES = {
 
 @pytest.mark.parametrize("version", [1, 2])
 @pytest.mark.parametrize("values", METRIC_VALUES.values(), ids=METRIC_VALUES)
-@pytest.mark.parametrize(
-    "window",
-    [(0, 10), (2.0, 7.0), (4.999, 5.0), (3.0001, 3.0002), (9.9, 10)],
-    ids=["full", "inclusive", "narrow", "empty", "tail"],
-)
-def test_metric_statistics_match_decoding_every_point(dataset, tmp_path, version, values, window):
+def test_metric_statistics_match_decoding_every_point(dataset, tmp_path, version, values):
     data, _ = dataset
     # Two points per timestamp, so settings carry conflicting values.
     points = [[(i // 2) / 75, value, 0, i] for i, value in enumerate(values)]
@@ -236,13 +231,18 @@ def test_metric_statistics_match_decoding_every_point(dataset, tmp_path, version
     write_store(data, path)
     if version == 1:
         _as_version_1(path)
-    start, end = window
-    actual = TraceDataset.from_path(path).query("metrics", start=start, end=end, points=True)["items"][0]
-    expected = _decoded_statistics(data["metrics"][0], start, end)
-    mean = expected.pop("mean")
-    # Compared as JSON: an integer must not come back as an equal float.
-    assert json.dumps({key: actual[key] for key in expected}) == json.dumps(expected)
-    assert actual["mean"] == (None if mean is None else pytest.approx(mean, rel=1e-14, abs=1e-12))
+    indexed = TraceDataset.from_path(path)
+    # Full run, inclusive bounds, one timestamp, no points, and the last points.
+    for start, end in [(0, 10), (2.0, 7.0), (4.999, 5.0), (3.0001, 3.0002), (9.9, 10)]:
+        actual = indexed.query("metrics", start=start, end=end, points=True)["items"][0]
+        expected = _decoded_statistics(data["metrics"][0], start, end)
+        mean = expected.pop("mean")
+        # Compared as JSON: an integer must not come back as an equal float.
+        assert json.dumps({key: actual[key] for key in expected}) == json.dumps(expected)
+        if all(value is None or isinstance(value, int) for value in values):
+            assert actual["mean"] == mean
+        else:
+            assert actual["mean"] == (None if mean is None else pytest.approx(mean, rel=1e-14, abs=1e-12))
 
 
 def test_exact_integer_mean_is_not_rounded_through_doubles(dataset, tmp_path):
@@ -252,6 +252,53 @@ def test_exact_integer_mean_is_not_rounded_through_doubles(dataset, tmp_path):
     path = tmp_path / "exact.sqlite"
     write_store(data, path)
     assert TraceDataset.from_path(path).query("metrics")["items"][0]["mean"] == 3 / 4
+
+
+@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize(
+    ("values", "mean"),
+    [
+        ([2**53, 1, 0], (2**53 + 1) / 3),
+        ([2**52, 2**52, 1], (2**53 + 1) / 3),
+        # Added in value order, as the index stores them, these overflow.
+        ([1e308, -1e308, -9e307, 9e307], 0.0),
+        ([None, 2**53, None, 1, 0], (2**53 + 1) / 3),
+        ([5, 6, 8], 19 / 3),
+    ],
+)
+def test_sums_beyond_double_precision_follow_source_order(dataset, tmp_path, version, values, mean):
+    data, _ = dataset
+    data["metrics"] = [
+        {**data["metrics"][0], "id": 0, "points": [[1.0, value, 0, i] for i, value in enumerate(values)]}
+    ]
+    path = tmp_path / "sums.sqlite"
+    write_store(data, path)
+    if version == 1:
+        _as_version_1(path)
+    indexed = TraceDataset.from_path(path).query("metrics", points=True)
+    assert indexed["items"][0]["mean"] == mean
+    # The strict encoder rejects NaN and infinity, and tells 2 from 2.0.
+    assert storage.dumps(indexed["items"]) == storage.dumps(TraceDataset(data).query("metrics", points=True)["items"])
+
+
+def test_null_heavy_series_is_aggregated_without_decoding_the_nulls(dataset, tmp_path, monkeypatch):
+    data, _ = dataset
+    points = [[i / 1000, i if i % 1000 == 0 else None, 0, i] for i in range(10_000)]
+    data["metrics"] = [
+        {**data["metrics"][0], "id": 0, "temporal": None, "points": points},
+        {**data["metrics"][0], "id": 1, "temporal": None, "points": [[p[0], None, 0, p[3]] for p in points]},
+    ]
+    path = tmp_path / "nulls.sqlite"
+    write_store(data, path)
+    indexed = TraceDataset.from_path(path)
+    expected = TraceDataset(data).query("metrics")["items"]
+    decoded = []
+    loads = json.loads
+    monkeypatch.setattr(storage.json, "loads", lambda text: decoded.append(text) or loads(text))
+    actual = indexed.query("metrics")["items"]
+    assert len(decoded) == 3
+    assert [item["samples"] for item in actual] == [10, 0]
+    assert actual == expected
 
 
 def test_metric_query_decodes_only_the_returned_rows(dataset, tmp_path, monkeypatch):

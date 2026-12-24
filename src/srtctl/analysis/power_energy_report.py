@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import re
 import sys
 from abc import ABC, abstractmethod
@@ -541,6 +542,14 @@ def _utilization_series(raw: dict[K, dict[str, _Column]]) -> dict[K, Utilization
     return {key: {name: c.series() for name, c in columns.items()} for key, columns in raw.items() if columns}
 
 
+def _sample_timestamp(row: dict[str, str]) -> float:
+    """The row's epoch seconds. NaN has no place in a time-sorted series, so it is refused here."""
+    timestamp = float(row["timestamp_unix"])
+    if not math.isfinite(timestamp):
+        raise PowerReportError(f"power sample for {row['hostname']} has non-finite timestamp_unix {timestamp}")
+    return timestamp
+
+
 class SampleAccumulator(ABC, Generic[S]):
     """Folds power CSV rows into series, in one pass or as the file grows.
 
@@ -618,7 +627,7 @@ class CpuSampleAccumulator(SampleAccumulator[CpuSamples]):
     def add(self, reader: csv.DictReader) -> None:
         wide = _is_wide_cpu_csv(reader.fieldnames)
         for row in reader:
-            timestamp = float(row["timestamp_unix"])
+            timestamp = _sample_timestamp(row)
             hostname = row["hostname"]
             socket_raw = row["socket_id"]
             if row.get("source"):
@@ -686,7 +695,7 @@ class GpuSampleAccumulator(SampleAccumulator[GpuSamples]):
     def add(self, reader: csv.DictReader) -> None:
         roles = self._roles
         for row in reader:
-            timestamp = float(row["timestamp_unix"])
+            timestamp = _sample_timestamp(row)
             hostname = row["hostname"]
             key = (hostname, int(row["gpu_index"]))
             watts = float(row["power_w"])
@@ -831,6 +840,8 @@ def windowed_utilization(
     ``times`` must be ascending, as in ``windowed_energy``; the sample loaders
     guarantee it.
     """
+    if not start <= end:  # reversed, or a NaN bound that searchsorted would place after every sample
+        return None
     first = int(np.searchsorted(times, start, side="left"))
     stop = int(np.searchsorted(times, end, side="right"))
     if stop <= first:

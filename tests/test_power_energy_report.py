@@ -741,6 +741,27 @@ def test_windowed_utilization_selects_the_same_samples_as_a_boolean_mask(
         assert (summary.mean, summary.max, summary.samples) == (inside.mean(), inside.max(), len(inside))
 
 
+@pytest.mark.parametrize(
+    ("start", "end"), [(np.nan, 3.0), (1.0, np.nan), (np.nan, np.nan), (3.0, 1.0), (np.inf, -np.inf)]
+)
+def test_windowed_utilization_has_no_samples_in_an_undefined_window(start: float, end: float) -> None:
+    times = np.array([0.0, 1.0, 2.0, 3.0, 4.0])
+
+    assert windowed_utilization("label", "sm_active", times, times, start, end) is None
+
+
+@pytest.mark.parametrize("timestamp", ["nan", "inf", "-inf"])
+def test_loaders_reject_non_finite_timestamps(tmp_path: Path, timestamp: str) -> None:
+    gpu, cpu = tmp_path / "gpu.csv", tmp_path / "cpu.csv"
+    gpu.write_text(f"timestamp_unix,hostname,gpu_index,power_w\n1.0,node-a,0,10\n{timestamp},node-a,0,10\n")
+    _write_cpu_csv(cpu, [(1, timestamp, "node-a", "acpi", "s", 0, 10.0, 10.0)])
+
+    with pytest.raises(PowerReportError, match="node-a has non-finite timestamp_unix"):
+        load_gpu_samples(gpu, None)
+    with pytest.raises(PowerReportError, match="node-a has non-finite timestamp_unix"):
+        load_cpu_samples(cpu)
+
+
 def test_loaders_sort_out_of_order_rows_before_windowing(tmp_path: Path) -> None:
     path = tmp_path / "samples.csv"
     path.write_text(
