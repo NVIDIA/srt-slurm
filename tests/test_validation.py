@@ -7,6 +7,7 @@ Every check must be fault-tolerant: network errors, timeouts, missing paths
 all produce ValidationResult, never raise.
 """
 
+from typing import Any, ClassVar
 from unittest.mock import patch
 
 import requests
@@ -681,7 +682,7 @@ class TestPreflightConfigVariants:
 class TestPreflightPlatform:
     """``execution`` is the one requirement the default (Slurm) launcher can compare."""
 
-    RECIPE = {
+    RECIPE: ClassVar[dict[str, Any]] = {
         "schema": 2,
         "name": "platform",
         "model": {"path": "hf:org/model", "container": "vllm/vllm-openai:v0.11.0", "precision": "bf16"},

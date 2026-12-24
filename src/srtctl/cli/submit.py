@@ -80,11 +80,11 @@ from srtctl.core.image_bake import (
 from srtctl.core.launcher import get_launcher
 from srtctl.core.lockfile import load_lockfile_fingerprints
 from srtctl.core.log_spool import SYNC_INTERVAL_SECONDS as SPOOL_SYNC_INTERVAL_SECONDS
-from srtctl.core.platform import resolve_platform_check
+from srtctl.core.platform import PlatformCheck
 from srtctl.core.runtime import Nodes, resolve_local_model_mount, resolve_model_path
 from srtctl.core.schema import PlatformCheckMode, PlatformConfig, SrtConfig, installs_dynamo
 from srtctl.core.status import create_job_record
-from srtctl.core.validation import PreflightIssue, preflight_config_variants, preflight_platform
+from srtctl.core.validation import PreflightIssue, PreflightResult, preflight_config_variants, preflight_platform
 from srtctl.frontends.dynamo import router_policy_config_path
 from srtctl.launch_plan import LAUNCH_PLAN_FILENAME, write_launch_plan
 from srtctl.ports import FRONTEND_PUBLIC_PORT, MOONCAKE_MASTER_PORT
@@ -98,6 +98,11 @@ logger = logging.getLogger(__name__)
 # Rebound by main() for `apply`; collects accepted submissions and failures.
 _report: ApplyReport = ApplyReport()
 _RECIPE_ERRORS = (ValueError, yaml.YAMLError, RuamelYAMLError, ValidationError)
+
+# Status marks of human-readable check output; never part of a failure message or a JSON record.
+# Terminals draw the second pair one column wide but overlapping the next, hence the extra space.
+_PASSED, _FAILED = "✅", "❌"
+_WARNING, _SKIPPED = "⚠️ ", "⏭️ "
 
 # Rendered --set/--unset overrides for the current invocation; echoed into every
 # submission record so a caller can see exactly what was applied.
@@ -135,16 +140,45 @@ def _assert_preflight_passed(raw_config: dict[str, Any], *, label: str) -> None:
         raise _preflight_failure(label, issues)
 
 
-def _print_preflight_warnings(warnings: Sequence[PreflightIssue]) -> None:
+def _print_preflight_warnings(warnings: Sequence[PreflightIssue], *, indent: str = "") -> None:
     for issue in warnings:
-        console.print(Text(f"⚠ {issue.field}: {issue.message}", style="yellow"), soft_wrap=True)
+        console.print(Text(f"{indent}{_WARNING} {issue.field}: {issue.message}", style="yellow"), soft_wrap=True)
+
+
+def _print_preflight_result(result: PreflightResult) -> None:
+    """One variant of ``srtctl preflight``: a line per check, marked passed, failed, warning or skipped."""
+
+    def line(mark: str, text: str, style: str = "") -> None:
+        console.print(Text(f"{mark} {text}", style=style), soft_wrap=True)
+
+    line(_PASSED if result.ok else _FAILED, result.variant, "bold")
+    for name, resolution in (("model.path", result.model), ("model.container", result.container)):
+        if resolution.ok:
+            line(f"  {_PASSED}", f"{name}: {resolution.message}")
+    for issue in result.errors:
+        line(f"  {_FAILED}", f"{issue.field}: {issue.message}", "red")
+    _print_preflight_warnings(result.warnings, indent="  ")
+    if result.platform_check == "skip":
+        line(f"  {_SKIPPED}", "platform: not checked (platform check is `skip`)", "dim")
+    elif result.platform_check and not any(
+        issue.field.startswith("platform.") for issue in (*result.errors, *result.warnings)
+    ):
+        line(f"  {_PASSED}", "platform: every checked requirement is met")
+
+
+def _show_platform_requirements(platform_spec: PlatformConfig | None) -> None:
+    """The dry-run panel with a recipe's ``platform:`` block; nothing when it declares no requirement."""
+    if platform_spec is None or not platform_spec.declared:
+        return
+    lines = [f"{name}: {value}" for name, value in platform_spec.declared.items()]
+    console.print(Panel(Text("\n".join(lines)), title="Platform Requirements", border_style="cyan"))
 
 
 def _assert_platform_supported(
-    platform_spec: PlatformConfig | None, platform_check: PlatformCheckMode | None, *, label: str
+    platform_spec: PlatformConfig | None, platform_check: PlatformCheck | None, *, label: str
 ) -> None:
     """Apply the platform check to a recipe's ``platform:`` block: print warnings, raise on enforced mismatches."""
-    errors, warnings = preflight_platform(platform_spec, resolve_platform_check(platform_check, load_cluster_config()))
+    errors, warnings = preflight_platform(platform_spec, platform_check or PlatformCheck(None, load_cluster_config))
     _print_preflight_warnings(warnings)
     if errors:
         raise _preflight_failure(label, errors)
@@ -293,9 +327,7 @@ def show_config_details(config: SrtConfig) -> None:
     config is correct before submitting.
     """
     console.print(f"Launcher: {get_launcher().name}")
-    if config.platform is not None and config.platform.declared:
-        lines = [f"{name}: {value}" for name, value in config.platform.declared.items()]
-        console.print(Panel(Text("\n".join(lines)), title="Platform Requirements", border_style="cyan"))
+    _show_platform_requirements(config.platform)
     if config.output.spool_dir is None:
         console.print("Step logs: written into the log directory directly", crop=False)
     else:
@@ -1675,7 +1707,7 @@ def submit_single(
     source_config_path: Path | None = None,
     runtime_config_text: str | None = None,
     enforce_preflight: bool = True,
-    platform_check: PlatformCheckMode | None = None,
+    platform_check: PlatformCheck | None = None,
     serve_only: bool = False,
     render_dir: Path | None = None,
 ) -> str | None:
@@ -1695,7 +1727,8 @@ def submit_single(
                             resolved variant config.
         runtime_config_text: Resolved runtime YAML written under OUTPUT_DIR for
                              override submissions.
-        platform_check: What to do with the recipe's ``platform:`` block; None takes the cluster setting.
+        platform_check: How to check the recipe's ``platform:`` block, shared by every config of
+                        the invocation; None takes the cluster setting.
         serve_only: Keep the inference endpoint running without launching a benchmark.
 
     Returns:
@@ -1754,7 +1787,7 @@ def submit_sweep(
     tags: list[str] | None = None,
     output_dir: Path | None = None,
     enforce_preflight: bool = True,
-    platform_check: PlatformCheckMode | None = None,
+    platform_check: PlatformCheck | None = None,
 ):
     """Submit parameter sweep.
 
@@ -1800,6 +1833,7 @@ def submit_sweep(
             blocks = [config_dict.get("platform") for config_dict, _params in configs]
             platform_specs = [PlatformConfig.Schema().load(block) for block in blocks if block is not None]
         for platform_spec in dict.fromkeys(platform_specs):
+            _show_platform_requirements(platform_spec)
             _assert_platform_supported(platform_spec, platform_check, label=str(config_path))
 
         console.print(
@@ -1891,7 +1925,7 @@ def submit_directory(
     force_sweep: bool = False,
     output_dir: Path | None = None,
     enforce_preflight: bool = True,
-    platform_check: PlatformCheckMode | None = None,
+    platform_check: PlatformCheck | None = None,
 ) -> None:
     """Submit all YAML configs in a directory recursively.
 
@@ -2128,7 +2162,7 @@ def submit_override(
     tags: list[str] | None = None,
     output_dir: Path | None = None,
     enforce_preflight: bool = True,
-    platform_check: PlatformCheckMode | None = None,
+    platform_check: PlatformCheck | None = None,
     serve_only: bool = False,
     render_dir: Path | None = None,
 ) -> None:
@@ -2565,6 +2599,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     add_common_args(render_parser)
+    add_platform_check_args(render_parser)
     render_parser.add_argument("--to", type=Path, required=True, dest="render_dir", help="Directory to render into")
     render_parser.add_argument("--setup-script", type=str, help="Custom setup script in configs/")
     render_parser.add_argument(
@@ -3099,14 +3134,17 @@ def _run():
                     platform_check=args.platform_check,
                 )
                 for result in results:
-                    icon = "[green]✓[/]" if result.ok else "[red]✗[/]"
-                    console.print(f"{icon} {result.variant}")
-                    console.print(f"  model.path: {result.model.message}")
-                    console.print(f"  model.container: {result.container.message}")
-                    _print_preflight_warnings(result.warnings)
+                    _print_preflight_result(result)
                 issues = [issue for result in results if not result.ok for issue in result.errors]
                 if issues:
+                    # Marks the verdict, which is the failure line printed when this error is reported.
+                    console.print(f"{_FAILED} ", end="")
                     raise _preflight_failure(str(config_path), issues)
+                n_warnings = sum(len(result.warnings) for result in results)
+                verdict = f"{_PASSED} Preflight passed for {config_path}"
+                if n_warnings:
+                    verdict += f" with {n_warnings} warning{'s' if n_warnings != 1 else ''}"
+                console.print(Text(verdict, style="green"), soft_wrap=True)
                 restore_console()
                 return
 
@@ -3144,8 +3182,8 @@ def _run():
                 logger.info("preflight skipped: srtslurm.yaml sets preflight: false")
             enforce_preflight = not (mock_mode or is_dry_run or no_preflight or cluster_preflight is False)
 
-            # None (including on `render`, which has no flag) falls back to srtslurm.yaml `platform_check`.
-            platform_check: PlatformCheckMode | None = getattr(args, "platform_check", None)
+            # One object for the whole run, so a directory, override file or sweep probes the host once.
+            platform_check = PlatformCheck(args.platform_check, load_cluster_config)
 
             # Handle directory input
             if effective_config_path.is_dir():

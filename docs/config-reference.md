@@ -73,7 +73,7 @@ platform:
 
 Fields: [PlatformConfig](schema-reference.md#platformconfig). Set only the ones that matter; an unset field makes no claim.
 
-The block is metadata by default: `srtctl dry-run` shows it, `recipe.lock.yaml` keeps it with the rest of the recipe, and nothing is refused. To compare it with the machine, pass `--platform-check warn` or `--platform-check enforce` (`--enforce-platform` for short) to `srtctl apply`, `preflight` or `dry-run`, or set `platform_check` in `srtslurm.yaml` for every recipe on the cluster (a flag wins over it).
+The block is metadata by default: `srtctl dry-run` shows it, `recipe.lock.yaml` keeps it with the rest of the recipe, and nothing is refused. To compare it with the machine, pass `--platform-check warn` or `--platform-check enforce` (`--enforce-platform` for short) to `srtctl apply`, `preflight`, `dry-run` or `render`, or set `platform_check` in `srtslurm.yaml` for every recipe on the cluster (a flag wins over it).
 
 | Mode | Requirement not met | Requirement that could not be verified |
 | --- | --- | --- |
@@ -83,10 +83,10 @@ The block is metadata by default: `srtctl dry-run` shows it, `recipe.lock.yaml` 
 
 What the check compares:
 
-- **Under `launcher: docker`** the job runs on this machine, so srtctl reads its OS, CPU architecture and RAM, and its GPUs through `nvidia-smi`. Without a working `nvidia-smi` the GPU requirements are unverified. An NVIDIA GPU for which `nvidia-smi` reports no memory of its own (`[N/A]`, as on DGX Spark) counts as `unified`, with system RAM as its memory.
+- **Under `launcher: docker`** the job runs on this machine, so srtctl reads its OS, CPU architecture and RAM, and its GPUs through `nvidia-smi`. Without a working `nvidia-smi` the GPU requirements are unverified. When `nvidia-smi` cannot read the memory of one of the GPUs, `memory_type` and `min_vidmem_gb` are unverified for the node. NVIDIA chips that share system RAM with their GPU (GB10 in DGX Spark, Tegra, Orin, Thor) are recognized by GPU name and count as `unified`, with system RAM as their memory; any other GPU that reports `[N/A]` is unverified. WSL1 is neither `wsl2` nor `linux`, so `os` is unverified there.
 - **Under `launcher: slurm`** only `execution` is compared. The job runs on compute nodes, and the login node's architecture, RAM and GPUs say nothing about them, so every other requirement is reported as unverified.
 - **`execution`** comes from the launcher. Both launchers run engines in containers, so `execution: native` is never met today.
-- **Memory** is the node's total, over all its GPUs for `min_vidmem_gb`. Values are GiB, and the measured size is rounded to the nearest GiB because drivers reserve a little: a 24 GiB card reports 23.99. System RAM can report several GiB below its nominal size, so take `min_host_ram_gb` from `MemTotal` in `/proc/meminfo`.
+- **Memory** is the node's total, over all its GPUs for `min_vidmem_gb`. Values are GiB. Drivers reserve a little (a 24 GiB card reports 23.99), so against a whole-number minimum the measured size is rounded to the nearest GiB. A fractional minimum such as `23.84` is compared exactly. System RAM can report several GiB below its nominal size, so take `min_host_ram_gb` from `MemTotal` in `/proc/meminfo`.
 - **Versions** compare number by number: `580.105` satisfies `580.0`. `min_cuda_version` is compared with the CUDA version in the `nvidia-smi` banner, the newest one the driver supports, not a toolkit installed in the image.
 - **`hardware`, `accelerator` and `notes`** are labels and are never compared.
 

@@ -267,13 +267,32 @@ service; srtctl then cleans up the processes it started.
 `--enforce-platform` refuses a recipe whose `platform:` block this machine does not meet, with one line per unmet requirement
 (failure code `preflight_failed`). `--platform-check warn` prints the same findings and submits anyway; the default is `skip`, or
 `platform_check` from `srtslurm.yaml`. The check is separate from the path checks, so `--no-preflight` does not turn it off.
-`srtctl preflight` and `srtctl dry-run` take the same flags. What is compared, and why most fields cannot be verified from a Slurm
+`srtctl preflight`, `dry-run` and `render` take the same flags. What is compared, and why most fields cannot be verified from a Slurm
 login node: [platform](config-reference.md#platform).
 
 ```bash
 srtctl apply -f examples/docker/vllm-agg-1gpu.yaml --enforce-platform
 srtctl preflight -f examples/docker/vllm-agg-1gpu.yaml --platform-check warn
 ```
+
+### `srtctl preflight`
+
+Check that the model and container paths exist, that the roles make sense and, with a platform flag, that this machine meets the
+recipe's `platform:` block, without submitting. Each override variant gets its own section.
+
+```console
+$ srtctl preflight -f recipe.yaml --enforce-platform
+❌ base
+  ✅ model.path: HuggingFace model ID: Qwen/Qwen3-0.6B
+  ✅ model.container: Container image URI: vllm/vllm-openai:v0.11.0
+  ❌ platform.arch: requires arm64, found x86_64
+  ⚠️  platform.min_cuda_version: requires at least 13.0; could not be verified from this machine
+❌ Error [preflight_failed]: Preflight failed for recipe.yaml:
+- platform.arch: requires arm64, found x86_64
+```
+
+`✅` passed, `❌` failed, `⚠️` is a warning that does not fail the recipe, and `⏭️` marks a `platform:` block that was not checked.
+The last block is the verdict; the command exits 1 when any variant failed.
 
 ### `srtctl dry-run`
 
@@ -303,7 +322,7 @@ srtctl dry-run -f override-config.yaml:override_tp64
 
 Dry-run output includes:
 - Syntax-highlighted sbatch script
-- The recipe's `platform:` block (if it has one)
+- The recipe's `platform:` block (if it has one; for a sweep, each distinct block)
 - Container mounts table (labeled by source: built-in, srtslurm.yaml, configuration)
 - Environment variables table (grouped by scope: global, prefill, decode, aggregated)
 - srun options (if configured)
@@ -369,7 +388,7 @@ resume after a time limit cut a long prewarm short.
 Write the exact sbatch script `srtctl apply` would submit, without submitting it.
 
 ```bash
-srtctl render -f <config.yaml> --to <dir> [--serve-only] [--setup-script NAME] [--no-preflight]
+srtctl render -f <config.yaml> --to <dir> [--serve-only] [--setup-script NAME] [--no-preflight] [--platform-check MODE | --enforce-platform]
 ```
 
 For launchers that must own the `sbatch` call themselves — for example a harness whose

@@ -7,6 +7,7 @@
 that says anything about the job's node (it does not under Slurm, where the job
 runs elsewhere); ``check_platform_compatibility`` lists what is unmet. A fact the
 probe could not establish is reported as unverified, never as a mismatch.
+``PlatformCheck`` ties them together for one srtctl invocation.
 """
 
 from __future__ import annotations
@@ -14,13 +15,15 @@ from __future__ import annotations
 import os
 import platform
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from functools import cached_property
+from itertools import count
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from srtctl.core.fingerprint import _run_cmd
-from srtctl.core.launcher import get_launcher
+from srtctl.core.launcher import launcher_from_name
 
 if TYPE_CHECKING:
     from srtctl.core.schema import ExecutionMode, PlatformCheckMode, PlatformConfig
@@ -35,8 +38,10 @@ _ARCH_NAMES = {"x86_64": "x86_64", "amd64": "x86_64", "arm64": "arm64", "aarch64
 _VERSION = re.compile(r"\d+(?:\.\d+)*")
 # The nvidia-smi banner says "CUDA Version: 12.8"; newer drivers say "CUDA UMD Version: 13.5".
 _CUDA_BANNER = re.compile(r"CUDA (?:UMD )?Version\s*:\s*(\d+(?:\.\d+)*)")
-# What nvidia-smi prints for memory.total on a GPU without its own framebuffer (GB10 / DGX Spark).
-_NO_FRAMEBUFFER = frozenset({"[N/A]", "[Not Supported]"})
+# NVIDIA SoCs whose GPU shares system RAM (DGX Spark, Jetson, DRIVE), as nvidia-smi names them: "NVIDIA GB10",
+# "Orin (nvgpu)". Superchips with Grace are not listed: their GPUs have their own HBM.
+# An "[N/A]" memory.total proves nothing by itself; a virtualized discrete GPU can report it too.
+_UNIFIED_MEMORY_GPU = re.compile(r"\b(?:GB10|Tegra|Orin|Thor)\b", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -93,8 +98,12 @@ def _probe_os() -> str | None:
     name = _OS_NAMES.get(platform.system())
     if name == "linux":
         kernel = _read_text("/proc/version").lower()
-        if "microsoft" in kernel or "wsl" in kernel:
+        # WSL2 boots Microsoft's own kernel: "5.15.153.1-microsoft-standard-WSL2", early ones without the suffix.
+        if "microsoft-standard" in kernel or "wsl2" in kernel:
             return "wsl2"
+        # WSL1 ("4.4.0-19041-Microsoft") has no Linux kernel, so it is neither `wsl2` nor native `linux`.
+        if "-microsoft" in kernel:
+            return None
     return name
 
 
@@ -111,24 +120,30 @@ def _probe_host_ram_gb(os_name: str | None) -> float | None:
 
 
 def _probe_nvidia(host_ram_gb: float | None) -> _GpuInfo:
-    """The node's NVIDIA GPUs through ``nvidia-smi``; every field None without a working one."""
-    query = _run_cmd("nvidia-smi --query-gpu=memory.total,driver_version --format=csv,noheader,nounits")
-    rows = [[cell.strip() for cell in line.split(",")] for line in (query or "").splitlines() if line.count(",") == 1]
+    """The node's NVIDIA GPUs through ``nvidia-smi``; every field None without a working one.
+
+    The memory fields describe all GPUs together, so one GPU that cannot be read leaves them None.
+    """
+    query = _run_cmd("nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader,nounits")
+    lines = [line for line in (query or "").splitlines() if line.strip()]
+    rows = [[cell.strip() for cell in line.rsplit(",", 2)] for line in lines if line.count(",") >= 2]
     if not rows:
         return _GpuInfo()
 
     memory_type, vidmem_gb = None, None
-    framebuffers = [int(memory) for memory, _ in rows if memory.isdecimal()]
-    if framebuffers:
-        memory_type, vidmem_gb = "dedicated", sum(framebuffers) / _MIB_PER_GIB
-    elif all(memory in _NO_FRAMEBUFFER for memory, _ in rows):
-        memory_type, vidmem_gb = "unified", host_ram_gb
+    framebuffers = [int(memory) for _, memory, _ in rows if memory.isdecimal()]
+    # nvidia-smi prints an error message instead of a row for a GPU it cannot open.
+    if len(rows) == len(lines):
+        if all(_UNIFIED_MEMORY_GPU.search(name) for name, _, _ in rows):
+            memory_type, vidmem_gb = "unified", host_ram_gb
+        elif len(framebuffers) == len(rows):
+            memory_type, vidmem_gb = "dedicated", sum(framebuffers) / _MIB_PER_GIB
 
     banner = _CUDA_BANNER.search(_run_cmd("nvidia-smi") or "")
     return _GpuInfo(
         memory_type=memory_type,
         vidmem_gb=vidmem_gb,
-        driver_version=next((driver for _, driver in rows if _VERSION.fullmatch(driver)), None),
+        driver_version=next((driver for _, _, driver in rows if _VERSION.fullmatch(driver)), None),
         cuda_version=banner[1] if banner else None,
     )
 
@@ -156,13 +171,13 @@ def probe_host_platform(launcher_execution: ExecutionMode | None = None) -> Host
     )
 
 
-def job_host_platform() -> HostPlatformInfo:
-    """What this machine can say about the node the selected launcher runs the job on.
+def job_host_platform(cluster_config: Mapping[str, Any] | None) -> HostPlatformInfo:
+    """What this machine can say about the node ``cluster_config``'s launcher runs the job on.
 
     A Slurm login node often differs from the compute nodes (x86_64 in front of Grace,
     no GPU), so only the execution mode is known there.
     """
-    launcher = get_launcher()
+    launcher = launcher_from_name((cluster_config or {}).get("launcher"))
     if launcher.runs_on_submit_host:
         return probe_host_platform(launcher.execution_mode)
     return HostPlatformInfo(execution=launcher.execution_mode)
@@ -174,6 +189,21 @@ def _version_key(version: str) -> tuple[int, ...]:
     while parts and parts[-1] == 0:
         parts.pop()
     return tuple(parts)
+
+
+def _meets_memory_minimum(size: float, minimum: float) -> bool:
+    """Whether ``size`` GiB satisfies ``minimum``.
+
+    Drivers and firmware hold back a little: a 24 GiB card reports 23.99, a 96 GiB one 95.6.
+    Rounding to the nearest GiB lets a recipe state the nominal size. A fractional minimum
+    is not a nominal size, so it is compared as is.
+    """
+    return size >= minimum or (float(minimum).is_integer() and round(size) >= minimum)
+
+
+def _short_size(size: float, minimum: float) -> str:
+    """``size`` with the fewest decimals, at least one, that still read as less than ``minimum``."""
+    return next(text for digits in count(1) if float(text := f"{size:.{digits}f}") < minimum)
 
 
 def check_platform_compatibility(platform_spec: PlatformConfig, host: HostPlatformInfo) -> list[PlatformMismatch]:
@@ -198,12 +228,9 @@ def check_platform_compatibility(platform_spec: PlatformConfig, host: HostPlatfo
     ):
         if minimum is None:
             continue
-        # Drivers and firmware hold back a little: a 24 GiB card reports 23.99, a 96 GiB one 95.6.
-        # Rounding to the nearest GiB lets a recipe state the nominal size.
-        if size is None or max(size, round(size)) < minimum:
-            problems.append(
-                PlatformMismatch(name, f"at least {minimum:g} GiB", None if size is None else f"{size:.1f} GiB")
-            )
+        if size is None or not _meets_memory_minimum(size, minimum):
+            found = None if size is None else f"{_short_size(size, minimum)} GiB"
+            problems.append(PlatformMismatch(name, f"at least {minimum:.10g} GiB", found))
 
     for name, oldest, version in (
         ("min_driver_version", platform_spec.min_driver_version, host.driver_version),
@@ -215,8 +242,33 @@ def check_platform_compatibility(platform_spec: PlatformConfig, host: HostPlatfo
     return problems
 
 
-def resolve_platform_check(
-    flag: PlatformCheckMode | None, cluster_config: Mapping[str, Any] | None
-) -> PlatformCheckMode:
-    """The effective mode: the command-line flag, else ``platform_check`` in srtslurm.yaml, else ``skip``."""
-    return flag or (cluster_config or {}).get("platform_check") or "skip"
+class PlatformCheck:
+    """The platform check of one srtctl invocation, shared by all its variants and sweep points.
+
+    The mode, the launcher and the host come from one cluster config. Each is read at most
+    once, and only when a recipe declares a requirement and the check is not skipped.
+    """
+
+    def __init__(self, flag: PlatformCheckMode | None, load_cluster: Callable[[], Mapping[str, Any] | None]) -> None:
+        """``flag`` is the command-line mode; ``load_cluster`` returns the ``srtslurm.yaml`` settings."""
+        self._flag = flag
+        self._load_cluster = load_cluster
+
+    @cached_property
+    def _cluster_config(self) -> Mapping[str, Any]:
+        return self._load_cluster() or {}
+
+    @cached_property
+    def mode(self) -> PlatformCheckMode:
+        """The command-line flag, else ``platform_check`` in srtslurm.yaml, else ``skip``."""
+        return self._flag or self._cluster_config.get("platform_check") or "skip"
+
+    @cached_property
+    def host(self) -> HostPlatformInfo:
+        return job_host_platform(self._cluster_config)
+
+    def mismatches(self, platform_spec: PlatformConfig | None) -> list[PlatformMismatch]:
+        """The unmet and unverified requirements; empty without requirements or under ``skip``."""
+        if platform_spec is None or not platform_spec.declared or self.mode == "skip":
+            return []
+        return check_platform_compatibility(platform_spec, self.host)

@@ -18,16 +18,19 @@ from srtctl.core.launcher import launchers
 from srtctl.core.lockfile import write_lockfile
 from srtctl.core.platform import (
     HostPlatformInfo,
+    PlatformCheck,
     check_platform_compatibility,
     job_host_platform,
     probe_host_platform,
-    resolve_platform_check,
 )
 from srtctl.core.schema import PlatformConfig, SrtConfig
+from srtctl.core.validation import preflight_config_variants
 
 GIB_KB = 1024**2
 LINUX_KERNEL = "Linux version 6.8.0-generic (buildd@host) #1-Ubuntu SMP"
 WSL_KERNEL = "Linux version 5.15.153.1-microsoft-standard-WSL2 (root@host) #1 SMP"
+EARLY_WSL2_KERNEL = "Linux version 4.19.84-microsoft-standard (oe-user@oe-host) #1 SMP"
+WSL1_KERNEL = "Linux version 4.4.0-19041-Microsoft (Microsoft@Microsoft.com) (gcc version 5.4.0) #488-Microsoft"
 
 RECIPE = {
     "schema": 2,
@@ -64,7 +67,7 @@ def fake_host(monkeypatch):
         files = {"/proc/version": kernel, "/proc/meminfo": f"MemTotal:       {ram_gib * GIB_KB} kB\nMemFree: 1 kB\n"}
         commands = {
             "nvidia-smi": banner,
-            "nvidia-smi --query-gpu=memory.total,driver_version --format=csv,noheader,nounits": smi,
+            "nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader,nounits": smi,
             "sysctl -n hw.memsize": str(ram_gib * 1024**3),
         }
         monkeypatch.setattr(host_platform.platform, "system", lambda: system)
@@ -154,7 +157,7 @@ class TestSchema:
 class TestProbe:
     def test_linux_sums_discrete_gpus(self, fake_host):
         fake_host(
-            smi="81559, 580.105.08\n81559, 580.105.08",
+            smi="NVIDIA H100 80GB HBM3, 81559, 580.105.08\nNVIDIA H100 80GB HBM3, 81559, 580.105.08",
             banner="| NVIDIA-SMI 580.105.08    Driver Version: 580.105.08    CUDA Version: 13.0     |",
         )
         assert probe_host_platform("container") == HostPlatformInfo(
@@ -170,25 +173,49 @@ class TestProbe:
 
     def test_newer_nvidia_smi_banner(self, fake_host):
         fake_host(
-            smi="97887, 620.70.04",
+            smi="NVIDIA RTX PRO 6000 Blackwell Workstation Edition, 97887, 620.70.04",
             banner="| NVIDIA-SMI 620.70.04     KMD Version: 620.70.04     CUDA UMD Version: 13.5     |",
         )
         assert probe_host_platform().cuda_version == "13.5"
 
+    @pytest.mark.parametrize("name", ["NVIDIA GB10", "Orin (nvgpu)"])
     @pytest.mark.parametrize("memory", ["[N/A]", "[Not Supported]"])
-    def test_nvidia_gpu_without_its_own_memory_is_unified(self, fake_host, memory):
-        fake_host(machine="aarch64", ram_gib=120, smi=f"{memory}, 580.95.05", banner="CUDA Version: 13.0")
+    def test_unified_memory_soc(self, fake_host, name, memory):
+        fake_host(machine="aarch64", ram_gib=120, smi=f"{name}, {memory}, 580.95.05", banner="CUDA Version: 13.0")
         host = probe_host_platform()
         assert (host.arch, host.memory_type, host.vidmem_gb) == ("arm64", "unified", 120)
 
-    def test_unreadable_gpu_memory_is_unknown_not_unified(self, fake_host):
-        fake_host(smi="[Unknown Error], 580.95.05")
+    @pytest.mark.parametrize("name", ["GRID A100-10C", "NVIDIA GH200 480GB", "[N/A]"])
+    @pytest.mark.parametrize("memory", ["[N/A]", "[Not Supported]", "[Unknown Error]"])
+    def test_unreadable_memory_does_not_make_a_gpu_unified(self, fake_host, name, memory):
+        fake_host(smi=f"{name}, {memory}, 580.95.05")
         host = probe_host_platform()
         assert (host.memory_type, host.vidmem_gb, host.driver_version) == (None, None, "580.95.05")
 
-    def test_wsl2_is_not_linux(self, fake_host):
-        fake_host(kernel=WSL_KERNEL)
+    @pytest.mark.parametrize(
+        "second_gpu",
+        [
+            "NVIDIA L4, [Unknown Error], 580.95.05",
+            "NVIDIA L4, [N/A], 580.95.05",
+            "Unable to determine the device handle for GPU0: 0000:02:00.0: Unknown Error",
+        ],
+    )
+    def test_one_unreadable_gpu_leaves_the_total_unverified(self, fake_host, second_gpu):
+        fake_host(smi=f"NVIDIA L4, 24576, 580.95.05\n{second_gpu}")
+        host = probe_host_platform()
+        assert (host.memory_type, host.vidmem_gb, host.driver_version) == (None, None, "580.95.05")
+
+        (problem,) = check_platform_compatibility(PlatformConfig(min_vidmem_gb=32), host)
+        assert not problem.confirmed
+
+    @pytest.mark.parametrize("kernel", [WSL_KERNEL, EARLY_WSL2_KERNEL])
+    def test_wsl2_is_not_linux(self, fake_host, kernel):
+        fake_host(kernel=kernel)
         assert probe_host_platform().os == "wsl2"
+
+    def test_wsl1_is_neither_wsl2_nor_linux(self, fake_host):
+        fake_host(kernel=WSL1_KERNEL)
+        assert probe_host_platform().os is None
 
     def test_apple_silicon_is_unified(self, fake_host):
         fake_host(system="Darwin", machine="arm64", ram_gib=64)
@@ -220,16 +247,64 @@ class TestProbe:
 class TestJobHost:
     def test_docker_probes_this_machine(self, fake_host, cluster):
         fake_host(machine="aarch64")
-        host = job_host_platform()
+        host = job_host_platform({"launcher": "docker"})
         assert (host.arch, host.execution) == ("arm64", "container")
 
     def test_slurm_login_node_says_nothing_about_compute_nodes(self, fake_host, cluster):
-        cluster(launcher="slurm")
         fake_host()
-        assert job_host_platform() == HostPlatformInfo(execution="container")
+        for cluster_config in (None, {}, {"launcher": "slurm"}):
+            assert job_host_platform(cluster_config) == HostPlatformInfo(execution="container")
 
-    def test_every_launcher_declares_its_execution_mode(self):
-        assert {cls.execution_mode for cls in launchers().values()} <= {"container", "native"}
+    @pytest.mark.parametrize("launcher", launchers().values(), ids=launchers())
+    def test_every_launcher_declares_where_and_how_it_runs(self, launcher):
+        assert launcher.execution_mode in ("container", "native")
+        assert isinstance(launcher.runs_on_submit_host, bool)
+
+    @pytest.mark.parametrize(
+        ("explicit", "ambient", "code"),
+        [("docker", "slurm", "platform-mismatch"), ("slurm", "docker", "platform-unverified")],
+    )
+    def test_preflight_takes_the_launcher_from_the_given_cluster_config(
+        self, fake_host, cluster, explicit, ambient, code
+    ):
+        cluster(launcher=ambient, platform_check="skip")
+        fake_host(machine="x86_64")
+        (result,) = preflight_config_variants(
+            _recipe(arch="arm64"), cluster_config={"launcher": explicit, "platform_check": "warn"}
+        )
+        assert [issue.code for issue in result.warnings] == [code]
+
+
+class TestPlatformCheck:
+    """``cluster_config`` is read, and the host probed, only when there is something to compare."""
+
+    SPEC = PlatformConfig(os="macos")
+
+    @staticmethod
+    def _unreadable():
+        raise AssertionError("must not load the cluster config")
+
+    def test_flag_wins_over_the_cluster_setting(self):
+        assert PlatformCheck(None, lambda: None).mode == "skip"
+        assert PlatformCheck(None, dict).mode == "skip"
+        assert PlatformCheck(None, lambda: {"platform_check": "enforce"}).mode == "enforce"
+        assert PlatformCheck("skip", lambda: {"platform_check": "enforce"}).mode == "skip"
+
+    @pytest.mark.parametrize(
+        ("flag", "spec"),
+        [("enforce", None), ("enforce", PlatformConfig()), (None, None), ("skip", SPEC)],
+        ids=["no-block", "empty-block", "no-block-no-flag", "skip"],
+    )
+    def test_nothing_to_check_reads_nothing(self, flag, spec):
+        assert PlatformCheck(flag, self._unreadable).mismatches(spec) == []
+
+    def test_cluster_and_host_are_read_once(self, monkeypatch):
+        reads = []
+        monkeypatch.setattr(host_platform, "probe_host_platform", lambda execution: reads.append("host") or HOST)
+        check = PlatformCheck(None, lambda: reads.append("cluster") or {"launcher": "docker", "platform_check": "warn"})
+        for _ in range(3):
+            assert [problem.field for problem in check.mismatches(self.SPEC)] == ["os"]
+        assert reads == ["cluster", "host"]
 
 
 class TestCompatibility:
@@ -241,7 +316,8 @@ class TestCompatibility:
             ("arch", "x86_64", "arm64"),
             ("memory_type", "dedicated", "unified"),
             ("min_vidmem_gb", 24, 25),  # 23.99 GiB is a 24 GiB card
-            ("min_vidmem_gb", 23.99, 24.5),
+            ("min_vidmem_gb", 23.99, 23.995),  # a fractional minimum is not rounded up to
+            ("min_vidmem_gb", 23.84, 24.5),
             ("min_host_ram_gb", 125.6, 128),
             ("min_driver_version", "580.0", "580.106"),
             ("min_driver_version", "580.99", "1000"),  # numbers, not strings
@@ -258,17 +334,25 @@ class TestCompatibility:
         assert unknown.field == field
         assert not unknown.confirmed
 
+    @pytest.mark.parametrize(
+        ("size", "minimum", "message"),
+        [
+            (23.46, 23.5, "requires at least 23.5 GiB, found 23.46 GiB"),
+            (24564 / 1024, 23.99, "requires at least 23.99 GiB, found 23.988 GiB"),
+            (23.8, 23.84, "requires at least 23.84 GiB, found 23.8 GiB"),
+            (95.6, 200, "requires at least 200 GiB, found 95.6 GiB"),
+        ],
+    )
+    def test_found_memory_always_reads_as_less_than_required(self, size, minimum, message):
+        (problem,) = check_platform_compatibility(
+            PlatformConfig(min_vidmem_gb=minimum), HostPlatformInfo(vidmem_gb=size)
+        )
+        assert problem.message == message
+
     def test_labels_are_never_compared(self):
         spec = PlatformConfig(hardware="mac-studio-m4-max", accelerator="Apple M4 Max", notes="anything")
         assert check_platform_compatibility(spec, HOST) == []
         assert check_platform_compatibility(spec, HostPlatformInfo()) == []
-
-
-def test_flag_wins_over_the_cluster_setting():
-    assert resolve_platform_check(None, None) == "skip"
-    assert resolve_platform_check(None, {}) == "skip"
-    assert resolve_platform_check(None, {"platform_check": "enforce"}) == "enforce"
-    assert resolve_platform_check("skip", {"platform_check": "enforce"}) == "skip"
 
 
 @pytest.mark.parametrize("command", ["dry-run", "preflight"])
@@ -326,6 +410,54 @@ class TestCommands:
         assert "not allowed with argument" in output
 
 
+class TestPreflightOutput:
+    """The status marks of ``srtctl preflight``."""
+
+    def test_pass(self, run_cli):
+        code, output = run_cli("preflight", _recipe(os="linux"), "--enforce-platform")
+        assert code == 0
+        assert output.splitlines() == [
+            "✅ base",
+            "  ✅ model.path: HuggingFace model ID: Qwen/Qwen3-0.6B",
+            "  ✅ model.container: Container image URI: vllm/vllm-openai:v0.11.0",
+            "  ✅ platform: every checked requirement is met",
+            output.splitlines()[-1],
+        ]
+        assert output.splitlines()[-1].startswith("✅ Preflight passed for ")
+
+    def test_warn(self, run_cli):
+        code, output = run_cli("preflight", _recipe(os="macos"), "--platform-check", "warn")
+        assert code == 0
+        assert "✅ base" in output
+        assert "  ⚠️  platform.os: requires macos, found linux" in output
+        assert output.splitlines()[-1].startswith("✅ Preflight passed for ")
+        assert output.splitlines()[-1].endswith(" with 1 warning")
+        assert "✅ platform" not in output
+        assert "❌" not in output
+
+    def test_fail(self, run_cli):
+        recipe = _recipe(os="macos")
+        recipe["model"]["path"] = "/absent/model"
+        code, output = run_cli("preflight", recipe, "--enforce-platform")
+        assert code == 1
+        assert output.startswith("❌ base\n")
+        assert "  ❌ model.path: Model '/absent/model' is not a local model path" in output
+        assert "  ❌ platform.os: requires macos, found linux" in output
+        assert "  ✅ model.container: " in output
+        assert "\n❌ Error [preflight_failed]: Preflight failed for " in output
+        assert "Preflight passed" not in output
+
+    def test_invalid_recipe_is_reported_once(self, run_cli):
+        code, output = run_cli("preflight", _recipe(os="beos"))
+        assert code == 1
+        marked = [line for line in output.splitlines() if line.startswith("  ")]
+        assert [line[:11] for line in marked if "❌" in line] == ["  ❌ schema:"]
+
+    def test_skipped_check_is_visible_only_with_a_block(self, run_cli):
+        assert "  ⏭️  platform: not checked" in run_cli("preflight", _recipe(os="macos"))[1]
+        assert "platform" not in run_cli("preflight", copy.deepcopy(RECIPE))[1].replace("platform-test", "")
+
+
 def test_apply_enforce_refuses_before_submitting(run_cli, monkeypatch):
     def submit_job(**_kwargs):
         raise AssertionError("must not submit")
@@ -363,6 +495,43 @@ def test_enforce_reaches_override_variants(run_cli):
     assert "platform.os: requires macos, found linux" in output
 
 
+def test_every_command_probes_once(run_cli, monkeypatch):
+    probes = []
+    monkeypatch.setattr(host_platform, "probe_host_platform", lambda execution: probes.append(1) or HOST)
+    submitted = []
+    monkeypatch.setattr(submit, "submit_with_orchestrator", lambda **kwargs: submitted.append(1))
+    base = {key: value for key, value in _recipe(os="macos").items() if key != "schema"}
+    override = {"schema": 2, "base": base, "override_a": {"name": "a"}, "override_b": {"name": "b"}}
+    sweep = {**_recipe(os="macos"), "sweep": {"concurrency": [1, 2, 3]}}
+
+    for command, recipe, variants, jobs in (
+        ("preflight", override, 2, 0),
+        ("dry-run", override, 2, 2),
+        ("apply", sweep, 3, 3),
+    ):
+        probes.clear()
+        submitted.clear()
+        output = run_cli(command, recipe, "--platform-check", "warn")[1]
+        assert output.count("platform.os: requires macos") == variants
+        assert (command, len(probes), len(submitted)) == (command, 1, jobs)
+
+
+def test_render_takes_the_flag(run_cli, monkeypatch, tmp_path):
+    rendered = []
+    monkeypatch.setattr(submit, "submit_with_orchestrator", lambda **kwargs: rendered.append(kwargs["render_dir"]))
+    flags = ("--to", str(tmp_path / "rendered"), "--no-preflight")
+
+    code, output = run_cli("render", _recipe(os="macos"), *flags, "--enforce-platform")
+    assert code == 1
+    assert "platform.os: requires macos, found linux" in output
+    assert rendered == []
+
+    code, output = run_cli("render", _recipe(os="macos"), *flags, "--platform-check", "warn")
+    assert code == 0
+    assert "platform.os: requires macos, found linux" in output
+    assert rendered == [tmp_path / "rendered"]
+
+
 def test_enforce_reaches_a_sweep_dry_run(run_cli):
     recipe = {**_recipe(os="macos"), "sweep": {"concurrency": [1, 2]}}
     assert run_cli("dry-run", recipe)[0] == 0
@@ -376,7 +545,9 @@ def test_submit_single_raises_srt_failure(tmp_path, monkeypatch, cluster):
     path = tmp_path / "recipe.yaml"
     path.write_text(yaml.safe_dump(_recipe(min_vidmem_gb=80)))
     with pytest.raises(SrtFailure, match=r"platform.min_vidmem_gb: requires at least 80 GiB, found 24.0 GiB") as info:
-        submit.submit_single(config_path=path, dry_run=True, platform_check="enforce")
+        submit.submit_single(
+            config_path=path, dry_run=True, platform_check=PlatformCheck("enforce", lambda: {"launcher": "docker"})
+        )
     assert info.value.code is FailureCode.PREFLIGHT_FAILED
 
 

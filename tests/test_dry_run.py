@@ -97,6 +97,21 @@ def test_no_platform_panel_without_requirements(capsys, overrides):
     assert "Platform Requirements" not in capsys.readouterr().out
 
 
+def test_sweep_shows_each_distinct_platform_block_once(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    recipe = {
+        **BASE_CONFIG,
+        "platform": {"os": "linux", "accelerator": "{gpu}"},
+        "sweep": {"gpu": ["L4", "A10G"], "concurrency": [1, 2]},
+    }
+    path = tmp_path / "sweep.yaml"
+    path.write_text(yaml.safe_dump(recipe))
+    submit.submit_sweep(path, dry_run=True)
+    output = capsys.readouterr().out
+    assert output.count("Platform Requirements") == 2
+    assert output.count("accelerator: L4") == output.count("accelerator: A10G") == 1
+
+
 def test_tilert_dynamo_registration_environment_is_visible(capsys):
     recipe = Path("examples/tilert/dsv41flash-gb300-dynamo.yaml")
     show_config_details(SrtConfig.from_yaml(recipe))
