@@ -345,39 +345,3 @@ class HostLauncher(LocalLauncher):
                 "upload outputs/<job_id>/logs yourself"
             )
         return errors
-
-    def setup_problems(self, srtctl_source: Path, config: SrtConfig | None) -> list[str]:
-        """uv to run the orchestrator, and the checkout files the recipe's services run.
-
-        Those are etcd and NATS for the discovery plane and the OTel collector for a Dynamo
-        frontend, unless the recipe points at external ones or switches them off; a missing
-        one fails the job even when the service is not critical (the collector checks for
-        its binary before launch). Not the rest of what ``make setup`` installs: those are
-        Linux binaries, and without the Tachometer scraper or the exporters, which list no
-        checkout files, only their telemetry is lost.
-        """
-        from srtctl.services.implicit import effective_services
-        from srtctl.services.registry import get_service_kind
-
-        problems = []
-        # The job script looks uv up on PATH after putting the checkout's bin/ and ~/.local/bin
-        # (where the standalone installer puts it) first.
-        uv_homes = (srtctl_source / "bin" / "uv", Path.home() / ".local" / "bin" / "uv")
-        if shutil.which("uv") is None and not any(path.exists() for path in uv_homes):
-            problems.append("uv, which runs the orchestrator: not on PATH, bin/ or ~/.local/bin")
-        for entry in effective_services(config) if config is not None else ():
-            service = entry.service
-            if service.external:
-                continue
-            problems.extend(
-                f"{path}, which services[{service.name}] runs, built for this machine"
-                for path in get_service_kind(service.type).checkout_files(service)
-                if not (srtctl_source / path).exists()
-            )
-        return problems
-
-    def setup_hint(self, srtctl_source: Path) -> list[str]:
-        return [
-            "Install them on this machine (uv from Homebrew or https://docs.astral.sh/uv/).",
-            "See docs/cluster-config.md#launcher-host.",
-        ]

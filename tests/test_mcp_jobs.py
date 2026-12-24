@@ -412,17 +412,19 @@ def test_job_status_reports_the_final_record_of_a_shrunk_job(tmp_path: Path, mon
 SSH_ID = "ssh-" + "a" * 32
 
 
-def test_submit_job_returns_the_ssh_job_and_how_to_follow_it(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize(("target", "option"), [(None, ""), ("spark", " --target spark")])
+def test_submit_job_returns_the_ssh_job_and_how_to_follow_it(tmp_path: Path, monkeypatch, target, option) -> None:
     recipe = tmp_path / "r.yaml"
     recipe.write_text("name: x\n")
     accepted = {"schema_version": 1, "status": "accepted", "ssh_job_id": SSH_ID, "ssh_host": "gpu-box"}
     monkeypatch.setattr(job_tools, "_run", _Runner(_done(json.dumps(accepted) + "\n")))
 
-    result = job_tools.submit_job(str(recipe))
+    result = job_tools.submit_job(str(recipe), target=target)
 
     assert result["ok"] is True
     assert result["submissions"] == [accepted]
-    assert "srtctl remote" in result["next"]
+    assert f"`srtctl remote status|logs|stop|pull <ssh_job_id>{option}`" in result["next"]
+    assert ("--target" in result["command"]) == bool(target)
     assert job_tools._accepted_ids([accepted]) == [SSH_ID]
 
 

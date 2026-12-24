@@ -41,6 +41,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 DEFAULT_LAUNCHER = "slurm"
+# What a target that is one machine (`--target localhost`, or one with `ssh`) uses when it names no launcher.
+SINGLE_MACHINE_LAUNCHER = "host"
 
 # What `make setup ARCH=<compute_arch>` installs that a job needs, relative to the srt-slurm
 # checkout: path -> how a missing one is reported.
@@ -119,6 +121,8 @@ class Launcher(ABC):
     # opens an image, so ``model.container`` is optional, preflight does not stat the recipe's
     # images and the runtime does not require the file to exist.
     uses_container_images: ClassVar[bool] = True
+    # Whether a whole job can be handed to another machine over SSH: every process then runs on the
+    # machine that runs `srtctl apply`, so running apply there is enough.
     supports_ssh: ClassVar[bool] = False
 
     @classmethod
@@ -260,6 +264,14 @@ class Launcher(ABC):
             "  make setup ARCH=aarch64  # for GB200/Grace compute nodes",
             "  make setup ARCH=x86_64   # for x86_64 compute nodes",
         ]
+
+    @classmethod
+    def ssh_cleanup_command(cls, ssh_job_id: str) -> list[str] | None:
+        """What an SSH job's supervisor runs on the target once the job's own processes are gone.
+
+        For what outlives them when the orchestrator had to be killed. None: nothing can.
+        """
+        return None
 
     def stop_leftovers(self) -> None:  # noqa: B027 - optional end-of-job hook
         """Stop whatever the job started that still runs after the orchestrator stopped its processes.

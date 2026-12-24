@@ -63,6 +63,10 @@ The keys are the port kinds of [Port Allocation Strategy](architecture.md#port-a
 
 **default_bash_preamble**: A shell snippet (e.g. `"ulimit -n 1048576 -s unlimited -u 1048576"`) prepended to every container srun launched by srtctl: workers, frontends, telemetry, benchmark, postprocess. Runs before per-call `bash_preamble` and the main command, so cluster-wide ulimits apply to everything downstream. Silently dropped for distroless containers (e.g. `prom/node-exporter`) that bypass the bash wrapper; a WARNING log is emitted in that case.
 
+**default_environment**: Environment variables for every process of every job. A recipe's `environment` wins per variable. A [target](#targets) sets its own with `environment`.
+
+**targets**: Named machines to run jobs on with `--target`, see [Targets](#targets).
+
 **default_host_setup**: A [`host_setup`](runtime-env.md#host_setup) block applied to every job on the cluster, for node state that has to be set outside the container, such as locking GPU clocks. A recipe that sets its own `host_setup:` block replaces it entirely; `host_setup: {commands: []}` opts a single run out.
 
 **preflight**: `srtctl apply` normally stats `model.path`, `model.container` and the telemetry images on the submitting node before calling sbatch. On clusters where those live only on compute nodes (node-local NVMe such as `/raid/models`), that check can never pass from the login node; set `preflight: false` and every `apply` behaves as if `--no-preflight` had been passed, with an INFO line saying so. Paths are still resolved at runtime and the framework fails loudly on the compute node if one is genuinely missing. Under `launcher: host`, which runs no container images, `model.container` is optional: preflight still checks `model.path` and the topology, but neither requires `model.container` nor looks for the `model.container` or exporter image files, and the job does not require the image file to exist, so a recipe with no image, or one whose image exists only on a cluster, needs neither `preflight: false` nor `--no-preflight`. `slurm` and `docker` reject a recipe without `model.container` in preflight (`container-missing`), in `srtctl dry-run` and at job start.
@@ -71,7 +75,7 @@ The keys are the port kinds of [Port Allocation Strategy](architecture.md#port-a
 
 ### Launcher
 
-`launcher` picks where a job's processes run. `slurm` (the default) runs each process as an `srun` step inside the allocation `sbatch` hands out. `docker` runs the whole job on the machine you type `srtctl apply` on, for a single GPU VM without Slurm. `host` also runs the whole job on that machine, but starts every process straight on the host without containers, for a machine with neither Slurm nor a container runtime (see [`launcher: host`](#launcher-host)). `docker` needs Docker with the NVIDIA Container Toolkit (`docker run --gpus all` must work) and the binaries `make setup ARCH=x86_64` (or `aarch64`) installs:
+`launcher` picks where a job's processes run. `slurm` (the default) runs each process as an `srun` step inside the allocation `sbatch` hands out. `docker` runs the whole job on the machine you type `srtctl apply` on, for a single GPU VM without Slurm. `host` also runs the whole job on that machine, but starts every process straight on the host without containers, for a machine with neither Slurm nor a container runtime (see [`launcher: host`](#launcher-host)). `docker` needs Docker with the NVIDIA Container Toolkit (`docker run --gpus all` must work), `uv` and the binaries the recipe's services run (etcd, NATS and the OTel collector of a Dynamo frontend); `make setup ARCH=x86_64` (or `aarch64`) installs them all, and the Tachometer scraper, without which a job runs but records no metrics (`apply` warns about it):
 
 ```yaml
 launcher: docker
@@ -133,20 +137,20 @@ Do not run `make setup` on a Mac: it downloads Linux binaries into `bin/`, which
 
 [`examples/host/vllm-agg-1gpu.yaml`](https://github.com/NVIDIA/srt-slurm/blob/main/examples/host/vllm-agg-1gpu.yaml) is a one-GPU vLLM recipe for `host`, benchmarked with a custom `vllm bench serve` command; it sets nothing launcher-specific, so the same file is a valid `docker` or `slurm` recipe.
 
-#### Host jobs over SSH
+#### Jobs over SSH
 
-Set `ssh` alongside `launcher: host` to run the entire job on another machine:
-the orchestrator, engine, health checks, benchmark and post-processing all run
-there. The engine can expose its own API with `frontend.type: vllm` or `sglang`;
-this does not require a separate router. This is one remote machine, with the
-same topology and benchmark limitations as local host mode.
+Set `ssh` to run the entire job on another machine: the orchestrator, engine, health
+checks, benchmark and post-processing all run there, under `launcher: host` or
+`launcher: docker`. This is one remote machine, with the same topology and benchmark
+limits as that launcher has locally. To choose between several machines, name them as
+[targets](#targets) instead; both forms take the same `ssh` block.
 
 ```yaml
-launcher: host
+launcher: host          # or docker
 ssh:
   host: gpu-box
-  workdir: /home/user/srt-slurm
-# Where the target's vllm (or sglang, ...) is installed; a non-interactive SSH session does not find it itself.
+# launcher: host only, where the target's vllm (or sglang, ...) is installed:
+# a non-interactive SSH session does not find it itself.
 default_bash_preamble: 'export PATH=/path/to/venv/bin:$PATH'
 ```
 
@@ -156,59 +160,85 @@ key before applying: the transport uses `BatchMode=yes` and
 `StrictHostKeyChecking=yes`. Ports, identities and jump hosts come from your SSH
 config. See [SSHConfig](schema-reference.md#sshconfig) for every setting.
 
-The target needs an existing checkout with host-launcher support, Python 3.10+
-for supervision and `uv`. Submission invokes the existing host-mode `srtctl apply`
-on that checkout, using the remote SSH session's environment. Engine and benchmark
-tools, recipe setup hooks and dependency requirements behave exactly as in local
-host mode. There is no separate SSH virtualenv or package configuration. The `uv`
-job environment uses Python 3.12, as local host jobs do. The checkout is used in
-place, without fetching, resetting or copying source from the submitting machine.
+**What the target needs.** Python 3.9 or newer for supervision, `uv`, and what the
+launcher needs: the engine and benchmark tools for `host`, Docker with the NVIDIA
+Container Toolkit for `docker`. It does not need an srt-slurm checkout.
+[`srtctl targets probe`](cli.md#srtctl-targets) reports most of this. Recipe setup
+hooks and dependencies behave as they do for a local job of that launcher.
 
 A non-interactive SSH session reads no login profile, and most `~/.bashrc` files
 return early in one, so its `PATH` is often only `/usr/local/bin:/usr/bin:/bin`.
 Two things follow:
 
-- `uv` is looked up on that `PATH`, then in the checkout's `bin/` and in
-  `~/.local/bin`, where its installer puts it. Set `ssh.uv` to a path when it is
-  elsewhere, and `ssh.python` when `python3` is missing or older than 3.10.
-- An engine installed in a virtualenv is not found (`vllm: not found`, exit 127)
-  unless `default_bash_preamble` puts it on `PATH`, as above. The preamble runs
-  before every process of the job, so the benchmark client finds it too. Check what
-  the session sees with `ssh gpu-box 'echo $PATH'`.
+- `uv` is looked up on that `PATH`, then in the `bin/` of the srtctl that runs the job,
+  in `~/.local/bin`, where its installer puts it, and in `/opt/homebrew/bin`. Set
+  `ssh.uv` to a path when it is elsewhere, and `ssh.python` when `python3` is missing
+  or older than 3.9.
+- Under `launcher: host`, an engine installed in a virtualenv is not found (`vllm: not
+  found`, exit 127) unless `default_bash_preamble` puts it on `PATH`, as above. The
+  preamble runs before every process of the job, so the benchmark client finds it too.
+  Check what the session sees with `ssh gpu-box 'echo $PATH'`.
+
+**Which srtctl runs there.** With `ssh.bootstrap: auto` (the default), a target without a
+checkout runs the srtctl you submit with, uncommitted changes included. The first submission
+uploads its source (about 1.5 MB, compressed) to `~/.cache/srtctl/runtime/<hash>/`,
+named by the hash of its files; later ones find it there and upload nothing. An upload that
+was cut off is never used. `uv` then installs the dependencies into a virtualenv in that
+directory, which takes the target's internet access or a configured package index. Every
+version of srtctl you submit with leaves such a directory, and nothing removes the old ones:
+delete `~/.cache/srtctl/runtime` on the target when no job is running there.
+
+The upload has no binaries of `make setup`: a recipe that runs etcd, NATS or the OTel
+collector on the target (`frontend.type: dynamo`) is refused there with
+`setup_incomplete` in the job's log, and Tachometer records nothing. For those, and to run
+a fixed version, use a checkout:
+
+```yaml
+ssh:
+  host: gpu-box
+  workdir: /home/user/srt-slurm   # a checkout, with `make setup` done
+  bootstrap: checkout             # never upload; fail if workdir is not one
+```
+
+When `ssh.workdir` is a checkout with SSH job support, jobs run from it with either setting,
+without fetching, resetting or copying source. When it is any other directory, it only holds
+the job records.
 
 ```bash
 srtctl dry-run -f examples/host/vllm-agg-1gpu.yaml
+srtctl preflight -f examples/host/vllm-agg-1gpu.yaml
 srtctl apply -f examples/host/vllm-agg-1gpu.yaml --json
 ```
 
 The dry-run prints where the job would go and what would be sent, then the usual
 dry-run of the recipe: resolved configuration, mounts, environment and job script.
 It neither connects nor creates remote files. The script it shows is rendered with
-this machine's checkout and output paths; the target renders its own. `apply`
-validates the recipe and the host launcher's limits (with `--serve-only` taken into
-account) the same way before it connects, so a typo or an unsupported recipe fails
-here with exit code 1 and nothing is sent.
+this machine's source and output paths; the target renders its own. `preflight` checks
+the recipe's paths on the target, uploading srtctl first if it has to; it starts no job.
+`apply` validates the recipe and the launcher's limits (with `--serve-only` taken into
+account) here before it connects, so a typo or an unsupported recipe fails with exit
+code 1 and nothing is sent.
 
 Apply transfers that one recipe and the keys you wrote in `srtslurm.yaml` into a
 private remote submission directory. Recipe overrides, selectors, sweeps, tags,
 `--serve-only` and `--no-preflight` are forwarded as arguments. Directory and stdin
 submissions and `--mock` are not supported. Model resolution, source pinning,
 preflight and setup checks take place remotely, so a laptop need not have the
-remote model or binary paths. The `preflight`, `render` and `cache-inputs`
-subcommands are not supported with an SSH target; they require local execution.
-Only the recipe and configuration are transferred: models, mounts, setup
+remote model or binary paths. The `render` and `cache-inputs` subcommands always work
+on this machine and are refused while an SSH target is selected.
+Only the recipe, configuration and srtctl are transferred: models, mounts, setup
 scripts and other referenced files must already exist on the target. All paths
 except the local `-f` recipe refer to the remote machine; relative output paths
-are relative to `ssh.workdir`.
+are relative to `ssh.workdir`, or `~/.local/share/srtctl` without one.
 
 srtctl does not copy the local process environment or authentication secrets into
 the request; your OpenSSH settings still apply. Configure authentication for
 gated models or reporting on the target, and keep credentials
 out of recipe and cluster YAML, which are saved with the job. The remote copy
-of the cluster configuration omits `ssh` to avoid recursive dispatch and sets
-`srtctl_root` to the resolved remote checkout. The target's srtctl must load that
-copy with `launcher: host`. If its version rejects a key, the job fails with the
-reason in its log and never runs under another launcher.
+of the cluster configuration omits `ssh` and `targets` and sets
+`srtctl_root` to the srtctl that runs the job. That srtctl must load the
+copy with the submitted `launcher`. If a checkout's version rejects a key, the job fails
+with the reason in its log and never runs under another launcher.
 
 Apply returns an `ssh-<id>` once the detached supervisor starts. This acknowledges
 submission, not model readiness or benchmark success; remote preflight or startup
@@ -216,31 +246,36 @@ failures are recorded in status and logs. With `--json`, that is one `accepted`
 [record](cli.md#machine-readable-output-json) with `ssh_job_id`, `ssh_host` and the
 remote `output_dir` and `log_file`. An error during submission also names the ID: when
 the connection drops or times out the job may have started, so check
-`srtctl remote status <ssh-id>` before you retry. Interactive mode (`srtctl` without
+`srtctl remote status <ssh-id>` before you retry. An error without an ID came before
+that, and started nothing. Interactive mode (`srtctl` without
 arguments) submits to the target as well, and nothing starts a job on the submitting
 machine while `ssh` is set. Jobs continue after the SSH connection
-or local terminal closes. Use the same SSH cluster configuration to manage them:
+or local terminal closes. Manage them with the same cluster configuration, or the same
+`--target`:
 
 ```bash
 srtctl remote list
 srtctl remote status ssh-0123456789abcdef0123456789abcdef
 srtctl remote logs ssh-0123456789abcdef0123456789abcdef --follow
 srtctl remote stop ssh-0123456789abcdef0123456789abcdef
+srtctl remote pull ssh-0123456789abcdef0123456789abcdef
 ```
 
 List and status return JSON with the recipe name, state, exit code and remote
 output/log paths. Logs reads the saved apply output; Ctrl+C stops following without
-stopping the job.
+stopping the job. [Pull](cli.md#srtctl-remote) copies the job's files here.
 
 Stop asks the remote supervisor for the graceful shutdown Ctrl+C gives a local job:
-the host orchestrator stops the engines and services, flushes telemetry and runs
+the orchestrator stops the engines and services, flushes telemetry and runs
 `host_setup.teardown`. The supervisor repeats the signal every two seconds, since an
 orchestrator that is still starting ignores it. A job that has not ended after
 `ssh.stop_timeout_seconds` (default 900) is forced to: the supervisor terminates the
 engines and services first, gives the orchestrator a last few seconds to finish, then
 kills it. The job is then `failed` with an error that says so and lists any process
 group it could not stop. Raise the timeout when a clean shutdown takes longer, for
-example with large Nsight Systems reports.
+example with large Nsight Systems reports. Under `launcher: docker` the supervisor
+also removes any container of the job that is left once its processes have ended
+(they carry the label `srtctl.ssh-job=<ssh-id>`).
 
 A supervisor whose heartbeat is more than ten seconds old is reported as `unknown`,
 never as stopped. Stop then still leaves its request, for a supervisor that was only
@@ -261,16 +296,60 @@ between their processes, after the last session ends: run `loginctl enable-linge
 on the target if engines fail after you disconnect.
 
 Submission records and the aggregate log are under
-`<ssh.workdir>/outputs/ssh/<ssh-id>/`. By default the underlying host jobs write
-their usual output directories under its `runs/` subdirectory; `--output` or
+`<ssh.workdir>/outputs/ssh/<ssh-id>/` (`~/.local/share/srtctl/outputs/ssh/<ssh-id>/`
+without a `workdir`). By default the underlying jobs write their usual output directories under its `runs/` subdirectory; `--output` or
 the cluster's `output_dir` overrides that destination on the remote machine.
 The Slurm dashboard does not list these submissions, and the MCP job tools answer for
-them with the `srtctl remote` command to run; use the `remote` commands. To call the server from your laptop, use a reachable server
-address or an SSH port forward; remote benchmarks use the target's loopback
+them with the `srtctl remote` command to run; use the `remote` commands. To call the
+server from your laptop, use a reachable server address or an SSH port forward; remote benchmarks use the target's loopback
 address.
 
 A copyable cluster configuration is in
 [`examples/host/srtslurm-ssh.yaml.example`](https://github.com/NVIDIA/srt-slurm/blob/main/examples/host/srtslurm-ssh.yaml.example).
+
+### Targets
+
+A target is a named place to run jobs, selected per command with `--target`. It holds the settings that differ from the rest of `srtslurm.yaml`, so one recipe runs on any of them without an edit:
+
+```yaml
+targets:
+  spark:
+    description: Desktop with unified memory
+    launcher: docker
+    ssh:
+      host: spark                # an alias in ~/.ssh/config
+    gpus_per_node: 1
+  workstation:
+    ssh:
+      host: user@workstation     # launcher defaults to host with ssh
+    default_bash_preamble: 'export PATH=$HOME/vllm/bin:$PATH'
+    environment:
+      HF_HOME: /data/hf
+```
+
+```bash
+srtctl targets list
+srtctl targets probe spark
+srtctl dry-run -f recipe.yaml --target spark
+srtctl apply -f recipe.yaml --target spark
+srtctl remote logs ssh-<id> --follow --target spark
+```
+
+`--target` takes, in this order:
+
+| Value | Where the job runs |
+| --- | --- |
+| a name in `targets` | what that entry says: over SSH with `ssh`, otherwise from this machine with its launcher |
+| `localhost` | this machine, never over SSH: `launcher: docker` or `host` when `srtslurm.yaml` sets one, else `host`. An entry named `localhost` may add settings, but no `ssh`. |
+| anything else | an SSH destination, as `ssh.host` would name it, with `launcher: host` and the default `ssh` settings |
+
+Without `--target`, `srtslurm.yaml` applies as written, including a top-level `ssh`, which is shorthand for a single target every command uses. A misspelled target name is taken for an SSH destination: `dry-run` shows the host, and `apply` fails because it cannot connect.
+
+A target's keys replace the same keys of `srtslurm.yaml` as a whole: `default_mounts` in a target is all of its mounts, not an addition, and an explicit `null` clears a setting. Everything else in `srtslurm.yaml` still applies, except `ssh`: a target without one never inherits another machine's. `environment` takes the place of `default_environment`. The fields are in [TargetConfig](schema-reference.md#targetconfig).
+
+Keep your own machines in `~/.config/srtctl/targets.yaml` (or the file `SRTCTL_TARGETS_CONFIG` names). It has the same `targets:` key and nothing else, and works from any directory, with or without an `srtslurm.yaml`. An entry in `srtslurm.yaml` replaces one of the same name there. Targets are not a place for tokens: their settings are saved with each job.
+
+For a target without `ssh`, the job script exports `SRTCTL_TARGET`, so the orchestrator resolves the same settings; keep the entry in place while the job runs.
 
 ### Running without `srtslurm.yaml`
 

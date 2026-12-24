@@ -1,9 +1,11 @@
 # Monitoring
 
-For host jobs submitted through `ssh` in `srtslurm.yaml`, use `srtctl remote list`,
-`srtctl remote status <ssh-id>`, `srtctl remote logs <ssh-id> --follow` and
-`srtctl remote stop <ssh-id>`. These jobs survive disconnects; their state and
-logs stay on the target. See [SSH host jobs](cluster-config.md#host-jobs-over-ssh).
+For jobs on another machine over SSH (`--target`, or `ssh` in `srtslurm.yaml`), use
+`srtctl remote list`, `srtctl remote status <ssh-id>`, `srtctl remote logs <ssh-id> --follow`
+and `srtctl remote stop <ssh-id>`, with the `--target` they were submitted with. These jobs
+survive disconnects; their state and logs stay on the target until
+`srtctl remote pull <ssh-id>` copies them here. See
+[Jobs over SSH](cluster-config.md#jobs-over-ssh).
 The dashboard below uses Slurm and does not list SSH submissions.
 
 ## Table of Contents

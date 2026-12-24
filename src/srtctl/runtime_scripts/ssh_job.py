@@ -1,17 +1,21 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Dependency-free SSH job transport and detached supervisor (Python 3.10+).
+"""Dependency-free SSH job transport and detached supervisor (Python 3.9+, which macOS ships).
 
 The client sends this source to the remote Python over OpenSSH and a request on
-stdin. Submit stages files; stop writes a request marker. The supervisor outlives
-the SSH connection and signals only the Popen it owns and that process's live
-descendants; stop requests never signal a PID read from a stale file.
+stdin. Stage unpacks an uploaded srtctl; submit stages a job's files; stop writes a
+request marker. The supervisor outlives the SSH connection and signals only the
+Popen it owns and that process's live descendants; stop requests never signal a PID
+read from a stale file.
 """
 
 from __future__ import annotations
 
+import base64
 import contextlib
+import hashlib
+import io
 import json
 import os
 import re
@@ -19,9 +23,11 @@ import shutil
 import signal
 import subprocess
 import sys
+import tarfile
+import tempfile
 import time
-from collections.abc import Callable, Iterable
-from pathlib import Path
+from collections.abc import Callable, Iterable, Iterator
+from pathlib import Path, PurePosixPath
 from typing import Any, TypedDict, cast
 
 POLL_SECONDS = 0.2
@@ -35,6 +41,20 @@ FORCE_GRACE_SECONDS = 10
 FINAL_WRITE_ATTEMPTS = 15
 TERMINAL_STATES = ("succeeded", "failed", "stopped")
 JOB_ID_PATTERN = re.compile(r"ssh-[0-9a-f]{32}")
+# Where jobs are recorded when ssh.workdir is not set. Not in the cache: these are results.
+DEFAULT_WORKDIR = "~/.local/share/srtctl"
+# One directory per uploaded srtctl, named by the hash of its files. Each is complete once COMPLETE exists.
+RUNTIME_ROOT = "~/.cache/srtctl/runtime"
+COMPLETE = ".complete"
+# In an srt-slurm checkout whose launchers can run a job that arrived over SSH.
+CHECKOUT_MARKER = "src/srtctl/runtime_scripts/ssh_job.py"
+# Where uv's own installer, and Homebrew on Apple silicon, put it.
+UV_DIRECTORIES = ("~/.local/bin", "/opt/homebrew/bin")
+# Set for every process of an SSH job, so that what the job leaves behind can be found by it.
+SSH_JOB_ENV = "SRTCTL_SSH_JOB_ID"
+# This job's own plumbing, which `remote pull` leaves behind.
+_NOT_RESULTS = ("supervisor.py", "request.json", "status.json.tmp", "stop.requested")
+CLEANUP_SECONDS = 60
 # This helper's exit code when the target is not set up to run jobs, and so nothing was started.
 SETUP_EXIT_CODE = 3
 # EX_CONFIG: the target's srtctl did not load the staged srtslurm.yaml with the submitted launcher.
@@ -45,10 +65,14 @@ CONFIG_REJECTED_EXIT_CODE = 78
 APPLY_BOOTSTRAP = f"""\
 import runpy, sys
 from srtctl.core.config import get_srtslurm_setting
+from srtctl.core.launcher import launchers
 expected = sys.argv.pop(1)
 loaded = get_srtslurm_setting("launcher")
 if loaded != expected:
     print(f"SSH job: the staged srtslurm.yaml loaded as launcher: {{loaded}}, not {{expected}}", file=sys.stderr)
+    sys.exit({CONFIG_REJECTED_EXIT_CODE})
+if not launchers()[loaded].supports_ssh:
+    print(f"SSH job: launcher: {{loaded}} cannot run a job that arrived over SSH", file=sys.stderr)
     sys.exit({CONFIG_REJECTED_EXIT_CODE})
 runpy.run_module("srtctl.cli.submit", run_name="__main__", alter_sys=True)
 """
@@ -60,7 +84,15 @@ class SetupError(RuntimeError):
 
 class Request(TypedDict):
     action: str
-    workdir: str
+    # ssh.workdir, or None when it is not set.
+    workdir: str | None
+    bootstrap: str
+    # Hash of the client's srtctl; empty with bootstrap: checkout.
+    runtime: str
+    # For `stage`: that srtctl as a base64 tar.gz.
+    bundle: str
+    # What to run once the job's processes are gone (Launcher.ssh_cleanup_command).
+    cleanup: list[str] | None
     job_id: str
     uv: str
     stop_timeout_seconds: float
@@ -78,6 +110,7 @@ class JobState(TypedDict):
     recipe: str
     state: str
     pid: int | None
+    runtime: str
     output_dir: str
     log_file: str
     started_at: float
@@ -96,11 +129,103 @@ def is_job_id(value: str) -> bool:
     return JOB_ID_PATTERN.fullmatch(value) is not None
 
 
-def job_directory(workdir: str, job_id: str) -> Path:
+def jobs_directory(workdir: str | None) -> Path:
+    return _path(workdir or DEFAULT_WORKDIR) / "outputs" / "ssh"
+
+
+def job_directory(workdir: str | None, job_id: str) -> Path:
     """One private directory per remote submission, independent of the recipe's output setting."""
     if not is_job_id(job_id):
         raise ValueError("job ID must be the ssh-<32 hex digits> printed by apply")
-    return _path(workdir) / "outputs" / "ssh" / job_id
+    return jobs_directory(workdir) / job_id
+
+
+def _is_checkout(directory: Path) -> bool:
+    return (directory / CHECKOUT_MARKER).is_file()
+
+
+def runtime_directory(digest: str) -> Path:
+    if not re.fullmatch(r"[0-9a-f]{32}", digest):
+        raise ValueError(f"not a runtime hash: {digest!r}")
+    return _path(RUNTIME_ROOT) / digest
+
+
+def find_runtime(request: Request) -> Path | None:
+    """The srtctl source a job of this request runs from; None when it has to be staged first."""
+    workdir = request["workdir"]
+    if workdir is not None and _is_checkout(_path(workdir)):
+        return _path(workdir)
+    if request["bootstrap"] == "checkout":
+        raise SetupError(
+            f"ssh.workdir must contain an srt-slurm checkout with SSH job support: {_path(workdir or '')}; "
+            "update it, or set ssh.bootstrap: auto to run this machine's srtctl there"
+        )
+    runtime = runtime_directory(request["runtime"])
+    return runtime if (runtime / COMPLETE).is_file() else None
+
+
+def _require_runtime(request: Request) -> Path:
+    runtime = find_runtime(request)
+    if runtime is None:
+        raise SetupError(f"no srtctl runtime at {runtime_directory(request['runtime'])}; run srtctl apply again")
+    return runtime
+
+
+def tree_digest(files: Iterable[tuple[str, bytes, bool]]) -> str:
+    """Hash of ``(posix path, content, executable)``, in any order; it names an uploaded srtctl."""
+    digest = hashlib.sha256()
+    for name, content, executable in sorted(files):
+        digest.update(f"{name}\0{int(executable)}\0{len(content)}\0".encode())
+        digest.update(content)
+    return digest.hexdigest()[:32]
+
+
+def is_safe_member(member: tarfile.TarInfo) -> bool:
+    """Whether unpacking ``member`` can only create one regular file below the destination."""
+    path = PurePosixPath(member.name)
+    return (
+        member.isreg()
+        and bool(path.parts)
+        and not path.is_absolute()
+        and ".." not in path.parts
+        and not any(c in member.name for c in ("\0", "\\"))
+    )
+
+
+def stage(request: Request) -> Path:
+    """Unpack an uploaded srtctl beside the others; it appears under its hash only once it is whole."""
+    runtime = runtime_directory(request["runtime"])
+    if (runtime / COMPLETE).is_file():
+        return runtime
+    runtime.parent.mkdir(parents=True, exist_ok=True)
+    temporary = Path(tempfile.mkdtemp(prefix=f".{runtime.name}-", dir=runtime.parent))
+    try:
+        files = []
+        with tarfile.open(fileobj=io.BytesIO(base64.b64decode(request["bundle"])), mode="r:gz") as bundle:
+            for member in bundle:
+                source = bundle.extractfile(member) if is_safe_member(member) else None
+                if source is None:
+                    raise RuntimeError(f"unexpected entry in the uploaded srtctl: {member.name!r}")
+                content, executable = source.read(), bool(member.mode & 0o100)
+                path = temporary / member.name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(content)
+                path.chmod(0o755 if executable else 0o644)
+                files.append((member.name, content, executable))
+        if tree_digest(files) != runtime.name:
+            raise RuntimeError("the uploaded srtctl does not match its hash")
+        (temporary / COMPLETE).touch()
+        if runtime.exists() and not (runtime / COMPLETE).is_file():
+            shutil.rmtree(runtime)  # only ever this helper's: someone removed its marker
+        try:
+            temporary.rename(runtime)
+        except OSError:
+            # Another submission staged the same files meanwhile.
+            if not (runtime / COMPLETE).is_file():
+                raise
+    finally:
+        shutil.rmtree(temporary, ignore_errors=True)
+    return runtime
 
 
 def _write_state(directory: Path, state: JobState) -> None:
@@ -119,47 +244,51 @@ def read_state(directory: Path) -> JobState:
     return state
 
 
-def _environment(request: Request, directory: Path) -> dict[str, str]:
+def _environment(request: Request, directory: Path, runtime: Path) -> dict[str, str]:
     # This is the REMOTE login environment, never the submitting laptop's environment.
     env = {key: value for key, value in os.environ.items() if not key.startswith("SLURM_")}
-    for key in ("SRTCTL_JOB_ID", "SRTCTL_HOST_PATH", "SRTCTL_HOST_VIRTUAL_ENV"):
+    for key in ("SRTCTL_JOB_ID", "SRTCTL_HOST_PATH", "SRTCTL_HOST_VIRTUAL_ENV", "SRTCTL_TARGET", SSH_JOB_ENV):
         env.pop(key, None)
     env["SRTSLURM_CONFIG"] = str(directory / "srtslurm.yaml")
-    env["UV_PROJECT_ENVIRONMENT"] = str(_path(request["workdir"]) / ".venv")
+    env["UV_PROJECT_ENVIRONMENT"] = str(runtime / ".venv")
+    if request["job_id"]:
+        env[SSH_JOB_ENV] = request["job_id"]
+    # The job script looks uv up by name, so it has to find the one that runs apply.
+    uv_home = str(Path(_find_uv(request, env, runtime)).parent)
+    path = env.get("PATH", os.defpath)
+    if uv_home not in path.split(os.pathsep):
+        env["PATH"] = path + os.pathsep + uv_home
     return env
 
 
-def _find_uv(request: Request, env: dict[str, str]) -> str:
-    """``ssh.uv`` on PATH, else in the two places the job script looks.
+def _find_uv(request: Request, env: dict[str, str], runtime: Path) -> str:
+    """``ssh.uv`` on PATH, else in ``runtime``'s bin/ or one of ``UV_DIRECTORIES``.
 
     A non-interactive SSH session reads no login profile, so its PATH is often only the system
-    directories, without the ``~/.local/bin`` that uv's installer uses.
+    directories.
     """
     uv = os.path.expanduser(os.path.expandvars(request["uv"]))
-    homes = (_path(request["workdir"]) / "bin", Path.home() / ".local" / "bin")
-    for path in (env.get("PATH"), *map(str, homes)):
+    homes = [str(runtime / "bin"), *map(os.path.expanduser, UV_DIRECTORIES)]
+    for path in (env.get("PATH"), *homes):
         found = shutil.which(uv, path=path)
         if found is not None:
             return found
     raise SetupError(
-        f"ssh.uv executable is unavailable on the remote machine: {uv} "
-        f"(looked on PATH and in {' and '.join(map(str, homes))})"
+        f"ssh.uv executable is unavailable on the remote machine: {uv} (looked on PATH and in {', '.join(homes)}); "
+        "install uv there (https://docs.astral.sh/uv/) or set ssh.uv to its path"
     )
 
 
-def _command(request: Request, directory: Path, env: dict[str, str]) -> list[str]:
+def _command(request: Request, directory: Path, env: dict[str, str], runtime: Path, command: list[str]) -> list[str]:
+    """``srtctl <command>`` on the staged recipe, from ``runtime``, whatever the working directory is."""
     recipe = str(directory / "recipe.yaml")
     if request["selector"]:
         recipe += ":" + request["selector"]
-    args = request["args"]
-    output = (
-        []
-        if "--output" in args or request["cluster_config"].get("output_dir")
-        else ["--output", str(directory / "runs")]
-    )
     return [
-        _find_uv(request, env),
+        _find_uv(request, env, runtime),
         "run",
+        "--project",
+        str(runtime),
         "--python",
         "3.12",
         "--no-dev",
@@ -167,29 +296,51 @@ def _command(request: Request, directory: Path, env: dict[str, str]) -> list[str
         "-c",
         APPLY_BOOTSTRAP,
         request["cluster_config"]["launcher"],
-        "apply",
-        "--yes",
-        "--json",
+        *command,
         "--file",
         recipe,
-        *output,
-        *args,
+        *request["args"],
     ]
+
+
+def _apply_command(request: Request, directory: Path, env: dict[str, str], runtime: Path) -> list[str]:
+    output = (
+        []
+        if "--output" in request["args"] or request["cluster_config"].get("output_dir")
+        else ["--output", str(directory / "runs")]
+    )
+    return _command(request, directory, env, runtime, ["apply", "--yes", "--json", *output])
+
+
+def _write_inputs(request: Request, directory: Path, runtime: Path) -> None:
+    (directory / "recipe.yaml").write_text(request["recipe"], encoding="utf-8")
+    # JSON is valid YAML. Resolve only remote-owned paths here, on the target.
+    cluster = {**request["cluster_config"], "srtctl_root": str(runtime)}
+    (directory / "srtslurm.yaml").write_text(json.dumps(cluster), encoding="utf-8")
+
+
+def preflight(request: Request) -> int:
+    """Run ``srtctl preflight`` on the recipe here, in the foreground; nothing of it stays."""
+    runtime = _require_runtime(request)
+    with tempfile.TemporaryDirectory(prefix="srtctl-preflight-") as temporary:
+        directory = Path(temporary)
+        env = _environment(request, directory, runtime)
+        _write_inputs(request, directory, runtime)
+        command = _command(request, directory, env, runtime, ["preflight"])
+        # Relative paths in the recipe mean what they do for the job, which runs in the workdir.
+        workdir = _path(request["workdir"] or DEFAULT_WORKDIR)
+        cwd = workdir if workdir.is_dir() else runtime
+        return subprocess.run(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL, check=False).returncode
 
 
 def submit(request: Request) -> JobState:
     """Stage the recipe and cluster config, then hand the complete apply to a detached supervisor."""
-    workdir = _path(request["workdir"])
-    if not (workdir / "src" / "srtctl" / "core" / "host.py").is_file():
-        raise SetupError(f"ssh.workdir must contain an srt-slurm checkout with launcher: host support: {workdir}")
     directory = job_directory(request["workdir"], request["job_id"])
-    _command(request, directory, _environment(request, directory))  # raises before anything is staged
+    runtime = _require_runtime(request)
+    _environment(request, directory, runtime)  # raises without uv, before anything is staged
     directory.mkdir(parents=True, mode=0o700)
     directory.chmod(0o700)
-    (directory / "recipe.yaml").write_text(request["recipe"], encoding="utf-8")
-    # JSON is valid YAML. Resolve only remote-owned paths here, on the target.
-    cluster = {**request["cluster_config"], "srtctl_root": str(workdir)}
-    (directory / "srtslurm.yaml").write_text(json.dumps(cluster), encoding="utf-8")
+    _write_inputs(request, directory, runtime)
     (directory / "request.json").write_text(json.dumps(request), encoding="utf-8")
     helper = directory / "supervisor.py"
     helper.write_text(request["source"], encoding="utf-8")
@@ -199,6 +350,7 @@ def submit(request: Request) -> JobState:
         "recipe": request["recipe_name"],
         "state": "starting",
         "pid": None,
+        "runtime": str(runtime),
         "output_dir": str(directory),
         "log_file": str(directory / "apply.log"),
         "started_at": now,
@@ -363,6 +515,21 @@ class Supervisor:
             + (f". Process groups still running: {survivors}" if survivors else "")
         )
 
+    def clean_up(self) -> None:
+        """Run the launcher's ``ssh_cleanup_command``: containers, which outlive the processes that started them."""
+        command = self.request.get("cleanup")
+        if not command:
+            return
+        try:
+            process = subprocess.Popen(command, stdin=subprocess.DEVNULL, start_new_session=True)
+        except OSError as exc:
+            self.log(f"cleanup failed: {exc}")
+            return
+        if not self.wait(lambda: process.poll() is not None, CLEANUP_SECONDS):
+            _signal_groups([process.pid], signal.SIGKILL)
+        if process.wait():
+            self.log(f"cleanup exited {process.returncode}; containers of this job may still be running")
+
     def run(self) -> None:
         def on_stop(_signum: int, _frame: Any) -> None:
             self.signalled = True
@@ -374,10 +541,12 @@ class Supervisor:
         signal.signal(signal.SIGINT, on_stop)
         child: subprocess.Popen | None = None
         try:
-            env = _environment(self.request, self.directory)
+            runtime = _require_runtime(self.request)
+            env = _environment(self.request, self.directory, runtime)
             child = subprocess.Popen(
-                _command(self.request, self.directory, env),
-                cwd=_path(self.request["workdir"]),
+                _apply_command(self.request, self.directory, env, runtime),
+                # Relative output paths are relative to it, and an uploaded srtctl is no place for results.
+                cwd=_path(self.request["workdir"] or DEFAULT_WORKDIR),
                 env=env,
                 stdin=subprocess.DEVNULL,
                 start_new_session=True,
@@ -393,10 +562,11 @@ class Supervisor:
                 self.save()
                 self.stop(child)
             exit_code = child.wait()
+            self.clean_up()
             self.state["exit_code"] = exit_code
             if exit_code == CONFIG_REJECTED_EXIT_CODE:
                 self.state["error"] = (
-                    "The srtctl in ssh.workdir did not load the submitted srtslurm.yaml, so no job was started; "
+                    f"The srtctl in {runtime} did not load the submitted srtslurm.yaml, so no job was started; "
                     "see apply.log, then update that checkout or remove the settings it does not know"
                 )
             if self.state["error"]:
@@ -414,6 +584,7 @@ class Supervisor:
             # A supervisor failure must also stop its apply, rather than abandon a live engine.
             if child is not None and child.poll() is None:
                 self.stop(child)
+                self.clean_up()
             for _attempt in range(FINAL_WRITE_ATTEMPTS):
                 if self.save():
                     break
@@ -441,11 +612,67 @@ def logs(directory: Path, follow: bool) -> None:
                 time.sleep(POLL_SECONDS)
 
 
-def handle(request: Request) -> JobState | list[JobState] | None:
+def _run_directories(directory: Path) -> Iterator[Path]:
+    """Output directories of the job's runs that ``--output`` or ``output_dir`` put outside ``directory``."""
+    seen = set()
+    with (directory / "apply.log").open(encoding="utf-8", errors="replace") as log:
+        for line in log:
+            if not line.startswith("{"):
+                continue
+            with contextlib.suppress(ValueError, KeyError, TypeError):
+                record = json.loads(line)
+                output = Path(record["output_dir"])
+                # An engine's output is in this log too, so take only what apply's own records look like.
+                is_run = "schema_version" in record and record["status"] in ("accepted", "submitted")
+                if is_run and output.is_absolute() and output.name == record["slurm_job_id"] and output not in seen:
+                    seen.add(output)
+                    if output.is_dir() and directory not in output.resolve().parents:
+                        yield output
+
+
+def _files_below(root: Path, prefix: str) -> Iterator[tuple[Path, str]]:
+    """Regular files under ``root`` with their archive names; a link counts when its target is under ``root`` too."""
+    base = root.resolve()
+    for current, directories, names in os.walk(root):
+        directories.sort()
+        for name in sorted(names):
+            path = Path(current, name)
+            if path.is_symlink() and base not in path.resolve().parents:
+                print(f"SSH job: left out {path}: a link to outside the job's files", file=sys.stderr)
+            elif path.is_file():
+                yield path, prefix + path.relative_to(root).as_posix()
+
+
+def pull(directory: Path) -> None:
+    """Write the job's files to stdout as a tar.gz stream; a running job's logs as far as they are."""
+    members = [item for item in _files_below(directory, "") if item[1] not in _NOT_RESULTS]
+    for run in _run_directories(directory):
+        members += _files_below(run, f"runs/{run.name}/")
+    with tarfile.open(fileobj=sys.stdout.buffer, mode="w|gz") as archive:
+        for path, name in members:
+            try:
+                source = path.open("rb")
+            except (FileNotFoundError, PermissionError) as exc:
+                print(f"SSH job: left out {path}: {exc.strerror}", file=sys.stderr)
+                continue
+            with source:
+                # The size at open: a log that grows meanwhile is cut there.
+                status = os.fstat(source.fileno())
+                member = tarfile.TarInfo(name)
+                member.size, member.mtime, member.mode = status.st_size, int(status.st_mtime), 0o644
+                archive.addfile(member, source)
+
+
+def handle(request: Request) -> JobState | list[JobState] | dict[str, Any] | None:
+    if request["action"] == "runtime":
+        runtime = find_runtime(request)
+        return {"runtime": None if runtime is None else str(runtime)}
+    if request["action"] == "stage":
+        return {"runtime": str(stage(request))}
     if request["action"] == "submit":
         return submit(request)
     if request["action"] == "list":
-        root = _path(request["workdir"]) / "outputs" / "ssh"
+        root = jobs_directory(request["workdir"])
         return [read_state(path) for path in sorted(root.glob("ssh-*/")) if (path / "status.json").is_file()]
     directory = job_directory(request["workdir"], request["job_id"])
     if not (directory / "status.json").is_file():
@@ -466,6 +693,9 @@ def handle(request: Request) -> JobState | list[JobState] | None:
     if request["action"] == "logs":
         logs(directory, request["follow"])
         return None
+    if request["action"] == "pull":
+        pull(directory)
+        return None
     raise ValueError(f"Unknown SSH job action: {request['action']}")
 
 
@@ -475,11 +705,13 @@ def main() -> int:
         return 0
     try:
         request = cast(Request, json.load(sys.stdin))
+        if request["action"] == "preflight":
+            return preflight(request)
         result = handle(request)
         if result is not None:
             print(json.dumps(result), flush=True)
         return 0
-    except (OSError, ValueError, RuntimeError) as exc:
+    except (OSError, ValueError, RuntimeError, tarfile.TarError) as exc:
         print(f"SSH job: {exc}", file=sys.stderr)
         return SETUP_EXIT_CODE if isinstance(exc, SetupError) else 1
 

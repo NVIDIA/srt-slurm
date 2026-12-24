@@ -17,6 +17,7 @@ from srtctl.cli import remote, submit
 from srtctl.cli.submit import show_config_details
 from srtctl.core.schema import SrtConfig
 
+DOCKER_MODEL = {"path": "/only/on/remote", "container": "vllm/vllm-openai:latest", "precision": "fp8"}
 SSH_RECIPE = {
     "schema": 2,
     "name": "ssh-job",
@@ -31,10 +32,15 @@ SSH_RECIPE = {
 }
 
 
-def _ssh_dry_run(tmp_path, monkeypatch, capsys, recipe_text: str, *args: str) -> tuple[int, str]:
+SSH_CLUSTER = "launcher: host\ncluster: lab\nssh:\n  host: gpu-box\n  workdir: /remote/repo\n"
+
+
+def _ssh_dry_run(
+    tmp_path, monkeypatch, capsys, recipe_text: str, *args: str, cluster_text: str = SSH_CLUSTER
+) -> tuple[int, str]:
     """``srtctl dry-run`` with an SSH target configured, failing on any connection."""
     cluster = tmp_path / "cluster.yaml"
-    cluster.write_text("launcher: host\ncluster: lab\nssh:\n  host: gpu-box\n  workdir: /remote/repo\n")
+    cluster.write_text(cluster_text)
     monkeypatch.setenv("SRTSLURM_CONFIG", str(cluster))
     monkeypatch.setenv("COLUMNS", "200")
     monkeypatch.chdir(tmp_path)
@@ -42,7 +48,13 @@ def _ssh_dry_run(tmp_path, monkeypatch, capsys, recipe_text: str, *args: str) ->
     recipe.write_text(recipe_text)
     monkeypatch.setattr("sys.argv", ["srtctl", "dry-run", "-f", str(recipe), *args])
     code = 0
-    with patch.object(remote.subprocess, "run", side_effect=AssertionError("dry-run connected")):
+    run = remote.subprocess.run
+
+    def refuse_ssh(command, **kwargs):
+        assert command[0] != "ssh", "dry-run connected"
+        return run(command, **kwargs)
+
+    with patch.object(remote.subprocess, "run", side_effect=refuse_ssh):
         try:
             submit.main()
         except SystemExit as exc:
@@ -80,6 +92,47 @@ def test_ssh_dry_run_fails_on_an_invalid_recipe(tmp_path, monkeypatch, capsys, c
 def test_ssh_dry_run_fails_on_invalid_yaml(tmp_path, monkeypatch, capsys):
     code, out = _ssh_dry_run(tmp_path, monkeypatch, capsys, "{{{ not yaml")
     assert code == 1 and "recipe_invalid" in out
+
+
+TARGETS = """\
+cluster: lab
+default_mounts: {/cluster/only: /cluster}
+targets:
+  spark:
+    launcher: docker
+    ssh: {host: user@spark}
+    default_mounts: {/spark/cache: /cache}
+    environment: {FROM_TARGET: target-value, MARKER_ENV: overridden}
+"""
+
+
+@pytest.mark.parametrize(
+    ("target", "plan", "script"),
+    [
+        (
+            "spark",
+            ("Target: spark (user@spark)", "Launcher on the target: docker", ".local/share/srtctl/outputs/ssh/"),
+            ("Target: spark, jobs start over SSH to user@spark", "/spark/cache", "FROM_TARGET=target-value"),
+        ),
+        (
+            "user@adhoc",
+            ("Target: user@adhoc\n", "Launcher on the target: host", "uploaded if it is not there"),
+            ("Target: user@adhoc, jobs start over SSH to user@adhoc", "/cluster/only"),
+        ),
+        ("localhost", (), ("Target: localhost, jobs start from this machine", "/cluster/only")),
+    ],
+)
+def test_dry_run_shows_the_target_and_its_settings(tmp_path, monkeypatch, capsys, target, plan, script):
+    monkeypatch.setenv("SRTCTL_TARGETS_CONFIG", str(tmp_path / "none.yaml"))
+    recipe = yaml.safe_dump(SSH_RECIPE if target != "spark" else {**SSH_RECIPE, "model": DOCKER_MODEL})
+    code, out = _ssh_dry_run(tmp_path, monkeypatch, capsys, recipe, "--target", target, cluster_text=TARGETS)
+    assert code == 0, out
+    assert ("SSH job plan" in out) == bool(plan)
+    for text in (*plan, *script, "marker-value"):
+        assert text in out, text
+    # The target's settings replace the cluster's, and the recipe's environment wins over both.
+    assert "overridden" not in out
+    assert ("/cluster/only" in out) == (target != "spark")
 
 
 # Minimal valid config (2.0 layout) that all tests build on

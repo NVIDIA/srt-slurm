@@ -14,6 +14,9 @@ srtctl apply -f examples/sglang/sglang-router-disagg.yaml
 # Deploy the recipe and keep its inference endpoint available until cancellation
 srtctl apply -f examples/sglang/sglang-router-disagg.yaml --serve-only
 
+# Run it on another machine over SSH
+srtctl apply -f config.yaml --target gpu-box
+
 # Preview without submitting
 srtctl dry-run -f config.yaml
 
@@ -178,7 +181,7 @@ Before submitting, you'll be asked to confirm:
 ? Submit to SLURM? (y/N)
 ```
 
-When `srtslurm.yaml` sets [`ssh`](cluster-config.md#host-jobs-over-ssh), the prompt names that host and the job starts there, as with `srtctl apply`.
+When `srtslurm.yaml` sets [`ssh`](cluster-config.md#jobs-over-ssh), the prompt names that host and the job starts there, as with `srtctl apply`.
 
 For sweeps, the confirmation shows:
 - Full configuration summary
@@ -456,17 +459,32 @@ srtctl monitor --once                   # Snapshot and exit
 srtctl monitor --resume KEY             # Resume a previous session
 ```
 
-### `srtctl remote`
+### `srtctl targets`
 
-Inspect and stop jobs that `srtctl apply` started on another machine, when `srtslurm.yaml` sets `launcher: host` and `ssh`. The commands act on that configured target, by the `ssh-<id>` that apply printed. See [Host jobs over SSH](cluster-config.md#host-jobs-over-ssh) for the setup, the job's lifecycle and where its files are.
+List and inspect the machines [`--target`](cluster-config.md#targets) can name.
 
 ```bash
-srtctl remote list                      # Every submission on the target: ID, recipe, state (JSON)
+srtctl targets list                     # Named targets, their launcher and SSH host, and the file that defines each
+srtctl targets probe spark              # OS, CPU, memory, GPUs, driver, Docker, uv and srtctl on that machine
+srtctl targets probe localhost --json   # The same as JSON
+```
+
+`probe` takes whatever `--target` does and changes nothing on the target. It needs only passwordless SSH and Python 3.9 there. GPU memory is reported as `dedicated` or, where the GPU shares the machine's memory (DGX Spark, Apple silicon), as `unified` with the machine's total. A GPU, Docker or `uv` that is missing is part of the report; the command fails only when it cannot reach the target.
+
+### `srtctl remote`
+
+Inspect, stop and copy jobs that `srtctl apply` started on another machine. The commands act on the machine `--target` names, else on `ssh` in `srtslurm.yaml`, by the `ssh-<id>` that apply printed. See [Jobs over SSH](cluster-config.md#jobs-over-ssh) for the setup, the job's lifecycle and where its files are.
+
+```bash
+srtctl remote list --target spark       # Every submission on the target: ID, recipe, state (JSON)
 srtctl remote status ssh-<id>           # One job's state, exit code, error and remote paths (JSON)
 srtctl remote logs ssh-<id>             # The apply log so far
 srtctl remote logs ssh-<id> --follow    # Follow it until the job ends; Ctrl+C leaves the job running
 srtctl remote stop ssh-<id>             # Ask for a graceful shutdown; returns before the job has stopped
+srtctl remote pull ssh-<id>             # Copy its logs, lockfile and results to outputs/ssh/ssh-<id>/
 ```
+
+`pull` copies the apply log, the recipe, and the output directories of the job's runs into `<--dest>/<ssh-id>/`, the runs under `runs/`, including runs that `--output` or `output_dir` put elsewhere on the target. A running job can be pulled; its logs then end where they were. Pulling again updates the files and keeps others you added beside them. The files appear only once all of them have arrived. An archive entry that is not a plain file inside that directory (an absolute path, `..`, a link) is refused, and with it the whole transfer; on the target, links to files outside the job's directories are left out and named.
 
 | State | Meaning |
 | --- | --- |
@@ -592,13 +610,13 @@ The JSON Schema checks shape only (unknown keys, types, enums, required keys). C
 
 ### `srtctl-mcp`
 
-The MCP server (`srtctl-mcp`, stdio by default, `SRTCTL_MCP_TRANSPORT=streamable-http` with `SRTCTL_MCP_HOST` / `SRTCTL_MCP_PORT` for HTTP) exposes the schema tools anywhere and the job lifecycle tools (`submit_job`, `dry_run`, `job_status`, `job_logs`, `list_jobs`, `cancel_job`) when it runs on a Slurm login node in a checkout with `srtslurm.yaml`. `job_status` returns the Slurm accounting row, the job metadata, the orchestrator's current stage, any `[ERROR]` lines, the benchmark rollup, and the sweep-log tail; `job_logs` lists `outputs/<job_id>/logs` or tails one file. When `srtslurm.yaml` sets `ssh`, `submit_job` returns the `ssh_job_id` of the job it started there, and the other tools answer for that ID with the [`srtctl remote`](#srtctl-remote) command to run.
+The MCP server (`srtctl-mcp`, stdio by default, `SRTCTL_MCP_TRANSPORT=streamable-http` with `SRTCTL_MCP_HOST` / `SRTCTL_MCP_PORT` for HTTP) exposes the schema tools anywhere and the job lifecycle tools (`submit_job`, `dry_run`, `job_status`, `job_logs`, `list_jobs`, `cancel_job`) when it runs on a Slurm login node in a checkout with `srtslurm.yaml`. `job_status` returns the Slurm accounting row, the job metadata, the orchestrator's current stage, any `[ERROR]` lines, the benchmark rollup, and the sweep-log tail; `job_logs` lists `outputs/<job_id>/logs` or tails one file. `submit_job` takes a `target`, as `--target` does. When that or `srtslurm.yaml` names an SSH machine, it returns the `ssh_job_id` of the job it started there, and the other tools answer for that ID with the [`srtctl remote`](#srtctl-remote) command to run.
 
 ## Machine-readable output (`--json`)
 
 `srtctl apply --json` writes newline-delimited JSON records to stdout and sends all prose to stderr. Each record has `schema_version` (`1`) and a `status`:
 
-- `accepted`: Slurm accepted a job. Carries `slurm_job_id`, `job_name`, `output_dir` and the submission identity. Printed as soon as the job ID exists, before the post-submit bookkeeping, so a later failure never hides the job. For a [host job over SSH](cluster-config.md#host-jobs-over-ssh) the target accepted it: the record carries `ssh_job_id`, `ssh_host`, `output_dir` and `log_file` (paths on the target) instead of `slurm_job_id`, covers the whole recipe file, sweeps and variants included, and no `submitted` record follows; the target's own records are in `log_file`.
+- `accepted`: Slurm accepted a job. Carries `slurm_job_id`, `job_name`, `output_dir` and the submission identity. Printed as soon as the job ID exists, before the post-submit bookkeeping, so a later failure never hides the job. For a [job over SSH](cluster-config.md#jobs-over-ssh) the target accepted it: the record carries `ssh_job_id`, `ssh_host`, `output_dir` and `log_file` (paths on the target) instead of `slurm_job_id`, and `target` when `--target` selected it, which `srtctl remote` needs too. It covers the whole recipe file, sweeps and variants included, and no `submitted` record follows; the target's own records are in `log_file`.
 - `submitted`: the submission finished. Carries `slurm_job_id`, `job_name`, `output_dir`, `metadata_path`, `config_path` and `tags` (`null` without `--tags`), plus `applied_overrides` and `pinned_sources` when present.
 - `error`: a failure record, described below.
 - `no-submissions`: nothing was submitted and nothing failed, for example an empty directory.
@@ -618,7 +636,7 @@ Every record about a submission carries `submission_index` (1-based) and its ide
 | `cause` | The underlying failure, with the observed subset of `producer`, `return_code` and `message`. |
 | `issues` | List of `{code, field, message}` for `preflight_failed`: the structured form of the issues `error` lists. |
 | `slurm_job_id`, `output_dir` | Present when Slurm had already accepted the job. |
-| `ssh_job_id`, `ssh_host` | Present when submission over SSH failed. The job may have started unless `code` is `setup_incomplete`; `srtctl remote status <ssh_job_id>` tells. |
+| `ssh_job_id`, `ssh_host` | Present when submission over SSH failed, unless it failed before a job could start (srtctl could not be prepared on the target). The job may have started unless `code` is `setup_incomplete`; `srtctl remote status <ssh_job_id>` tells. |
 | `schema_version`, `submission_index`, and `recipe_path`, `parameters` or `variant` | The record format version, and the submission the record belongs to (see above). |
 
 In failure records, values that were not observed are omitted, never `null`.
@@ -628,7 +646,7 @@ In failure records, values that were not observed are omitted, never `null`.
 | `invocation_invalid` | The command line is wrong: bad `--set` or selector, unsupported flag combination, missing recipe, empty stdin. |
 | `recipe_invalid` | The recipe is not valid YAML or fails validation, or cannot run under the selected launcher. |
 | `recipe_schema_unsupported` | The recipe declares a schema this srtctl does not load. |
-| `setup_incomplete` | The srtctl installation is missing required binaries, its `srtslurm.yaml` cannot be loaded, or the SSH target has no usable checkout, Python or `uv`. |
+| `setup_incomplete` | The srtctl installation is missing required binaries, its `srtslurm.yaml` cannot be loaded, or the SSH target has no usable Python, `uv` or (with `bootstrap: checkout`) checkout. |
 | `preflight_failed` | Pre-submit checks of model, container or telemetry paths failed. |
 | `sbatch_rejected` | `sbatch` refused the job; `subcode` names the Slurm error when recognised. |
 | `submission_failed` | Submission failed for another reason, including `sbatch` exiting 0 without printing a job ID. Slurm may still have queued that job; `cause.message` holds what `sbatch` printed. Also an SSH target that could not be reached or did not confirm the job; `cause.producer` is then `ssh`. |

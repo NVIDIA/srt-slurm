@@ -1,28 +1,60 @@
-# Copy to srtslurm.yaml on the machine that submits jobs, then edit the remote paths.
-# The target must already have this repository with host-launcher support, uv,
-# Python 3.10+, and the same engine/tools needed by local host mode.
-# The remote host launcher uses its existing environment. Authentication uses ~/.ssh/config.
-launcher: host
-ssh:
-  host: gpu-box
-  workdir: /home/user/srt-slurm
-  # Use absolute executable paths when the remote SSH session cannot find them.
-  # uv is also looked up in the checkout's bin/ and in ~/.local/bin.
-  # python: /usr/bin/python3
-  # uv: /opt/uv/bin/uv
-  # Seconds `srtctl remote stop` allows for a graceful shutdown before it is forced.
-  # stop_timeout_seconds: 900
-# A non-interactive SSH session has a minimal PATH, so name the virtualenv the engine (vllm,
-# sglang, ...) and benchmark client are installed in on the target. Runs before every process.
-default_bash_preamble: 'export PATH=/path/to/venv/bin:$PATH'
+# Copy to srtslurm.yaml on the machine that submits jobs, or put `targets:` in ~/.config/srtctl/targets.yaml
+# to use it from any directory, then edit the hosts and paths.
+#
+# Each target needs passwordless SSH (authentication and ports come from ~/.ssh/config), Python 3.9+ and uv.
+# It needs no srt-slurm checkout: the first submission uploads this machine's srtctl to ~/.cache/srtctl/runtime/.
+targets:
+  # Engine and benchmark client installed on the machine, no containers.
+  workstation:
+    description: vLLM in a virtualenv
+    launcher: host
+    ssh:
+      host: workstation
+      # Use absolute executable paths when the remote SSH session cannot find them.
+      # uv is also looked up in ~/.local/bin.
+      # python: /usr/bin/python3
+      # uv: /opt/uv/bin/uv
+      # Seconds `srtctl remote stop` allows for a graceful shutdown before it is forced.
+      # stop_timeout_seconds: 900
+    # A non-interactive SSH session has a minimal PATH, so name the virtualenv the engine (vllm,
+    # sglang, ...) and benchmark client are installed in on the target. Runs before every process.
+    default_bash_preamble: 'export PATH=/path/to/venv/bin:$PATH'
+
+  # Every process in a container; needs Docker with the NVIDIA Container Toolkit.
+  spark:
+    description: Docker, one GPU
+    launcher: docker
+    ssh:
+      host: user@spark
+      bootstrap: auto            # the default
+    gpus_per_node: 1
+    environment:
+      HF_HUB_ENABLE_HF_TRANSFER: "0"
+
+  # Run from a checkout there instead, for example for the etcd that `make setup` installs.
+  # lab:
+  #   launcher: docker
+  #   ssh:
+  #     host: lab
+  #     workdir: /home/user/srt-slurm
+  #     bootstrap: checkout
+
+# To send every command to one machine without --target, write `launcher` and `ssh` at the top level instead:
+# launcher: host
+# ssh:
+#   host: workstation
 
 # Run from the submitting machine:
-#   srtctl dry-run -f examples/host/vllm-agg-1gpu.yaml
-#   srtctl apply -f examples/host/vllm-agg-1gpu.yaml --json
+#   srtctl targets list
+#   srtctl targets probe spark
+#   srtctl dry-run -f examples/docker/vllm-agg-1gpu.yaml --target spark
+#   srtctl apply -f examples/docker/vllm-agg-1gpu.yaml --target spark --json
+#   srtctl apply -f examples/host/vllm-agg-1gpu.yaml --target workstation --json
 # The entire job runs remotely and survives disconnects. Use the returned ssh-<id>:
-#   srtctl remote list
-#   srtctl remote status ssh-<id>
-#   srtctl remote logs ssh-<id> --follow
-#   srtctl remote stop ssh-<id>
+#   srtctl remote list --target spark
+#   srtctl remote status ssh-<id> --target spark
+#   srtctl remote logs ssh-<id> --follow --target spark
+#   srtctl remote stop ssh-<id> --target spark
+#   srtctl remote pull ssh-<id> --target spark
 #
-# See docs/cluster-config.md#host-jobs-over-ssh for path and lifecycle semantics.
+# See docs/cluster-config.md#jobs-over-ssh for path and lifecycle semantics.

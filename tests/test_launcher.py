@@ -933,6 +933,15 @@ class TestHostSetup:
         problems = HostLauncher().setup_problems(source, _config(tmp_path, optional_otel))
         assert "configs/otelcol-contrib" in {problem.split(",")[0] for problem in problems}
 
+    def test_docker_needs_no_more_than_host(self, tmp_path, cluster, monkeypatch, source):
+        """An srtctl uploaded to an SSH target has none of the Linux binaries ``make setup`` installs."""
+        cluster(launcher="docker")
+        monkeypatch.setattr("srtctl.core.local.shutil.which", lambda name: f"/usr/bin/{name}")
+        validate_setup(source, _config(tmp_path, SINGLE_NODE_DISAGG))
+        dynamo = {**SINGLE_NODE_DISAGG, "frontend": {"type": "dynamo"}, "dynamo": {"install": False}}
+        with pytest.raises(SrtFailure, match="configs/etcd"):
+            validate_setup(source, _config(tmp_path, dynamo))
+
     def test_slurm_still_needs_make_setup(self, tmp_path, cluster, source):
         cluster()
         with pytest.raises(SrtFailure) as failed:

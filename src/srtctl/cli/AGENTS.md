@@ -4,9 +4,11 @@
 
 Every launch goes through `srtctl.core.slurm.start_srun_process` with a `step_name`. A module that imports it (or `get_hostname_ip`, `wait_for_health`, `wait_for_http_endpoints`) by name must also be patched in `src/srtctl/mock.py`, or the mock orchestrator and the launch snapshots will try to reach a real cluster.
 
-## SSH targets
+## Targets and SSH jobs
 
-With `ssh` in `srtslurm.yaml` the whole job runs on that machine: `cli/remote.py` is the client, and `runtime_scripts/ssh_job.py` is sent to the target, where only the standard library is available. Every command that starts a job goes through `submit_over_ssh` in `cli/submit.py`, which validates the recipe here before it connects; `submit_with_orchestrator` refuses to start anything on this machine while `ssh` is set. Send the target only the cluster keys the user wrote (`read_cluster_config`), never the schema's dump: an older srtctl there rejects keys it does not know.
+`core/targets.py` resolves `--target` and `targets:` into the cluster settings, inside `read_cluster_config` and `load_cluster_config`; every other consumer reads those settings and must not know targets exist. A new subcommand that can run on a target takes `remote.add_target_argument` and runs under `select_target`.
+
+With `ssh` in those settings the whole job runs on that machine: `cli/remote.py` is the client, and `runtime_scripts/ssh_job.py` is sent to the target, where only the standard library (Python 3.9) is available. Every command that starts a job goes through `submit_over_ssh` in `cli/submit.py`, which validates the recipe here before it connects; `submit_with_orchestrator` refuses to start anything on this machine while `ssh` is set. Send the target only the cluster keys the user wrote (`read_cluster_config`), never the schema's dump: an older srtctl there rejects keys it does not know. Whether a launcher can be sent there is `supports_ssh` on its class. Names inside an archive from a target are untrusted input (`cli/remote_pull.py`).
 
 ## Host Setup
 

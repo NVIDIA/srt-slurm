@@ -13,15 +13,16 @@ CLI and the log directory say.
 Output directories follow ``srtctl apply``: an explicit ``output_dir`` argument,
 else ``output_dir`` from ``srtslurm.yaml``, else ``<srtctl_root>/outputs``.
 
-When ``srtslurm.yaml`` sets ``ssh``, ``submit_job`` starts the job on that machine and returns its
-``ssh-<id>``. Slurm does not know that job and its files are not here, so the other tools answer
-with the ``srtctl remote`` command to run instead.
+When ``target`` or ``ssh`` in ``srtslurm.yaml`` names an SSH machine, ``submit_job`` starts the job
+there and returns its ``ssh-<id>``. Slurm does not know that job and its files are not here, so the
+other tools answer with the ``srtctl remote`` command to run instead.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -70,7 +71,8 @@ def _use_srtctl_remote(action: str, job_id: str = "") -> dict[str, Any]:
     subject = f"{job_id} is a job" if job_id else "srtslurm.yaml sets ssh, so jobs run"
     return {
         "ok": False,
-        "error": f"{subject} on the SSH target, not in Slurm; run `{' '.join(command)}` where srtslurm.yaml sets ssh",
+        "error": f"{subject} on the SSH target, not in Slurm; run `{' '.join(command)}`, with the `--target` it was "
+        "submitted with, if any",
         "command": command,
     }
 
@@ -107,14 +109,15 @@ def submit_job(
     tags: list[str] | None = None,
     serve_only: bool = False,
     output_dir: str | None = None,
+    target: str | None = None,
 ) -> dict[str, Any]:
     """Submit a recipe with ``srtctl apply -y --json`` and return the submitted records.
 
     ``set_overrides`` are ``KEY=VALUE`` entries (the CLI's ``--set``), ``unset``
     the keys to drop (``--unset``). The record carries ``slurm_job_id``,
-    ``output_dir``, ``metadata_path``, and ``applied_overrides``. With ``ssh`` in
-    ``srtslurm.yaml`` it carries ``ssh_job_id``, ``ssh_host``, ``output_dir`` and ``log_file``
-    (paths on that machine) instead, and the result has a ``next`` hint.
+    ``output_dir``, ``metadata_path``, and ``applied_overrides``. ``target`` is the CLI's
+    ``--target``. On an SSH target the record carries ``ssh_job_id``, ``ssh_host``, ``output_dir``
+    and ``log_file`` (paths on that machine) instead, and the result has a ``next`` hint.
     """
     path = Path(config_path).expanduser()
     if not path.exists():
@@ -128,6 +131,8 @@ def submit_job(
         command += ["--tags", ",".join(tags)]
     if serve_only:
         command.append("--serve-only")
+    if target:
+        command += ["--target", target]
     if output_dir:
         command += ["-o", output_dir]
     try:
@@ -160,10 +165,12 @@ def submit_job(
         }
     over_ssh = [r for r in records if r.get("status") == "accepted" and "ssh_job_id" in r]
     if over_ssh:
+        option = f" --target {shlex.quote(target)}" if target else ""
         return {
             "ok": True,
             "submissions": over_ssh,
-            "next": "These jobs run on the SSH target; follow them with `srtctl remote status|logs|stop <ssh_job_id>`",
+            "next": "These jobs run on the SSH target; follow them with "
+            f"`srtctl remote status|logs|stop|pull <ssh_job_id>{option}`",
             "command": command,
         }
     return {

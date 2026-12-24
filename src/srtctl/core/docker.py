@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 
 from srtctl.core.launcher import LaunchSpec
 from srtctl.core.local import LocalLauncher
+from srtctl.runtime_scripts.ssh_job import SSH_JOB_ENV
 
 if TYPE_CHECKING:
     from srtctl.core.runtime import RuntimeContext
@@ -27,6 +28,7 @@ logger = logging.getLogger(__name__)
 _CONTAINER_NAME_UNSAFE = re.compile(r"[^a-zA-Z0-9_.-]")
 JOB_LABEL = "srtctl.job"
 STEP_LABEL = "srtctl.step"
+SSH_JOB_LABEL = "srtctl.ssh-job"
 # Host env forwarded into every container: pyxis hands a Slurm container the whole
 # submit environment, docker hands it nothing.
 _PASSTHROUGH_ENV = ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "NGC_API_KEY")
@@ -57,6 +59,7 @@ class DockerLauncher(LocalLauncher):
     """
 
     name = "docker"
+    supports_ssh = True
 
     # -- launching -----------------------------------------------------------
 
@@ -117,6 +120,8 @@ class DockerLauncher(LocalLauncher):
         ]
         if spec.step_name:
             cmd.extend(["--label", f"{STEP_LABEL}={spec.step_name}"])
+        if ssh_job_id := os.environ.get(SSH_JOB_ENV):
+            cmd.extend(["--label", f"{SSH_JOB_LABEL}={ssh_job_id}"])
         mounts, pre_commands = self._mounts(spec)
         for host, container in mounts:
             cmd.extend(["-v", f"{host}:{container}"])
@@ -255,6 +260,12 @@ class DockerLauncher(LocalLauncher):
             logger.warning("docker kill --signal=%s %s failed: %s", sig, container, result.stderr.strip())
             return False
         return True
+
+    @classmethod
+    def ssh_cleanup_command(cls, ssh_job_id: str) -> list[str] | None:
+        """Containers belong to the Docker daemon, so killing their ``docker run`` leaves them running."""
+        find = f"docker ps -aq --filter {shlex.quote(f'label={SSH_JOB_LABEL}={ssh_job_id}')}"
+        return ["sh", "-c", f'ids=$({find}) || exit; [ -z "$ids" ] || docker rm -f $ids']
 
     # -- submission ----------------------------------------------------------
 

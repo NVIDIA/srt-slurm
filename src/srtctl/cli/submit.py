@@ -41,7 +41,7 @@ from ruamel.yaml.error import YAMLError as RuamelYAMLError
 
 from srtctl.backends import SGLangBackend, TileRTBackend, VLLMBackend, VLLMMooncakeKVStoreConfig
 from srtctl.backends.base import WorkerMode
-from srtctl.cli import remote
+from srtctl.cli import remote, targets
 from srtctl.cli.apply_report import ApplyReport
 from srtctl.contract.failures import FailureCode, InvocationError, SrtFailure, reraise_as
 from srtctl.core.config import (
@@ -84,6 +84,7 @@ from srtctl.core.log_spool import SYNC_INTERVAL_SECONDS as SPOOL_SYNC_INTERVAL_S
 from srtctl.core.runtime import Nodes, resolve_local_model_mount, resolve_model_path
 from srtctl.core.schema import SrtConfig, installs_dynamo
 from srtctl.core.status import create_job_record
+from srtctl.core.targets import TARGET_ENV, select_target, selected_target
 from srtctl.core.validation import preflight_config_variants
 from srtctl.frontends.dynamo import router_policy_config_path
 from srtctl.launch_plan import LAUNCH_PLAN_FILENAME, write_launch_plan
@@ -193,6 +194,7 @@ def _spawn_mock_worker(submission: dict, tick_s: float) -> None:
     job_id = submission["slurm_job_id"]
     log_path = output_dir / "mock_worker.log"
     log_fh = log_path.open("w")
+    target = selected_target()
     subprocess.Popen(
         [
             sys.executable,
@@ -210,6 +212,8 @@ def _spawn_mock_worker(submission: dict, tick_s: float) -> None:
         stdout=log_fh,
         stderr=subprocess.STDOUT,
         stdin=subprocess.DEVNULL,
+        # As the job script does for a real job.
+        env=None if target is None else {**os.environ, TARGET_ENV: target},
         start_new_session=True,
         close_fds=True,
     )
@@ -284,6 +288,10 @@ def show_config_details(config: SrtConfig) -> None:
     config is correct before submitting.
     """
     console.print(f"Launcher: {get_launcher().name}")
+    if (target := selected_target()) is not None:
+        ssh = get_srtslurm_setting("ssh")
+        where = f"over SSH to {ssh['host']}" if ssh else "from this machine"
+        console.print(f"Target: {target}, jobs start {where}", markup=False, crop=False)
     if config.output.spool_dir is None:
         console.print("Step logs: written into the log directory directly", crop=False)
     else:
@@ -1073,6 +1081,17 @@ def validate_setup(srtctl_source: Path, config: SrtConfig | None = None) -> None
             f"Required binaries not found for launcher: {launcher.name} ({srtctl_source}): {', '.join(missing)}",
         )
 
+    # The launchers of a single machine, which are the ones that support SSH, do not require the scraper.
+    if (
+        launcher.supports_ssh
+        and config is not None
+        and config.observability.tachometer_enabled
+        and not (srtctl_source / "bin" / "tachometer-scraper").exists()
+    ):
+        console.print(
+            "[yellow]WARNING:[/] bin/tachometer-scraper not found; unless it is on PATH there will be no Tachometer "
+            "metrics. On Linux, [bold]make setup ARCH=<arch>[/] installs it in an srt-slurm checkout."
+        )
     # Optional: the default process exporter is host-native and skipped at launch
     # (with a warning in the sweep log) when its binary is absent. Surface that at
     # submit time so the gap is not discovered after the run.
@@ -1163,6 +1182,9 @@ def generate_minimal_sbatch_script(
     job_name = get_job_name(config)
     config_environment = config.dynamo.get_wheel_environment()
     config_environment.update(config.environment)
+    if (target := selected_target()) is not None:
+        # The orchestrator reads srtslurm.yaml again and has to resolve the same settings.
+        config_environment[TARGET_ENV] = target
 
     rendered = template.render(
         job_name=job_name,
@@ -1447,14 +1469,17 @@ def submit_over_ssh(
         effective_config_path, selector=submission.selector, force_sweep=force_sweep, serve_only=serve_only
     )
     host = submission.client.config.host
+    request = submission.prepare("submit")
+    # From here on the job may start, whatever answer arrives.
     _report.attempting_over_ssh(submission.job_id, host)
-    state = submission.send()
+    state = submission.send(request)
     _report.accepted_over_ssh(
         submission.job_id,
         host,
         job_names[0] if len(job_names) == 1 else submission.recipe.stem,
         state["output_dir"],
         state["log_file"],
+        target=submission.client.target,
     )
     remote.print_submitted(submission.client, state, console)
 
@@ -1537,7 +1562,7 @@ def submit_with_orchestrator(
     _check_launcher(config, serve_only=serve_only)
     if not dry_run and get_srtslurm_setting("ssh"):
         # The last stop for any caller that did not dispatch to the target.
-        raise InvocationError("srtslurm.yaml sets ssh, so jobs do not start on this machine; use srtctl apply")
+        raise InvocationError("The target is an SSH machine, so jobs do not start on this machine; use srtctl apply")
 
     if dry_run:
         console.print()
@@ -2439,9 +2464,13 @@ def build_parser() -> argparse.ArgumentParser:
   srtctl apply -f config.yaml --sweep            # Submit sweep
   srtctl preflight -f config.yaml                # Check model/container availability
   srtctl dry-run -f config.yaml                  # Dry run
-  srtctl remote list                             # List jobs submitted through ssh in srtslurm.yaml
-  srtctl remote logs ssh-<id> --follow           # Follow a remote host job; Ctrl+C leaves it running
-  srtctl remote stop ssh-<id>                    # Request graceful shutdown of a remote host job
+  srtctl apply -f config.yaml --target my-gpu-box  # Run it on another machine over SSH (or `localhost`)
+  srtctl targets list                            # Named targets in srtslurm.yaml and ~/.config/srtctl/targets.yaml
+  srtctl targets probe my-gpu-box                # Hardware, driver, Docker and uv of a target
+  srtctl remote list                             # List jobs submitted over SSH
+  srtctl remote logs ssh-<id> --follow           # Follow an SSH job; Ctrl+C leaves it running
+  srtctl remote stop ssh-<id>                    # Request graceful shutdown of an SSH job
+  srtctl remote pull ssh-<id>                    # Copy an SSH job's logs and results here
   srtctl cache-inputs -f config.yaml             # Pre-generate benchmark datasets
   srtctl bake-image --image model.sqsh --sa-bench  # Bake dependencies into an image
   srtctl render -f config.yaml --to ./rendered   # Write the sbatch script for someone else to submit
@@ -2475,7 +2504,8 @@ def build_parser() -> argparse.ArgumentParser:
         )
     )
 
-    remote.add_arguments(subparsers.add_parser("remote", help="Inspect and stop jobs submitted over SSH"))
+    remote.add_arguments(subparsers.add_parser("remote", help="Inspect, stop and copy back jobs submitted over SSH"))
+    targets.add_arguments(subparsers.add_parser("targets", help="List and probe the machines --target can name"))
 
     def add_override_args(p):
         p.add_argument(
@@ -2516,6 +2546,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     apply_parser = subparsers.add_parser("apply", help="Submit job(s) to SLURM")
     add_common_args(apply_parser)
+    remote.add_target_argument(apply_parser)
     apply_parser.add_argument("--setup-script", type=str, help="Custom setup script in configs/")
     apply_parser.add_argument("--tags", type=str, help="Comma-separated tags")
     apply_parser.add_argument(
@@ -2568,6 +2599,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     dry_run_parser = subparsers.add_parser("dry-run", help="Validate without submitting")
     add_common_args(dry_run_parser)
+    remote.add_target_argument(dry_run_parser)
     render_parser = subparsers.add_parser(
         "render",
         help="Write a self-contained sbatch script instead of submitting it",
@@ -2605,6 +2637,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="YAML config file, or file:selector for overrides",
     )
     add_override_args(preflight_parser)
+    remote.add_target_argument(preflight_parser)
 
     cache_inputs_parser = subparsers.add_parser(
         "cache-inputs",
@@ -2853,7 +2886,11 @@ def _run():
 
     parser = build_parser()
     args = parser.parse_args()
+    with select_target(getattr(args, "target_name", None)):
+        _run_command(parser, args)
 
+
+def _run_command(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     if args.command in ("dsight", "dashboard"):
         from srtctl.dsight.cli import run as run_dashboard
 
@@ -3071,9 +3108,12 @@ def _run():
         )
         return
 
-    if args.command == "remote":
+    if args.command in ("remote", "targets"):
         try:
-            exit_code = remote.run_remote_command(args)
+            if args.command == "remote":
+                exit_code = remote.run_remote_command(args)
+            else:
+                exit_code = targets.run_targets_command(args, console)
         except KeyboardInterrupt:
             exit_code = 130
         except SrtFailure as exc:
@@ -3120,6 +3160,11 @@ def _run():
             if args.command == "preflight":
                 if effective_config_path.is_dir():
                     raise ValueError("preflight currently expects a file, not a directory")
+                if ssh_submission is not None:
+                    validate_recipe(effective_config_path, selector=selector)
+                    ssh_submission.preflight()
+                    restore_console()
+                    return
                 with open(effective_config_path) as f:
                     raw_config = yaml.safe_load(f)
                 results = preflight_config_variants(

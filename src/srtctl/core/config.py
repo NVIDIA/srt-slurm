@@ -33,6 +33,7 @@ from srtctl.ports import validate_port_bases
 from .lockfile import verify_lock_integrity
 from .roles import ROLE_NAMES
 from .schema import ClusterConfig, SrtConfig
+from .targets import read_yaml_mapping, resolve_target_cluster_config
 
 logger = logging.getLogger(__name__)
 
@@ -63,23 +64,16 @@ def find_cluster_config_path() -> Path | None:
 
 
 def read_cluster_config() -> dict[str, Any] | None:
-    """The srtslurm.yaml keys as written, without schema defaults; None when there is no file or it is empty.
+    """The keys as written, without schema defaults, that srtslurm.yaml sets for the selected target.
+
+    None when no target is selected and there is no file or it is empty.
 
     Raises:
-        ClusterConfigError: The file exists but cannot be read or is not a YAML mapping.
+        ClusterConfigError: The file exists but cannot be read or is not a YAML mapping, or the target is invalid.
     """
     path = find_cluster_config_path()
-    if path is None:
-        return None
-    try:
-        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, yaml.YAMLError) as e:
-        raise ClusterConfigError(f"Cannot read cluster config {path}: {e}") from e
-    if raw is None:
-        return None
-    if not isinstance(raw, dict):
-        raise ClusterConfigError(f"Invalid cluster config {path}: expected a mapping, got {type(raw).__name__}")
-    return raw
+    raw = None if path is None else read_yaml_mapping(path, "cluster config")
+    return resolve_target_cluster_config(raw, path)
 
 
 def load_cluster_config() -> dict[str, Any] | None:
@@ -344,6 +338,12 @@ def resolve_config_with_defaults(user_config: dict[str, Any], cluster_config: di
     if containers:
         for note in resolve_container_aliases(config, containers):
             logger.debug(note)
+
+    # Per-variable default, like default_sbatch_directives: the recipe's own `environment` wins.
+    default_environment = cluster_config.get("default_environment")
+    if default_environment:
+        config["environment"] = {**default_environment, **(config.get("environment") or {})}
+        logger.debug("Applied default_environment: %s", ", ".join(default_environment))
 
     # Apply reporting defaults (if not specified in user config)
     if "reporting" not in config and cluster_config.get("reporting"):

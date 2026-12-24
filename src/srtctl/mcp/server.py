@@ -123,13 +123,15 @@ def submit_job(
     tags: list[str] | None = None,
     serve_only: bool = False,
     output_dir: str | None = None,
+    target: str | None = None,
 ) -> dict[str, Any]:
     """Submit a recipe with `srtctl apply -y --json`; returns slurm_job_id and output_dir per submission.
 
     On failure, `errors` holds the failure records and `accepted` the IDs of jobs Slurm accepted anyway;
     check them before retrying. After a timeout `accepted` lists only the IDs printed before it, so an empty
-    list there does not mean no job was accepted. When srtslurm.yaml sets ssh, the job runs on that machine and
-    has an ssh_job_id instead of a slurm_job_id: use `srtctl remote status|logs|stop <ssh_job_id>` for it.
+    list there does not mean no job was accepted. `target` is `localhost`, a name `srtctl targets list` prints, or an
+    SSH destination. A job on an SSH machine (that, or ssh in srtslurm.yaml) has an ssh_job_id instead of a
+    slurm_job_id: use `srtctl remote status|logs|stop|pull <ssh_job_id>` for it, as `next` says.
     """
     return job_tools.submit_job(
         config_path,
@@ -138,6 +140,7 @@ def submit_job(
         tags=tags,
         serve_only=serve_only,
         output_dir=output_dir,
+        target=target,
     )
 
 

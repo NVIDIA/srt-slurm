@@ -5,25 +5,34 @@
 
 from __future__ import annotations
 
+import base64
+import io
 import json
 import os
 import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import time
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+import tomli as tomllib
 import yaml
 
 from srtctl.cli import interactive, remote, submit
+from srtctl.cli.remote_runtime import build_runtime_bundle
 from srtctl.contract.failures import FailureCode, SrtFailure
 from srtctl.core.config import load_cluster_config
-from srtctl.core.schema import ClusterConfig, SSHConfig
+from srtctl.core.docker import DockerLauncher
+from srtctl.core.launcher import LaunchSpec
+from srtctl.core.schema import ClusterConfig, SSHConfig, TargetConfig
 from srtctl.runtime_scripts import ssh_job
+from srtctl.version import package_version
 
 
 def executable(path: Path, source: str) -> Path:
@@ -34,6 +43,17 @@ def executable(path: Path, source: str) -> Path:
 
 REPO = Path(__file__).parents[1]
 VALID_RECIPE = REPO / "examples" / "host" / "vllm-agg-1gpu.yaml"
+
+
+def refuse_ssh():
+    """Fail on any connection; other commands (``git``) run."""
+    run = subprocess.run
+
+    def guard(command, **kwargs):
+        assert command[0] != "ssh", "connected"
+        return run(command, **kwargs)
+
+    return patch.object(remote.subprocess, "run", side_effect=guard)
 
 
 def wait_until(condition, seconds: float = 10) -> None:
@@ -63,7 +83,8 @@ import json, os, signal, subprocess, sys, time
 from pathlib import Path
 args = sys.argv[1:]
 recipe = Path(args[args.index("--file") + 1].split(":")[0])
-spec = json.loads(recipe.read_text())
+text = recipe.read_text()
+spec = json.loads(text) if text.startswith("{") else {}  # a YAML recipe is only recorded
 cluster = json.loads(Path(os.environ["SRTSLURM_CONFIG"]).read_text())
 print(json.dumps({"args": args, "cwd": os.getcwd(), "cluster": cluster,
     "venv": os.environ.get("VIRTUAL_ENV"), "path": os.environ["PATH"]}), flush=True)
@@ -97,6 +118,10 @@ import os, sys, time
 from pathlib import Path
 args = sys.argv[1:]
 if args[0] == "run":
+    if "--project" in args:
+        # `uv run` imports srtctl from the project it is given, whatever this interpreter has installed.
+        source = args[args.index("--project") + 1] + "/src"
+        os.environ["PYTHONPATH"] = os.pathsep.join(filter(None, [os.environ.get("PYTHONPATH"), source]))
     if "srtctl.cli.do_sweep" in args:
         Path("orchestrator-starting").touch()
         time.sleep(float(os.environ.get("SLOW_ORCHESTRATOR_START", "0")))
@@ -129,11 +154,18 @@ def target(tmp_path, monkeypatch):
     )
     monkeypatch.setenv("PATH", str(bindir) + os.pathsep + os.environ["PATH"])
     workdir = tmp_path / "remote checkout's files"
-    host = workdir / "src" / "srtctl" / "core" / "host.py"
-    host.parent.mkdir(parents=True)
-    host.touch()
+    marker = workdir / ssh_job.CHECKOUT_MARKER
+    marker.parent.mkdir(parents=True)
+    marker.touch()
     uv = executable(bindir / "fake uv", FAKE_UV)
-    config = SSHConfig(host="gpu-box", workdir=str(workdir), python=sys.executable, uv=str(uv), stop_timeout_seconds=30)
+    config = SSHConfig(
+        host="gpu-box",
+        workdir=str(workdir),
+        bootstrap="checkout",
+        python=sys.executable,
+        uv=str(uv),
+        stop_timeout_seconds=30,
+    )
     client = remote.SSHClient(config)
     jobs: list[str] = []
 
@@ -156,10 +188,14 @@ def target(tmp_path, monkeypatch):
             wait_for_state(client, job_id, ssh_job.TERMINAL_STATES)
 
 
-@pytest.mark.parametrize("launcher", ["slurm", "docker"])
-def test_ssh_requires_capable_launcher(launcher):
-    with pytest.raises(ValueError, match="ssh requires launcher: host"):
-        ClusterConfig.Schema().load({"launcher": launcher, "ssh": {"host": "gpu", "workdir": "/repo"}})
+def test_ssh_requires_a_launcher_that_supports_it():
+    ssh = {"host": "gpu", "workdir": "/repo"}
+    with pytest.raises(ValueError, match="ssh requires launcher: docker or host"):
+        ClusterConfig.Schema().load({"launcher": "slurm", "ssh": ssh})
+    with pytest.raises(ValueError, match="ssh requires launcher: docker or host"):
+        TargetConfig.Schema().load({"launcher": "slurm", "ssh": ssh})
+    for launcher in ("docker", "host"):
+        assert ClusterConfig.Schema().load({"launcher": launcher, "ssh": ssh}).launcher == launcher
 
 
 @pytest.mark.parametrize(
@@ -168,6 +204,8 @@ def test_ssh_requires_capable_launcher(launcher):
         {"host": "-oProxyCommand=bad", "workdir": "/repo"},
         {"host": "gpu box", "workdir": "/repo"},
         {"host": "gpu", "workdir": "relative/repo"},
+        {"host": "gpu", "bootstrap": "checkout"},
+        {"host": "gpu", "bootstrap": "git"},
         {"host": "gpu", "workdir": "/repo", "venv": "/remote/engine-env"},
     ],
 )
@@ -187,18 +225,24 @@ def test_ssh_uses_passwordless_auth_and_existing_known_hosts():
 
 
 def test_remote_environment_reuses_existing_host_environment(tmp_path, monkeypatch):
-    client = remote.SSHClient(SSHConfig(host="gpu", workdir=str(tmp_path)))
+    uv_home = tmp_path / "uv-home"
+    uv_home.mkdir()
+    uv = executable(uv_home / "uv", "")
+    client = remote.SSHClient(SSHConfig(host="gpu", workdir=str(tmp_path), uv=str(uv)))
     request = client.request("submit", "ssh-" + "a" * 32)
     environment = {
         "PATH": "/remote/engine-env/bin:/usr/bin",
+        "SRTCTL_TARGET": "stale-target",
         "VIRTUAL_ENV": "/remote/engine-env",
         "SLURM_JOB_ID": "stale-allocation",
         "SRTCTL_HOST_PATH": "/stale/tools",
         "SRTCTL_HOST_VIRTUAL_ENV": "/stale/env",
     }
     with patch.dict(os.environ, environment, clear=True):
-        actual = ssh_job._environment(request, tmp_path / "job")
-    assert actual["PATH"] == environment["PATH"]
+        actual = ssh_job._environment(request, tmp_path / "job", tmp_path)
+    # The job script looks uv up by name; the engine's directories still come first.
+    assert actual["PATH"] == f"{environment['PATH']}:{uv_home}"
+    assert "SRTCTL_TARGET" not in actual and actual[ssh_job.SSH_JOB_ENV] == request["job_id"]
     assert actual["VIRTUAL_ENV"] == environment["VIRTUAL_ENV"]
     assert actual["UV_PROJECT_ENVIRONMENT"] == str(tmp_path / ".venv")
     assert not any(key.startswith(("SLURM_", "SRTCTL_HOST_")) for key in actual)
@@ -312,7 +356,7 @@ def test_control_rejects_invalid_job_ids(job_id):
 
 
 def test_missing_remote_checkout_fails_before_staging(tmp_path):
-    client = remote.SSHClient(SSHConfig(host="gpu", workdir=str(tmp_path)))
+    client = remote.SSHClient(SSHConfig(host="gpu", workdir=str(tmp_path), bootstrap="checkout"))
     request = client.request("submit", "ssh-" + "a" * 32)
     request["cluster_config"] = {"launcher": "host"}
     with pytest.raises(ssh_job.SetupError, match="checkout"):
@@ -418,7 +462,7 @@ def test_apply_rejects_an_invalid_recipe_before_connecting(ssh_cluster, tmp_path
     _client, srtctl = ssh_cluster
     recipe = tmp_path / "recipe.yaml"
     recipe.write_text(text)
-    with patch.object(remote.subprocess, "run", side_effect=AssertionError("connected")):
+    with refuse_ssh():
         assert srtctl("apply", "-f", str(recipe), "--json") == 1
     record = json.loads(capsys.readouterr().out)
     assert (record["status"], record["code"]) == ("error", code), record
@@ -473,10 +517,10 @@ def test_submission_failures_are_records_naming_the_job(ssh_cluster, capsys, ssh
     assert ("srtctl remote status" in record["error"]) == (code == "submission_failed")
 
 
-@pytest.mark.parametrize("argv", [("preflight",), ("render", "--to", "out"), ("apply", "--mock")])
+@pytest.mark.parametrize("argv", [("cache-inputs",), ("render", "--to", "out"), ("apply", "--mock")])
 def test_commands_that_cannot_run_over_ssh_are_refused(ssh_cluster, argv, capsys):
     _client, srtctl = ssh_cluster
-    with patch.object(remote.subprocess, "run", side_effect=AssertionError("connected")):
+    with refuse_ssh():
         assert srtctl(argv[0], "-f", str(VALID_RECIPE), *argv[1:]) in (1, 2)
     assert "SSH" in "".join(capsys.readouterr())
 
@@ -663,18 +707,19 @@ def test_remote_status_of_an_unknown_job_is_a_clear_error(ssh_cluster, capsys):
 # -- the real apply, job script and orchestrator on the target -------------------------
 
 
-@pytest.fixture
-def real_target(tmp_path, monkeypatch):
+@pytest.fixture(params=["checkout"])
+def real_target(request, tmp_path, monkeypatch):
     """A target with a non-interactive session's PATH, uv only in ``~/.local/bin`` and vLLM only in a virtualenv.
 
     Only uv, vLLM and ssh are stand-ins: the staged supervisor runs the real ``srtctl apply``, which runs the
-    real job script and orchestrator under ``launcher: host``.
+    real job script and orchestrator under ``launcher: host``, from a checkout there or from this srtctl uploaded.
     """
+    uploaded = request.param == "uploaded"
     home, workdir, venv = tmp_path / "home", tmp_path / "checkout", tmp_path / "engine-venv"
     for directory in (home / ".local" / "bin", workdir, venv / "bin", tmp_path / "bin"):
         directory.mkdir(parents=True)
     for name in ("src", "configs"):
-        if (REPO / name).exists():
+        if not uploaded:
             (workdir / name).symlink_to(REPO / name)
     executable(home / ".local" / "bin" / "uv", PASSTHROUGH_UV)
     executable(venv / "bin" / "vllm", FAKE_VLLM)
@@ -691,7 +736,13 @@ def real_target(tmp_path, monkeypatch):
     assert shutil.which("uv", path="/usr/local/bin:/usr/bin:/bin") is None or pytest.skip("uv is a system binary")
     monkeypatch.setenv("PATH", str(tmp_path / "bin") + os.pathsep + os.environ["PATH"])
     client = remote.SSHClient(
-        SSHConfig(host="gpu-box", workdir=str(workdir), python=sys.executable, stop_timeout_seconds=60)
+        SSHConfig(
+            host="gpu-box",
+            workdir=None if uploaded else str(workdir),
+            bootstrap="auto" if uploaded else "checkout",
+            python=sys.executable,
+            stop_timeout_seconds=60,
+        )
     )
     model = tmp_path / "model"
     model.mkdir()
@@ -699,7 +750,7 @@ def real_target(tmp_path, monkeypatch):
     recipe["model"]["path"] = str(model)
     recipe["observability"] = {"tachometer": {"enabled": False}}
     request = client.request("submit", "ssh-" + uuid.uuid4().hex)
-    request |= {"recipe": json.dumps(recipe), "recipe_name": "recipe.yaml"}
+    request |= {"recipe": json.dumps(recipe), "recipe_name": "recipe.yaml", "runtime": client.prepare_runtime()}
     request["cluster_config"] = {
         "launcher": "host",
         "default_bash_preamble": f"export PATH={venv / 'bin'}:$PATH",
@@ -717,6 +768,7 @@ def real_target(tmp_path, monkeypatch):
         wait_for_state(client, request["job_id"], ssh_job.TERMINAL_STATES, seconds=90)
 
 
+@pytest.mark.parametrize("real_target", ["checkout", "uploaded"], indirect=True)
 def test_stop_ends_a_real_host_job_whose_uv_and_engine_are_not_on_the_ssh_path(real_target):
     client, submit_job, _workdir, engine_pid = real_target
     state = submit_job()
@@ -730,6 +782,8 @@ def test_stop_ends_a_real_host_job_whose_uv_and_engine_are_not_on_the_ssh_path(r
     assert state["state"] == "stopped", log.read_text()
     assert "Received signal SIGINT, initiating cleanup" in log.read_text()
     assert not is_running(engine)
+    # The job script ran the orchestrator from the srtctl the job was submitted with.
+    assert (Path(state["runtime"]) / "orchestrator-starting").exists()
 
 
 def _supervising(client: remote.SSHClient, state: dict) -> bool:
@@ -749,3 +803,340 @@ def test_stop_during_orchestrator_startup_is_not_lost(real_target, monkeypatch):
     assert state["state"] == "stopped", log.read_text()
     # It got past the ignored signal, and a repeat reached the handler.
     assert "Received signal SIGINT" in log.read_text()
+
+
+# -- without a checkout on the target ----------------------------------------------------
+
+
+@pytest.fixture
+def bare_target(target, tmp_path, monkeypatch):
+    """The fake SSH target with a home directory of its own and no srt-slurm in it; records the actions sent."""
+    home = tmp_path / "remote-home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    client = remote.SSHClient(replace(target[0].config, workdir=None, bootstrap="auto"))
+    actions: list[str] = []
+    exchange = remote.SSHClient.exchange
+
+    def record(self, action, request, **kwargs):
+        actions.append(json.loads(request).get("action", action))
+        return exchange(self, action, request, **kwargs)
+
+    monkeypatch.setattr(remote.SSHClient, "exchange", record)
+    config = tmp_path / "bare.yaml"
+
+    def srtctl(*argv: str, cluster: dict | None = None) -> int:
+        ssh = {k: v for k, v in SSHConfig.Schema().dump(client.config).items() if v is not None}
+        config.write_text(yaml.safe_dump({"targets": {"box": {"ssh": ssh, **(cluster or {})}}}))
+        monkeypatch.setenv("SRTSLURM_CONFIG", str(config))
+        monkeypatch.setattr(sys, "argv", ["srtctl", *argv, "--target", "box"])
+        try:
+            submit.main()
+        except SystemExit as exc:
+            return exc.code or 0
+        return 0
+
+    return client, srtctl, home, actions
+
+
+def test_apply_uploads_srtctl_once_and_runs_from_it(bare_target, capsys):
+    client, srtctl, home, actions = bare_target
+    assert srtctl("apply", "-f", str(VALID_RECIPE), "--json") == 0
+    record = json.loads(capsys.readouterr().out)
+    assert record["target"] == "box" and actions == ["runtime", "stage", "submit"]
+    state = wait_for_state(client, record["ssh_job_id"], ("succeeded", "failed"))
+    log = Path(state["log_file"]).read_text()
+    assert state["state"] == "succeeded", log
+    # The jobs are not in the cache, which may be deleted.
+    assert Path(state["output_dir"]).parent == home / ".local" / "share" / "srtctl" / "outputs" / "ssh"
+    assert client.bundle is not None
+    runtime = home / ".cache" / "srtctl" / "runtime" / client.bundle.digest
+    seen = json.loads(log.splitlines()[0])
+    assert state["runtime"] == str(runtime) == seen["cluster"]["srtctl_root"]
+    assert seen["args"][seen["args"].index("--project") + 1] == str(runtime)
+    assert "targets" not in seen["cluster"] and "ssh" not in seen["cluster"]
+    for name, content, _executable in client.bundle.files:
+        assert (runtime / name).read_bytes() == content
+    assert not list(runtime.parent.glob(".*"))  # no partial upload stays
+
+    actions.clear()
+    assert srtctl("apply", "-f", str(VALID_RECIPE), "--json") == 0
+    again = json.loads(capsys.readouterr().out)
+    assert actions == ["runtime", "submit"]
+    wait_for_state(client, again["ssh_job_id"], ("succeeded",))
+    # An upload that was never finished is not used.
+    (runtime / ssh_job.COMPLETE).unlink()
+    actions.clear()
+    assert srtctl("apply", "-f", str(VALID_RECIPE), "--json") == 0
+    assert actions == ["runtime", "stage", "submit"]
+    wait_for_state(client, json.loads(capsys.readouterr().out)["ssh_job_id"], ("succeeded",))
+
+
+def test_auto_bootstrap_prefers_the_checkout_in_workdir(target, capsys):
+    client = remote.SSHClient(replace(target[0].config, bootstrap="auto"))
+    found = client.run({**client.request("runtime"), "runtime": client.prepare_runtime()})
+    assert found == {"runtime": str(Path(client.config.workdir).resolve())}
+
+
+def test_a_workdir_without_a_checkout_holds_the_jobs_of_an_uploaded_srtctl(bare_target, tmp_path, capsys):
+    client, _srtctl, home, actions = bare_target
+    client = remote.SSHClient(replace(client.config, workdir=str(tmp_path / "data")))
+    client.prepare_runtime()
+    assert actions == ["runtime", "stage"]
+    assert ssh_job.job_directory(client.config.workdir, "ssh-" + "a" * 32).parent == tmp_path / "data/outputs/ssh"
+
+
+def test_a_failure_before_submission_names_no_job(ssh_cluster, capsys):
+    """Nothing can have started while srtctl is being prepared, so there is nothing to check before a retry."""
+    client, srtctl = ssh_cluster
+    run = subprocess.run
+
+    def answer_ssh(command, **kwargs):
+        if command[0] != "ssh":
+            return run(command, **kwargs)
+        return subprocess.CompletedProcess([], 255, "", "Permission denied (publickey).")
+
+    with patch.object(remote.subprocess, "run", side_effect=answer_ssh):
+        ssh = {**SSHConfig.Schema().dump(client.config), "bootstrap": "auto"}
+        assert srtctl("apply", "-f", str(VALID_RECIPE), "--json", cluster={"ssh": ssh}) == 1
+    record = json.loads(capsys.readouterr().out)
+    assert "Permission denied" in record["error"] and "ssh_job_id" not in record and "may be" not in record["error"]
+
+
+def _stage_request(files: dict[str, bytes], digest: str | None = None, **member) -> dict:
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+        for name, content in files.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(content)
+            for key, value in member.items():
+                setattr(info, key, value)
+            archive.addfile(info, io.BytesIO(content))
+    digest = digest or ssh_job.tree_digest((name, content, False) for name, content in files.items())
+    return {"action": "stage", "runtime": digest, "bundle": base64.b64encode(buffer.getvalue()).decode()}
+
+
+@pytest.mark.parametrize(
+    "request_",
+    [
+        _stage_request({"../escaped": b"x"}),
+        _stage_request({"/tmp/escaped": b"x"}),
+        _stage_request({"link": b""}, type=tarfile.SYMTYPE, linkname="/etc/passwd"),
+        _stage_request({"file": b"changed"}, digest="0" * 32),
+    ],
+    ids=["parent", "absolute", "symlink", "other-content"],
+)
+def test_a_bad_upload_leaves_nothing(request_, tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    with pytest.raises(RuntimeError, match="unexpected entry|does not match"):
+        ssh_job.handle(request_)
+    assert [path for path in tmp_path.rglob("*") if path.is_file() or path.is_symlink()] == []
+
+
+def test_the_uploaded_srtctl_is_what_git_would_track(tmp_path):
+    root = tmp_path / "repo"
+    package = root / "src" / "srtctl"
+    files = {
+        "src/srtctl/__init__.py": "",
+        "src/srtctl/new.py": "uncommitted = True",
+        "src/srtctl/_version.py": "generated",
+        "configs/setup.sh": "#!/bin/sh",
+        "configs/etcd": "binary for this machine",
+        "srtslurm.yaml": "secret: x",
+        ".gitignore": "configs/etcd\nsrtslurm.yaml\n_version.py\n",
+        "pyproject.toml": "[project]",
+    }
+    for name, text in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(text)
+    (root / "configs/setup.sh").chmod(0o755)
+    expected = {"pyproject.toml", "src/srtctl/__init__.py", "src/srtctl/new.py", "configs/setup.sh"}
+    plain = build_runtime_bundle(package)
+    assert {name for name, _, _ in plain.files} == expected
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    bundle = build_runtime_bundle(package)
+    assert {name for name, _, _ in bundle.files} == expected
+    assert bundle.digest == plain.digest
+    pyproject = tomllib.loads(dict((name, text) for name, text, _ in bundle.files)["pyproject.toml"].decode())
+    assert pyproject["project"]["version"] == package_version()
+    assert any(requirement.startswith("pyyaml") for requirement in pyproject["project"]["dependencies"])
+    (package / "new.py").write_text("changed = True")
+    assert build_runtime_bundle(package).digest != bundle.digest
+
+
+def test_an_installed_srtctl_can_be_uploaded_too(tmp_path):
+    package = tmp_path / "lib" / "site-packages" / "srtctl"
+    (package / "__pycache__").mkdir(parents=True)
+    (package / "__pycache__" / "x.cpython-312.pyc").write_bytes(b"")
+    (package / "__init__.py").touch()
+    (package.parent / "yaml").mkdir()
+    (package.parent / "yaml" / "__init__.py").touch()
+    assert [name for name, _, _ in build_runtime_bundle(package).files] == ["pyproject.toml", "src/srtctl/__init__.py"]
+
+
+def test_preflight_checks_the_paths_on_the_target(bare_target, tmp_path, capfd):
+    _client, srtctl, home, _actions = bare_target
+    uv = executable(tmp_path / "bin" / "passthrough", PASSTHROUGH_UV)
+    ssh = {"host": "gpu-box", "python": sys.executable, "uv": str(uv)}
+    recipe = tmp_path / "recipe.yaml"
+    config = yaml.safe_load(VALID_RECIPE.read_text())
+    recipe.write_text(json.dumps({**config, "model": {**config["model"], "path": str(tmp_path / "missing")}}))
+    assert srtctl("preflight", "-f", str(recipe), cluster={"ssh": ssh}) == 1
+    out = capfd.readouterr().out
+    assert "model.path" in out and "preflight failed on gpu-box" in out
+    (tmp_path / "missing").mkdir()
+    assert srtctl("preflight", "-f", str(recipe), cluster={"ssh": ssh}) == 0
+    assert "model.path" in capfd.readouterr().out
+    assert not (home / ".local").exists()  # it records no job
+
+
+# -- containers on the target --------------------------------------------------------------
+
+
+def test_docker_jobs_run_over_ssh_and_leave_no_container(bare_target, tmp_path, capsys):
+    client, srtctl, _home, _actions = bare_target
+    calls = tmp_path / "docker-calls"
+    executable(
+        tmp_path / "bin" / "docker",
+        f"import sys\nopen({str(calls)!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
+        "print('c1\\nc2' if sys.argv[1] == 'ps' else '')\n",
+    )
+    recipe = REPO / "examples" / "docker" / "vllm-agg-1gpu.yaml"
+    assert srtctl("apply", "-f", str(recipe), "--json", cluster={"launcher": "docker"}) == 0
+    job_id = json.loads(capsys.readouterr().out)["ssh_job_id"]
+    state = wait_for_state(client, job_id, ("succeeded", "failed"))
+    seen = json.loads(Path(state["log_file"]).read_text().splitlines()[0])
+    assert state["state"] == "succeeded" and seen["cluster"]["launcher"] == "docker"
+    assert "docker" in seen["args"]  # the launcher the target must load the settings with
+    # What the engine's containers are labelled with, whatever became of the processes that started them.
+    label = f"label=srtctl.ssh-job={job_id}"
+    assert calls.read_text().splitlines() == [f"ps -aq --filter {label}", "rm -f c1 c2"]
+
+
+def test_containers_of_an_ssh_job_carry_its_id(monkeypatch):
+    spec = LaunchSpec(command=["true"], container_image="img")
+    monkeypatch.setenv(ssh_job.SSH_JOB_ENV, "ssh-" + "a" * 32)
+    assert "srtctl.ssh-job=ssh-" + "a" * 32 in DockerLauncher().docker_command(spec, "c")
+    monkeypatch.delenv(ssh_job.SSH_JOB_ENV)
+    assert not any("ssh-job" in word for word in DockerLauncher().docker_command(spec, "c"))
+
+
+# -- srtctl remote pull -----------------------------------------------------------------
+
+
+def test_pull_copies_results_wherever_the_job_put_them(ssh_cluster, tmp_path, capsys, monkeypatch):
+    client, srtctl = ssh_cluster
+    assert srtctl("apply", "-f", str(VALID_RECIPE), "--json") == 0
+    record = json.loads(capsys.readouterr().out)
+    job_id = record["ssh_job_id"]
+    root = Path(wait_for_state(client, job_id, ("succeeded",))["output_dir"])
+    inside, elsewhere = root / "runs" / "host-1", tmp_path / "scratch" / "host-2"
+    secret = tmp_path / "secret"
+    secret.write_text("not a result")
+    for run in (inside, elsewhere):
+        (run / "logs").mkdir(parents=True)
+        (run / "recipe.lock.yaml").write_text(run.name)
+        (run / "logs" / "benchmark.out").write_bytes(b"\x00\xffresult")
+        (run / "logs" / "latest").symlink_to("benchmark.out")
+        (run / "logs" / "outside").symlink_to(secret)
+    with (root / "apply.log").open("a") as log:
+        accepted = {"schema_version": 1, "status": "submitted"}
+        log.write(json.dumps({**accepted, "slurm_job_id": "host-1", "output_dir": str(inside)}) + "\n")
+        log.write(json.dumps({**accepted, "slurm_job_id": "host-2", "output_dir": str(elsewhere)}) + "\n")
+        # An engine can print anything into this log.
+        log.write(json.dumps({"output_dir": "/", "slurm_job_id": "host-3", "schema_version": 1}) + "\n")
+        log.write(json.dumps({**accepted, "output_dir": str(tmp_path / "bin"), "slurm_job_id": "x"}) + "\n")
+    dest = tmp_path / "here"
+    assert srtctl("remote", "pull", job_id, "--dest", str(dest)) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["destination"] == str(dest / job_id)
+    assert "outside: a link to outside" in captured.err
+    pulled = {path.relative_to(dest / job_id).as_posix() for path in dest.rglob("*") if path.is_file()}
+    run_files = ("recipe.lock.yaml", "logs/benchmark.out", "logs/latest")
+    assert pulled == {
+        "apply.log",
+        "recipe.yaml",
+        "srtslurm.yaml",
+        "status.json",
+        *(f"runs/{run}/{name}" for run in ("host-1", "host-2") for name in run_files),
+    }
+    assert (dest / job_id / "runs/host-2/logs/benchmark.out").read_bytes() == b"\x00\xffresult"
+    # Pulling again updates the files and leaves your own beside them.
+    (dest / job_id / "runs/host-1/logs/perf-analysis.md").write_text("mine")
+    (inside / "recipe.lock.yaml").write_text("newer")
+    assert srtctl("remote", "pull", job_id, "--dest", str(dest)) == 0
+    assert (dest / job_id / "runs/host-1/recipe.lock.yaml").read_text() == "newer"
+    assert (dest / job_id / "runs/host-1/logs/perf-analysis.md").read_text() == "mine"
+    assert [path.name for path in dest.iterdir()] == [job_id]
+
+
+def _archive(name: str, content: bytes = b"x", **member) -> bytes:
+    return base64.b64decode(_stage_request({"fine.log": b"ok", name: content}, **member)["bundle"])
+
+
+@pytest.mark.parametrize(
+    "archive",
+    [
+        _archive("../../escaped"),
+        _archive("runs/../../../escaped"),
+        _archive("/tmp/srtctl-test-escaped"),
+        _archive("runs\\..\\escaped"),
+        _archive("link", b"", type=tarfile.SYMTYPE, linkname="/etc/passwd"),
+        _archive("hard", b"", type=tarfile.LNKTYPE, linkname="/etc/passwd"),
+        _archive("device", b"", type=tarfile.CHRTYPE),
+        b"Welcome to gpu-box!\n",
+        _archive("cut.log", b"y" * 100_000)[:-60],
+        b"",
+    ],
+    ids=["parent", "nested", "absolute", "windows", "symlink", "hardlink", "device", "motd", "cut", "empty"],
+)
+def test_pull_writes_nothing_from_an_unsafe_or_broken_archive(archive, ssh_cluster, tmp_path, capsys):
+    _client, srtctl = ssh_cluster
+    (tmp_path / "archive").write_bytes(archive)
+    executable(
+        tmp_path / "bin" / "ssh",
+        f"import sys\nsys.stdin.read()\nsys.stdout.buffer.write(open({str(tmp_path / 'archive')!r}, 'rb').read())\n",
+    )
+    before = {path for path in tmp_path.rglob("*")}
+    assert srtctl("remote", "pull", "ssh-" + "a" * 32, "--dest", str(tmp_path / "here")) == 1
+    error = capsys.readouterr().err
+    assert "refused archive entry" in error or "no valid archive" in error
+    created = {path for path in tmp_path.rglob("*")} - before
+    assert created <= {tmp_path / "here", tmp_path / "cluster.yaml"}
+    assert not Path("/tmp/srtctl-test-escaped").exists()
+
+
+def test_pull_never_writes_through_a_link_in_the_destination(ssh_cluster, tmp_path, capsys):
+    client, srtctl = ssh_cluster
+    assert srtctl("apply", "-f", str(VALID_RECIPE), "--json") == 0
+    job_id = json.loads(capsys.readouterr().out)["ssh_job_id"]
+    root = Path(wait_for_state(client, job_id, ("succeeded",))["output_dir"])
+    (root / "runs" / "host-1").mkdir(parents=True)
+    (root / "runs" / "host-1" / "x.log").touch()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (tmp_path / "here" / job_id).mkdir(parents=True)
+    (tmp_path / "here" / job_id / "runs").symlink_to(outside)
+    assert srtctl("remote", "pull", job_id, "--dest", str(tmp_path / "here")) == 1
+    assert "is a link" in capsys.readouterr().err
+    assert list(outside.iterdir()) == []
+
+
+@pytest.mark.parametrize("job_id", ["../../etc", "123", "ssh-" + "a" * 31])
+def test_pull_refuses_an_invalid_job_id_before_connecting(ssh_cluster, tmp_path, capsys, job_id):
+    _client, srtctl = ssh_cluster
+    with patch.object(remote.subprocess, "Popen", side_effect=AssertionError("connected")):
+        assert srtctl("remote", "pull", job_id, "--dest", str(tmp_path / "here")) == 1
+    assert "not an SSH job ID" in capsys.readouterr().err
+
+
+def test_pull_reports_a_job_the_target_does_not_have(ssh_cluster, tmp_path, capsys):
+    _client, srtctl = ssh_cluster
+    assert srtctl("remote", "pull", "ssh-" + "c" * 32, "--dest", str(tmp_path / "here")) == 1
+    assert "no SSH job ssh-ccc" in capsys.readouterr().err
+
+
+def test_remote_commands_need_an_ssh_target(ssh_cluster, capsys):
+    _client, srtctl = ssh_cluster
+    assert srtctl("remote", "list", "--target", "localhost") == 1
+    assert "target localhost is not an SSH machine" in capsys.readouterr().err
