@@ -1553,7 +1553,7 @@ class TestHostIsolation:
 
         monkeypatch.setattr("srtctl.core.isolation.sys.platform", "darwin")
         monkeypatch.setattr("srtctl.core.isolation.os.path.isdir", lambda path: path == "/opt/homebrew/bin")
-        assert system_path() == ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+        assert system_path() == ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
 
     def test_a_machine_wide_llama_cpp_config_is_reported(self, host, cluster, tmp_path, monkeypatch, caplog):
         cluster(launcher="host")

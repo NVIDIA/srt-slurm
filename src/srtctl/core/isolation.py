@@ -19,6 +19,8 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 SYSTEM_PATH = ("/usr/local/bin", "/usr/bin", "/bin")
+# macOS /etc/paths also includes /usr/sbin and /sbin (where sysctl, system_profiler, lsof live).
+_DARWIN_SYSTEM_SBIN = ("/usr/sbin", "/sbin")
 _HOMEBREW_BIN = "/opt/homebrew/bin"
 
 # Variables that say where the machine's locale, devices, model cache, credentials and network
@@ -74,9 +76,11 @@ def is_allowed(name: str) -> bool:
 
 
 def system_path() -> list[str]:
-    """The directories of a system-only ``PATH``; Homebrew's too on a Mac that has it."""
-    homebrew = [_HOMEBREW_BIN] if sys.platform == "darwin" and os.path.isdir(_HOMEBREW_BIN) else []
-    return [*homebrew, *SYSTEM_PATH]
+    """The directories of a system-only ``PATH``; Homebrew's and ``/usr/sbin``/``/sbin`` on macOS."""
+    if sys.platform == "darwin":
+        homebrew = [_HOMEBREW_BIN] if os.path.isdir(_HOMEBREW_BIN) else []
+        return [*homebrew, *SYSTEM_PATH, *_DARWIN_SYSTEM_SBIN]
+    return list(SYSTEM_PATH)
 
 
 def user_cache_home(base: Mapping[str, str]) -> str:
