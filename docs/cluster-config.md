@@ -162,22 +162,29 @@ key before applying: the transport uses `BatchMode=yes` and
 `StrictHostKeyChecking=yes`. Ports, identities and jump hosts come from your SSH
 config. See [SSHConfig](schema-reference.md#sshconfig) for every setting.
 
-**What the target needs.** Python 3.9 or newer for supervision, `uv`, and what the
-launcher needs: the engine and benchmark tools for `host`, Docker with the NVIDIA
-Container Toolkit for `docker`. It does not need an srt-slurm checkout.
+**What the target needs.** A POSIX shell: Linux, macOS, or Windows through WSL2 with
+`sshd` running inside the WSL2 distribution. The OpenSSH server of native Windows, which
+starts `cmd.exe` or PowerShell, is not supported yet. It also needs Python 3.9 or newer
+for supervision, `uv`, and what the launcher needs: the engine and benchmark tools for
+`host`, Docker with the NVIDIA Container Toolkit for `docker`. It does not need an srt-slurm checkout.
 [`srtctl targets probe`](cli.md#srtctl-targets) reports most of this. Recipe setup
 hooks and dependencies behave as they do for a local job of that launcher.
 
 A non-interactive SSH session reads no login profile, and most `~/.bashrc` files
-return early in one, so its `PATH` is often only `/usr/local/bin:/usr/bin:/bin`.
-Two things follow:
+return early in one, so its `PATH` is often only `/usr/local/bin:/usr/bin:/bin`
+(on macOS, `/usr/bin:/bin:/usr/sbin:/sbin`). Three things follow:
 
 - `uv` is looked up on that `PATH`, then in the `bin/` of the srtctl that runs the job,
   in `~/.local/bin`, where its installer puts it, and in `/opt/homebrew/bin`. Set
-  `ssh.uv` to a path when it is elsewhere, and `ssh.python` when `python3` is missing
-  or older than 3.9. The executable found runs both `srtctl apply` and the job's
-  orchestrator (as `SRTCTL_UV_BIN`), whatever its file name. `~` works in `ssh.uv` and
-  `ssh.workdir`, but not in `ssh.python`: give that an absolute path.
+  `ssh.uv` to a path when it is elsewhere. The executable found runs both `srtctl apply`
+  and the job's orchestrator (as `SRTCTL_UV_BIN`), whatever its file name.
+- `ssh.python: python3` (the default) runs `/opt/homebrew/bin/python3` if it is there,
+  else `/usr/local/bin/python3`, else the `python3` on that `PATH`. On a Mac the last is
+  Apple's `/usr/bin/python3`, which fails with "You have not agreed to the Xcode license
+  agreements" or asks for the Command Line Tools until those are set up. Set `ssh.python`
+  when the one found is missing or older than 3.9: any other value runs as written, with no
+  lookup. `~` works in `ssh.uv` and `ssh.workdir`, but not in `ssh.python`: give that an
+  absolute path.
 - Under `launcher: host`, an engine installed in a virtualenv is not found (`vllm: not
   found`, exit 127) unless `default_bash_preamble` puts it on `PATH`, as above. The
   preamble runs before every process of the job, so the benchmark client finds it too.

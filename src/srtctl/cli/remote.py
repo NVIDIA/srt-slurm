@@ -39,6 +39,9 @@ _STREAMING_ACTIONS = ("logs", "preflight")
 # Exit codes of `ssh` that mean no job was started: the helper's own, and the remote shell's for an
 # ssh.python it cannot execute (126) or find (127).
 _SETUP_EXIT_CODES = (ssh_job.SETUP_EXIT_CODE, 126, 127)
+# Where Homebrew (Apple silicon, then Intel) and python.org put python3 on macOS. A non-interactive SSH session there
+# has neither directory on its PATH, and /usr/bin/python3 is a stub that fails until Xcode's tools are set up.
+_PYTHON_PATHS = ("/opt/homebrew/bin/python3", "/usr/local/bin/python3")
 
 
 def add_target_argument(parser: argparse.ArgumentParser) -> None:
@@ -100,7 +103,7 @@ class SSHClient:
     def command(self, helper: ModuleType = ssh_job) -> list[str]:
         assert helper.__file__ is not None
         source = Path(helper.__file__).read_text(encoding="utf-8")
-        remote_command = "exec " + shlex.join([self.config.python, "-u", "-c", source])
+        remote_command = "exec " + shlex.join([*self._python_command(), "-u", "-c", source])
         return [
             "ssh",
             "-T",
@@ -118,6 +121,14 @@ class SSHClient:
             self.config.host,
             remote_command,
         ]
+
+    def _python_command(self) -> list[str]:
+        """The words that run ``ssh.python`` on the target; its default is looked up there first."""
+        if self.config.python != SSHConfig.python:
+            return [self.config.python]
+        # Through sh, because the login shell that reads the command line may not be a POSIX one.
+        lookup = f'for python in {shlex.join(_PYTHON_PATHS)}; do [ -x "$python" ] && exec "$python" "$@"; done; '
+        return ["/bin/sh", "-c", f'{lookup}exec {SSHConfig.python} "$@"', "sh"]
 
     def request(self, action: str, job_id: str = "", *, follow: bool = False) -> Request:
         return {

@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 import pytest
 import yaml
-from test_ssh import PASSTHROUGH_UV, executable
+from test_ssh import PASSTHROUGH_UV, executable, host_recipe
 
 from srtctl.cli import remote, submit
 from srtctl.contract.failures import ClusterConfigError
@@ -288,7 +288,7 @@ def test_the_orchestrator_finds_the_settings_apply_found_in_another_directory(mo
     else:
         (project / "mine.yaml").write_text(yaml.safe_dump({"targets": {"desk": settings}}))
     (project / "srtslurm.yaml").write_text(yaml.safe_dump(cluster))
-    recipe = yaml.safe_load(RECIPE.read_text())
+    recipe = host_recipe()
     recipe["model"]["path"] = str(tmp_path)
     recipe["observability"] = {"tachometer": {"enabled": False}}
     recipe["health_check"] = {"interval_seconds": 1}
@@ -318,7 +318,7 @@ def test_target_environment_is_for_workers_and_the_benchmark_not_for_services(co
             "targets": {"box": {"launcher": "docker", "environment": {"HF_HOME": "/target", "FROM_TARGET": "yes"}}},
         }
     )
-    recipe = yaml.safe_load(RECIPE.read_text())
+    recipe = host_recipe()
     recipe["environment"] = {"HF_HOME": "/recipe"}
     recipe["services"] = [{"name": "sidecar", "command": ["serve"], "env": {"OWN": "1"}}]
     path = tmp_path / "recipe.yaml"
@@ -390,7 +390,6 @@ def fake_ssh(directory: Path, home: Path) -> None:
     path.write_text(
         f"#!{sys.executable}\nimport os, shlex, sys\n"
         "command = shlex.split(sys.argv[-1])[1:]\n"
-        f"command[0] = {sys.executable!r}\n"
         f"os.execve(command[0], command, {{'PATH': '/usr/bin:/bin', 'HOME': {str(home)!r}}})\n"
     )
     path.chmod(0o755)
@@ -399,7 +398,8 @@ def fake_ssh(directory: Path, home: Path) -> None:
 def test_probe_over_ssh(configs, monkeypatch, capsys, tmp_path):
     fake_ssh(tmp_path / "bin", tmp_path / "home")
     monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
-    configs({"targets": {"spark": {"launcher": "docker", "ssh": {"host": "spark01", "workdir": "~/srt-slurm"}}}})
+    ssh = {"host": "spark01", "workdir": "~/srt-slurm", "python": sys.executable}
+    configs({"targets": {"spark": {"launcher": "docker", "ssh": ssh}}})
     assert run_cli(monkeypatch, "targets", "probe", "spark", "--json") == 0
     facts = json.loads(capsys.readouterr().out)
     assert facts["ssh_host"] == "spark01" and facts["arch"]

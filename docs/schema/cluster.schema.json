@@ -930,7 +930,7 @@
         },
         "python": {
           "type": "string",
-          "description": "Remote Python 3.9+ used for the dependency-free job supervisor: a name on the SSH session's PATH or an absolute path. `~` and variables are not expanded, unlike in `workdir` and `uv`.",
+          "description": "Remote Python 3.9+ used for the dependency-free job supervisor: a name on the SSH session's PATH or an absolute path. `~` and variables are not expanded, unlike in `workdir` and `uv`. The default `python3` runs /opt/homebrew/bin/python3 or /usr/local/bin/python3 when one is there, else `python3` on the PATH; any other value runs as written.",
           "default": "python3"
         },
         "uv": {

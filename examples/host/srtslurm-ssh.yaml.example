@@ -1,7 +1,8 @@
 # Copy to srtslurm.yaml on the machine that submits jobs, or put `targets:` in ~/.config/srtctl/targets.yaml
 # to use it from any directory, then edit the hosts and paths.
 #
-# Each target needs passwordless SSH (authentication and ports come from ~/.ssh/config), Python 3.9+ and uv.
+# Each target needs passwordless SSH (authentication and ports come from ~/.ssh/config), a POSIX shell (Linux, macOS,
+# or Windows through WSL2 running sshd; not native Windows), Python 3.9+ and uv.
 # It needs no srt-slurm checkout: the first submission uploads this machine's srtctl to ~/.cache/srtctl/runtime/.
 targets:
   # Engine and benchmark client installed on the machine, no containers.
@@ -12,6 +13,7 @@ targets:
       host: workstation
       # Use absolute executable paths when the remote SSH session cannot find them (`~` works for uv only).
       # uv is also looked up in ~/.local/bin.
+      # The default python3 is Homebrew's or /usr/local/bin's when there is one.
       # python: /usr/bin/python3
       # uv: /opt/uv/bin/uv
       # Seconds `srtctl remote stop` allows for a graceful shutdown before it is forced.

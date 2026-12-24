@@ -741,7 +741,9 @@ class SSHConfig:
     # `workdir` must be an srt-slurm checkout.
     bootstrap: Literal["checkout", "auto"] = "auto"
     # Remote Python 3.9+ used for the dependency-free job supervisor: a name on the SSH session's PATH or an absolute
-    # path. `~` and variables are not expanded, unlike in `workdir` and `uv`.
+    # path. `~` and variables are not expanded, unlike in `workdir` and `uv`. The default `python3` runs
+    # /opt/homebrew/bin/python3 or /usr/local/bin/python3 when one is there, else `python3` on the PATH; any other
+    # value runs as written.
     python: str = "python3"
     # Remote uv executable used to run srtctl and its orchestrator, under any file name. When it is not on the SSH session's PATH, the checkout's bin/,
     # ~/.local/bin and Homebrew's /opt/homebrew/bin are searched too.

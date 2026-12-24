@@ -46,6 +46,13 @@ REPO = Path(__file__).parents[1]
 VALID_RECIPE = REPO / "examples" / "host" / "vllm-agg-1gpu.yaml"
 
 
+def host_recipe() -> dict:
+    """``VALID_RECIPE`` for tests with a stand-in uv and engine, without the ``provision`` that would install vLLM."""
+    recipe = yaml.safe_load(VALID_RECIPE.read_text())
+    recipe.pop("provision", None)
+    return recipe
+
+
 def refuse_ssh():
     """Fail on any connection; other commands (``git``) run."""
     run = subprocess.run
@@ -131,10 +138,11 @@ if args[0] == "run":
 print("uv passthrough")
 """
 
+# ENGINE_PID_FILE is replaced by its path: a job's processes need not get the variables of the SSH session.
 FAKE_VLLM = """\
 import os, time
 from pathlib import Path
-Path(os.environ["ENGINE_PID_FILE"]).write_text(str(os.getpid()))
+Path(ENGINE_PID_FILE).write_text(str(os.getpid()))
 time.sleep(300)
 """
 
@@ -228,6 +236,59 @@ def test_ssh_uses_passwordless_auth_and_existing_known_hosts():
     assert "StrictHostKeyChecking=yes" in command
 
 
+@pytest.fixture
+def mac_python(tmp_path, monkeypatch):
+    """Runs a client's remote command line as a Mac's non-interactive session does; returns the python3 that ran.
+
+    ``python3`` on its PATH is Apple's stub, which fails until the Xcode license is accepted.
+    """
+    homebrew, local, system = (tmp_path / name / "python3" for name in ("homebrew", "local", "system"))
+    for path in (homebrew, local, system):
+        path.parent.mkdir()
+    executable(system, "import sys\nsys.exit('You have not agreed to the Xcode license agreements.')\n")
+    assert remote._PYTHON_PATHS == ("/opt/homebrew/bin/python3", "/usr/local/bin/python3")
+    monkeypatch.setattr(remote, "_PYTHON_PATHS", (str(homebrew), str(local)))
+
+    def run(**ssh: str) -> subprocess.CompletedProcess[str]:
+        command = remote.SSHClient(SSHConfig(host="mac", **ssh)).command()[-1]
+        return subprocess.run(
+            ["/bin/sh", "-c", command], env={"PATH": str(system.parent)}, capture_output=True, text=True, check=False
+        )
+
+    return run, homebrew, local
+
+
+# Prints its own path, and checks it got the helper's source unchanged.
+REPORT_PYTHON = (
+    "import sys\nfrom pathlib import Path\n"
+    f"assert sys.argv[1:] == ['-u', '-c', Path({ssh_job.__file__!r}).read_text()]\nprint(sys.argv[0])\n"
+)
+
+
+def test_the_default_python_prefers_homebrew_over_the_xcode_stub(mac_python):
+    run, homebrew, local = mac_python
+    result = run()
+    assert result.returncode == 1 and "Xcode license" in result.stderr  # nothing else is installed
+    executable(local, REPORT_PYTHON)
+    assert run().stdout.strip() == str(local)
+    executable(homebrew, REPORT_PYTHON)
+    assert run(python="python3").stdout.strip() == str(homebrew)
+    homebrew.chmod(0o644)  # not executable, so not taken
+    assert run().stdout.strip() == str(local)
+
+
+def test_an_explicit_python_is_run_as_configured(mac_python, tmp_path):
+    run, homebrew, _local = mac_python
+    executable(homebrew, REPORT_PYTHON)
+    custom = executable(tmp_path / "python3", REPORT_PYTHON)
+    assert run(python=str(custom)).stdout.strip() == str(custom)
+    custom.unlink()
+    result = run(python=str(custom))
+    assert result.returncode == 127 and not result.stdout  # an error, not a fallback
+    command = remote.SSHClient(SSHConfig(host="mac", python="/custom/python3")).command()[-1]
+    assert command.startswith("exec /custom/python3 -u -c ")
+
+
 def test_remote_environment_reuses_existing_host_environment(tmp_path, monkeypatch):
     uv_home = tmp_path / "uv-home"
     uv_home.mkdir()
@@ -274,8 +335,7 @@ def test_detached_submit_stages_recipe_and_remote_config(target):
 
 def test_transferred_recipe_runs_a_host_sweep_through_the_mock_orchestrator(target):
     client, launch = target
-    recipe = Path(__file__).parents[1] / "examples" / "host" / "vllm-agg-1gpu.yaml"
-    state = launch(**yaml.safe_load(recipe.read_text()))
+    state = launch(**host_recipe())
     state = wait_for_state(client, state["job_id"], ("succeeded", "failed"))
     log = Path(state["log_file"]).read_text()
     assert state["state"] == "succeeded", log
@@ -393,7 +453,7 @@ def ssh_cluster(target, tmp_path, monkeypatch):
 def test_cli_dispatches_without_local_path_checks_and_preserves_arguments(ssh_cluster, tmp_path, capsys):
     client, srtctl = ssh_cluster
     recipe = tmp_path / "recipe.yaml"
-    base = {**yaml.safe_load(VALID_RECIPE.read_text()), "model": {"path": "/only/on/remote", "container": "x"}}
+    base = {**host_recipe(), "model": {"path": "/only/on/remote", "container": "x"}}
     base["model"]["precision"] = "fp8"
     recipe.write_text(json.dumps({"base": base, "override_variant": {"name": "variant-job"}}))
     value = "name=do not expand $(touch /no-such-marker)"
@@ -477,7 +537,7 @@ def test_apply_rejects_an_invalid_recipe_before_connecting(ssh_cluster, tmp_path
 def test_serve_only_apply_accepts_a_benchmark_the_host_launcher_cannot_run(ssh_cluster, tmp_path, capsys):
     client, srtctl = ssh_cluster
     recipe = tmp_path / "recipe.yaml"
-    recipe.write_text(json.dumps({**yaml.safe_load(VALID_RECIPE.read_text()), "benchmark": {"type": "sa-bench"}}))
+    recipe.write_text(json.dumps({**host_recipe(), "benchmark": {"type": "sa-bench"}}))
     # sa-bench needs its own settings; an unsupported type is refused only when it would run.
     config = yaml.safe_load(recipe.read_text())
     config["benchmark"] |= {"isl": 1, "osl": 1, "concurrencies": "1", "req_rate": "inf"}
@@ -583,7 +643,7 @@ class _Answers:
 def test_interactive_submit_goes_to_the_ssh_target(ssh_cluster, tmp_path, monkeypatch, sweep):
     client, srtctl = ssh_cluster
     recipe = tmp_path / "recipe.yaml"
-    config = yaml.safe_load(VALID_RECIPE.read_text())
+    config = host_recipe()
     recipe.write_text(json.dumps({**config, **({"sweep": {"n": [1, 2]}} if sweep else {})}))
     monkeypatch.setattr(interactive, "select_example", lambda: recipe)
     monkeypatch.setattr(interactive.questionary, "select", _Answers("submit"))
@@ -731,14 +791,13 @@ def real_target(request, tmp_path, monkeypatch):
     if custom_uv is not None:
         custom_uv.parent.mkdir()
     executable(custom_uv or home / ".local" / "bin" / "uv", PASSTHROUGH_UV)
-    executable(venv / "bin" / "vllm", FAKE_VLLM)
     engine_pid = tmp_path / "engine.pid"
+    executable(venv / "bin" / "vllm", FAKE_VLLM.replace("ENGINE_PID_FILE", repr(str(engine_pid))))
     executable(
         tmp_path / "bin" / "ssh",
         "import os, shlex, sys\n"
         "command = shlex.split(sys.argv[-1])[1:]\n"
         f"env = {{'PATH': '/usr/local/bin:/usr/bin:/bin', 'HOME': {str(home)!r}, 'TMPDIR': {str(tmp_path)!r},\n"
-        f"       'ENGINE_PID_FILE': {str(engine_pid)!r},\n"
         "       'SLOW_ORCHESTRATOR_START': os.environ.get('SLOW_ORCHESTRATOR_START', '0')}\n"
         "os.execve(command[0], command, env)\n",
     )
@@ -756,7 +815,7 @@ def real_target(request, tmp_path, monkeypatch):
     )
     model = tmp_path / "model"
     model.mkdir()
-    recipe = yaml.safe_load(VALID_RECIPE.read_text())
+    recipe = host_recipe()
     recipe["model"]["path"] = str(model)
     recipe["observability"] = {"tachometer": {"enabled": False}}
     request = client.request("submit", "ssh-" + uuid.uuid4().hex)
@@ -1109,7 +1168,7 @@ def test_preflight_checks_the_paths_on_the_target(bare_target, tmp_path, capfd):
     uv = executable(tmp_path / "bin" / "passthrough", PASSTHROUGH_UV)
     ssh = {"host": "gpu-box", "python": sys.executable, "uv": str(uv)}
     recipe = tmp_path / "recipe.yaml"
-    config = yaml.safe_load(VALID_RECIPE.read_text())
+    config = host_recipe()
     recipe.write_text(json.dumps({**config, "model": {**config["model"], "path": str(tmp_path / "missing")}}))
     assert srtctl("preflight", "-f", str(recipe), cluster={"ssh": ssh}) == 1
     out = capfd.readouterr().out
@@ -1329,7 +1388,7 @@ def test_pull_finds_the_run_of_a_relative_output_directory(real_target, tmp_path
     (run,) = base.iterdir()
     if Path("/proc").exists():
         environment = Path(f"/proc/{engine_pid.read_text()}/environ").read_text()
-        assert ssh_job.SSH_JOB_ENV in environment and ssh_job.SSH_RUNS_ENV not in environment
+        assert "HEAD_NODE_IP" in environment and ssh_job.SSH_RUNS_ENV not in environment
     client.run(client.request("stop", state["job_id"]))
     wait_for_state(client, state["job_id"], ssh_job.TERMINAL_STATES, seconds=60)
     records = [json.loads(line) for line in log.read_text().splitlines() if line.startswith('{"schema_version"')]
