@@ -1900,3 +1900,52 @@ class TestOutputSpoolDir:
 
         with pytest.raises(ValidationError, match=message):
             _make_config({"output": {"spool_dir": spool_dir}})
+
+
+def test_custom_engine_command_and_readiness_are_shown(capsys):
+    """Brackets in a shell command are text, not Rich markup."""
+    config = SrtConfig.Schema().load(
+        {
+            **BASE_CONFIG,
+            "engine": {"type": "custom", "command": "[ -d /m ] && serve [red]", "metrics_path": "/stats"},
+            "frontend": {"type": "custom", "enable_multiple_frontends": False, "readiness": {"log": "up [0-9]+"}},
+            "roles": {"agg": {"nodes": 1, "workers": 1}},
+        }
+    )
+    show_config_details(config)
+    output = capsys.readouterr().out
+    assert "[ -d /m ] && serve [red]" in output
+    assert "/stats" in output
+    assert "Ready when: the worker log matches /up [0-9]+/" in output
+
+
+def test_custom_engine_model_name_and_worker_environment_are_shown(capsys):
+    example = Path(__file__).parent.parent / "examples" / "docker" / "custom-engine-1gpu.yaml"
+    show_config_details(SrtConfig.from_yaml(example))
+    output = capsys.readouterr().out
+    assert re.search(r"served_model_name\s*│\s*qwen3:0\.6b", output)
+    assert dict(re.findall(r"(SRT_\w+)\s*│\s*(.*?)\s*│", output)) == {
+        "SRT_HOST": "0.0.0.0",
+        "SRT_PORT": "8000",
+        "SRT_MODEL_PATH": "Qwen/Qwen3-0.6B",
+        "SRT_MODEL_NAME": "qwen3:0.6b",
+        "SRT_LOG_DIR": "/logs",
+        "SRT_GPUS": "<assigned GPUs>",
+    }
+
+
+def test_custom_engine_shows_the_recipes_value_for_an_overridden_variable(capsys):
+    config = SrtConfig.Schema().load(
+        {
+            **BASE_CONFIG,
+            "engine": {"type": "custom", "command": "serve"},
+            "frontend": {"type": "custom", "enable_multiple_frontends": False},
+            "roles": {"agg": {"nodes": 1, "workers": 1, "env": {"SRT_MODEL_NAME": "from-role"}}},
+            "environment": {"SRT_HOST": "127.0.0.1"},
+        }
+    )
+    show_config_details(config)
+    output = capsys.readouterr().out
+    assert output.count("SRT_MODEL_NAME") == output.count("SRT_HOST") == 1
+    assert "from-role" in output
+    assert "127.0.0.1" in output

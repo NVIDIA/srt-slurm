@@ -1044,6 +1044,151 @@
       },
       "description": "Best-effort CPU power collection via the cpu-power-exporter binary."
     },
+    "CustomBackend": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "command": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ],
+          "description": "Command that starts the server. A string runs under `bash -c`, so `$SRT_PORT` and the other variables expand; a list is executed as is, without a shell, and expands nothing."
+        },
+        "type": {
+          "enum": [
+            "custom"
+          ],
+          "description": "Engine type discriminator.",
+          "default": "custom"
+        },
+        "served_model_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Model name benchmark clients send, and `SRT_MODEL_NAME` in the worker. Unset uses the last component of `model.path`.",
+          "default": null
+        },
+        "metrics_path": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Path on the server that serves Prometheus metrics, such as `/metrics`. Unset, the server is not scraped.",
+          "default": null
+        }
+      },
+      "description": "Run ``command`` as the one aggregate worker of the job.",
+      "required": [
+        "command"
+      ]
+    },
+    "CustomReadinessConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "openai": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "``true``: ``GET /v1/models`` lists at least one model and, unless ``smoke_prompt`` is ``false``, a one-token ``POST /v1/chat/completions`` for the model name benchmark clients send returns 200.",
+          "default": null
+        },
+        "http": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Path on the server, such as ``/health``, that must return 200.",
+          "default": null
+        },
+        "tcp": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "``true``: the public port accepts a connection.",
+          "default": null
+        },
+        "log": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Regular expression searched for in the worker's log.",
+          "default": null
+        },
+        "file": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Path relative to the run's logs directory (``$SRT_LOG_DIR`` in the worker) of a file the server creates once it is ready. A file left by an earlier attempt of the same job is removed before the worker starts.",
+          "default": null
+        },
+        "command": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Probe command, run on the orchestrator's host rather than in the worker's container, with ``SRT_FRONTEND_HOST`` and ``SRT_FRONTEND_PORT`` set. Exit code 0 means ready; an attempt is killed after 60 seconds, or when the ``health_check`` time is up. A string runs under ``bash -c``, a list as is.",
+          "default": null
+        },
+        "smoke_prompt": {
+          "type": "boolean",
+          "description": "Whether the ``openai`` probe also requests a one-token completion. A server can list its model before the weights are loaded. With ``false``, a name set in ``engine.served_model_name`` must be among the listed models.",
+          "default": true
+        }
+      },
+      "description": "How ``frontend.type: custom`` decides that the server is ready."
+    },
     "DynamoConfig": {
       "type": "object",
       "additionalProperties": false,
@@ -1258,7 +1403,7 @@
       "properties": {
         "type": {
           "type": "string",
-          "description": "Frontend type - \"dynamo\" (default), \"dynamo-direct\" (the Dynamo frontend dialing native SGLang gRPC engines itself, no etcd) and \"infera\" (Infera router, SGLang workers register in etcd); \"sglang-router\" (SGLang Model Gateway), \"sgl-router\" (SGLang's Rust router), \"vllm-router\", \"smg\" (Shepherd Model Gateway, any backend), \"llm-d\" (llm-d Endpoint Picker behind Envoy, vLLM), \"atomesh\", and \"tilert-router\" (static routers); \"sglang\", \"vllm\", and \"trtllm_serve\" (direct: the single aggregate worker binds the public port, no router process); \"none\" (services-only job: no router, no OpenAI endpoint, no worker-count health gate; requires no engine roles). Pre-2.0 recipes spelled the router \"sglang\"; ``srtctl migrate`` rewrites that to \"sglang-router\".",
+          "description": "Frontend type - \"dynamo\" (default), \"dynamo-direct\" (the Dynamo frontend dialing native SGLang gRPC engines itself, no etcd) and \"infera\" (Infera router, SGLang workers register in etcd); \"sglang-router\" (SGLang Model Gateway), \"sgl-router\" (SGLang's Rust router), \"vllm-router\", \"smg\" (Shepherd Model Gateway, any backend), \"llm-d\" (llm-d Endpoint Picker behind Envoy, vLLM), \"atomesh\", and \"tilert-router\" (static routers); \"sglang\", \"vllm\", and \"trtllm_serve\" (direct: the single aggregate worker binds the public port, no router process); \"custom\" (direct, for ``engine.type: custom``); \"none\" (services-only job: no router, no OpenAI endpoint, no worker-count health gate; requires no engine roles). Pre-2.0 recipes spelled the router \"sglang\"; ``srtctl migrate`` rewrites that to \"sglang-router\".",
           "default": "dynamo"
         },
         "enable_multiple_frontends": {
@@ -1362,6 +1507,18 @@
             }
           ],
           "description": "llm-d Endpoint Picker configuration (``EndpointPickerConfig``: ``plugins``, ``schedulingProfiles``, ...) for ``frontend.type: llm-d``. srtctl writes it to a file with the ``file-discovery`` plugin and ``dataLayer.discovery`` added, so the EPP reads the job's workers from the endpoints file srtctl renders. Omitted, srtctl runs the scorers of llm-d's no-Kubernetes guide (in prefill and decode profiles for a prefill/decode job).",
+          "default": null
+        },
+        "readiness": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CustomReadinessConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "When the server of ``frontend.type: custom`` counts as ready. Omitted, it must list a model and answer a one-token chat completion.",
           "default": null
         },
         "args": {
@@ -2330,7 +2487,8 @@
                 "tokenspeed",
                 "trtllm",
                 "vllm",
-                "mocker"
+                "mocker",
+                "custom"
               ]
             },
             {
@@ -2355,10 +2513,13 @@
               "$ref": "#/$defs/MockerBackend"
             },
             {
+              "$ref": "#/$defs/CustomBackend"
+            },
+            {
               "type": "null"
             }
           ],
-          "description": "The engine type (`atom`, `sglang`, `tilert`, `tokenspeed`, `trtllm`, `vllm`, `mocker`) as a string, or a mapping with `type` plus the engine-wide knobs listed under [Engine types](#engine-types).",
+          "description": "The engine type (`atom`, `sglang`, `tilert`, `tokenspeed`, `trtllm`, `vllm`, `mocker`, `custom`) as a string, or a mapping with `type` plus the engine-wide knobs listed under [Engine types](#engine-types).",
           "default": null
         },
         "roles": {
@@ -2559,7 +2720,8 @@
                 "tokenspeed",
                 "trtllm",
                 "vllm",
-                "mocker"
+                "mocker",
+                "custom"
               ]
             },
             {
@@ -2584,10 +2746,13 @@
               "$ref": "#/$defs/MockerBackend"
             },
             {
+              "$ref": "#/$defs/CustomBackend"
+            },
+            {
               "type": "null"
             }
           ],
-          "description": "The engine type (`atom`, `sglang`, `tilert`, `tokenspeed`, `trtllm`, `vllm`, `mocker`) as a string, or a mapping with `type` plus the engine-wide knobs listed under [Engine types](#engine-types).",
+          "description": "The engine type (`atom`, `sglang`, `tilert`, `tokenspeed`, `trtllm`, `vllm`, `mocker`, `custom`) as a string, or a mapping with `type` plus the engine-wide knobs listed under [Engine types](#engine-types).",
           "default": null
         },
         "roles": {
@@ -3085,7 +3250,8 @@
                 "tokenspeed",
                 "trtllm",
                 "vllm",
-                "mocker"
+                "mocker",
+                "custom"
               ]
             },
             {
@@ -3108,6 +3274,9 @@
             },
             {
               "$ref": "#/$defs/MockerBackend"
+            },
+            {
+              "$ref": "#/$defs/CustomBackend"
             },
             {
               "type": "null"

@@ -1,6 +1,6 @@
 # Frontends and Dynamo
 
-The `frontend:` block (which router fronts the workers) and the `dynamo:` block (how Dynamo is installed and wired). Router-specific pages: [SGLang Router](sglang-router.md), [sgl-router](sgl-router.md), [Dynamo direct-to-engine](dynamo-direct.md), [vLLM Router](vllm-router.md), [Shepherd Model Gateway](smg.md), [llm-d Router](llm-d.md), [Infera Router](infera.md).
+The `frontend:` block (which router fronts the workers) and the `dynamo:` block (how Dynamo is installed and wired). Router-specific pages: [SGLang Router](sglang-router.md), [sgl-router](sgl-router.md), [Dynamo direct-to-engine](dynamo-direct.md), [vLLM Router](vllm-router.md), [Shepherd Model Gateway](smg.md), [llm-d Router](llm-d.md), [Infera Router](infera.md). For a server srtctl has no integration for, see [Custom Engine](custom-engine.md).
 
 ## frontend
 
@@ -9,6 +9,7 @@ Frontend/router configuration.
 ```yaml
 frontend:
   # Frontend type: "dynamo" (default), "infera", "sglang-router", "vllm-router", "smg", "llm-d", direct "sglang", "vllm", "trtllm_serve",
+  # "custom" (direct, for engine.type: custom; the only type that takes readiness:),
   # or "none" for a services-only job (no router, no OpenAI endpoint, no worker-count health gate; only
   # valid without engine roles, see services[].nodes)
   type: dynamo

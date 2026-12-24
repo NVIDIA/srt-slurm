@@ -32,6 +32,7 @@ from typing import Any, NoReturn, cast
 import yaml
 from marshmallow import ValidationError
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.syntax import Syntax
@@ -80,10 +81,11 @@ from srtctl.core.image_bake import (
 from srtctl.core.launcher import get_launcher
 from srtctl.core.lockfile import load_lockfile_fingerprints
 from srtctl.core.log_spool import SYNC_INTERVAL_SECONDS as SPOOL_SYNC_INTERVAL_SECONDS
-from srtctl.core.runtime import Nodes, resolve_local_model_mount, resolve_model_path
-from srtctl.core.schema import SrtConfig, installs_dynamo
+from srtctl.core.runtime import Nodes, preview_worker_model_arg, resolve_local_model_mount, resolve_model_path
+from srtctl.core.schema import CustomReadinessConfig, SrtConfig, installs_dynamo
 from srtctl.core.status import create_job_record
 from srtctl.core.validation import preflight_config_variants
+from srtctl.frontends import FRONTEND_NONE, get_frontend
 from srtctl.frontends.dynamo import router_policy_config_path
 from srtctl.launch_plan import LAUNCH_PLAN_FILENAME, write_launch_plan
 from srtctl.ports import FRONTEND_PUBLIC_PORT, MOONCAKE_MASTER_PORT
@@ -318,6 +320,24 @@ def show_config_details(config: SrtConfig) -> None:
         for role, backend in config.active_role_backends():
             console.print(f"{role}: engine={backend.type}, container={config.worker_container_for_role(role)}")
 
+    launch_settings = [
+        (role, key, value)
+        for role, backend in config.active_role_backends()
+        for key, value in backend.launch_settings().items()
+    ]
+    if launch_settings:
+        settings = Table(title="Engine Launch Settings", show_lines=False, pad_edge=False)
+        settings.add_column("Role", style="dim")
+        settings.add_column("Setting", style="yellow")
+        settings.add_column("Value", style="white")
+        for role, key, value in launch_settings:
+            # A command may hold [brackets], which rich would read as markup.
+            settings.add_row(role, key, escape(value))
+        console.print(settings)
+    if config.frontend.type != FRONTEND_NONE and get_frontend(config.frontend.type).accepts_readiness:
+        readiness = config.frontend.readiness or CustomReadinessConfig()
+        console.print(f"Ready when: {escape(readiness.describe())}", crop=False)
+
     if config.frontend.type == "dynamo" and not config.dynamo.sidecar:
         from srtctl.backends.trtllm import TRTLLMBackend
 
@@ -480,8 +500,19 @@ def show_config_details(config: SrtConfig) -> None:
     has_env = bool(config.environment or dynamo_environment)
     backend = config.backend
     mode_envs: list[tuple[str, dict[str, str]]] = []
+    launch_envs: list[tuple[str, dict[str, str]]] = []
+    model_arg = preview_worker_model_arg(config.model, model_path, is_hf_model)
     for role, role_backend in config.active_role_backends():
         env = config.roles[role].env
+        # Defaults the recipe's own environment replaces are left out: its row shows the value the worker gets.
+        launch_env = {
+            key: value
+            for key, value in role_backend.preview_launch_environment(config, model_arg).items()
+            if key not in env and key not in config.environment
+        }
+        if launch_env:
+            has_env = True
+            launch_envs.append((f"srtctl ({role})", launch_env))
         if isinstance(role_backend, TileRTBackend):
             env = role_backend.get_environment_for_mode(cast(WorkerMode, role))
         if env:
@@ -507,6 +538,10 @@ def show_config_details(config: SrtConfig) -> None:
 
         for var, val in sorted(config.environment.items()):
             env_table.add_row("global", var, val)
+
+        for scope, env in launch_envs:
+            for var, val in env.items():
+                env_table.add_row(scope, var, escape(val))
 
         for mode_name, env in mode_envs:
             for var, val in sorted(env.items()):

@@ -27,7 +27,8 @@ from srtctl.core.runtime import RuntimeContext
 from srtctl.core.schema import build_otel_env, container_creation_env, installs_dynamo
 from srtctl.core.slurm import get_hostname_ip, start_srun_process
 from srtctl.core.supervisor import EndpointKey, WorkerSupervisor
-from srtctl.frontends import get_frontend
+from srtctl.core.topology import worker_log_name
+from srtctl.frontends import FRONTEND_NONE, get_frontend
 from srtctl.services.implicit import discovery_env
 from srtctl.services.otel import lifecycle_otel_env
 
@@ -214,6 +215,11 @@ class WorkerStageMixin:
     def _worker_environment_defaults(self, process: "Process") -> dict[str, str]:
         frontend = get_frontend(self.config.frontend.type)
         env = {"HEAD_NODE_IP": self.runtime.head_node_ip, **frontend.worker_environment(process, self.runtime)}
+        env.update(
+            self.config.backend_for_role(process.endpoint_mode).get_launch_environment(
+                process, self.worker_runtime, self.config
+            )
+        )
         if frontend.worker_launch == "dynamo":
             env.update(discovery_env(self.config, self.runtime))
             env.update(lifecycle_otel_env(self.config.services, self.runtime.head_node_ip, process.endpoint_mode))
@@ -395,7 +401,7 @@ class WorkerStageMixin:
             logger.info("Starting %s worker %d on %s", mode, index, process.node)
 
         # Log and config files
-        worker_log = self.runtime.log_dir / f"{process.node}_{mode}_w{index}{suffix}.out"
+        worker_log = self.runtime.log_dir / worker_log_name(process.node, mode, index, suffix)
         config_dump = self.runtime.container_log_dir / f"{process.node}_config{suffix}.json"
 
         # Profiling setup
@@ -613,7 +619,7 @@ class WorkerStageMixin:
         )
 
         # Log and config files (use leader node in name)
-        worker_log = self.runtime.log_dir / f"{leader.node}_{mode}_w{index}.out"
+        worker_log = self.runtime.log_dir / worker_log_name(leader.node, mode, index)
         config_dump = self.runtime.container_log_dir / f"{leader.node}_config.json"
 
         # Profiling setup
@@ -920,6 +926,8 @@ class WorkerStageMixin:
 
     def start_all_workers(self) -> NamedProcesses:
         """Launch each role using its engine's existing launch strategy."""
+        if self.config.frontend.type != FRONTEND_NONE:
+            get_frontend(self.config.frontend.type).before_workers(self.config, self.runtime)
         if not self.config.role_backends:
             return self._start_workers(self.backend, self.backend_processes)
         result: NamedProcesses = {}

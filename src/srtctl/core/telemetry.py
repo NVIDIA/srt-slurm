@@ -262,7 +262,7 @@ def generate_tachometer_config(
     # is the aggregate leader's node, which may differ from the configured frontend node.
     frontend_nodes: list[str] = []
     frontend_ports: list[int] = []
-    if frontend is not None:
+    if frontend is not None and metrics_path is not None:
         frontend_nodes = frontend.direct_endpoint_nodes(processes)
         frontend_ports = [frontend_topology.frontend_port] * len(frontend_nodes)
         if not frontend_nodes:

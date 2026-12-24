@@ -230,6 +230,11 @@ class Process:
         return ",".join(str(i) for i in sorted(self.gpu_indices))
 
 
+def worker_log_name(node: str, mode: str, index: int, engine_suffix: str = "") -> str:
+    """File in the run's log directory that holds a worker's output."""
+    return f"{node}_{mode}_w{index}{engine_suffix}.out"
+
+
 def ordered_decode_leader_nodes(processes: list[Process]) -> list[str]:
     """Distinct decode (GEN) worker-leader node hostnames, ordered by worker index.
 

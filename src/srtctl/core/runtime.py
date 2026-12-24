@@ -32,7 +32,7 @@ logger = logging.getLogger(__name__)
 HF_MODEL_CACHE_MOUNT = Path("/srtctl-model-cache")
 
 if TYPE_CHECKING:
-    from srtctl.core.schema import DynamoConfig, SrtConfig
+    from srtctl.core.schema import DynamoConfig, ModelConfig, SrtConfig
 
 
 @dataclass(frozen=True)
@@ -393,6 +393,15 @@ def resolve_local_model_mount(
     if model_path.parent.name == "snapshots" and (cache_root / "blobs").is_dir():
         return cache_root.resolve(), hf_cache_mount, hf_cache_mount / model_path.relative_to(cache_root)
     return model_path, Path("/model"), Path("/model")
+
+
+def preview_worker_model_arg(model: "ModelConfig", model_path: Path, is_hf_model: bool) -> str:
+    """``RuntimeContext.worker_model_arg`` before there is a run; ``resolve_model_path`` gives the last two arguments."""
+    if is_hf_model:
+        return model.hf_snapshot_path or str(model_path)
+    if model.stage_dir:
+        return str(Path(os.path.expandvars(model.stage_dir)) / model_path.name)
+    return str(resolve_local_model_mount(model_path)[2])
 
 
 @dataclass(frozen=True)

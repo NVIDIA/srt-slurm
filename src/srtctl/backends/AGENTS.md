@@ -19,6 +19,11 @@ Rules for `src/srtctl/backends/`. Every consumer asks a backend through `Backend
    - `should_set_visible_devices()` - Defaults to `True`; override if the engine takes its devices on the command line
    - `get_served_model_name(default)` - Defaults to the supplied model name
    - `prometheus_metrics_path` - Defaults to `/metrics`; where the engine's own HTTP server serves Prometheus text (trtllm-serve overrides it with `/prometheus/metrics`)
+   - `get_metrics_path(mode)` - Defaults to `prometheus_metrics_path`; return `None` when the mode's workers serve no metrics, and they are not scraped
+   - `required_frontend` - Defaults to `None`; the only `frontend.type` that can front this engine (`custom`), checked at load
+   - `get_launch_environment(process, runtime, config)` - Defaults to `{}`; worker environment that needs the run or the recipe (`custom`'s `SRT_*`), merged beneath the recipe's environment
+   - `preview_launch_environment(config, model_arg)` - Defaults to `{}`; the same variables for `srtctl dry-run`, with a `<placeholder>` where only the run knows the value. Build both from one function
+   - `launch_settings()` - Defaults to `{}`; engine-wide settings `srtctl dry-run` prints
    - `is_grpc_mode(mode)` - Defaults to `False`; override when the mode's workers serve gRPC (static routers advertise `grpc://` from it)
    - `direct_worker_scheme(mode)` / `router_worker_address(process, frontend_node)` - Default to HTTP/gRPC and a positive worker HTTP port on `process.node`; override for a transport whose listener belongs to the gateway. Static routers consume this address without changing physical worker topology. `Frontend.worker_scheme` selects URL transport independently of `worker_launch`.
    - `runs_dynamo_sidecar(process, endpoint_processes)` / `sidecar_engine_metrics_port(process, endpoint_processes)` - Default to `False` / `None`; in Dynamo sidecar mode, whether the process runs a sidecar (and so serves runtime metrics on its system port) and the allocated port its native engine serves Prometheus on. Answer them from the same helpers the sidecar command builder uses; `core/telemetry.py:sidecar_worker_metrics_targets` turns them into the Tachometer and AIPerf targets (`docs/sidecars.md#metrics`)
@@ -28,6 +33,7 @@ Rules for `src/srtctl/backends/`. Every consumer asks a backend through `Backend
 5. Add polymorphic deserialization in `BackendConfigField` in `schema.py`
 
 **Current backends:**
+- **Custom**: One single-node aggregate worker started by `engine.command`, verbatim, behind `frontend.type: custom`; the run's values reach it as `SRT_*` variables. An engine that needs flags, ports or topology derived for it gets its own backend instead of branches in this one
 - **ATOM**: Native ROCm servers behind AToMesh, with one Slurm node per logical worker and allocator-owned Mooncake handshake ports
 - **SGLang**: Per-process srun launching, supports prefill/decode/aggregated modes
 - **TileRT**: Decode workers behind `tilert-router`, paired with an explicit prefill engine and image.

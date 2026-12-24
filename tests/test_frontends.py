@@ -72,6 +72,7 @@ class TestFrontendRegistry:
     def test_registry_lists_every_frontend_type(self):
         assert list_frontend_types() == [
             "atomesh",
+            "custom",
             "dynamo",
             "dynamo-direct",
             "infera",
@@ -97,6 +98,7 @@ class TestFrontendRegistry:
     @pytest.mark.parametrize(
         ("frontend_type", "launch", "agg_port", "pd_port", "expands"),
         [
+            ("custom", "direct", "public", "public", False),
             ("dynamo", "dynamo", "allocated", "allocated", False),
             ("infera", "direct", "allocated", "allocated", False),
             ("sglang", "direct", "public", "public", False),
@@ -233,7 +235,7 @@ class TestFrontendRegistry:
 
         with pytest.raises(
             ValidationError,
-            match="Unknown frontend.type 'toy-router'.*Available: atomesh, dynamo, dynamo-direct, infera, llm-d, none",
+            match="Unknown frontend.type 'toy-router'.*Available: atomesh, custom, dynamo, dynamo-direct, infera, llm-d, none",
         ):
             SrtConfig(
                 name="toy",

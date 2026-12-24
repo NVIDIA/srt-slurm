@@ -7,10 +7,12 @@ Backend implementations for different LLM serving frameworks.
 Supported backends:
 - SGLang: Full support with prefill/decode disaggregation
 - TRTLLM: TensorRT-LLM backend with prefill/decode disaggregation
+- Custom: Any single-node server, started by a command the recipe supplies
 """
 
 from .atom import AtomBackend
 from .base import Backend, BackendType, RoleSettings, SrunConfig
+from .custom import CustomBackend
 from .mocker import MockerBackend
 from .sglang import MooncakeKVStoreConfig, SGLangBackend
 from .tilert import TileRTBackend
@@ -20,7 +22,14 @@ from .vllm import VLLMBackend, VLLMFailoverConfig, VLLMMooncakeKVStoreConfig
 
 # Union type for all backend configs
 BackendConfig = (
-    AtomBackend | SGLangBackend | TileRTBackend | TokenSpeedBackend | TRTLLMBackend | VLLMBackend | MockerBackend
+    AtomBackend
+    | SGLangBackend
+    | TileRTBackend
+    | TokenSpeedBackend
+    | TRTLLMBackend
+    | VLLMBackend
+    | MockerBackend
+    | CustomBackend
 )
 
 __all__ = [
@@ -30,6 +39,8 @@ __all__ = [
     "Backend",
     "BackendConfig",
     "BackendType",
+    # Custom
+    "CustomBackend",
     # Mocker
     "MockerBackend",
     # SGLang

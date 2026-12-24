@@ -15,7 +15,7 @@ Top-level keys of a recipe YAML.
 | `resources` | [ResourceConfig](#resourceconfig) | required | GPU type, GPUs per node, and allocation knobs. The worker topology is `roles`. |
 | `schema` | one of `2` | required | Recipe schema version. Every recipe declares `schema: 2`; a recipe without it is the pre-2.0 layout and does not load (see [legacy-v1.md](legacy-v1.md) and `srtctl migrate`). |
 | `slurm` | [SlurmConfig](#slurmconfig) | `SlurmConfig()` | Slurm account, partition, and time limit; unset values come from srtslurm.yaml. |
-| `engine` | str \| mapping | optional when every role sets `engine` | The engine type (`atom`, `sglang`, `tilert`, `tokenspeed`, `trtllm`, `vllm`, `mocker`) as a string, or a mapping with `type` plus the engine-wide knobs listed under [Engine types](#engine-types). |
+| `engine` | str \| mapping | optional when every role sets `engine` | The engine type (`atom`, `sglang`, `tilert`, `tokenspeed`, `trtllm`, `vllm`, `mocker`, `custom`) as a string, or a mapping with `type` plus the engine-wide knobs listed under [Engine types](#engine-types). |
 | `roles` | dict[str, [RoleConfig](#roleconfig)] | `{}` | One block per worker role (`prefill`, `decode`, `agg`): nodes, workers, GPUs, env, engine args. |
 | `frontend` | [FrontendConfig](#frontendconfig) | `FrontendConfig()` | The HTTP entry point in front of the workers (Dynamo frontend, router, nginx) and where it runs. |
 | `dynamo` | [DynamoConfig](#dynamoconfig) | `DynamoConfig()` | Which Dynamo to install, its request/event planes, and native sidecar mode. |
@@ -46,7 +46,7 @@ Three vocabularies carry the engine, the topology, and the placement. `engine` a
 
 ### engine
 
-`engine: <type>` or `engine: {type: <type>, ...}`. `type` is one of `atom`, `sglang`, `tilert`, `tokenspeed`, `trtllm`, `vllm`, `mocker`; the remaining keys are that engine's knobs, listed under [Engine types](#engine-types).
+`engine: <type>` or `engine: {type: <type>, ...}`. `type` is one of `atom`, `sglang`, `tilert`, `tokenspeed`, `trtllm`, `vllm`, `mocker`, `custom`; the remaining keys are that engine's knobs, listed under [Engine types](#engine-types).
 Use either one top-level engine or an explicit engine on every role, never both. Role engines do not inherit options from each other.
 
 ### roles
@@ -126,7 +126,7 @@ Frontend/router configuration.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `type` | str | `'dynamo'` | Frontend type - "dynamo" (default), "dynamo-direct" (the Dynamo frontend dialing native SGLang gRPC engines itself, no etcd) and "infera" (Infera router, SGLang workers register in etcd); "sglang-router" (SGLang Model Gateway), "sgl-router" (SGLang's Rust router), "vllm-router", "smg" (Shepherd Model Gateway, any backend), "llm-d" (llm-d Endpoint Picker behind Envoy, vLLM), "atomesh", and "tilert-router" (static routers); "sglang", "vllm", and "trtllm_serve" (direct: the single aggregate worker binds the public port, no router process); "none" (services-only job: no router, no OpenAI endpoint, no worker-count health gate; requires no engine roles). Pre-2.0 recipes spelled the router "sglang"; ``srtctl migrate`` rewrites that to "sglang-router". |
+| `type` | str | `'dynamo'` | Frontend type - "dynamo" (default), "dynamo-direct" (the Dynamo frontend dialing native SGLang gRPC engines itself, no etcd) and "infera" (Infera router, SGLang workers register in etcd); "sglang-router" (SGLang Model Gateway), "sgl-router" (SGLang's Rust router), "vllm-router", "smg" (Shepherd Model Gateway, any backend), "llm-d" (llm-d Endpoint Picker behind Envoy, vLLM), "atomesh", and "tilert-router" (static routers); "sglang", "vllm", and "trtllm_serve" (direct: the single aggregate worker binds the public port, no router process); "custom" (direct, for ``engine.type: custom``); "none" (services-only job: no router, no OpenAI endpoint, no worker-count health gate; requires no engine roles). Pre-2.0 recipes spelled the router "sglang"; ``srtctl migrate`` rewrites that to "sglang-router". |
 | `enable_multiple_frontends` | bool | `True` | Launch router replicas across worker nodes when the job has multiple worker nodes. With ``placement.node: dedicated``, nginx and every Dynamo frontend replica run on the dedicated node instead, each replica on its own port, also when the job has one worker node. Set to ``False`` for one router. |
 | `num_additional_frontends` | int \| None | `None` | Router replicas beyond the first. Across worker nodes it is a maximum, also capped by the number of worker nodes other than the head (unset: 9). On a dedicated frontend node it is the number of replicas beyond the first (unset: 1, with a warning to set it). |
 | `nginx_container` | str | `'nginx:1.27.4'` | Custom nginx container image (default: nginx:1.27.4) |
@@ -140,6 +140,7 @@ Frontend/router configuration.
 | `nginx_request_buffering` | bool | `True` | Read each request body completely before proxying it (NGINX's default). ``False`` streams bodies to the frontend as they arrive (``proxy_request_buffering off`` with a 4 MiB ``client_body_buffer_size``), so large prompts are not first written to a temporary file. |
 | `router_policy_config` | dict[str, Any] \| str \| None | `None` | Dynamo's ``--router-policy-config`` document, as a path or inline. A string is a path to the YAML file: relative to srtctl's ``configs/`` directory (mounted at ``/configs``), or an absolute path inside the container. A mapping is the document itself (``worker_selection``, ``request_classifier``, ``policy_classes`` / ``default_policy_class``, ``models``, ``router``); srtctl writes it unchanged to ``/logs/router_policy_config.yaml``. Either way the Dynamo frontend is started with ``--router-policy-config`` and validates the file. |
 | `epp_config` | dict[str, Any] \| None | `None` | llm-d Endpoint Picker configuration (``EndpointPickerConfig``: ``plugins``, ``schedulingProfiles``, ...) for ``frontend.type: llm-d``. srtctl writes it to a file with the ``file-discovery`` plugin and ``dataLayer.discovery`` added, so the EPP reads the job's workers from the endpoints file srtctl renders. Omitted, srtctl runs the scorers of llm-d's no-Kubernetes guide (in prefill and decode profiles for a prefill/decode job). |
+| `readiness` | [CustomReadinessConfig](#customreadinessconfig) \| None | `None` | When the server of ``frontend.type: custom`` counts as ready. Omitted, it must list a model and answer a one-token chat completion. |
 | `args` | dict[str, Any] \| None | `None` | CLI arguments passed to the frontend/router process |
 | `env` | dict[str, str] \| None | `None` | Environment variables for frontend processes |
 | `container_image` | str \| None | `None` | Optional router-specific image. Static routers use the model/backend image when omitted. |
@@ -422,6 +423,20 @@ How the worker supervisor treats a worker of one role that exits mid-run.
 | `max_restarts` | int | `3` | Relaunches allowed per endpoint over the whole job. |
 | `backoff_seconds` | float | `10.0` | Delay before the first relaunch. Doubles on every further relaunch of the same endpoint (10 s, 20 s, 40 s, ...). |
 | `max_backoff_seconds` | float | `300.0` | Cap on the doubled delay. |
+
+### CustomReadinessConfig
+
+How ``frontend.type: custom`` decides that the server is ready.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `openai` | bool \| None | `None` | ``true``: ``GET /v1/models`` lists at least one model and, unless ``smoke_prompt`` is ``false``, a one-token ``POST /v1/chat/completions`` for the model name benchmark clients send returns 200. |
+| `http` | str \| None | `None` | Path on the server, such as ``/health``, that must return 200. |
+| `tcp` | bool \| None | `None` | ``true``: the public port accepts a connection. |
+| `log` | str \| None | `None` | Regular expression searched for in the worker's log. |
+| `file` | str \| None | `None` | Path relative to the run's logs directory (``$SRT_LOG_DIR`` in the worker) of a file the server creates once it is ready. A file left by an earlier attempt of the same job is removed before the worker starts. |
+| `command` | str \| list[str] \| None | `None` | Probe command, run on the orchestrator's host rather than in the worker's container, with ``SRT_FRONTEND_HOST`` and ``SRT_FRONTEND_PORT`` set. Exit code 0 means ready; an attempt is killed after 60 seconds, or when the ``health_check`` time is up. A string runs under ``bash -c``, a list as is. |
+| `smoke_prompt` | bool | `True` | Whether the ``openai`` probe also requests a one-token completion. A server can list its model before the weights are loaded. With ``false``, a name set in ``engine.served_model_name`` must be among the listed models. |
 
 ### PlacementConfig
 
@@ -877,6 +892,19 @@ Dynamo Mocker backend configuration and launch implementation.
 | `enable_prefix_caching` | bool | `True` | Simulate prefix caching; false passes --no-enable-prefix-caching |
 | `enable_chunked_prefill` | bool | `True` | Simulate chunked prefill; false passes --no-enable-chunked-prefill |
 | `preemption_mode` | str \| None | `None` | Scheduler preemption policy; unset uses the mocker default |
+
+### CustomBackend
+
+`engine.type: custom`
+
+Run ``command`` as the one aggregate worker of the job.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `command` | str \| list[str] | required | Command that starts the server. A string runs under `bash -c`, so `$SRT_PORT` and the other variables expand; a list is executed as is, without a shell, and expands nothing. |
+| `type` | one of `'custom'` | `'custom'` | Engine type discriminator. |
+| `served_model_name` | str \| None | `None` | Model name benchmark clients send, and `SRT_MODEL_NAME` in the worker. Unset uses the last component of `model.path`. |
+| `metrics_path` | str \| None | `None` | Path on the server that serves Prometheus metrics, such as `/metrics`. Unset, the server is not scraped. |
 
 ### TileRTDynamoConfig
 

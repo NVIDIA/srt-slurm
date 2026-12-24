@@ -19,13 +19,20 @@ fails at once instead of after the full timeout.
 
 from __future__ import annotations
 
+import contextlib
 import logging
+import os
+import queue
 import re
+import signal
 import socket
+import subprocess
+import tempfile
+import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar, TypeVar
 
 import requests
 
@@ -36,9 +43,98 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+T = TypeVar("T")
+
 
 class ProcessDied(RuntimeError):
     """The probed process exited before its probe passed."""
+
+
+class ReadinessWait:
+    """What bounds one wait for readiness: a single deadline, and reasons to give up before it.
+
+    The polling loop and every probe it calls share one instance, so a slow probe can
+    neither outlast the deadline nor hide that the run stopped or the worker exited.
+    """
+
+    #: How often a blocked wait looks for a reason to give up.
+    POLL_SECONDS: ClassVar[float] = 0.2
+
+    def __init__(
+        self,
+        timeout: float,
+        stop_event: threading.Event | None = None,
+        abort_when: Callable[[], str | None] | None = None,
+    ) -> None:
+        self._deadline = time.monotonic() + timeout
+        self._stop_event = stop_event
+        self._abort_when = abort_when
+        self._abort_reason: str | None = None
+        self._warned: set[str] = set()
+
+    def abort_reason(self) -> str | None:
+        """Why waiting longer is pointless; the first reason found is kept."""
+        if self._abort_reason is None:
+            if self._stop_event is not None and self._stop_event.is_set():
+                self._abort_reason = "the run stopped"
+            elif self._abort_when is not None:
+                self._abort_reason = self._abort_when() or None
+        return self._abort_reason
+
+    @property
+    def over(self) -> bool:
+        """Whether nothing a probe reports can count any more: the wait was given up, or its time is up."""
+        return self.abort_reason() is not None or time.monotonic() >= self._deadline
+
+    def budget(self, limit: float = float("inf")) -> float:
+        """Seconds one step may take: ``limit``, or what is left before the deadline. Always positive."""
+        return max(0.001, min(limit, self._deadline - time.monotonic()))
+
+    def sleep(self, seconds: float) -> None:
+        """Sleep, but return as soon as the wait is over."""
+        until = time.monotonic() + seconds
+        while not self.over:
+            left = until - time.monotonic()
+            if left <= 0:
+                return
+            pause = self.budget(min(self.POLL_SECONDS, left))
+            if self._stop_event is not None:
+                self._stop_event.wait(pause)
+            else:
+                time.sleep(pause)
+
+    def run(self, call: Callable[[], T]) -> T | None:
+        """Result of ``call``, or None once the wait is over, whatever ``call`` is still blocked on.
+
+        It runs on a daemon thread, which neither delays an abort nor holds up the
+        orchestrator's exit. An exception it raises is raised here.
+        """
+        if self.over:
+            return None
+        outcome: queue.Queue[tuple[T | None, Exception | None]] = queue.Queue()
+
+        def target() -> None:
+            try:
+                outcome.put((call(), None))
+            except Exception as exc:  # noqa: BLE001 - re-raised by the waiting thread
+                outcome.put((None, exc))
+
+        threading.Thread(target=target, name="readiness-probe", daemon=True).start()
+        while not self.over:
+            try:
+                result, error = outcome.get(timeout=self.budget(self.POLL_SECONDS))
+            except queue.Empty:
+                continue
+            if error is not None:
+                raise error
+            return result
+        return None
+
+    def warn_once(self, message: str, *args: object) -> None:
+        """Log a warning the first time this wait gives it, not on every poll."""
+        if message not in self._warned:
+            self._warned.add(message)
+            logger.warning(message, *args)
 
 
 def probe_tcp(host: str, port: int, *, connect_timeout: float = 1.0) -> bool:
@@ -74,6 +170,55 @@ def probe_file(log_file: Path | None, path: str) -> bool:
         return (log_file.parent / path).is_file()
     except OSError:
         return False
+
+
+def probe_command(
+    command: Sequence[str],
+    env: Mapping[str, str],
+    wait: ReadinessWait,
+    *,
+    cwd: Path | None = None,
+    timeout: float = 60.0,
+) -> tuple[bool, str]:
+    """Run ``command`` on this host: whether it exited 0, and what happened.
+
+    ``env`` is added to this process's environment. The command's process group is
+    killed after ``timeout`` seconds, or earlier once ``wait`` is over.
+    """
+    # A file, not a pipe: a descendant that outlives the command, or left its process
+    # group, keeps a pipe open, and reading to the end of it would never return.
+    with tempfile.TemporaryFile() as output:
+        try:
+            proc = subprocess.Popen(
+                list(command),
+                env={**os.environ, **env},
+                cwd=cwd,
+                stdin=subprocess.DEVNULL,
+                stdout=output,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            return False, f"could not start: {exc}"
+        timeout = wait.budget(timeout)
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                proc.wait(timeout=min(ReadinessWait.POLL_SECONDS, max(0.0, deadline - time.monotonic())))
+                break
+            except subprocess.TimeoutExpired:
+                reason = wait.abort_reason()
+                if reason is None and time.monotonic() < deadline:
+                    continue
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=1.0)
+                return False, f"killed: {reason}" if reason else f"killed after {timeout:.3g}s"
+        # pread, because a descendant still writing shares the file's offset.
+        tail = os.pread(output.fileno(), 1000, max(0, os.fstat(output.fileno()).st_size - 1000))
+        last_line = tail.decode(errors="replace").strip().rsplit("\n", 1)[-1][-200:]
+    return proc.returncode == 0, f"exit code {proc.returncode}" + (f": {last_line}" if last_line else "")
 
 
 def run_probe(probe: TcpProbe | HttpProbe | LogProbe | FileProbe, *, host: str, log_file: Path | None) -> bool:
