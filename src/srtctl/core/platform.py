@@ -26,7 +26,7 @@ from srtctl.core.fingerprint import _run_cmd
 from srtctl.core.launcher import launcher_from_name
 
 if TYPE_CHECKING:
-    from srtctl.core.schema import ExecutionMode, PlatformCheckMode, PlatformConfig
+    from srtctl.core.schema import PlatformCheckMode, PlatformConfig
 
 _KIB_PER_GIB = 1024**2
 _MIB_PER_GIB = 1024
@@ -49,11 +49,10 @@ class HostPlatformInfo:
     """What is known about the job's node; ``None`` for a fact that could not be established."""
 
     os: str | None = None
-    execution: ExecutionMode | None = None
     arch: str | None = None
     memory_type: str | None = None
-    vidmem_gb: float | None = None
-    host_ram_gb: float | None = None
+    vram_gb: float | None = None
+    ram_gb: float | None = None
     driver_version: str | None = None
     cuda_version: str | None = None
 
@@ -82,7 +81,7 @@ class PlatformMismatch:
 @dataclass(frozen=True)
 class _GpuInfo:
     memory_type: str | None = None
-    vidmem_gb: float | None = None
+    vram_gb: float | None = None
     driver_version: str | None = None
     cuda_version: str | None = None
 
@@ -107,7 +106,7 @@ def _probe_os() -> str | None:
     return name
 
 
-def _probe_host_ram_gb(os_name: str | None) -> float | None:
+def _probe_ram_gb(os_name: str | None) -> float | None:
     if os_name == "macos":
         size = _run_cmd("sysctl -n hw.memsize")
         return int(size) / _BYTES_PER_GIB if size and size.isdecimal() else None
@@ -119,7 +118,7 @@ def _probe_host_ram_gb(os_name: str | None) -> float | None:
         return None
 
 
-def _probe_nvidia(host_ram_gb: float | None) -> _GpuInfo:
+def _probe_nvidia(ram_gb: float | None) -> _GpuInfo:
     """The node's NVIDIA GPUs through ``nvidia-smi``; every field None without a working one.
 
     The memory fields describe all GPUs together, so one GPU that cannot be read leaves them None.
@@ -130,42 +129,41 @@ def _probe_nvidia(host_ram_gb: float | None) -> _GpuInfo:
     if not rows:
         return _GpuInfo()
 
-    memory_type, vidmem_gb = None, None
+    memory_type, vram_gb = None, None
     framebuffers = [int(memory) for _, memory, _ in rows if memory.isdecimal()]
     # nvidia-smi prints an error message instead of a row for a GPU it cannot open.
     if len(rows) == len(lines):
         if all(_UNIFIED_MEMORY_GPU.search(name) for name, _, _ in rows):
-            memory_type, vidmem_gb = "unified", host_ram_gb
+            memory_type, vram_gb = "unified", ram_gb
         elif len(framebuffers) == len(rows):
-            memory_type, vidmem_gb = "dedicated", sum(framebuffers) / _MIB_PER_GIB
+            memory_type, vram_gb = "dedicated", sum(framebuffers) / _MIB_PER_GIB
 
     banner = _CUDA_BANNER.search(_run_cmd("nvidia-smi") or "")
     return _GpuInfo(
         memory_type=memory_type,
-        vidmem_gb=vidmem_gb,
+        vram_gb=vram_gb,
         driver_version=next((driver for _, _, driver in rows if _VERSION.fullmatch(driver)), None),
         cuda_version=banner[1] if banner else None,
     )
 
 
-def probe_host_platform(launcher_execution: ExecutionMode | None = None) -> HostPlatformInfo:
-    """Describe this machine. ``launcher_execution`` is the launcher's ``execution_mode``."""
+def probe_host_platform() -> HostPlatformInfo:
+    """Describe this machine."""
     os_name = _probe_os()
     machine = platform.machine().lower()
     arch = _ARCH_NAMES.get(machine, machine or None)
-    host_ram_gb = _probe_host_ram_gb(os_name)
+    ram_gb = _probe_ram_gb(os_name)
     if os_name == "macos":
         # Apple Silicon has one memory pool; the GPU of an Intel Mac is not probed.
-        gpu = _GpuInfo(memory_type="unified", vidmem_gb=host_ram_gb) if arch == "arm64" else _GpuInfo()
+        gpu = _GpuInfo(memory_type="unified", vram_gb=ram_gb) if arch == "arm64" else _GpuInfo()
     else:
-        gpu = _probe_nvidia(host_ram_gb)
+        gpu = _probe_nvidia(ram_gb)
     return HostPlatformInfo(
         os=os_name,
-        execution=launcher_execution,
         arch=arch,
         memory_type=gpu.memory_type,
-        vidmem_gb=gpu.vidmem_gb,
-        host_ram_gb=host_ram_gb,
+        vram_gb=gpu.vram_gb,
+        ram_gb=ram_gb,
         driver_version=gpu.driver_version,
         cuda_version=gpu.cuda_version,
     )
@@ -175,12 +173,10 @@ def job_host_platform(cluster_config: Mapping[str, Any] | None) -> HostPlatformI
     """What this machine can say about the node ``cluster_config``'s launcher runs the job on.
 
     A Slurm login node often differs from the compute nodes (x86_64 in front of Grace,
-    no GPU), so only the execution mode is known there.
+    no GPU), so nothing is known there.
     """
     launcher = launcher_from_name((cluster_config or {}).get("launcher"))
-    if launcher.runs_on_submit_host:
-        return probe_host_platform(launcher.execution_mode)
-    return HostPlatformInfo(execution=launcher.execution_mode)
+    return probe_host_platform() if launcher.runs_on_submit_host else HostPlatformInfo()
 
 
 def _version_key(version: str) -> tuple[int, ...]:
@@ -207,15 +203,11 @@ def _short_size(size: float, minimum: float) -> str:
 
 
 def check_platform_compatibility(platform_spec: PlatformConfig, host: HostPlatformInfo) -> list[PlatformMismatch]:
-    """Every declared requirement ``host`` does not meet or that cannot be verified, in schema order.
-
-    ``hardware``, ``accelerator`` and ``notes`` are free-form labels and are not compared.
-    """
+    """Every declared requirement ``host`` does not meet or that cannot be verified."""
     problems: list[PlatformMismatch] = []
 
     for name, expected, actual in (
         ("os", platform_spec.os, host.os),
-        ("execution", platform_spec.execution, host.execution),
         ("arch", platform_spec.arch, host.arch),
         ("memory_type", platform_spec.memory_type, host.memory_type),
     ):
@@ -223,8 +215,8 @@ def check_platform_compatibility(platform_spec: PlatformConfig, host: HostPlatfo
             problems.append(PlatformMismatch(name, expected, actual))
 
     for name, minimum, size in (
-        ("min_vidmem_gb", platform_spec.min_vidmem_gb, host.vidmem_gb),
-        ("min_host_ram_gb", platform_spec.min_host_ram_gb, host.host_ram_gb),
+        ("min_vram_gb", platform_spec.min_vram_gb, host.vram_gb),
+        ("min_ram_gb", platform_spec.min_ram_gb, host.ram_gb),
     ):
         if minimum is None:
             continue
@@ -233,8 +225,8 @@ def check_platform_compatibility(platform_spec: PlatformConfig, host: HostPlatfo
             problems.append(PlatformMismatch(name, f"at least {minimum:.10g} GiB", found))
 
     for name, oldest, version in (
-        ("min_driver_version", platform_spec.min_driver_version, host.driver_version),
-        ("min_cuda_version", platform_spec.min_cuda_version, host.cuda_version),
+        ("min_driver", platform_spec.min_driver, host.driver_version),
+        ("min_cuda", platform_spec.min_cuda, host.cuda_version),
     ):
         if oldest is not None and (version is None or _version_key(version) < _version_key(oldest)):
             problems.append(PlatformMismatch(name, f"at least {oldest}", version))

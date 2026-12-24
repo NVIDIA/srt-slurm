@@ -15,14 +15,12 @@ model:
   precision: "bf16"
 
 # The machine this recipe is written for. `srtctl dry-run` shows the block; add
-# `--enforce-platform` to have srtctl refuse a machine that does not match.
+# `--platform-check enforce` to have srtctl refuse a machine that does not match.
 platform:
   os: linux
-  execution: container
   arch: x86_64
-  accelerator: "L4"
   memory_type: dedicated
-  min_vidmem_gb: 22
+  min_vram_gb: 22
 
 resources:
   gpu_type: "l4"

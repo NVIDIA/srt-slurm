@@ -34,7 +34,7 @@ from srtctl.core import slurm as _slurm
 
 if TYPE_CHECKING:
     from srtctl.core.runtime import Nodes, RuntimeContext
-    from srtctl.core.schema import ExecutionMode, SrtConfig
+    from srtctl.core.schema import SrtConfig
 
 logger = logging.getLogger(__name__)
 
@@ -94,8 +94,6 @@ class Launcher(ABC):
     """How and where the orchestrator's processes run."""
 
     name: ClassVar[str]
-    # Whether the engine processes run in containers or directly on the host (recipe `platform.execution`).
-    execution_mode: ClassVar[ExecutionMode]
     # Whether the job runs on the machine `srtctl apply` was typed on, so probing it describes the job's node.
     runs_on_submit_host: ClassVar[bool]
 
@@ -207,7 +205,6 @@ class SlurmLauncher(Launcher):
     """Processes are Slurm steps (``srun``) inside an ``sbatch`` allocation."""
 
     name = "slurm"
-    execution_mode = "container"
     runs_on_submit_host = False
 
     def launch(self, spec: LaunchSpec) -> subprocess.Popen:

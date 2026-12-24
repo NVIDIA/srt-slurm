@@ -87,8 +87,6 @@ logger = logging.getLogger(__name__)
 
 # What `srtctl apply`, `preflight` and `dry-run` do with a recipe's `platform:` block.
 PlatformCheckMode = Literal["skip", "warn", "enforce"]
-# Whether processes run in containers or directly on the host.
-ExecutionMode = Literal["container", "native"]
 
 FRONTEND_URL_ENV_REFERENCES = ("$SRT_FRONTEND_URLS", "${SRT_FRONTEND_URLS}")
 
@@ -1121,37 +1119,27 @@ class PlatformConfig:
 
     # Operating system. `wsl2` is Linux under Windows Subsystem for Linux; `linux` means native Linux.
     os: Literal["linux", "macos", "windows", "wsl2"] | None = None
-    # Whether the recipe expects a container runtime or runs its processes directly on the host.
-    execution: ExecutionMode | None = None
     # CPU architecture.
     arch: Literal["x86_64", "arm64"] | None = None
-    # Hardware SKU slug (e.g. `dgx-spark`, `mac-studio-m4-max`, `gb200-nvl72`). Recorded, never checked.
-    hardware: str | None = None
-    # Accelerator or SoC name (e.g. `Apple M4 Max`, `GB10`, `RTX 5090`). Recorded, never checked.
-    accelerator: str | None = None
     # `dedicated` for GPUs with their own VRAM, `unified` for one memory pool shared by CPU and GPU.
     memory_type: Literal["dedicated", "unified"] | None = None
     # Minimum GPU memory per node in GiB, summed over its GPUs; the shared pool on a `unified` machine.
-    min_vidmem_gb: float | None = None
-    # Minimum system RAM per node in GiB.
-    min_host_ram_gb: float | None = None
+    # A whole number is a nominal size (`24` accepts a card that reports 23.99); a fraction is compared exactly.
+    min_vram_gb: float | None = None
+    # Minimum system RAM per node in GiB, compared like `min_vram_gb`.
+    min_ram_gb: float | None = None
     # Minimum GPU driver version, as a quoted dotted number (e.g. `"580.0"`).
-    min_driver_version: str | None = None
+    min_driver: str | None = None
     # Minimum CUDA version the driver supports, as a quoted dotted number (e.g. `"12.8"`).
-    min_cuda_version: str | None = None
-    # Free-form caveats about the platform. Recorded, never checked.
-    notes: str | None = None
+    min_cuda: str | None = None
 
     Schema: ClassVar[type[Schema]] = Schema
 
     def __post_init__(self) -> None:
-        for name, minimum in (("min_vidmem_gb", self.min_vidmem_gb), ("min_host_ram_gb", self.min_host_ram_gb)):
+        for name, minimum in (("min_vram_gb", self.min_vram_gb), ("min_ram_gb", self.min_ram_gb)):
             if minimum is not None and not _is_finite_positive(minimum):
                 raise ValueError(f"platform.{name} must be greater than 0, got {minimum}")
-        for name, version in (
-            ("min_driver_version", self.min_driver_version),
-            ("min_cuda_version", self.min_cuda_version),
-        ):
+        for name, version in (("min_driver", self.min_driver), ("min_cuda", self.min_cuda)):
             if version is not None and not _DOTTED_VERSION.fullmatch(version):
                 raise ValueError(f'platform.{name} must be a dotted number such as "12.8", got {version!r}')
 

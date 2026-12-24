@@ -2498,25 +2498,16 @@ def build_parser() -> argparse.ArgumentParser:
         )
 
     def add_platform_check_args(p):
-        group = p.add_mutually_exclusive_group()
-        group.add_argument(
+        p.add_argument(
             "--platform-check",
             choices=get_args(PlatformCheckMode),
             metavar="MODE",
             default=None,
-            dest="platform_check",
             help=(
                 "Compare the recipe's `platform:` block with this machine: `skip` it, `warn` about unmet "
                 "requirements, or `enforce` them by refusing the recipe. Default: `platform_check` in "
                 "srtslurm.yaml, else `skip`."
             ),
-        )
-        group.add_argument(
-            "--enforce-platform",
-            action="store_const",
-            const="enforce",
-            dest="platform_check",
-            help="Shorthand for `--platform-check enforce`.",
         )
 
     def add_common_args(p):

@@ -264,29 +264,29 @@ the frontend URL in the sweep log, and keeps the service running until the job i
 time limit. It ignores the recipe's configured benchmark for that submission. Use `scancel <job-id>` to stop the
 service; srtctl then cleans up the processes it started.
 
-`--enforce-platform` refuses a recipe whose `platform:` block this machine does not meet, with one line per unmet requirement
+`--platform-check enforce` refuses a recipe whose `platform:` block this machine does not meet, with one line per unmet requirement
 (failure code `preflight_failed`). `--platform-check warn` prints the same findings and submits anyway; the default is `skip`, or
 `platform_check` from `srtslurm.yaml`. The check is separate from the path checks, so `--no-preflight` does not turn it off.
-`srtctl preflight`, `dry-run` and `render` take the same flags. What is compared, and why most fields cannot be verified from a Slurm
+`srtctl preflight`, `dry-run` and `render` take the same flag. What is compared, and why nothing can be verified from a Slurm
 login node: [platform](config-reference.md#platform).
 
 ```bash
-srtctl apply -f examples/docker/vllm-agg-1gpu.yaml --enforce-platform
+srtctl apply -f examples/docker/vllm-agg-1gpu.yaml --platform-check enforce
 srtctl preflight -f examples/docker/vllm-agg-1gpu.yaml --platform-check warn
 ```
 
 ### `srtctl preflight`
 
-Check that the model and container paths exist, that the roles make sense and, with a platform flag, that this machine meets the
+Check that the model and container paths exist, that the roles make sense and, with `--platform-check`, that this machine meets the
 recipe's `platform:` block, without submitting. Each override variant gets its own section.
 
 ```console
-$ srtctl preflight -f recipe.yaml --enforce-platform
+$ srtctl preflight -f recipe.yaml --platform-check enforce
 ❌ base
   ✅ model.path: HuggingFace model ID: Qwen/Qwen3-0.6B
   ✅ model.container: Container image URI: vllm/vllm-openai:v0.11.0
   ❌ platform.arch: requires arm64, found x86_64
-  ⚠️  platform.min_cuda_version: requires at least 13.0; could not be verified from this machine
+  ⚠️  platform.min_cuda: requires at least 13.0; could not be verified from this machine
 ❌ Error [preflight_failed]: Preflight failed for recipe.yaml:
 - platform.arch: requires arm64, found x86_64
 ```
@@ -388,7 +388,7 @@ resume after a time limit cut a long prewarm short.
 Write the exact sbatch script `srtctl apply` would submit, without submitting it.
 
 ```bash
-srtctl render -f <config.yaml> --to <dir> [--serve-only] [--setup-script NAME] [--no-preflight] [--platform-check MODE | --enforce-platform]
+srtctl render -f <config.yaml> --to <dir> [--serve-only] [--setup-script NAME] [--no-preflight] [--platform-check {skip,warn,enforce}]
 ```
 
 For launchers that must own the `sbatch` call themselves — for example a harness whose
@@ -636,7 +636,7 @@ In failure records, values that were not observed are omitted, never `null`.
 | `recipe_invalid` | The recipe is not valid YAML or fails validation, or cannot run under the selected launcher. |
 | `recipe_schema_unsupported` | The recipe declares a schema this srtctl does not load. |
 | `setup_incomplete` | The srtctl installation is missing required binaries. |
-| `preflight_failed` | Pre-submit checks of model, container or telemetry paths failed, or `--enforce-platform` found unmet `platform:` requirements. |
+| `preflight_failed` | Pre-submit checks of model, container or telemetry paths failed, or `--platform-check enforce` found unmet `platform:` requirements. |
 | `sbatch_rejected` | `sbatch` refused the job; `subcode` names the Slurm error when recognised. |
 | `submission_failed` | Submission failed for another reason, including `sbatch` exiting 0 without printing a job ID. Slurm may still have queued that job; `cause.message` holds what `sbatch` printed. |
 | `job_preparation_failed` | The job was accepted but preparing its output directory failed. |

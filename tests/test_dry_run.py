@@ -82,13 +82,12 @@ def test_cluster_gpu_visibility_is_visible(tmp_path, monkeypatch, capsys):
 
 
 def test_platform_block_is_visible(capsys):
-    show_config_details(_make_config({"platform": {"os": "linux", "arch": "arm64", "notes": "needs [nvlink]"}}))
+    show_config_details(_make_config({"platform": {"os": "linux", "arch": "arm64"}}))
     output = capsys.readouterr().out
     assert "Platform Requirements" in output
     assert "os: linux" in output
     assert "arch: arm64" in output
-    assert "notes: needs [nvlink]" in output
-    assert "hardware" not in output
+    assert "memory_type" not in output
 
 
 @pytest.mark.parametrize("overrides", [None, {"platform": {}}])
@@ -101,15 +100,15 @@ def test_sweep_shows_each_distinct_platform_block_once(tmp_path, monkeypatch, ca
     monkeypatch.chdir(tmp_path)
     recipe = {
         **BASE_CONFIG,
-        "platform": {"os": "linux", "accelerator": "{gpu}"},
-        "sweep": {"gpu": ["L4", "A10G"], "concurrency": [1, 2]},
+        "platform": {"os": "linux", "arch": "{arch}"},
+        "sweep": {"arch": ["x86_64", "arm64"], "concurrency": [1, 2]},
     }
     path = tmp_path / "sweep.yaml"
     path.write_text(yaml.safe_dump(recipe))
     submit.submit_sweep(path, dry_run=True)
     output = capsys.readouterr().out
     assert output.count("Platform Requirements") == 2
-    assert output.count("accelerator: L4") == output.count("accelerator: A10G") == 1
+    assert output.count("arch: x86_64") == output.count("arch: arm64") == 1
 
 
 def test_tilert_dynamo_registration_environment_is_visible(capsys):

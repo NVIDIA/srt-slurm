@@ -2072,21 +2072,6 @@
           "description": "Operating system. `wsl2` is Linux under Windows Subsystem for Linux; `linux` means native Linux.",
           "default": null
         },
-        "execution": {
-          "anyOf": [
-            {
-              "enum": [
-                "container",
-                "native"
-              ]
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Whether the recipe expects a container runtime or runs its processes directly on the host.",
-          "default": null
-        },
         "arch": {
           "anyOf": [
             {
@@ -2100,30 +2085,6 @@
             }
           ],
           "description": "CPU architecture.",
-          "default": null
-        },
-        "hardware": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Hardware SKU slug (e.g. `dgx-spark`, `mac-studio-m4-max`, `gb200-nvl72`). Recorded, never checked.",
-          "default": null
-        },
-        "accelerator": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Accelerator or SoC name (e.g. `Apple M4 Max`, `GB10`, `RTX 5090`). Recorded, never checked.",
           "default": null
         },
         "memory_type": {
@@ -2141,7 +2102,7 @@
           "description": "`dedicated` for GPUs with their own VRAM, `unified` for one memory pool shared by CPU and GPU.",
           "default": null
         },
-        "min_vidmem_gb": {
+        "min_vram_gb": {
           "anyOf": [
             {
               "type": "number"
@@ -2150,10 +2111,10 @@
               "type": "null"
             }
           ],
-          "description": "Minimum GPU memory per node in GiB, summed over its GPUs; the shared pool on a `unified` machine.",
+          "description": "Minimum GPU memory per node in GiB, summed over its GPUs; the shared pool on a `unified` machine. A whole number is a nominal size (`24` accepts a card that reports 23.99); a fraction is compared exactly.",
           "default": null
         },
-        "min_host_ram_gb": {
+        "min_ram_gb": {
           "anyOf": [
             {
               "type": "number"
@@ -2162,10 +2123,10 @@
               "type": "null"
             }
           ],
-          "description": "Minimum system RAM per node in GiB.",
+          "description": "Minimum system RAM per node in GiB, compared like `min_vram_gb`.",
           "default": null
         },
-        "min_driver_version": {
+        "min_driver": {
           "anyOf": [
             {
               "type": "string"
@@ -2177,7 +2138,7 @@
           "description": "Minimum GPU driver version, as a quoted dotted number (e.g. `\"580.0\"`).",
           "default": null
         },
-        "min_cuda_version": {
+        "min_cuda": {
           "anyOf": [
             {
               "type": "string"
@@ -2187,18 +2148,6 @@
             }
           ],
           "description": "Minimum CUDA version the driver supports, as a quoted dotted number (e.g. `\"12.8\"`).",
-          "default": null
-        },
-        "notes": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Free-form caveats about the platform. Recorded, never checked.",
           "default": null
         }
       },

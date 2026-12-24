@@ -408,16 +408,12 @@ The machine a recipe is written for: a declaration, checked only when platform c
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `os` | one of `'linux'`, `'macos'`, `'windows'`, `'wsl2'` \| None | `None` | Operating system. `wsl2` is Linux under Windows Subsystem for Linux; `linux` means native Linux. |
-| `execution` | one of `'container'`, `'native'` \| None | `None` | Whether the recipe expects a container runtime or runs its processes directly on the host. |
 | `arch` | one of `'x86_64'`, `'arm64'` \| None | `None` | CPU architecture. |
-| `hardware` | str \| None | `None` | Hardware SKU slug (e.g. `dgx-spark`, `mac-studio-m4-max`, `gb200-nvl72`). Recorded, never checked. |
-| `accelerator` | str \| None | `None` | Accelerator or SoC name (e.g. `Apple M4 Max`, `GB10`, `RTX 5090`). Recorded, never checked. |
 | `memory_type` | one of `'dedicated'`, `'unified'` \| None | `None` | `dedicated` for GPUs with their own VRAM, `unified` for one memory pool shared by CPU and GPU. |
-| `min_vidmem_gb` | float \| None | `None` | Minimum GPU memory per node in GiB, summed over its GPUs; the shared pool on a `unified` machine. |
-| `min_host_ram_gb` | float \| None | `None` | Minimum system RAM per node in GiB. |
-| `min_driver_version` | str \| None | `None` | Minimum GPU driver version, as a quoted dotted number (e.g. `"580.0"`). |
-| `min_cuda_version` | str \| None | `None` | Minimum CUDA version the driver supports, as a quoted dotted number (e.g. `"12.8"`). |
-| `notes` | str \| None | `None` | Free-form caveats about the platform. Recorded, never checked. |
+| `min_vram_gb` | float \| None | `None` | Minimum GPU memory per node in GiB, summed over its GPUs; the shared pool on a `unified` machine. A whole number is a nominal size (`24` accepts a card that reports 23.99); a fraction is compared exactly. |
+| `min_ram_gb` | float \| None | `None` | Minimum system RAM per node in GiB, compared like `min_vram_gb`. |
+| `min_driver` | str \| None | `None` | Minimum GPU driver version, as a quoted dotted number (e.g. `"580.0"`). |
+| `min_cuda` | str \| None | `None` | Minimum CUDA version the driver supports, as a quoted dotted number (e.g. `"12.8"`). |
 
 ### ReportingConfig
 
