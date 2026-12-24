@@ -10,22 +10,52 @@ this cache does not claim to recover raw timestamps absent from an old import.
 
 from __future__ import annotations
 
+import gzip
 import json
 import math
 import sqlite3
 import uuid
+from collections.abc import Iterator
 from contextlib import closing
 from pathlib import Path
 from typing import Any
 
 from .capabilities import capabilities
 
-VERSION = 1
+VERSION = 2
+# Version 1 has no ``points.value``. Its evidence is identical, so preserved
+# reports stay queryable by decoding payloads instead of requiring a rebuild.
+READABLE_VERSIONS = (1, VERSION)
 FILENAME = "trace-data.sqlite"
+MAX_POINTS = 1000
+# Every integer up to this magnitude has an exact IEEE-754 double.
+EXACT_INTEGER = 2**53
+
+# Reused because json.dumps() builds a new encoder per call for these options,
+# which is costly when encoding millions of four-element rows.
+_ENCODER = json.JSONEncoder(separators=(",", ":"), ensure_ascii=False, allow_nan=False)
 
 
 def dumps(value: Any) -> str:
-    return json.dumps(value, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    return _ENCODER.encode(value)
+
+
+def pack(raw: bytes) -> bytes:
+    """Reproducible gzip for browser payloads. Level 1 trades some size for build time."""
+    return gzip.compress(raw, compresslevel=1, mtime=0)
+
+
+def connect_read_only(path: Path) -> sqlite3.Connection:
+    return sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+
+
+def aggregate_value(value: float | None) -> float | None:
+    """The value SQL may aggregate, or None when a double could round it.
+
+    Arrow uint64 counters can exceed 53 bits. Leaving those NULL beside a
+    non-null payload makes the query decode the exact integers instead.
+    """
+    return None if isinstance(value, int) and abs(value) > EXACT_INTEGER else value
 
 
 def catalog(data: dict[str, Any]) -> dict[str, Any]:
@@ -63,7 +93,7 @@ def write_store(data: dict[str, Any], path: Path) -> None:
                 PRIMARY KEY (profile, bucket)) WITHOUT ROWID;
             CREATE TABLE samples (profile INTEGER, ordinal INTEGER, time REAL, payload TEXT,
                 PRIMARY KEY (profile, ordinal)) WITHOUT ROWID;
-            CREATE TABLE points (series INTEGER, ordinal INTEGER, time REAL, payload TEXT,
+            CREATE TABLE points (series INTEGER, ordinal INTEGER, time REAL, value REAL, payload TEXT,
                 PRIMARY KEY (series, ordinal)) WITHOUT ROWID;
         """)
         conn.execute("INSERT INTO catalog VALUES (?,?)", (dumps(catalog(data)), uuid.uuid4().hex))
@@ -79,30 +109,107 @@ def write_store(data: dict[str, Any], path: Path) -> None:
             )
         for series in data["metrics"]:
             conn.executemany(
-                "INSERT INTO points VALUES (?,?,?,?)",
-                ((series["id"], i, p[0], dumps(p)) for i, p in enumerate(series["points"])),
+                "INSERT INTO points VALUES (?,?,?,?,?)",
+                ((series["id"], i, p[0], aggregate_value(p[1]), dumps(p)) for i, p in enumerate(series["points"])),
             )
         conn.executescript("""
             INSERT INTO durations SELECT profile,bucket,max(end-start) FROM events GROUP BY profile,bucket;
             CREATE INDEX event_window ON events (profile,bucket,start);
             CREATE INDEX sample_window ON samples (profile,time);
-            CREATE INDEX point_window ON points (series,time);
+            CREATE INDEX point_window ON points (series,time,value);
         """)
         conn.execute(f"PRAGMA user_version={VERSION}")
+
+
+def stored_points(conn: sqlite3.Connection, series: int) -> Iterator[tuple[float, str]]:
+    """Yield ``(time, payload)`` in source order; payload is the point's exact ``dumps`` text."""
+    return conn.execute("SELECT time,payload FROM points WHERE series=? ORDER BY ordinal", (series,))
 
 
 class TraceStore:
     def __init__(self, path: Path) -> None:
         self.path = path.resolve()
         with closing(self.connect()) as conn:
-            version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version != VERSION:
-                raise ValueError(f"Unsupported DSight SQLite version: {version}; expected {VERSION}")
+            self.version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if self.version not in READABLE_VERSIONS:
+                raise ValueError(f"Unsupported DSight SQLite version: {self.version}; expected {VERSION}")
             raw, self.generation = conn.execute("SELECT json,generation FROM catalog").fetchone()
             self.data = json.loads(raw)
 
     def connect(self) -> sqlite3.Connection:
-        return sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)
+        return connect_read_only(self.path)
+
+    def _metric_statistics(self, conn: sqlite3.Connection, series: int, lo: float, hi: float) -> dict[str, Any]:
+        """Summarize the window's non-null samples without decoding every payload.
+
+        SQL aggregates the covering index. The reported min, max and last still
+        come from payloads, so recorded integers are not returned as floats.
+        """
+        window = "FROM points INDEXED BY point_window WHERE series=? AND time>=? AND time<=?"
+        args = (series, lo, hi)
+        if self.version > 1:
+            total, samples, low, high, summed, last = conn.execute(
+                "SELECT count(*),count(value),min(value),max(value),sum(value),"
+                f"max(CASE WHEN value IS NOT NULL THEN ordinal END) {window}",
+                args,
+            ).fetchone()
+            nulls = conn.execute(f"SELECT payload {window} AND value IS NULL", args) if total > samples else ()
+            if all(json.loads(payload)[1] is None for (payload,) in nulls):
+                if not samples:
+                    return {"samples": 0, "min": None, "max": None, "mean": None, "last": None}
+
+                # Resolve the ordinal inside the index first: selecting payload
+                # beside a value filter would visit the table for every row.
+                def recorded(ordinal: str, *key: float) -> float:
+                    query = f"SELECT payload FROM points WHERE series=? AND ordinal={ordinal}"
+                    return json.loads(conn.execute(query, (series, *key)).fetchone()[0])[1]
+
+                first_equal = f"(SELECT ordinal {window} AND value=? LIMIT 1)"
+                return {
+                    "samples": samples,
+                    "min": recorded(first_equal, *args, low),
+                    "max": recorded(first_equal, *args, high),
+                    "mean": summed / samples,
+                    "last": recorded("?", last),
+                }
+        # A version 1 store, or integers that only the payload holds exactly.
+        # Starting from an integer keeps an all-integer sum exact.
+        samples = summed = 0
+        low = high = last = None
+        for (payload,) in conn.execute(f"SELECT payload {window} ORDER BY ordinal", args):
+            value = json.loads(payload)[1]
+            if value is not None:
+                samples += 1
+                low = value if low is None else min(low, value)
+                high = value if high is None else max(high, value)
+                summed += value
+                last = value
+        return {
+            "samples": samples,
+            "min": low,
+            "max": high,
+            "mean": summed / samples if samples else None,
+            "last": last,
+        }
+
+    def _metric_points(self, conn: sqlite3.Connection, series: int, lo: float, hi: float) -> dict[str, Any]:
+        """Decode only the returned slice, starting at the window's first ordinal."""
+        total, first = conn.execute(
+            "SELECT count(*),min(ordinal) FROM points INDEXED BY point_window WHERE series=? AND time>=? AND time<=?",
+            (series, lo, hi),
+        ).fetchone()
+        # Unary plus keeps the time filter off point_window, so rows arrive in
+        # primary-key order and the scan stops at the limit without a sort.
+        rows = conn.execute(
+            "SELECT payload FROM points WHERE series=? AND ordinal>=? AND +time>=? AND +time<=? "
+            "ORDER BY ordinal LIMIT ?",
+            (series, first, lo, hi, min(total, MAX_POINTS)),
+        )
+        return {
+            "points": [json.loads(payload) for (payload,) in rows],
+            "points_total": total,
+            "points_truncated": total > MAX_POINTS,
+        }
 
     def query(
         self,
@@ -148,27 +255,8 @@ class TraceStore:
                 ]
                 rows = []
                 for s in series[offset : offset + limit]:
-                    n = total = 0
-                    low = high = last = None
-                    summed = 0.0
-                    selected = []
-                    for (payload,) in conn.execute(
-                        "SELECT payload FROM points WHERE series=? AND time>=? AND time<=? ORDER BY ordinal",
-                        (s["id"], lo, hi),
-                    ):
-                        point = json.loads(payload)
-                        total += 1
-                        if points and len(selected) < 1000:
-                            selected.append(point)
-                        value = point[1]
-                        if value is not None:
-                            n += 1
-                            low = value if low is None else min(low, value)
-                            high = value if high is None else max(high, value)
-                            summed += value
-                            last = value
                     item = {k: v for k, v in s.items() if k != "points"}
-                    item.update(samples=n, min=low, max=high, mean=summed / n if n else None, last=last)
+                    item.update(self._metric_statistics(conn, s["id"], lo, hi))
                     if s.get("temporal") == "setting":
                         item["carried_setting"] = [
                             json.loads(r[0])
@@ -179,7 +267,7 @@ class TraceStore:
                             )
                         ]
                     if points:
-                        item.update(points=selected, points_total=total, points_truncated=total > 1000)
+                        item.update(self._metric_points(conn, s["id"], lo, hi))
                     rows.append(item)
                 return page(len(series), rows)
             if kind == "cpu":

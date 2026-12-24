@@ -10,11 +10,15 @@ See [DSight](dsight.md) for input discovery, generation commands, source coverag
 and timing definitions. `--single-file` retains the embedded HTML and
 `trace-data.json.gz` format for direct `file://` viewing.
 
-## SQLite schema, version 1
+## SQLite schema, version 2
 
-`PRAGMA user_version` is **1**. This physical schema version is independent of
-the normalized JSON contract, `srtctl-trace/1`. Unsupported versions are rejected;
-rebuild from preserved inputs instead of modifying the cache in place.
+`PRAGMA user_version` is **2**. This physical schema version is independent of
+the normalized JSON contract, `srtctl-trace/1`. Version 2 adds `points.value` and
+includes it in `point_window`. Version 1 stores hold the same evidence and remain
+queryable with identical results; metric statistics decode every selected payload,
+so rebuild a large report to get the faster path. DSight releases that predate
+version 2 reject the new stores. Other versions are rejected; rebuild from
+preserved inputs instead of modifying the cache in place.
 
 | Table | Columns | Key and meaning |
 | --- | --- | --- |
@@ -22,10 +26,10 @@ rebuild from preserved inputs instead of modifying the cache in place.
 | `events` | `profile INTEGER`, `ordinal INTEGER`, `bucket INTEGER`, `start REAL`, `end REAL`, `name INTEGER`, `tid TEXT`, `source_row INTEGER` | `PRIMARY KEY (profile, ordinal) WITHOUT ROWID`. One imported NVTX interval. `ordinal` is its position in the normalized profile; `name` indexes that profile's name dictionary. `tid` preserves the global thread ID as text; `source_row` retains the original export row ID. |
 | `durations` | `profile INTEGER`, `bucket INTEGER`, `maximum REAL` | `PRIMARY KEY (profile, bucket) WITHOUT ROWID`. Maximum observed interval duration in each duration class. Derived from `events`; no extra evidence is inferred. |
 | `samples` | `profile INTEGER`, `ordinal INTEGER`, `time REAL`, `payload TEXT` | `PRIMARY KEY (profile, ordinal) WITHOUT ROWID`. CPU sample as JSON `[time, global_tid, stack_index, source_row]`; the stack and symbol dictionaries are in the profile's catalog entry. |
-| `points` | `series INTEGER`, `ordinal INTEGER`, `time REAL`, `payload TEXT` | `PRIMARY KEY (series, ordinal) WITHOUT ROWID`. Metric point as JSON `[time, value, source_id, source_row]`. Series identity, labels, units, sample/setting semantics and configuration evidence remain in the catalog. Null values and duplicate-timestamp evidence are preserved. |
+| `points` | `series INTEGER`, `ordinal INTEGER`, `time REAL`, `value REAL`, `payload TEXT` | `PRIMARY KEY (series, ordinal) WITHOUT ROWID`. Metric point as JSON `[time, value, source_id, source_row]`. The `value` column is a derived copy for SQL aggregation. It is NULL when the payload value is null, and also when it is an integer beyond ±2^53, which a double could round; `payload` is authoritative. Series identity, labels, units, sample/setting semantics and configuration evidence remain in the catalog. Null values and duplicate-timestamp evidence are preserved. |
 
 Indexes are `event_window(profile, bucket, start)`,
-`sample_window(profile, time)` and `point_window(series, time)`. Profile and series
+`sample_window(profile, time)` and `point_window(series, time, value)`. Profile and series
 IDs refer to their catalog entries; `ordinal` is a zero-based array position,
 not a source row ID. Source IDs refer to the catalog's source inventory. NVTX
 source identity comes from the profile's `evidence_source`.
@@ -86,7 +90,7 @@ It is read-only and does not build reports or start profiling.
 | --- | --- |
 | `nsys` | Indexed interval overlap; `profile`, `worker`, recorded `rank`, case-insensitive name substring. Returns exact total, bounded rows, provenance and `partial` when any selected profile was truncated at import. |
 | `cpu` | Indexed inclusive sample window; `profile`, `worker`, recorded `rank`. Aggregates inclusive symbol hits, counting a symbol once per sample; returns `total_samples` and sorted hotspots. |
-| `metrics` | Indexed inclusive point window for selected series; `worker`, recorded `rank`, exact metric `name`. Streams aggregate statistics and optionally returns raw points. |
+| `metrics` | Indexed inclusive point window for selected series; `worker`, recorded `rank`, exact metric `name`. Aggregates statistics in SQL and optionally returns raw points. Windows containing integers beyond ±2^53 are aggregated from payloads with exact integer arithmetic. |
 | `profiles` | Catalog metadata and imported counts; `profile`, `worker`, recorded `rank`. |
 | `summary`, `requests`, `request`, `lifecycle`, `iterations`, `server_spans`, `sources` | Existing catalog queries. Request filters include `session`, `agent`, `worker`, `search`, `min_ttft_ms`; `request` and `lifecycle` require `request_id`. These collections have not been moved into relational tables. |
 
@@ -119,7 +123,8 @@ interval indexing, source references, validation and response compatibility.
 `index.html` embeds UI assets plus compressed catalog metadata, a 512-bin NVTX
 density overview per profile, and indexes of exact detail shards. Each shard has
 at most 8,192 rows and targets at most 512 KiB of decoded JSON (a single oversized
-row is kept intact). Names are the SHA-256 of compressed content. Descriptors
+row is kept intact). Shards and embedded payloads use gzip level 1, which builds
+faster and is slightly larger than the default. Names are the SHA-256 of compressed content. Descriptors
 retain compressed/decoded byte sizes, both hashes, row count and
 `[min_start, min_end, max_start, max_end]`. Point bounds repeat their timestamps.
 

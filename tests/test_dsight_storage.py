@@ -5,12 +5,14 @@
 
 import copy
 import gzip
+import hashlib
 import json
 import sqlite3
 
 import pytest
 from test_dsight import CLIENT, write_run
 
+from srtctl.dsight import storage
 from srtctl.dsight.build import build_dashboard, write_dashboard
 from srtctl.dsight.bundle import MAX_CHUNK_BYTES, write_details
 from srtctl.dsight.importer import Importer
@@ -175,3 +177,110 @@ def test_details_do_not_inflate_initial_html(dataset, tmp_path):
     # Six input rows become 60,000, but the initial document grows only by the
     # compressed shard catalog and density bins, not the event payload.
     assert Path(large["html"]).stat().st_size < Path(small["html"]).stat().st_size + 20000
+
+
+def _decoded_statistics(series, lo, hi):
+    """Independent oracle: decode every selected point, as version 1 queries did."""
+    selected = [p for p in series["points"] if lo <= p[0] <= hi]
+    values = [p[1] for p in selected if p[1] is not None]
+    prior = [p for p in series["points"] if p[0] < lo]
+    return {
+        "samples": len(values),
+        "min": min(values, default=None),
+        "max": max(values, default=None),
+        "mean": sum(values) / len(values) if values else None,
+        "last": values[-1] if values else None,
+        "points": selected[:1000],
+        "points_total": len(selected),
+        "points_truncated": len(selected) > 1000,
+        "carried_setting": [p for p in prior if p[0] == prior[-1][0]],
+    }
+
+
+def _as_version_1(path):
+    with sqlite3.connect(path) as conn:
+        conn.executescript("""
+            DROP INDEX point_window;
+            ALTER TABLE points DROP COLUMN value;
+            CREATE INDEX point_window ON points (series,time);
+            PRAGMA user_version=1;
+        """)
+
+
+METRIC_VALUES = {
+    "floats": [0.1 * i - 60.0 for i in range(1500)],
+    "integers": [(i * 7919) % 1013 - 500 for i in range(1500)],
+    "nulls": [None if i % 3 else i / 7 for i in range(1500)],
+    "all_null": [None] * 1500,
+    "large_integers": [2**53 + 1 + i if i % 2 else i for i in range(1500)],
+    "uint64": [2**64 - 1 - i for i in range(1500)],
+    "large_negative_and_null": [None, -(2**53) - 1, 3, -(2**60) - 1, 0.5] * 300,
+    "exact_limit": [2**53, -(2**53), 0] * 500,
+    "signed_zero": [0.0, -0.0, 0] * 500,
+}
+
+
+@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("values", METRIC_VALUES.values(), ids=METRIC_VALUES)
+@pytest.mark.parametrize(
+    "window",
+    [(0, 10), (2.0, 7.0), (4.999, 5.0), (3.0001, 3.0002), (9.9, 10)],
+    ids=["full", "inclusive", "narrow", "empty", "tail"],
+)
+def test_metric_statistics_match_decoding_every_point(dataset, tmp_path, version, values, window):
+    data, _ = dataset
+    # Two points per timestamp, so settings carry conflicting values.
+    points = [[(i // 2) / 75, value, 0, i] for i, value in enumerate(values)]
+    data["metrics"] = [{**data["metrics"][0], "id": 0, "temporal": "setting", "points": points}]
+    path = tmp_path / "metrics.sqlite"
+    write_store(data, path)
+    if version == 1:
+        _as_version_1(path)
+    start, end = window
+    actual = TraceDataset.from_path(path).query("metrics", start=start, end=end, points=True)["items"][0]
+    expected = _decoded_statistics(data["metrics"][0], start, end)
+    mean = expected.pop("mean")
+    # Compared as JSON: an integer must not come back as an equal float.
+    assert json.dumps({key: actual[key] for key in expected}) == json.dumps(expected)
+    assert actual["mean"] == (None if mean is None else pytest.approx(mean, rel=1e-14, abs=1e-12))
+
+
+def test_exact_integer_mean_is_not_rounded_through_doubles(dataset, tmp_path):
+    data, _ = dataset
+    values = [2**60, 1, -(2**60), 2]
+    data["metrics"][0]["points"] = [[i, value, 0, i] for i, value in enumerate(values)]
+    path = tmp_path / "exact.sqlite"
+    write_store(data, path)
+    assert TraceDataset.from_path(path).query("metrics")["items"][0]["mean"] == 3 / 4
+
+
+def test_metric_query_decodes_only_the_returned_rows(dataset, tmp_path, monkeypatch):
+    data, _ = dataset
+    data["metrics"] = [
+        {**data["metrics"][0], "id": 0, "temporal": None, "points": [[i / 1000, i, 0, i] for i in range(10_000)]}
+    ]
+    path = tmp_path / "large.sqlite"
+    write_store(data, path)
+    indexed = TraceDataset.from_path(path)
+    decoded = []
+    loads = json.loads
+    monkeypatch.setattr(storage.json, "loads", lambda text: decoded.append(text) or loads(text))
+    assert indexed.query("metrics")["items"][0]["samples"] == 10_000
+    assert len(decoded) == 3  # min, max and last
+    decoded.clear()
+    item = indexed.query("metrics", points=True)["items"][0]
+    assert (len(item["points"]), item["points_total"], item["points_truncated"]) == (1000, 10_000, True)
+    assert len(decoded) == 1003
+
+
+def test_details_from_the_store_are_identical_to_encoding_the_points_again(dataset, tmp_path):
+    data, _ = dataset
+    data["metrics"][0]["points"] = [[i / 2000, 2**64 - i if i % 5 else None, 0, i] for i in range(20_000)]
+    path = tmp_path / "details.sqlite"
+    write_store(data, path)
+    encoded, reused = tmp_path / "encoded", tmp_path / "reused"
+    assert write_details(data, encoded) == write_details(data, reused, path)
+    shards = {p.name: p.read_bytes() for p in encoded.iterdir()}
+    assert shards == {p.name: p.read_bytes() for p in reused.iterdir()}
+    for name, raw in shards.items():
+        assert hashlib.sha256(raw).hexdigest() + ".json.gz" == name

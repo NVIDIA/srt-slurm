@@ -11,7 +11,8 @@ The design is a periodic idempotent rescan -- each poll re-runs the same
 ``discover_run`` / ``build_concurrency_report`` code the terminal report uses,
 and writes out any case that is complete and not yet emitted. That makes it
 benchmark-agnostic by construction: whatever the terminal report can discover,
-this discovers.
+this discovers. Only the sample CSVs are not re-read: ``SampleTail`` feeds each
+poll's new rows to the same accumulators the terminal report loads through.
 
 The "idempotent" guarantee above is per-process only: the co-located
 ``power_energy_c<N>.json`` file is overwrite-idempotent, but
@@ -23,26 +24,32 @@ keeping the row with the latest ``emitted_at_unix``.
 
 from __future__ import annotations
 
+import csv
 import io
 import json
 import logging
+import os
 import threading
 import time
+from collections.abc import Callable, Sequence
+from functools import partial
 from pathlib import Path
+from typing import BinaryIO, Generic, TypeVar
 
 from srtctl.analysis.power_energy_report import (
     ConcurrencyReport,
     ConcurrencyWindow,
+    CpuSampleAccumulator,
     CpuSamples,
+    GpuSampleAccumulator,
     GpuSamples,
     PowerReportError,
     RunPaths,
+    SampleAccumulator,
     aiperf_window,
     build_concurrency_report,
     discover_run,
-    load_cpu_samples_from,
     load_gpu_roles,
-    load_gpu_samples_from,
     report_to_dict,
     sa_bench_window,
 )
@@ -51,22 +58,76 @@ from srtctl.core.power.contract import MAX_SAMPLE_GAP_SECONDS, atomic_write_json
 logger = logging.getLogger(__name__)
 
 
-def read_csv_tolerantly(path: Path) -> io.StringIO:
-    """Read a CSV that another thread may be appending to, dropping a torn tail.
+S = TypeVar("S")
+
+
+class SampleTail(Generic[S]):
+    """Follows a CSV another thread is appending to, parsing each row once.
 
     The power collectors flush ``samples.csv`` every cycle, so a read taken
-    mid-run can land between a row's bytes. Anything after the last newline is
-    discarded; a file with no newline at all yields an empty stream, which the
-    sample loaders turn into empty series. ``IncrementalPowerEmitter`` treats a
-    discovered-but-empty sample series as not-ready-yet (see its emptiness
+    mid-run can land between a row's bytes. Only bytes up to the last newline
+    are consumed; a torn tail stays in the file and is read again, completed,
+    on a later poll. A file with no complete row yields empty series, which
+    ``IncrementalPowerEmitter`` treats as not-ready-yet (see its emptiness
     guard) rather than relying on the integrator to reject it, since an empty
     series integrates to zero rather than raising.
+
+    The file is reloaded from the start when it is no longer an extension of
+    what was consumed. Inode and size alone cannot tell: filesystems reuse
+    inodes, and a file rewritten in place may already have outgrown the old
+    offset. The header and the last consumed row are therefore compared too.
     """
-    text = path.read_text(encoding="utf-8", errors="replace")
-    if not text.endswith("\n"):
-        cut = text.rfind("\n")
-        text = text[: cut + 1] if cut >= 0 else ""
-    return io.StringIO(text)
+
+    def __init__(self, path: Path, new_accumulator: Callable[[], SampleAccumulator[S]]) -> None:
+        self.path = path
+        self._new_accumulator = new_accumulator
+        self._restart()
+
+    def _restart(self) -> None:
+        self._accumulator = self._new_accumulator()
+        self._file: tuple[int, int] | None = None
+        self._offset = 0  # just past the last consumed newline
+        self._header = b""
+        self._fieldnames: Sequence[str] | None = None
+        self._last_row = b""
+
+    def poll(self) -> S:
+        """Consume newly completed rows and return every sample read so far."""
+        with self.path.open("rb") as handle:
+            stat = os.fstat(handle.fileno())
+            file = (stat.st_dev, stat.st_ino)
+            if self._offset and not (file == self._file and self._extends(handle, stat.st_size)):
+                logger.debug("Incremental power: %s was replaced or rewritten; reloading it", self.path)
+                self._restart()
+            handle.seek(self._offset)
+            appended = handle.read()
+        rows = appended[: appended.rfind(b"\n") + 1]
+        if rows:
+            try:
+                self._consume(rows)
+            except BaseException:
+                # Part of the batch may be in the accumulator; consuming it
+                # again on the next poll would count those rows twice.
+                self._restart()
+                raise
+            self._file = file
+        return self._accumulator.samples()
+
+    def _extends(self, handle: BinaryIO, size: int) -> bool:
+        if size < self._offset or handle.read(len(self._header)) != self._header:
+            return False
+        handle.seek(self._offset - len(self._last_row))
+        return handle.read(len(self._last_row)) == self._last_row
+
+    def _consume(self, rows: bytes) -> None:
+        # Decoded like Path.read_text: universal newlines, undecodable bytes replaced.
+        text = io.TextIOWrapper(io.BytesIO(rows), encoding="utf-8", errors="replace")
+        reader = csv.DictReader(text, fieldnames=self._fieldnames)
+        self._accumulator.add(reader)
+        self._fieldnames = reader.fieldnames
+        self._header = self._header or rows[: rows.index(b"\n") + 1]
+        self._last_row = rows[rows.rfind(b"\n", 0, -1) + 1 :]
+        self._offset += len(rows)
 
 
 INDEX_FILENAME = "power_energy_report.jsonl"
@@ -132,8 +193,11 @@ class IncrementalPowerEmitter:
         # Cases that can never become integrable -- e.g. the collector died
         # before the window closed, so the end-gap never shrinks. Tracked the
         # same way as ``_emitted`` so they are excluded from ``pending`` on
-        # every later tick instead of re-parsing the full samples.csv forever.
+        # every later tick instead of being rebuilt against the samples forever.
         self._dead: set[Path] = set()
+        self._cpu_tail: SampleTail[CpuSamples] | None = None
+        self._gpu_tail: SampleTail[GpuSamples] | None = None
+        self._gpu_roles: dict[tuple[str, int], set[str]] | None = None
 
     @property
     def index_path(self) -> Path:
@@ -226,14 +290,21 @@ class IncrementalPowerEmitter:
         """
         cpu_samples = None
         if paths.cpu_samples_csv is not None:
-            cpu_samples = load_cpu_samples_from(read_csv_tolerantly(paths.cpu_samples_csv))
+            if self._cpu_tail is None or self._cpu_tail.path != paths.cpu_samples_csv:
+                self._cpu_tail = SampleTail(paths.cpu_samples_csv, CpuSampleAccumulator)
+            cpu_samples = self._cpu_tail.poll()
             if not cpu_samples.per_socket and not cpu_samples.per_node:
                 raise PowerReportError(f"no CPU power samples yet in {paths.cpu_samples_csv}")
 
         gpu_samples = None
         if paths.gpu_samples_csv is not None:
             roles = load_gpu_roles(paths.gpu_manifest) if paths.gpu_manifest else None
-            gpu_samples = load_gpu_samples_from(read_csv_tolerantly(paths.gpu_samples_csv), roles)
+            # Roles decide which rows count toward node and role totals, so a
+            # manifest that appears or changes mid-run invalidates earlier rows.
+            if self._gpu_tail is None or self._gpu_tail.path != paths.gpu_samples_csv or self._gpu_roles != roles:
+                self._gpu_tail = SampleTail(paths.gpu_samples_csv, partial(GpuSampleAccumulator, roles))
+                self._gpu_roles = roles
+            gpu_samples = self._gpu_tail.poll()
             if not gpu_samples.per_device and not gpu_samples.per_node:
                 raise PowerReportError(f"no GPU power samples yet in {paths.gpu_samples_csv}")
 

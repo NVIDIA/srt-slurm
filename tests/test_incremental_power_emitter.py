@@ -283,3 +283,57 @@ def test_matches_the_terminal_report_for_the_same_case(tmp_path):
 
     for key in terminal:
         assert incremental[key] == terminal[key], key
+
+
+def _assert_matches_terminal_report(log_dir):
+    from srtctl.analysis.power_energy_report import build_reports, report_to_dict
+
+    for report in build_reports(log_dir):
+        terminal = json.loads(json.dumps(report_to_dict(report)))
+        path = log_dir / "sa-bench_isl_128_osl_128" / f"power_energy_c{terminal['concurrency']}.json"
+        incremental = json.loads(path.read_text())
+        assert {key: incremental[key] for key in terminal} == terminal
+
+
+def test_samples_appended_across_polls_match_the_terminal_report(tmp_path):
+    """Appends end mid-row, and both cases must equal a one-pass load of the final file."""
+    log_dir = _make_sa_bench_log_dir(
+        tmp_path, sample_times=(999.5, 1002.0), cases=((4, 1000.0, 1010.0), (8, 1015.0, 1025.0))
+    )
+    samples = log_dir / "power" / "samples.csv"
+    emitter = IncrementalPowerEmitter(log_dir)
+    assert emitter.poll() == ()
+
+    # A case is emitted once any sample is within MAX_SAMPLE_GAP_SECONDS of its
+    # end, so the last sample before each end is kept further away than that.
+    rest = _gpu_rows((1005.0, 1006.5, 1010.5, 1013.0, 1015.5, 1018.0, 1021.5, 1025.5))
+    emitted = []
+    for start in range(0, len(rest), 50):
+        with samples.open("a") as handle:
+            handle.write(rest[start : start + 50])
+        emitted.extend(emitter.poll())
+
+    assert emitted == [4, 8]
+    _assert_matches_terminal_report(log_dir)
+
+
+def test_a_manifest_appearing_mid_run_reattributes_earlier_samples(tmp_path):
+    """Node totals count only assigned GPUs, so samples read before the manifest must be re-read."""
+    log_dir = _make_sa_bench_log_dir(tmp_path, sample_times=(999.5, 1002.0))
+    samples = log_dir / "power" / "samples.csv"
+
+    def rows(timestamps):
+        return "".join(f"1,{t},0,node-a,{gpu},GPU-{gpu},100.0\n" for t in timestamps for gpu in (0, 1))
+
+    samples.write_text(GPU_HEADER + rows((999.5, 1002.0)))
+    emitter = IncrementalPowerEmitter(log_dir)
+    assert emitter.poll() == ()
+
+    device = {"hostname": "node-a", "gpu_index": 0, "assignments": [{"worker_role": "decode"}]}
+    (log_dir / "power" / "manifest.json").write_text(json.dumps({"expected_devices": [device]}))
+    with samples.open("a") as handle:
+        handle.write(rows((1005.0, 1008.0, 1010.5)))
+    assert emitter.poll() == (4,)
+    _assert_matches_terminal_report(log_dir)
+    payload = json.loads((log_dir / "sa-bench_isl_128_osl_128" / "power_energy_c4.json").read_text())
+    assert payload["gpu_total_joules"] == 100.0 * 11.0

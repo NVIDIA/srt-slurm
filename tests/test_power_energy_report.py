@@ -716,6 +716,49 @@ def test_windowed_utilization_returns_none_without_coverage() -> None:
     assert windowed_utilization("label", "sm_active", times, values, start=0.0, end=1.0) is None
 
 
+@pytest.mark.parametrize(
+    "times",
+    [[], [2.0], [0.0, 1.0, 2.0, 3.0, 4.0], [1.0, 1.0, 1.5, 3.0, 3.0, 3.0]],
+    ids=["empty", "single", "regular", "duplicate-boundaries"],
+)
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [(1.0, 3.0), (2.0, 2.0), (1.0, 1.0), (1.1, 1.4), (-5.0, -1.0), (5.0, 9.0), (-1.0, 9.0), (3.0, 1.0)],
+)
+def test_windowed_utilization_selects_the_same_samples_as_a_boolean_mask(
+    times: list[float], start: float, end: float
+) -> None:
+    series = np.array(times, dtype=float)
+    values = np.arange(len(times), dtype=float) * 0.3
+    inside = values[(series >= start) & (series <= end)]
+
+    summary = windowed_utilization("label", "sm_active", series, values, start, end)
+
+    if len(inside) == 0:
+        assert summary is None
+    else:
+        assert summary is not None
+        assert (summary.mean, summary.max, summary.samples) == (inside.mean(), inside.max(), len(inside))
+
+
+def test_loaders_sort_out_of_order_rows_before_windowing(tmp_path: Path) -> None:
+    path = tmp_path / "samples.csv"
+    path.write_text(
+        "timestamp_unix,hostname,gpu_index,power_w,gpu_util_pct\n"
+        "3.0,n,0,30,33\n1.0,n,0,10,11\n2.0,n,0,20,22\n1.0,n,0,15,12\n"
+    )
+
+    samples = load_gpu_samples(path, None)
+
+    times, watts = samples.per_device[("n", 0)]
+    assert times.tolist() == [1.0, 1.0, 2.0, 3.0]
+    assert watts.tolist() == [10.0, 15.0, 20.0, 30.0]
+    times, percent = samples.per_device_utilization[("n", 0)]["gpu_util_pct"]
+    summary = windowed_utilization("label", "gpu_util_pct", times, percent, 1.0, 2.0)
+    assert summary is not None
+    assert (summary.samples, summary.max) == (3, 22.0)
+
+
 def test_discover_run_accepts_host_collector_cpu_power_directory(tmp_path: Path) -> None:
     log_dir = tmp_path / "logs"
     (log_dir / "cpu_power" / "nodes").mkdir(parents=True)
