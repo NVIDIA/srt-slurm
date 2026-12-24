@@ -297,6 +297,7 @@ class TestPreflightConfigVariants:
             cluster_config={
                 "model_paths": {"qwen32b": str(model_dir)},
                 "containers": {"sglang-latest": str(container_file)},
+                "default_telemetry": False,  # these tests are about aliases, not the power default
             },
         )
 
@@ -321,7 +322,7 @@ class TestPreflightConfigVariants:
                 "resources": {"gpu_type": "gb200", "gpus_per_node": 4},
                 "roles": {"prefill": {"nodes": 1}, "decode": {"nodes": 1}},
             },
-            cluster_config={"containers": {"sglang-latest": str(container_file)}},
+            cluster_config={"containers": {"sglang-latest": str(container_file)}, "default_telemetry": False},
         )
 
         assert results[0].ok is False
@@ -372,7 +373,10 @@ class TestPreflightConfigVariants:
                 "resources": {"gpu_type": "b300", "gpus_per_node": 8},
                 "roles": {"agg": {"nodes": 1, "workers": 1, "gpus": 4}},
             },
-            cluster_config={"containers": {"dynamo-sglang": "lmsysorg/sglang:nightly-dev-cu13-20260901"}},
+            cluster_config={
+                "containers": {"dynamo-sglang": "lmsysorg/sglang:nightly-dev-cu13-20260901"},
+                "default_telemetry": False,
+            },
         )
 
         assert results[0].ok is True
@@ -498,6 +502,7 @@ class TestPreflightConfigVariants:
                     "dcgm-exporter": str(dcgm_file),
                     "node-exporter": str(node_file),
                 },
+                "default_telemetry": False,
             },
         )
 

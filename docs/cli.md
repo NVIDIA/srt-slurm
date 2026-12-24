@@ -368,13 +368,18 @@ submit.
 The script is self-contained: `apply` copies the recipe into `outputs/<job_id>/` *after*
 sbatch hands back the id, which no one does for a rendered script, so the rendered script
 copies its recipe from `--to <dir>` into its own output directory at job start. `--to <dir>`
-receives `sbatch_script.sh`, `config.yaml` (the recipe as given), `config_<variant>.yaml`
-for an override variant, the git-state snapshot of any mounted checkouts, and
+receives `sbatch_script.sh`, `config.yaml` (the recipe as given), the runtime config the
+job runs (`config_<variant>.yaml` for an override variant, `config_resolved.yaml` for a
+recipe that left power telemetry to the [power telemetry default](power-telemetry.md#power-telemetry-default),
+decided on the rendering host), the git-state snapshot of any mounted checkouts, and
 `render.json`: what the launcher needs to know about the job before it exists —
 `total_nodes`, `frontend_node_index` and `client_node_index` (positions in the
 allocation's `scontrol show hostnames` order, computed with the orchestrator's own
 node-carving rules; `null` for heterogeneous jobs), `frontend_port`, `served_model_name`,
-`benchmark_type`. It also receives `launch_plan.yaml`: every process the job will launch,
+`benchmark_type`, and `power_default` (the power default decision). A re-render deletes
+the runtime configs an earlier render left in the directory, since the job copies every
+`*.yaml` there; only `config_*.yaml` files that start with srtctl's
+`# Written by srtctl at submit.` line are deleted, so your own files there are kept. It also receives `launch_plan.yaml`: every process the job will launch,
 with its node, GPUs, command, environment, container paths and ports (see
 [Launch Plan](launch-plan.md); none for a heterogeneous job). The directory must stay in
 place until the job has started.

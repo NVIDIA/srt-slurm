@@ -84,6 +84,7 @@ _RUNTIME_ONLY_REASON_CODES = frozenset(
     {
         Reason.EXPORTER_STARTUP_TIMEOUT,
         Reason.EXPORTER_LAUNCH_FAILED,
+        Reason.EXPORTER_IMAGE_MISSING,
         Reason.EXPORTER_EXITED,
         Reason.ENDPOINT_TIMEOUT,
         Reason.ENDPOINT_HTTP_ERROR,
@@ -107,6 +108,7 @@ _RUNTIME_ONLY_REASON_CODES = frozenset(
 _UNRECOVERABLE_STARTUP_REASON_CODES = frozenset(
     {
         Reason.EXPORTER_LAUNCH_FAILED,
+        Reason.EXPORTER_IMAGE_MISSING,
         Reason.ENDPOINT_RESOLUTION_FAILED,
     }
 )

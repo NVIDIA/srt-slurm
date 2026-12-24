@@ -1802,6 +1802,23 @@ class TestNvSwitchCollector:
         assert "node-b: 0 rows, 0 failed scrapes, 2 scrapes without switch rows" in caplog.text
         assert "node-c: 0 rows, 2 failed scrapes, 0 scrapes without switch rows" in caplog.text
         assert "node-d: no rows, its address did not resolve" in caplog.text
+        # A node without switch power is a warning: the leg is on for every GPU type by default.
+        assert {record.levelno for record in caplog.records} == {logging.WARNING}
+        assert len(caplog.records) == 4
+
+    def test_finalize_warns_only_for_the_nodes_without_switch_rows(self, tmp_path, exporters, caplog):
+        with_switches = exporters(_switches("NVIDIA B300", 'VDD{nvswitch="nvswitch0"} 289'))
+        no_switches = exporters(_switches("NVIDIA B300"))
+        collector = _switch_collector(tmp_path, ("node-a", with_switches.url), ("node-b", no_switches.url))
+
+        collector.collect_once()
+        with caplog.at_level(logging.INFO, logger="srtctl.core.power.nvswitch_session"):
+            collector.stop_and_finalize()
+
+        levels = {record.getMessage().split(":")[0]: record.levelno for record in caplog.records}
+        assert levels == {"NVSwitch power on node-a": logging.INFO, "NVSwitch power on node-b": logging.WARNING}
+        assert "node-a: 1 rows, 0 failed scrapes, 0 scrapes without switch rows" in caplog.text
+        assert "node-b: 0 rows, 0 failed scrapes, 1 scrapes without switch rows" in caplog.text
 
     def test_finalize_names_a_collector_that_never_started(self, tmp_path, caplog):
         # The telemetry stage skips start() when the exporter launch fails, so no address was looked up.
@@ -1823,6 +1840,7 @@ class TestNvSwitchCollector:
         for node in ("node-a", "node-b"):
             assert f"NVSwitch power on {node}: no rows, collection never started" in caplog.text
         assert "did not resolve" not in caplog.text
+        assert [record.levelno for record in caplog.records] == [logging.WARNING] * 2
 
     def test_finalize_blames_the_address_when_a_started_collector_resolved_no_node(self, tmp_path, caplog):
         # Started, but no address resolved: the endpoint list is empty, not missing.
@@ -1834,6 +1852,7 @@ class TestNvSwitchCollector:
         for node in ("node-a", "node-b"):
             assert f"NVSwitch power on {node}: no rows, its address did not resolve" in caplog.text
         assert "never started" not in caplog.text
+        assert [record.levelno for record in caplog.records] == [logging.WARNING] * 2
 
     def test_a_switch_reading_zero_keeps_its_place_among_repeated_labels(self, tmp_path, exporters):
         b300 = exporters(_switches("NVIDIA B300", 'VDD{nvswitch="nvswitch0"} 289', 'VDD{nvswitch="nvswitch0"} 295'))

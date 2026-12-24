@@ -526,6 +526,7 @@ def run_mock_sweep(
     from srtctl.core.config import load_config
     from srtctl.core.event_log import EventLog
     from srtctl.core.failure_log import FailureLog
+    from srtctl.core.power_default import decide_power_default
     from srtctl.core.runtime import RuntimeContext
 
     opts = options or MockOptions()
@@ -540,7 +541,9 @@ def run_mock_sweep(
 
     try:
         with mock_infrastructure(options=opts, output_dir=output_dir) as sink:
-            config = load_config(config_path)
+            # A raw recipe run here (not the runtime config `srtctl apply` writes) gets the submit
+            # host's power telemetry default checks as apply would; a recipe's own block is returned as is.
+            config, _decision = decide_power_default(load_config(config_path), preflight=True)
             runtime = RuntimeContext.from_config(config, job_id=job_id)
             if runtime.log_spool_dir is not None:
                 # Keep the orchestrator node's local disk inside output_dir; the snapshots print it back as the real path.
@@ -552,7 +555,12 @@ def run_mock_sweep(
             events = EventLog(failures)
             events.configure(config.reporting)
             orchestrator = SweepOrchestrator(
-                config=config, runtime=runtime, serve_only=opts.serve_only, failures=failures, events=events
+                config=config,
+                runtime=runtime,
+                serve_only=opts.serve_only,
+                failures=failures,
+                events=events,
+                config_path=config_path,
             )
             if opts.on_orchestrator is not None:
                 opts.on_orchestrator(orchestrator)

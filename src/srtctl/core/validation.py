@@ -102,6 +102,29 @@ def _check_path(path_str: str, *, expect: str) -> tuple[bool, str]:
     return True, f"exists: {path}"
 
 
+def unavailable_local_container(image: str) -> bool:
+    """A local container path (not a registry URI) that is not a file on this host.
+
+    Preflight reports such a telemetry image; the power telemetry default fails the submit on
+    it when preflight is on (``core/power_default.py``), so the two agree.
+    """
+    if not image or _is_registry_uri(image):
+        return False
+    ok, _ = _check_path(_expand_path(image), expect="file")
+    return not ok
+
+
+def local_container_file_missing(image: str) -> bool:
+    """A container image srun reads as a file (``/...`` or ``./...``) that is not a file on this node.
+
+    The runtime's classification (``runtime.resolve_container_image``): any other value is
+    handed to ``srun --container-image`` as an image name. The telemetry stage checks it on
+    the node that launches the exporter.
+    """
+    expanded = os.path.expandvars(image or "")
+    return expanded.startswith(("/", "./")) and not Path(expanded).is_file()
+
+
 def _preflight_model(
     raw_config: dict[str, Any],
     resolved_config: dict[str, Any],
@@ -325,11 +348,7 @@ def _preflight_telemetry(
             for key in path:
                 resolved_value = (resolved_value or {}).get(key) if isinstance(resolved_value, dict) else None
                 raw_value = (raw_value or {}).get(key) if isinstance(raw_value, dict) else None
-            if not resolved_value or _is_registry_uri(str(resolved_value)):
-                continue
-
-            ok, _ = _check_path(_expand_path(resolved_value), expect="file")
-            if ok:
+            if not unavailable_local_container(str(resolved_value or "")):
                 continue
 
             if raw_value in aliases:
@@ -474,18 +493,31 @@ def preflight_config_variants(
     *,
     cluster_config: dict[str, Any] | None = None,
     selector: str | None = None,
+    decided: SrtConfig | None = None,
 ) -> list[PreflightResult]:
+    """Check each variant's model, containers, topology and telemetry images on this host.
+
+    Telemetry is checked as the power telemetry default decided it: ``decided`` is the config
+    ``srtctl apply`` already decided for this one-variant recipe; without it each variant is
+    decided here (``decide_power_default``). A default that cannot run fails that variant like
+    any other rule the recipe breaks.
+    """
     active_cluster_config = cluster_config
     variants = (
         generate_override_configs(raw_config, selector=selector) if "base" in raw_config else [("base", raw_config)]
     )
-    from srtctl.core.schema import SrtConfig
+    if decided is not None and len(variants) != 1:
+        raise ValueError("a decided config only describes a recipe with exactly one variant")
+    from srtctl.core.power_default import decide_power_default
+    from srtctl.core.schema import SrtConfig, TelemetryConfig
 
     results: list[PreflightResult] = []
     for suffix, variant in variants:
         try:
             resolved = resolve_config_with_defaults(variant, active_cluster_config)
-            SrtConfig.Schema().load(resolved)
+            # Image paths are this function's own findings (_preflight_telemetry below), so the
+            # decision checks everything but them here.
+            loaded = decided or decide_power_default(SrtConfig.Schema().load(resolved), preflight=False)[0]
         except (TypeError, ValueError, MarshmallowValidationError) as exc:
             # A pre-2.0 layout, a malformed block, or any rule the schema enforces is a
             # finding for this variant, not a crash of the whole preflight.
@@ -507,7 +539,10 @@ def preflight_config_variants(
         topology_issues = validate_topology(
             resolved.get("roles"), service_nodes=_declared_service_nodes(resolved.get("services"))
         )
-        telemetry_issues = _preflight_telemetry(variant, resolved, active_cluster_config)
+        # Telemetry as the load decided it: a power telemetry default it turned off, or a GPU leg
+        # it dropped, has no image to check (the resolved dict still holds the default as added).
+        decided_resolved = {**resolved, "telemetry": TelemetryConfig.Schema().dump(loaded.telemetry)}
+        telemetry_issues = _preflight_telemetry(variant, decided_resolved, active_cluster_config)
         issues = [*model_issues, *container_issues, *topology_issues, *telemetry_issues]
         results.append(
             PreflightResult(

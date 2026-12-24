@@ -743,10 +743,17 @@ class ClusterConfig:
     # First port of a per-process port block, by port kind, for clusters whose nodes already run a
     # service on the default (e.g. `{kv_events: 3100}`). Kinds and rules: docs/cluster-config.md.
     port_bases: dict[str, int] | None = None
-    # Recipe exporter settings win. Explicit null disables the GPU default only.
+    # Recipe exporter settings win. Explicit null disables the GPU default only. For the power
+    # telemetry default (docs/power-telemetry.md): unset keeps the table row's GPU exporter, an
+    # exporter here replaces it, and null turns GPU power off.
     default_gpu_exporter: "TelemetryExporterConfig | None" = field(default_factory=lambda: DEFAULT_DCGM_EXPORTER)
     # NVSwitch power exporter for recipes that enable telemetry without `telemetry.nvswitch_exporter`.
+    # For the power telemetry default (docs/power-telemetry.md): unset keeps the table row's NVSwitch
+    # exporter, an exporter here replaces it, and null turns NVSwitch power off.
     default_nvswitch_exporter: "TelemetryExporterConfig | None" = None
+    # Power telemetry default table (docs/power-telemetry.md). Unset: configs/telemetry-defaults.yaml in
+    # the srtctl checkout. A path: that table instead (it replaces the shipped one). `off`/false: no default.
+    default_telemetry: str | bool | None = None
     # Emit `#SBATCH --gpus-per-node`. Set false on clusters that reject or ignore it.
     use_gpus_per_node_directive: bool = True
     # Emit `#SBATCH --segment` so the allocation stays inside one topology segment (NVL72 domain).
@@ -2139,6 +2146,16 @@ class TelemetryExporterConfig:
 # host-level exporters there. Air-gapped or version-pinning clusters override
 # the image through the srtslurm.yaml ``containers:`` alias map, which already
 # resolves these fields.
+#
+# This is one of two GPU exporter images srtctl ships, on purpose. It stays the
+# ``ClusterConfig.default_gpu_exporter`` fallback, so the Tachometer and a recipe's
+# own ``telemetry.enabled: true`` block inherit what they did before the power
+# telemetry default existed. The newer image is data, in the rows of
+# configs/telemetry-defaults.yaml, and only a block the default fills takes it
+# (``fill_telemetry_default`` in core/config.py; ``ClusterSettings.written_keys``
+# tells an srtslurm.yaml that left ``default_gpu_exporter`` out from this fallback).
+# Changing the pin here changes every Tachometer run and every recipe-enabled
+# telemetry block; it does not change the power telemetry default.
 DEFAULT_DCGM_EXPORTER = TelemetryExporterConfig(
     container_image="nvcr.io#nvidia/k8s/dcgm-exporter:3.3.9-3.6.1-ubuntu22.04",
     port=9401,
@@ -2418,6 +2435,53 @@ class CpuPowerConfig:
 
 CpuPowerExporterSource = Literal["auto", "acpi", "dcgm", "rapl"]
 
+# TelemetryConfig.origin: `default` marks a block srtctl filled from the power telemetry default
+# table (core/telemetry_defaults.py, configs/telemetry-defaults.yaml). Only such a block may lose its
+# GPU leg with a warning (SrtConfig._apply_telemetry_default_gate); a recipe's own block (no origin)
+# is validated as written.
+TELEMETRY_ORIGIN_DEFAULT = "default"
+TelemetryOrigin = Literal["default"]
+# Power legs a telemetry block can run, by the exporter field that turns each on.
+TELEMETRY_LEG_FIELDS: dict[str, str] = {
+    "GPU": "dcgm_exporter",
+    "CPU": "cpu_power_exporter",
+    "NVSwitch": "nvswitch_exporter",
+}
+
+
+# What turns a default-filled block off: no leg, and `cpu_power` (which only the table row can
+# have set) back to its default, since a block that is off may not carry an enabled one.
+TELEMETRY_DEFAULT_OFF: dict[str, Any] = {
+    "enabled": False,
+    **dict.fromkeys(TELEMETRY_LEG_FIELDS.values()),
+    "cpu_power": CpuPowerConfig(),
+}
+
+# How the submitter moves or repairs the exporter of a default-filled block, per leg. The GPU and
+# NVSwitch exporters come from srtslurm.yaml or the default table row; the CPU one from the row.
+TELEMETRY_DEFAULT_LEG_FIXES: dict[str, str] = {
+    "GPU": (
+        "give the GPU exporter another port in srtslurm.yaml default_gpu_exporter "
+        "(default_gpu_exporter: null turns GPU power off)"
+    ),
+    "CPU": ("give the CPU power exporter another port in a site table (srtslurm.yaml default_telemetry: <path>)"),
+    "NVSwitch": (
+        "set srtslurm.yaml default_nvswitch_exporter to an exporter that can run there "
+        "(default_nvswitch_exporter: null turns NVSwitch power off)"
+    ),
+}
+
+
+def telemetry_default_error(problems: Sequence[tuple[str, str]]) -> str:
+    """The message a default-filled telemetry block fails with: every ``(problem, fix)``, on one line."""
+    listed = "; ".join(f"{problem} [fix: {fix}]" for problem, fix in problems)
+    return (
+        f"power telemetry default cannot run: {listed}. srtctl turns power telemetry on for this GPU type "
+        "(docs/power-telemetry.md). To keep power telemetry, apply the fix above. Only if this run must use "
+        "this configuration as is, set telemetry.enabled: false in the recipe; the run will then collect no "
+        "power data."
+    )
+
 
 @dataclass(frozen=True)
 class CpuPowerExporterConfig:
@@ -2496,8 +2560,17 @@ class TelemetryConfig:
     # DCGM exporter for NVSwitch rail power (fields 705-707), apart from `dcgm_exporter` so a
     # host hostengine restart loses only switch rows. Unset inherits the cluster default.
     nvswitch_exporter: TelemetryExporterConfig | None = None
+    # Internal: `default` marks a block srtctl filled from the power telemetry default table
+    # (docs/power-telemetry.md). GPU power is dropped from it with a warning where the recipe or
+    # cluster cannot support it. Unset: the recipe's own block, validated as written.
+    origin: TelemetryOrigin | None = None
 
     Schema: ClassVar[type[Schema]] = Schema
+
+    @property
+    def from_default(self) -> bool:
+        """srtctl filled this block from the power telemetry default table (``origin: default``)."""
+        return self.origin == TELEMETRY_ORIGIN_DEFAULT
 
     @property
     def resolved_collector_join_timeout_seconds(self) -> float:
@@ -3329,6 +3402,64 @@ INFRA_SERVICE_TYPES: tuple[str, ...] = ("etcd", "nats")
 SUPPORTED_SCHEMA_VERSIONS: tuple[int, ...] = (CURRENT_SCHEMA_VERSION,)
 
 
+def power_telemetry_runs(config: "SrtConfig") -> bool:
+    """Whether power telemetry starts in this job: enabled, and not an ``EVAL_ONLY=true`` run.
+
+    Eval-only runs skip the benchmark, so ``do_sweep`` does not start power telemetry
+    there; the Tachometer then keeps its own DCGM exporter (``services/implicit.py``).
+    Reads the job environment, like the other ``EVAL_ONLY`` checks.
+    """
+    return bool(config.telemetry.enabled) and os.environ.get("EVAL_ONLY", "false").lower() != "true"
+
+
+def _enabled_cpu_power_problems(telemetry: TelemetryConfig) -> list[str]:
+    """What stops an enabled ``telemetry.cpu_power`` leg, in the order the load reports it."""
+    cpu_power = telemetry.cpu_power
+    problems = [
+        f"telemetry.cpu_power.{name} must be finite and positive"
+        for name in ("sample_interval_seconds", "startup_timeout_seconds")
+        if not _is_finite_positive(getattr(cpu_power, name))
+    ]
+    if not problems and cpu_power.sample_interval_seconds > _CPU_POWER_MAX_SAMPLE_GAP_SECONDS:
+        problems.append(
+            f"telemetry.cpu_power.sample_interval_seconds={cpu_power.sample_interval_seconds} exceeds the "
+            f"{_CPU_POWER_MAX_SAMPLE_GAP_SECONDS}s max sample gap; every window would fail sample_gap_exceeded"
+        )
+    if not _is_safe_relative_subpath(cpu_power.storage_subdir):
+        problems.append("telemetry.cpu_power.storage_subdir must be a safe relative path below the run log directory")
+    if cpu_power.storage_subdir == telemetry.storage_subdir:
+        problems.append(
+            "telemetry.cpu_power.storage_subdir must differ from telemetry.storage_subdir; "
+            "the two legs write their own samples and manifest"
+        )
+    return problems
+
+
+def _inert_cpu_power_problems(telemetry: TelemetryConfig) -> list[str]:
+    """``telemetry.cpu_power`` settings that demand a leg which is not enabled."""
+    cpu_power = telemetry.cpu_power
+    problems: list[str] = []
+    if cpu_power.required:
+        problems.append("telemetry.cpu_power.required has no effect unless telemetry.cpu_power.enabled")
+    if cpu_power.source != "auto":
+        problems.append(
+            f'telemetry.cpu_power.source: "{cpu_power.source}" has no effect unless telemetry.cpu_power.enabled; '
+            "it names a mandatory provider for a leg that will not run"
+        )
+    return problems
+
+
+def cpu_power_problems(telemetry: TelemetryConfig) -> list[str]:
+    """Why ``telemetry.cpu_power`` cannot be used as set in an enabled block; empty when it can.
+
+    The checks ``SrtConfig._validate_telemetry`` runs on that key. The power telemetry default
+    table (core/telemetry_defaults.py) runs them on each row when the table loads.
+    """
+    if telemetry.cpu_power.enabled:
+        return _enabled_cpu_power_problems(telemetry)
+    return _inert_cpu_power_problems(telemetry)
+
+
 @dataclass(frozen=True)
 class SrtConfig:
     """Complete srtctl job configuration (frozen, immutable).
@@ -3433,6 +3564,13 @@ class SrtConfig:
     # Reporting configuration (status API, future: logs to S3, etc.)
     reporting: ReportingConfig | None = None
 
+    # Set by _apply_telemetry_default_gate: why a default-filled block lost a leg or was skipped.
+    # Not a recipe key (init=False keeps it out of the schema); other modules read it through the
+    # telemetry_default_reasons property.
+    # dataclasses.replace() does not copy it: the copy's gate reruns on an already-trimmed block and
+    # records (). Read the reasons from the loaded config or the decision persisted at submit.
+    _telemetry_default_reasons: tuple[str, ...] = field(default=(), init=False, repr=False, compare=False)
+
     Schema: ClassVar[type[Schema]] = Schema
 
     def __post_init__(self):
@@ -3460,6 +3598,8 @@ class SrtConfig:
         self._validate_tilert_dynamo_registration()
         self._validate_frontend_router_policy()
         self._validate_profiling()
+        # Before the telemetry checks: decides a default-filled block (drops GPU power or raises).
+        self._apply_telemetry_default_gate()
         self._validate_observability()
         self._validate_telemetry()
         self._validate_mooncake_kv_store()
@@ -4774,47 +4914,237 @@ class SrtConfig:
                 "that omits it inherits the cluster default_gpu_exporter). To collect CPU power only, set "
                 "telemetry.dcgm_exporter: null"
             )
-        if not exporter.container_image:
-            raise ValidationError(f"telemetry.dcgm_exporter.container_image must be non-empty{cpu_only_fix}")
-        if not 1 <= exporter.port <= 65535:
-            raise ValidationError("telemetry.dcgm_exporter.port must be in 1..65535")
+        shape = self._dcgm_exporter_shape_problems(cpu_only_fix)
+        if shape:
+            raise ValidationError(shape[0])
+        tuning = self._dcgm_power_tuning_problems()
+        if tuning:
+            raise ValidationError(tuning[0])
 
-        for name in ("startup_timeout_seconds",):
-            if not _is_finite_positive(getattr(telemetry, name)):
-                raise ValidationError(f"telemetry.{name} must be finite and positive")
+        problems = self._dcgm_power_recipe_problems()
+        if problems:
+            raise ValidationError(f"{problems[0]}{cpu_only_fix}")
+
+    def _dcgm_exporter_shape_problems(self, cpu_only_fix: str = "") -> list[str]:
+        """What is wrong with the GPU exporter itself (often the cluster ``default_gpu_exporter``)."""
+        exporter = self.telemetry.dcgm_exporter
+        if exporter is None:
+            return []
+        problems: list[str] = []
+        if not exporter.container_image:
+            problems.append(f"telemetry.dcgm_exporter.container_image must be non-empty{cpu_only_fix}")
+        if not 1 <= exporter.port <= 65535:
+            problems.append("telemetry.dcgm_exporter.port must be in 1..65535")
+        return problems
+
+    def _dcgm_power_tuning_problems(self) -> list[str]:
+        """Bad tuning values in the telemetry block: timeouts, interval, storage_subdir."""
+        telemetry = self.telemetry
+        problems: list[str] = []
+        if not _is_finite_positive(telemetry.startup_timeout_seconds):
+            problems.append("telemetry.startup_timeout_seconds must be finite and positive")
         if telemetry.collect_interval_ms <= 0:
-            raise ValidationError("telemetry.collect_interval_ms must be positive")
-        if telemetry.collect_interval_ms > _DCGM_POWER_MAX_SAMPLE_GAP_SECONDS * 1000:
-            raise ValidationError(
+            problems.append("telemetry.collect_interval_ms must be positive")
+        elif telemetry.collect_interval_ms > _DCGM_POWER_MAX_SAMPLE_GAP_SECONDS * 1000:
+            problems.append(
                 f"telemetry.collect_interval_ms={telemetry.collect_interval_ms} exceeds the "
                 f"{_DCGM_POWER_MAX_SAMPLE_GAP_SECONDS}s max sample gap the power validator accepts; "
                 "every window would fail sample_gap_exceeded. Set it to the intended collector "
                 "period (e.g. 1000)."
             )
-
         if not _is_safe_relative_subpath(telemetry.storage_subdir):
-            raise ValidationError("telemetry.storage_subdir must be a safe relative path below the run log directory")
+            problems.append("telemetry.storage_subdir must be a safe relative path below the run log directory")
+        return problems
 
+    def _dcgm_power_recipe_problems(self, *, bad_concurrencies: bool = True) -> list[str]:
+        """The parts of the recipe that GPU power telemetry cannot run with, as messages.
+
+        These depend on the benchmark and the deployment, not on the telemetry block,
+        so ``_validate_dcgm_power`` raises the first one and a default-filled block
+        drops its GPU leg on any of them (``_telemetry_default_gpu_shape_blockers``).
+        """
+        problems: list[str] = []
         # `manual` holds the deployment for an external load generator; like serve-only it
         # has no load window, so telemetry captures the whole serve session, best-effort.
         supported_benchmarks = {_BENCHMARK_TYPE_SA_BENCH, "agentic", "agentx", "custom", "manual"}
         if self.benchmark.type not in supported_benchmarks:
             supported = ", ".join(sorted(supported_benchmarks))
-            raise ValidationError(f"telemetry requires benchmark.type to be one of: {supported}{cpu_only_fix}")
+            problems.append(f"telemetry requires benchmark.type to be one of: {supported}")
 
         # NOTE: a dedicated infra node moves nodes.head off the batch host the collector runs on.
         if self.infra_dedicated_node:
-            raise ValidationError(
+            problems.append(
                 "telemetry requires the discovery plane on the infra node (no etcd or nats service with "
                 "placement.node: dedicated), because a dedicated infra node moves nodes.head off the batch host "
-                f"and power samples would no longer share the benchmark's clock{cpu_only_fix}"
+                "and power samples would no longer share the benchmark's clock"
             )
 
+        if not self.benchmark.get_concurrency_list() or (bad_concurrencies and self._bad_concurrency_problems()):
+            problems.append("telemetry requires a non-empty list of unique positive benchmark.concurrencies")
+        return problems
+
+    def _bad_concurrency_problems(self) -> list[str]:
+        """Duplicate or non-positive ``benchmark.concurrencies``: a recipe edit fixes these, unlike an empty list."""
         concurrencies = self.benchmark.get_concurrency_list()
-        if not concurrencies or len(set(concurrencies)) != len(concurrencies) or any(c <= 0 for c in concurrencies):
-            raise ValidationError(
-                f"telemetry requires a non-empty list of unique positive benchmark.concurrencies{cpu_only_fix}"
+        if len(set(concurrencies)) != len(concurrencies) or any(c <= 0 for c in concurrencies):
+            return [f"telemetry requires unique positive benchmark.concurrencies, got {concurrencies}"]
+        return []
+
+    def _telemetry_default_gpu_shape_blockers(self) -> list[str]:
+        """Why this recipe or cluster cannot support the GPU leg of a default-filled block.
+
+        No edit to the recipe's telemetry would bring GPU power back, so the leg is dropped with a
+        warning and the other legs run: a cluster GPU exporter that is a host binary (GPU power
+        starts its exporter from a container image), and the benchmark and deployment checks,
+        which are GPU power's only, as in ``_validate_dcgm_power``.
+        """
+        exporter = self.telemetry.dcgm_exporter
+        if exporter is None:
+            return []
+        blockers: list[str] = []
+        if exporter.binary and not exporter.container_image:
+            blockers.append(
+                "telemetry.dcgm_exporter is a host binary with no container_image (srtslurm.yaml "
+                "default_gpu_exporter); GPU power telemetry starts its exporter from a container image"
             )
+        # Bad (not missing) concurrencies are fixable, so _telemetry_default_problems raises on them.
+        return [*blockers, *self._dcgm_power_recipe_problems(bad_concurrencies=False)]
+
+    def _telemetry_default_problems(self) -> list[tuple[str, str]]:
+        """What stops a default-filled block from running that the submitter can fix: ``(problem, fix)``.
+
+        The table row is the base and the recipe's values win; these are the ways that merge does
+        not validate. Each fails the load (``telemetry_default_error``). Reads only the config;
+        ``decide_power_default`` (core/power_default.py) adds the submit host's.
+        """
+        telemetry = self.telemetry
+        tuning_fix = "set a valid value in the recipe's telemetry block"
+        tachometer_dir_fix = (
+            "set telemetry.storage_subdir or observability.tachometer.storage_subdir to another directory"
+        )
+        cpu_dir_fix = (
+            "set telemetry.storage_subdir in the recipe to another directory; the default table row "
+            "writes CPU power to telemetry.cpu_power.storage_subdir"
+        )
+        gpu_exporter_fix = "fix srtslurm.yaml default_gpu_exporter, or the dcgm_exporter of the default table row"
+        tachometer_dcgm_fix = (
+            "remove observability.tachometer.dcgm_exporter from the recipe (the Tachometer then shares "
+            "the default's GPU exporter; srtslurm.yaml default_gpu_exporter sets it for both)"
+        )
+        found: list[tuple[list[str], str]] = [
+            ([*self._dcgm_power_tuning_problems(), *self._collector_budget_problems()], tuning_fix),
+            (self._tachometer_storage_conflicts(), tachometer_dir_fix),
+            (cpu_power_problems(telemetry), cpu_dir_fix),
+        ]
+        if telemetry.dcgm_exporter is not None:
+            found += [
+                (
+                    self._bad_concurrency_problems(),
+                    "list each benchmark.concurrencies value once, and only positive values",
+                ),
+                (self._dcgm_exporter_shape_problems(), gpu_exporter_fix),
+                (self._tachometer_dcgm_conflicts(), tachometer_dcgm_fix),
+            ]
+        found += [
+            (self._cpu_power_exporter_problems(), f"move the other port, or {TELEMETRY_DEFAULT_LEG_FIXES['CPU']}"),
+            (
+                self._nvswitch_exporter_problems(),
+                f"move the other port, or {TELEMETRY_DEFAULT_LEG_FIXES['NVSwitch']}",
+            ),
+        ]
+        return [(problem, fix) for problems, fix in found for problem in problems]
+
+    def _apply_telemetry_default_gate(self) -> None:
+        """Decide a default-filled telemetry block (``origin: default``) from the config alone.
+
+        The recipe as written already passed every check (``resolve_config_with_defaults`` loads it
+        before filling the block), so this judges only the table row merged under the recipe's
+        values. Where the recipe or cluster shape cannot support GPU power
+        (``_telemetry_default_gpu_shape_blockers``) that leg alone is dropped with a warning; with
+        no CPU power to run either, the block is turned off, NVSwitch included. Anything else that
+        stops the merged block (``_telemetry_default_problems``) raises, naming the fix: the
+        submitter can correct it and keep the telemetry. The checks below then pass.
+        ``decide_power_default`` (core/power_default.py) adds the submit host's checks. A recipe's
+        own block (no ``origin``) is never touched.
+        """
+        telemetry = self.telemetry
+        if not telemetry.from_default or not telemetry.enabled:
+            return
+        reasons: list[str] = []
+        unsupported = self._telemetry_default_gpu_shape_blockers()
+        if unsupported:
+            logger.warning("Power telemetry default: GPU power skipped: %s", "; ".join(unsupported))
+            reasons += [f"GPU power skipped: {reason}" for reason in unsupported]
+            self._replace_telemetry(**{TELEMETRY_LEG_FIELDS["GPU"]: None})
+        telemetry = self.telemetry
+        if telemetry.dcgm_exporter is None and telemetry.cpu_power_exporter is None and not telemetry.cpu_power.enabled:
+            # NVSwitch power rides on a GPU or CPU leg (_validate_telemetry), so it goes too.
+            logger.warning("Power telemetry default skipped: neither GPU nor CPU power can run")
+            reasons.append("skipped: neither GPU nor CPU power can run")
+            self._turn_telemetry_default_off()
+        else:
+            problems = self._telemetry_default_problems()
+            if problems:
+                raise ValidationError(telemetry_default_error(problems))
+        # The declared field above; core/power_default.py reads it (telemetry_default_reasons) for the dry-run table and the job record.
+        object.__setattr__(self, "_telemetry_default_reasons", tuple(reasons))
+
+    def _turn_telemetry_default_off(self) -> None:
+        """Turn a default-filled block off: no leg, and nothing left that needs ``enabled``.
+
+        ``cpu_power`` goes back to its default as well. Only the table row can have set it (a
+        recipe that names it made its own power choice), and ``_validate_telemetry`` rejects an
+        enabled or demanding ``cpu_power`` in a block that is off.
+        """
+        self._replace_telemetry(**TELEMETRY_DEFAULT_OFF)
+
+    def _replace_telemetry(self, **changes: Any) -> None:
+        # Frozen dataclass; precedent: dynamo.sidecar in _validate_dynamo_sidecar.
+        object.__setattr__(self, "telemetry", dataclasses.replace(self.telemetry, **changes))
+
+    def telemetry_legs(self) -> list[str]:
+        """The power legs this job runs (``GPU``, ``CPU``, ``NVSwitch``); empty with telemetry off."""
+        telemetry = self.telemetry
+        if not telemetry.enabled:
+            return []
+        legs = [name for name, attr in TELEMETRY_LEG_FIELDS.items() if getattr(telemetry, attr) is not None]
+        if telemetry.cpu_power.enabled and "CPU" not in legs:
+            legs.append("CPU")
+        return legs
+
+    @property
+    def telemetry_default_reasons(self) -> tuple[str, ...]:
+        """Why the power telemetry default lost a leg or was skipped; () when it did neither."""
+        return self._telemetry_default_reasons
+
+    def default_exporter_port_base_conflicts(self, name: str, port: int, port_bases: dict[str, int]) -> list[str]:
+        """Ports a default-filled exporter would share on a worker node beyond the load-time checks.
+
+        The Tachometer process exporter, and every worker port as the job allocates it with the
+        srtslurm.yaml ``port_bases`` the caller read (``do_sweep`` builds its allocator the same way).
+        """
+        conflicts: list[str] = []
+        if self.observability.tachometer_enabled:
+            process_exporter = self.observability.tachometer.resolved_process_exporter
+            if process_exporter is not None and process_exporter.port == port:
+                conflicts.append(
+                    f"{name}.port={port} collides with "
+                    "observability.tachometer.process_exporter.port; both run on every worker node"
+                )
+
+        from srtctl.core.topology import NodePortAllocator
+        from srtctl.ports import SIDECAR_GRPC_PORTS, SYS_PORTS
+
+        allocator = NodePortAllocator(bases={**port_bases, SIDECAR_GRPC_PORTS.name: self.dynamo.sidecar_port})
+        nodes = [f"validation-worker-{index}" for index in range(self.total_nodes)]
+        self.worker_processes(self.allocate_worker_endpoints(nodes), allocator)
+        for kind, first, last in allocator.reserved_ranges():
+            # System ports are bound only by Dynamo launches; _dynamo_system_ports covers them.
+            if kind == SYS_PORTS.name:
+                continue
+            if first <= port <= last:
+                conflicts.append(f"{name}.port={port} falls in the worker {kind} ports {first}-{last}")
+        return conflicts
 
     @property
     def engines_serve_native_grpc(self) -> bool:
@@ -4860,9 +5190,15 @@ class SrtConfig:
         joined with ``collector_join_timeout_seconds``, so a leg running alone
         needs these checked just as much as the pair does.
         """
+        problems = self._collector_budget_problems()
+        if problems:
+            raise ValidationError(problems[0])
+
+    def _collector_budget_problems(self) -> list[str]:
+        """Bad scrape or join budget values; see ``_validate_collector_budget``."""
         telemetry = self.telemetry
         if not _is_finite_positive(telemetry.request_timeout_seconds):
-            raise ValidationError("telemetry.request_timeout_seconds must be finite and positive")
+            return ["telemetry.request_timeout_seconds must be finite and positive"]
         worst_case_join_seconds = 2 * (
             2 * telemetry.request_timeout_seconds + _DCGM_POWER_COLLECT_CYCLE_TIMEOUT_GRACE_SECONDS
         )
@@ -4871,44 +5207,63 @@ class SrtConfig:
             not _is_finite_positive(collector_join_timeout_seconds)
             or collector_join_timeout_seconds <= worst_case_join_seconds
         ):
-            raise ValidationError(
-                "telemetry.collector_join_timeout_seconds must be finite, positive, "
-                "and greater than two full collector cycles "
-                "(2 * (2 * telemetry.request_timeout_seconds + 1 second))"
-            )
+            return [
+                (
+                    "telemetry.collector_join_timeout_seconds must be finite, positive, "
+                    "and greater than two full collector cycles "
+                    "(2 * (2 * telemetry.request_timeout_seconds + 1 second))"
+                )
+            ]
+        return []
 
     def _validate_cpu_power_exporter(self) -> None:
         """Validate the independent, best-effort CPU power exporter, if configured."""
+        problems = self._cpu_power_exporter_problems()
+        if problems:
+            raise ValidationError(problems[0])
+
+    def _cpu_power_exporter_problems(self) -> list[str]:
+        """What stops the CPU power exporter from running, as messages."""
         exporter = self.telemetry.cpu_power_exporter
         if exporter is None:
-            return
+            return []
         sources = get_args(CpuPowerExporterSource)
         if exporter.source not in sources:
-            raise ValidationError(f"telemetry.cpu_power_exporter.source must be one of: {', '.join(sources)}")
-        self._validate_worker_exporter_port("telemetry.cpu_power_exporter", exporter.port)
+            return [f"telemetry.cpu_power_exporter.source must be one of: {', '.join(sources)}"]
+        return self._worker_exporter_port_problems("telemetry.cpu_power_exporter", exporter.port)
 
     def _validate_nvswitch_exporter(self) -> None:
+        problems = self._nvswitch_exporter_problems()
+        if problems:
+            raise ValidationError(problems[0])
+
+    def _nvswitch_exporter_problems(self) -> list[str]:
+        """What stops the NVSwitch power exporter from running, as messages."""
         exporter = self.telemetry.nvswitch_exporter
         if exporter is None:
-            return
+            return []
         if not exporter.container_image and not exporter.binary:
-            raise ValidationError("telemetry.nvswitch_exporter.container_image must be non-empty")
+            return ["telemetry.nvswitch_exporter.container_image must be non-empty"]
         if exporter.binary and not exporter.command:
-            raise ValidationError(
-                "telemetry.nvswitch_exporter.command is required with `binary`: the default command reads "
-                "/configs/dcgm-counters-nvswitch.csv, which is mounted only into a container"
-            )
+            return [
+                (
+                    "telemetry.nvswitch_exporter.command is required with `binary`: the default command reads "
+                    "/configs/dcgm-counters-nvswitch.csv, which is mounted only into a container"
+                )
+            ]
         if exporter.kind != "dcgm" or exporter.gpu_metrics is not None:
-            raise ValidationError(
-                "telemetry.nvswitch_exporter does not read `kind`, `gpu_labels` or `gpu_metrics`; "
-                "it records DCGM NVSwitch fields only"
-            )
-        self._validate_worker_exporter_port("telemetry.nvswitch_exporter", exporter.port)
+            return [
+                (
+                    "telemetry.nvswitch_exporter does not read `kind`, `gpu_labels` or `gpu_metrics`; "
+                    "it records DCGM NVSwitch fields only"
+                )
+            ]
+        return self._worker_exporter_port_problems("telemetry.nvswitch_exporter", exporter.port)
 
-    def _validate_worker_exporter_port(self, name: str, port: int) -> None:
-        """A best-effort exporter's port must be free on every worker node."""
+    def _worker_exporter_port_problems(self, name: str, port: int) -> list[str]:
+        """Why a best-effort exporter's port is not free on every worker node, as messages."""
         if not 1 <= port <= 65535:
-            raise ValidationError(f"{name}.port must be in 1..65535")
+            return [f"{name}.port must be in 1..65535"]
         neighbours = [
             ("telemetry.dcgm_exporter", self.telemetry.dcgm_exporter),
             ("telemetry.cpu_power_exporter", self.telemetry.cpu_power_exporter),
@@ -4922,54 +5277,60 @@ class SrtConfig:
                 ("observability.tachometer.dcgm_exporter", tachometer.resolved_dcgm_exporter),
                 ("observability.tachometer.node_exporter", tachometer.resolved_node_exporter),
             ]
-        for neighbour_name, neighbour_exporter in neighbours:
-            if neighbour_name != name and neighbour_exporter is not None and neighbour_exporter.port == port:
-                raise ValidationError(
-                    f"{name}.port={port} collides with {neighbour_name}.port; both run on every worker node"
-                )
-
+        problems = [
+            f"{name}.port={port} collides with {neighbour_name}.port; both run on every worker node"
+            for neighbour_name, neighbour_exporter in neighbours
+            if neighbour_name != name and neighbour_exporter is not None and neighbour_exporter.port == port
+        ]
         if port in self._dynamo_system_ports():
-            raise ValidationError(
+            problems.append(
                 f"{name}.port={port} collides with a Dynamo system port assigned to a backend process on a worker node"
             )
+        return problems
 
     def _validate_cpu_power(self) -> None:
         """Validate the host-side CPU power collector leg (``telemetry.cpu_power``)."""
-        cpu_power = self.telemetry.cpu_power
-        for name in ("sample_interval_seconds", "startup_timeout_seconds"):
-            if not _is_finite_positive(getattr(cpu_power, name)):
-                raise ValidationError(f"telemetry.cpu_power.{name} must be finite and positive")
-        if cpu_power.sample_interval_seconds > _CPU_POWER_MAX_SAMPLE_GAP_SECONDS:
-            raise ValidationError(
-                f"telemetry.cpu_power.sample_interval_seconds={cpu_power.sample_interval_seconds} exceeds the "
-                f"{_CPU_POWER_MAX_SAMPLE_GAP_SECONDS}s max sample gap; every window would fail sample_gap_exceeded"
-            )
-
-        if not _is_safe_relative_subpath(cpu_power.storage_subdir):
-            raise ValidationError(
-                "telemetry.cpu_power.storage_subdir must be a safe relative path below the run log directory"
-            )
-        if cpu_power.storage_subdir == self.telemetry.storage_subdir:
-            raise ValidationError(
-                "telemetry.cpu_power.storage_subdir must differ from telemetry.storage_subdir; "
-                "the two legs write their own samples and manifest"
-            )
+        problems = _enabled_cpu_power_problems(self.telemetry)
+        if problems:
+            raise ValidationError(problems[0])
 
     def _reject_inert_cpu_power_demand(self) -> None:
         """Reject mandatory CPU power semantics that nothing will act on."""
-        cpu_power = self.telemetry.cpu_power
-        if cpu_power.required:
-            raise ValidationError("telemetry.cpu_power.required has no effect unless telemetry.cpu_power.enabled")
-        if cpu_power.source != "auto":
-            raise ValidationError(
-                f'telemetry.cpu_power.source: "{cpu_power.source}" has no effect unless telemetry.cpu_power.enabled; '
-                "it names a mandatory provider for a leg that will not run"
-            )
+        problems = _inert_cpu_power_problems(self.telemetry)
+        if problems:
+            raise ValidationError(problems[0])
 
     @property
     def observability_nsys_enabled(self) -> bool:
         """Use the automatic preset only when no explicit profiler owns the run."""
         return self.observability.enabled and self.observability.nsys.enabled and not self.profiling.enabled
+
+    def _tachometer_telemetry_conflicts(self) -> list[str]:
+        """Ways enabled power telemetry clashes with the Tachometer's own settings."""
+        return [*self._tachometer_dcgm_conflicts(), *self._tachometer_storage_conflicts()]
+
+    def _tachometer_dcgm_conflicts(self) -> list[str]:
+        """GPU power telemetry and the Tachometer both configuring a DCGM exporter."""
+        telemetry = self.telemetry
+        if not self.observability.tachometer_enabled or not telemetry.enabled:
+            return []
+        if telemetry.dcgm_exporter is not None and self.observability.tachometer.dcgm_exporter is not None:
+            return [
+                (
+                    "configure the shared DCGM exporter under telemetry, not observability.tachometer, "
+                    "when DCGM power telemetry is enabled"
+                )
+            ]
+        return []
+
+    def _tachometer_storage_conflicts(self) -> list[str]:
+        """Power telemetry and the Tachometer writing to the same run subdirectory."""
+        telemetry = self.telemetry
+        if not self.observability.tachometer_enabled or not telemetry.enabled:
+            return []
+        if self.observability.tachometer.storage_subdir == telemetry.storage_subdir:
+            return ["observability.tachometer.storage_subdir and telemetry.storage_subdir must be different"]
+        return []
 
     def _validate_observability(self):
         """Validate automatic profiling and Tachometer collection."""
@@ -4996,15 +5357,9 @@ class SrtConfig:
         tachometer = observability.tachometer
         if not observability.tachometer_enabled:
             return
-        if self.telemetry.enabled and self.telemetry.dcgm_exporter is not None and tachometer.dcgm_exporter is not None:
-            raise ValidationError(
-                "configure the shared DCGM exporter under telemetry, not observability.tachometer, "
-                "when DCGM power telemetry is enabled"
-            )
-        if self.telemetry.enabled and tachometer.storage_subdir == self.telemetry.storage_subdir:
-            raise ValidationError(
-                "observability.tachometer.storage_subdir and telemetry.storage_subdir must be different"
-            )
+        conflicts = self._tachometer_telemetry_conflicts()
+        if conflicts:
+            raise ValidationError(conflicts[0])
 
         for name in ("dcgm_exporter", "node_exporter", "process_exporter"):
             exporter = getattr(tachometer, name)
