@@ -13,6 +13,7 @@ This script is called from within the sbatch job and coordinates:
 """
 
 import argparse
+import contextlib
 import functools
 import json
 import logging
@@ -282,8 +283,6 @@ class SweepOrchestrator(
         cache_dir = Path(hf_home)
         if not cache_dir.is_dir():
             return
-
-        import time
 
         threshold = time.time() - 30 * 60  # 30 minutes ago
         removed = 0
@@ -823,7 +822,9 @@ class SweepOrchestrator(
                 logger.info("Stop requested, terminating eval")
                 proc.terminate()
                 return 1
-            time.sleep(1)
+            # Returns once the child exits; the timeout only paces the stop check.
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=1)
 
         return proc.returncode or 0
 

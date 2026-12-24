@@ -143,17 +143,42 @@ def _isolated_cluster(
         yield
 
 
-def _render_value(value: Any) -> str:
+def _replace_paths(text: str, replacements: dict[str, str]) -> str:
+    """Longest path first, so a directory does not replace part of a path below it."""
+    for needle, replacement in sorted(replacements.items(), key=lambda kv: -len(kv[0])):
+        text = text.replace(needle, replacement)
+    return text
+
+
+# Where each run-specific path sorts among the literal ones. Sorting the real paths would make the
+# order of a snapshot's mounts depend on where this checkout and TMPDIR are.
+_SORT_AS = {
+    "<repo>": "/home/user/repo",
+    "<home>": "/home/user",
+    "<tmp>": "/tmp",
+    "<model>": "/tmp/model",
+    "<container>": "/tmp/container.sqsh",
+    "<output>": "/tmp/output",
+}
+
+
+def _render_value(value: Any, replacements: dict[str, str]) -> str:
     if isinstance(value, dict):
         if not value:
             return " {}"
-        return "".join(f"\n    {k}: {v}".rstrip() for k, v in sorted((str(k), str(v)) for k, v in value.items()))
+
+        def sort_key(item: tuple[str, str]) -> tuple[str, str]:
+            key, val = (_replace_paths(_replace_paths(text, replacements), _SORT_AS) for text in item)
+            return key, val
+
+        items = sorted(((str(k), str(v)) for k, v in value.items()), key=sort_key)
+        return "".join(f"\n    {k}: {v}".rstrip() for k, v in items)
     if isinstance(value, list | tuple):
         return " " + " ".join(str(v) for v in value)
     return f" {value}"
 
 
-def _render_call(call: dict[str, Any]) -> str:
+def _render_call(call: dict[str, Any], replacements: dict[str, str]) -> str:
     lines = [f"## {call.get('step_name') or '<unnamed>'}"]
     for key in _RECORDED_KEYS:
         value = call.get(key)
@@ -163,7 +188,7 @@ def _render_call(call: dict[str, Any]) -> str:
             continue
         if value is None or value == [] or value == {} or value == ():
             continue
-        lines.append(f"{key}:{_render_value(value)}")
+        lines.append(f"{key}:{_render_value(value, replacements)}")
     preamble = call.get("bash_preamble")
     if preamble:
         preamble = _FINGERPRINT_SCRIPT.sub(r"\1<fingerprint script>\n\2", str(preamble))
@@ -175,8 +200,7 @@ def _render_call(call: dict[str, Any]) -> str:
 
 
 def _normalize(text: str, replacements: dict[str, str]) -> str:
-    for needle, placeholder in sorted(replacements.items(), key=lambda kv: -len(kv[0])):
-        text = text.replace(needle, placeholder)
+    text = _replace_paths(text, replacements)
     from srtctl.launch_plan import RANDOM_VALUES
 
     for pattern in RANDOM_VALUES:
@@ -230,22 +254,19 @@ def render_launch_plan(recipe: Path, cluster_config: dict[str, Any] | None = Non
                     )
         finally:
             os.chdir(prior_cwd)
-        body = "\n\n".join(_render_call(c) for c in calls)
-        body = _normalize(
-            body,
-            {
-                str(model_dir): "<model>",
-                str(container_file): "<container>",
-                # output.spool_dir: the mock's stand-in for the orchestrator node's root, printed as the real path.
-                str(output_dir / MOCK_NODE_LOCAL): "",
-                str(output_dir): "<output>",
-                str(tmp_path): "<tmp>",
-                str(REPO_ROOT): "<repo>",
-                # /root is also a literal container path in recipes and
-                # install scripts; it must not depend on the test user's home.
-                **({f"{Path.home()}/": "<home>/"} if Path.home() != Path("/root") else {}),
-            },
-        )
+        replacements = {
+            str(model_dir): "<model>",
+            str(container_file): "<container>",
+            # output.spool_dir: the mock's stand-in for the orchestrator node's root, printed as the real path.
+            str(output_dir / MOCK_NODE_LOCAL): "",
+            str(output_dir): "<output>",
+            str(tmp_path): "<tmp>",
+            str(REPO_ROOT): "<repo>",
+            # /root is also a literal container path in recipes and
+            # install scripts; it must not depend on the test user's home.
+            **({f"{Path.home()}/": "<home>/"} if Path.home() != Path("/root") else {}),
+        }
+        body = _normalize("\n\n".join(_render_call(c, replacements) for c in calls), replacements)
     header = f"# {recipe.relative_to(REPO_ROOT).as_posix()}\n# exit_code: {exit_code}\n# srun calls: {len(calls)}\n"
     return header + "\n" + body + "\n"
 

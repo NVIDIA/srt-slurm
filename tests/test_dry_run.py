@@ -625,7 +625,8 @@ class TestDryRunMounts:
         (cache_root / "blobs").mkdir(parents=True)
         snapshot = cache_root / "snapshots" / "revision"
         snapshot.mkdir(parents=True)
-        monkeypatch.setattr(submit, "console", Console(width=200))
+        # Wide enough that no tmp_path wraps in the mounts table (pytest-xdist adds a directory level).
+        monkeypatch.setattr(submit, "console", Console(width=1000))
 
         show_config_details(_make_config({"model": {"path": str(snapshot)}}))
 

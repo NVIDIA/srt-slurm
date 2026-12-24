@@ -18,10 +18,10 @@ lint:
 	uv run ty check src/srtctl/
 
 test:
-	uv run pytest tests/ -v
+	uv run pytest tests/ -v -n auto
 
 test-cov:
-	uv run pytest tests/ --cov=srtctl --cov-report=term-missing --cov-report=html
+	uv run pytest tests/ -n auto --cov=srtctl --cov-report=term-missing --cov-report=html
 
 # Regenerate docs/schema-reference.md from the code
 schema-docs:

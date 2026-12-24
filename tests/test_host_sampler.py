@@ -3,6 +3,59 @@
 
 """Tests for the retained raw host/process telemetry sampler."""
 
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+
+class TestHostSamplerStop:
+    """The benchmark stage joins the sampler, so a stop must not wait out the sampling interval."""
+
+    @staticmethod
+    def _started(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop_event: threading.Event):
+        """A sampler with a 5 s interval that has written its first sample and is waiting for the next."""
+        from srtctl.analysis import host_sampler as hs
+
+        monkeypatch.setattr(hs, "_interesting_pids", list)  # keep the host's process table out of the timing
+        sampler = hs.HostSampler(tmp_path, interval_seconds=5.0)
+        sampler.start(stop_event)
+        deadline = time.monotonic() + 5.0
+        while sampler.samples == 0 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert sampler.samples == 1
+        return sampler
+
+    def test_stop_returns_promptly(self, tmp_path, monkeypatch):
+        stop_event = threading.Event()
+        sampler = self._started(tmp_path, monkeypatch, stop_event)
+
+        start = time.monotonic()
+        sampler.stop()
+
+        assert time.monotonic() - start < 0.2
+        assert not sampler._thread.is_alive()
+        assert not stop_event.is_set(), "stopping the sampler must not stop the sweep"
+
+    def test_the_callers_stop_event_ends_the_wait(self, tmp_path, monkeypatch):
+        stop_event = threading.Event()
+        sampler = self._started(tmp_path, monkeypatch, stop_event)
+
+        stop_event.set()
+        sampler._thread.join(timeout=2.0)
+
+        assert not sampler._thread.is_alive()
+        assert sampler.samples == 1
+
+    def test_it_waits_a_full_interval_between_samples(self, tmp_path):
+        from srtctl.analysis import host_sampler as hs
+
+        sampler = hs.HostSampler(tmp_path, interval_seconds=1.0)
+        start = time.monotonic()
+        sampler._wait_for_next_sample(threading.Event())
+        assert time.monotonic() - start >= 1.0
+
 
 class TestHostSamplerProcessSelection:
     """Real processes must outrank launcher wrappers within the sample budget."""
