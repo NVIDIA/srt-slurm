@@ -1298,3 +1298,14 @@ class TestDefaultReasonsField:
         """CLAUDE.md: no ``getattr`` probing in src/; a default hides a rename."""
         source = Path(power_default_module.__file__).read_text()
         assert "getattr(config" not in source
+
+    def test_other_modules_read_the_reasons_through_a_public_property(self):
+        config = _load(_recipe("gb300", benchmark={"type": "sglang-bench"}), _cluster())
+        assert isinstance(SrtConfig.__dict__.get("telemetry_default_reasons"), property)
+        assert config.telemetry_default_reasons == config._telemetry_default_reasons
+        assert config.telemetry_default_reasons
+
+    def test_the_power_default_module_uses_no_private_srtconfig_name(self):
+        """Other modules read SrtConfig through public names (``config.infra_dedicated_node``, ...)."""
+        source = Path(power_default_module.__file__).read_text()
+        assert "config._" not in source
