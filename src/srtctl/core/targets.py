@@ -25,8 +25,9 @@ from srtctl.core.schema import TargetConfig
 
 # This machine, without any ``ssh``. Always a target; an inventory entry of this name adds settings to it.
 LOCALHOST = "localhost"
-# The job script exports the target it was submitted with, so that the orchestrator resolves the same settings.
+# The job script exports these (`job_config_environment`), so that the orchestrator resolves the same settings.
 TARGET_ENV = "SRTCTL_TARGET"
+CLUSTER_CONFIG_ENV = "SRTSLURM_CONFIG"
 USER_TARGETS_ENV = "SRTCTL_TARGETS_CONFIG"
 # srtslurm.yaml keys about reaching a target; they mean nothing to a job that is already there.
 DISPATCH_KEYS = ("ssh", "targets")
@@ -69,6 +70,21 @@ def user_targets_path() -> Path:
     return Path(configured) if configured else Path.home() / ".config" / "srtctl" / "targets.yaml"
 
 
+def job_config_environment(cluster_path: Path | None) -> dict[str, str]:
+    """What a job script exports so that the orchestrator, in another directory, reads the same settings.
+
+    ``cluster_path`` is the srtslurm.yaml this process found, which it may have found from its own directory.
+    """
+    environment = {}
+    if cluster_path is not None:
+        environment[CLUSTER_CONFIG_ENV] = str(cluster_path.absolute())
+    if (target := selected_target()) is not None:
+        environment[TARGET_ENV] = target
+        if (user_targets := user_targets_path()).exists():
+            environment[USER_TARGETS_ENV] = str(user_targets.absolute())
+    return environment
+
+
 def read_yaml_mapping(path: Path, what: str) -> dict[str, Any] | None:
     """The mapping in ``path`` as written; None when it is empty.
 
@@ -95,12 +111,22 @@ def _entries(targets: Any, source: Path) -> dict[str, NamedTarget]:
     for name, written in targets.items():
         name = str(name)
         try:
-            config = cast(TargetConfig, TargetConfig.Schema().load(written or {}))
+            if not isinstance(written, dict):
+                # Not taken for an entry without settings: that would be this machine's Slurm cluster.
+                raise TypeError(
+                    f"expected a mapping of settings, got {type(written).__name__}; write {{}} for one without any"
+                )
+            config = cast(TargetConfig, TargetConfig.Schema().load(written))
             if name == LOCALHOST and config.ssh is not None:
                 raise ValueError("localhost is this machine; give an SSH target another name")
+            if name == LOCALHOST and config.launcher and not launchers()[config.launcher].supports_ssh:
+                raise ValueError(
+                    f"localhost runs jobs on this machine, which launcher: {config.launcher} does not; "
+                    "give that target another name"
+                )
         except Exception as e:
             raise ClusterConfigError(f"Invalid targets.{name} in {source}: {e}") from e
-        entries[name] = NamedTarget(name, dict(written or {}), config, source)
+        entries[name] = NamedTarget(name, dict(written), config, source)
     return entries
 
 

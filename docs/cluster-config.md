@@ -20,6 +20,8 @@ export SRTSLURM_CONFIG="/path/to/srt-slurm/srtslurm.yaml"
 
 This allows you to run `srtctl apply -f config.yaml` from anywhere without needing `srtslurm.yaml` nearby.
 
+The job script exports the absolute path of the file `srtctl apply` found as `SRTSLURM_CONFIG`, because the orchestrator runs in the srt-slurm checkout and would search from there. The path must therefore exist where the job runs, and changes to the file apply to jobs that have not started yet.
+
 ### Cluster Config Fields
 
 Every field, with its type, default, allowed values, and description: [Cluster config](schema-reference.md#cluster-config) (generated from the code; `srtctl schema --cluster` prints it as JSON Schema). The notes below cover the keys whose behavior needs more than a line.
@@ -63,7 +65,7 @@ The keys are the port kinds of [Port Allocation Strategy](architecture.md#port-a
 
 **default_bash_preamble**: A shell snippet (e.g. `"ulimit -n 1048576 -s unlimited -u 1048576"`) prepended to every container srun launched by srtctl: workers, frontends, telemetry, benchmark, postprocess. Runs before per-call `bash_preamble` and the main command, so cluster-wide ulimits apply to everything downstream. Silently dropped for distroless containers (e.g. `prom/node-exporter`) that bypass the bash wrapper; a WARNING log is emitted in that case.
 
-**default_environment**: Environment variables for every process of every job. A recipe's `environment` wins per variable. A [target](#targets) sets its own with `environment`.
+**default_environment**: Defaults for the recipe's [`environment`](runtime-env.md#environment), which wins per variable. They go where that goes: srtctl sets them for every worker and the benchmark, not for [services](services.md#environment), which have `services[].env`. A [target](#targets) sets its own with `environment`.
 
 **targets**: Named machines to run jobs on with `--target`, see [Targets](#targets).
 
@@ -173,7 +175,9 @@ Two things follow:
 - `uv` is looked up on that `PATH`, then in the `bin/` of the srtctl that runs the job,
   in `~/.local/bin`, where its installer puts it, and in `/opt/homebrew/bin`. Set
   `ssh.uv` to a path when it is elsewhere, and `ssh.python` when `python3` is missing
-  or older than 3.9.
+  or older than 3.9. The executable found runs both `srtctl apply` and the job's
+  orchestrator (as `SRTCTL_UV_BIN`), whatever its file name. `~` works in `ssh.uv` and
+  `ssh.workdir`, but not in `ssh.python`: give that an absolute path.
 - Under `launcher: host`, an engine installed in a virtualenv is not found (`vllm: not
   found`, exit 127) unless `default_bash_preamble` puts it on `PATH`, as above. The
   preamble runs before every process of the job, so the benchmark client finds it too.
@@ -184,7 +188,10 @@ checkout runs the srtctl you submit with, uncommitted changes included. The firs
 uploads its source (about 1.5 MB, compressed) to `~/.cache/srtctl/runtime/<hash>/`,
 named by the hash of its files; later ones find it there and upload nothing. An upload that
 was cut off is never used. `uv` then installs the dependencies into a virtualenv in that
-directory, which takes the target's internet access or a configured package index. Every
+directory, which takes the target's internet access or a configured package index.
+The upload holds what git tracks of `src/srtctl` and `configs/`, plus new files there of the kinds
+srtctl's source consists of (such as `.py` and `.sh`) that git does not ignore. Outside a git
+checkout only those kinds are taken. A symbolic link among them is an error. Every
 version of srtctl you submit with leaves such a directory, and nothing removes the old ones:
 delete `~/.cache/srtctl/runtime` on the target when no job is running there.
 
@@ -275,7 +282,9 @@ kills it. The job is then `failed` with an error that says so and lists any proc
 group it could not stop. Raise the timeout when a clean shutdown takes longer, for
 example with large Nsight Systems reports. Under `launcher: docker` the supervisor
 also removes any container of the job that is left once its processes have ended
-(they carry the label `srtctl.ssh-job=<ssh-id>`).
+(they carry the label `srtctl.ssh-job=<ssh-id>`). When that fails, however the job ended, it
+is `failed` with the reason in `error`, since a container may still hold the GPUs; `exit_code` stays
+that of the job.
 
 A supervisor whose heartbeat is more than ten seconds old is reported as `unknown`,
 never as stopped. Stop then still leaves its request, for a supervisor that was only
@@ -298,7 +307,8 @@ on the target if engines fail after you disconnect.
 Submission records and the aggregate log are under
 `<ssh.workdir>/outputs/ssh/<ssh-id>/` (`~/.local/share/srtctl/outputs/ssh/<ssh-id>/`
 without a `workdir`). By default the underlying jobs write their usual output directories under its `runs/` subdirectory; `--output` or
-the cluster's `output_dir` overrides that destination on the remote machine.
+the cluster's `output_dir` overrides that destination on the remote machine. The target's `srtctl apply`
+records where each run went, and `srtctl remote pull` copies those directories and no others.
 The Slurm dashboard does not list these submissions, and the MCP job tools answer for
 them with the `srtctl remote` command to run; use the `remote` commands. To call the
 server from your laptop, use a reachable server address or an SSH port forward; remote benchmarks use the target's loopback
@@ -340,16 +350,18 @@ srtctl remote logs ssh-<id> --follow --target spark
 | Value | Where the job runs |
 | --- | --- |
 | a name in `targets` | what that entry says: over SSH with `ssh`, otherwise from this machine with its launcher |
-| `localhost` | this machine, never over SSH: `launcher: docker` or `host` when `srtslurm.yaml` sets one, else `host`. An entry named `localhost` may add settings, but no `ssh`. |
+| `localhost` | this machine, never over SSH: `launcher: docker` or `host` when `srtslurm.yaml` sets one, else `host`. An entry named `localhost` may add settings, but no `ssh` and no `launcher: slurm`. |
 | anything else | an SSH destination, as `ssh.host` would name it, with `launcher: host` and the default `ssh` settings |
 
 Without `--target`, `srtslurm.yaml` applies as written, including a top-level `ssh`, which is shorthand for a single target every command uses. A misspelled target name is taken for an SSH destination: `dry-run` shows the host, and `apply` fails because it cannot connect.
 
-A target's keys replace the same keys of `srtslurm.yaml` as a whole: `default_mounts` in a target is all of its mounts, not an addition, and an explicit `null` clears a setting. Everything else in `srtslurm.yaml` still applies, except `ssh`: a target without one never inherits another machine's. `environment` takes the place of `default_environment`. The fields are in [TargetConfig](schema-reference.md#targetconfig).
+A target's keys replace the same keys of `srtslurm.yaml` as a whole: `default_mounts` in a target is all of its mounts, not an addition, and an explicit `null` clears a setting. Everything else in `srtslurm.yaml` still applies, except `ssh`: a target without one never inherits another machine's. `environment` takes the place of `default_environment`, and reaches what that does. The fields are in [TargetConfig](schema-reference.md#targetconfig).
 
 Keep your own machines in `~/.config/srtctl/targets.yaml` (or the file `SRTCTL_TARGETS_CONFIG` names). It has the same `targets:` key and nothing else, and works from any directory, with or without an `srtslurm.yaml`. An entry in `srtslurm.yaml` replaces one of the same name there. Targets are not a place for tokens: their settings are saved with each job.
 
-For a target without `ssh`, the job script exports `SRTCTL_TARGET`, so the orchestrator resolves the same settings; keep the entry in place while the job runs.
+Every entry is a mapping. One without settings is `{}`; an empty value (`spark:` with nothing under it) is an error.
+
+For a target without `ssh`, the job script exports `SRTCTL_TARGET` and the absolute path of the targets file as `SRTCTL_TARGETS_CONFIG`, so the orchestrator resolves the same settings; keep the entry in place while the job runs.
 
 ### Running without `srtslurm.yaml`
 

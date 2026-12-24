@@ -10,7 +10,7 @@ targets:
     launcher: host
     ssh:
       host: workstation
-      # Use absolute executable paths when the remote SSH session cannot find them.
+      # Use absolute executable paths when the remote SSH session cannot find them (`~` works for uv only).
       # uv is also looked up in ~/.local/bin.
       # python: /usr/bin/python3
       # uv: /opt/uv/bin/uv

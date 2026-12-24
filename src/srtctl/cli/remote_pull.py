@@ -51,8 +51,12 @@ def _merge(names: list[Path], staging: Path, destination: Path) -> None:
         for parent in [destination, *(destination / p for p in reversed(name.parents[:-1]))]:
             if parent.is_symlink():
                 raise UnsafeArchiveError(f"{parent} is a link; pull into another --dest")
+            if parent.exists() and not parent.is_dir():
+                raise UnsafeArchiveError(f"{parent} is a file here and a directory on the target")
         if (destination / name).is_dir():
             raise UnsafeArchiveError(f"{destination / name} is a directory here and a file on the target")
+    # As private as on the target: the recipe and the settings that ran it are in there.
+    destination.mkdir(mode=0o700, exist_ok=True)
     for name in names:
         target = destination / name
         target.parent.mkdir(parents=True, exist_ok=True)

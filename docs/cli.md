@@ -469,7 +469,7 @@ srtctl targets probe spark              # OS, CPU, memory, GPUs, driver, Docker,
 srtctl targets probe localhost --json   # The same as JSON
 ```
 
-`probe` takes whatever `--target` does and changes nothing on the target. It needs only passwordless SSH and Python 3.9 there. GPU memory is reported as `dedicated` or, where the GPU shares the machine's memory (DGX Spark, Apple silicon), as `unified` with the machine's total. A GPU, Docker or `uv` that is missing is part of the report; the command fails only when it cannot reach the target.
+`probe` takes whatever `--target` does and changes nothing on the target. It needs only passwordless SSH and Python 3.9 there. GPU memory is reported as `dedicated` or, where the GPU shares the machine's memory (DGX Spark, Apple silicon), as `unified` with the machine's total. The memory of any other GPU whose driver reports no size is `unknown`. A GPU, Docker or `uv` that is missing is part of the report; the command fails only when it cannot reach the target.
 
 ### `srtctl remote`
 
@@ -484,13 +484,13 @@ srtctl remote stop ssh-<id>             # Ask for a graceful shutdown; returns b
 srtctl remote pull ssh-<id>             # Copy its logs, lockfile and results to outputs/ssh/ssh-<id>/
 ```
 
-`pull` copies the apply log, the recipe, and the output directories of the job's runs into `<--dest>/<ssh-id>/`, the runs under `runs/`, including runs that `--output` or `output_dir` put elsewhere on the target. A running job can be pulled; its logs then end where they were. Pulling again updates the files and keeps others you added beside them. The files appear only once all of them have arrived. An archive entry that is not a plain file inside that directory (an absolute path, `..`, a link) is refused, and with it the whole transfer; on the target, links to files outside the job's directories are left out and named.
+`pull` copies the apply log, the recipe, and the output directories of the job's runs into `<--dest>/<ssh-id>/`, the runs under `runs/`, including runs that `--output` or `output_dir` put elsewhere on the target. It takes these directories from what `srtctl apply` on the target recorded, never from the job's output. A running job can be pulled; its logs then end where they were. Pulling again updates the files and keeps others you added beside them. A new `<ssh-id>/` is readable only by you. The files appear only once all of them have arrived. An archive entry that is not a plain file inside that directory (an absolute path, `..`, a link) is refused, and with it the whole transfer; on the target, links to files outside the job's directories are left out and named.
 
 | State | Meaning |
 | --- | --- |
 | `starting`, `running` | The supervisor is up; `running` covers the whole apply, model load included. |
 | `stopping` | A stop was requested and the job is shutting down. |
-| `succeeded`, `failed`, `stopped` | The job ended. `failed` also covers a stop that had to be forced; `error` says so. |
+| `succeeded`, `failed`, `stopped` | The job ended. `failed` also covers a stop that had to be forced and a cleanup of containers that failed; `error` says so. |
 | `unknown` | The supervisor's heartbeat is stale. `stop` still leaves its request, but is unconfirmed. |
 
 The commands exit 0 when the target answered, whatever the job's state, and 1 when it could not be reached or has no such job.
@@ -610,7 +610,7 @@ The JSON Schema checks shape only (unknown keys, types, enums, required keys). C
 
 ### `srtctl-mcp`
 
-The MCP server (`srtctl-mcp`, stdio by default, `SRTCTL_MCP_TRANSPORT=streamable-http` with `SRTCTL_MCP_HOST` / `SRTCTL_MCP_PORT` for HTTP) exposes the schema tools anywhere and the job lifecycle tools (`submit_job`, `dry_run`, `job_status`, `job_logs`, `list_jobs`, `cancel_job`) when it runs on a Slurm login node in a checkout with `srtslurm.yaml`. `job_status` returns the Slurm accounting row, the job metadata, the orchestrator's current stage, any `[ERROR]` lines, the benchmark rollup, and the sweep-log tail; `job_logs` lists `outputs/<job_id>/logs` or tails one file. `submit_job` takes a `target`, as `--target` does. When that or `srtslurm.yaml` names an SSH machine, it returns the `ssh_job_id` of the job it started there, and the other tools answer for that ID with the [`srtctl remote`](#srtctl-remote) command to run.
+The MCP server (`srtctl-mcp`, stdio by default, `SRTCTL_MCP_TRANSPORT=streamable-http` with `SRTCTL_MCP_HOST` / `SRTCTL_MCP_PORT` for HTTP) exposes the schema tools anywhere and the job lifecycle tools (`submit_job`, `dry_run`, `job_status`, `job_logs`, `list_jobs`, `cancel_job`) when it runs on a Slurm login node in a checkout with `srtslurm.yaml`. `job_status` returns the Slurm accounting row, the job metadata, the orchestrator's current stage, any `[ERROR]` lines, the benchmark rollup, and the sweep-log tail; `job_logs` lists `outputs/<job_id>/logs` or tails one file. `submit_job` and `dry_run` take a `target`, as `--target` does. When that or `srtslurm.yaml` names an SSH machine, `submit_job` returns the `ssh_job_id` of the job it started there, and the other tools answer for that ID with the [`srtctl remote`](#srtctl-remote) command to run.
 
 ## Machine-readable output (`--json`)
 

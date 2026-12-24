@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -59,7 +60,8 @@ def probe_target() -> dict[str, Any]:
     """Describe the selected target: this machine, or the one its ``ssh`` names."""
     client = remote.ssh_client()
     if client is None:
-        config, bundle = SSHConfig(host="localhost"), None
+        # A job here runs the uv this names, when it is set.
+        config, bundle = SSHConfig(host="localhost", uv=os.environ.get(ssh_job.UV_BIN_ENV) or "uv"), None
         root = Path(srtctl.__file__).resolve().parents[2]
         checkout = str(root) if (root / ssh_job.CHECKOUT_MARKER).is_file() else None
     else:
@@ -96,8 +98,8 @@ def _print_probe(facts: dict[str, Any], console: Console) -> None:
     ]
     for gpu in facts["gpus"]:
         size = unknown if gpu["memory_gib"] is None else f"{gpu['memory_gib']} GiB"
-        rows.append(("GPU", f"{gpu['name'] or unknown}, {size} {gpu['memory_type']} memory"))
-    if not facts["gpus"]:
+        rows.append(("GPU", f"{gpu['name'] or unknown}, {' '.join(filter(None, (size, gpu['memory_type'])))} memory"))
+    if facts["error"] or not facts["gpus"]:
         rows.append(("GPU", facts["error"] or "none found"))
     if facts["driver_version"]:
         rows.append(("NVIDIA driver", f"{facts['driver_version']}, CUDA {facts['cuda_version'] or unknown}"))

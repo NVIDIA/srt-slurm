@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import fcntl
 import hashlib
 import io
 import json
@@ -52,8 +53,14 @@ CHECKOUT_MARKER = "src/srtctl/runtime_scripts/ssh_job.py"
 UV_DIRECTORIES = ("~/.local/bin", "/opt/homebrew/bin")
 # Set for every process of an SSH job, so that what the job leaves behind can be found by it.
 SSH_JOB_ENV = "SRTCTL_SSH_JOB_ID"
+# The uv executable that ssh.uv resolved to, for the job script to run: its name need not be `uv`.
+UV_BIN_ENV = "SRTCTL_UV_BIN"
+# Where the target's `srtctl apply` records the output directory of each run (`record_run`): the only word taken for
+# what `remote pull` may read outside the job's directory. Only apply gets it, not the job script or what that starts.
+SSH_RUNS_ENV = "SRTCTL_SSH_RUNS_FILE"
+RUNS_FILE = "runs.json"
 # This job's own plumbing, which `remote pull` leaves behind.
-_NOT_RESULTS = ("supervisor.py", "request.json", "status.json.tmp", "stop.requested")
+_NOT_RESULTS = ("supervisor.py", "request.json", "status.json.tmp", "stop.requested", RUNS_FILE, f"{RUNS_FILE}.tmp")
 CLEANUP_SECONDS = 60
 # This helper's exit code when the target is not set up to run jobs, and so nothing was started.
 SETUP_EXIT_CODE = 3
@@ -193,12 +200,17 @@ def is_safe_member(member: tarfile.TarInfo) -> bool:
 
 
 def stage(request: Request) -> Path:
-    """Unpack an uploaded srtctl beside the others; it appears under its hash only once it is whole."""
+    """Unpack an uploaded srtctl beside the others; it appears under its hash only once it is whole.
+
+    Any number of submissions may do this at once, also to replace a directory without its marker.
+    """
     runtime = runtime_directory(request["runtime"])
     if (runtime / COMPLETE).is_file():
         return runtime
     runtime.parent.mkdir(parents=True, exist_ok=True)
-    temporary = Path(tempfile.mkdtemp(prefix=f".{runtime.name}-", dir=runtime.parent))
+    scratch = Path(tempfile.mkdtemp(prefix=f".{runtime.name}-", dir=runtime.parent))
+    temporary = scratch / "new"
+    temporary.mkdir(mode=0o700)
     try:
         files = []
         with tarfile.open(fileobj=io.BytesIO(base64.b64decode(request["bundle"])), mode="r:gz") as bundle:
@@ -215,17 +227,34 @@ def stage(request: Request) -> Path:
         if tree_digest(files) != runtime.name:
             raise RuntimeError("the uploaded srtctl does not match its hash")
         (temporary / COMPLETE).touch()
-        if runtime.exists() and not (runtime / COMPLETE).is_file():
-            shutil.rmtree(runtime)  # only ever this helper's: someone removed its marker
-        try:
-            temporary.rename(runtime)
-        except OSError:
-            # Another submission staged the same files meanwhile.
-            if not (runtime / COMPLETE).is_file():
-                raise
+        # The lock file stays: removing it would let two submissions hold locks on different files.
+        with (runtime.parent / f"{runtime.name}.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if not (runtime / COMPLETE).is_file():  # else another submission staged the same files meanwhile
+                if runtime.exists():
+                    runtime.rename(scratch / "old")  # only ever this helper's: someone removed its marker
+                temporary.rename(runtime)
     finally:
-        shutil.rmtree(temporary, ignore_errors=True)
+        shutil.rmtree(scratch, ignore_errors=True)
     return runtime
+
+
+def record_run(output_dir: Path) -> None:
+    """Record the output directory of a run for ``remote pull``; nothing outside an SSH job's own ``srtctl apply``."""
+    manifest = os.environ.get(SSH_RUNS_ENV)
+    if not manifest:
+        return
+    path = Path(manifest)
+    temporary = path.with_name(f"{path.name}.tmp")
+    temporary.write_text(json.dumps([*_recorded_runs(path), str(output_dir.resolve())]), encoding="utf-8")
+    temporary.replace(path)
+
+
+def _recorded_runs(manifest: Path) -> list[str]:
+    try:
+        return cast("list[str]", json.loads(manifest.read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        return []
 
 
 def _write_state(directory: Path, state: JobState) -> None:
@@ -253,8 +282,10 @@ def _environment(request: Request, directory: Path, runtime: Path) -> dict[str, 
     env["UV_PROJECT_ENVIRONMENT"] = str(runtime / ".venv")
     if request["job_id"]:
         env[SSH_JOB_ENV] = request["job_id"]
-    # The job script looks uv up by name, so it has to find the one that runs apply.
-    uv_home = str(Path(_find_uv(request, env, runtime)).parent)
+    env[SSH_RUNS_ENV] = str(directory / RUNS_FILE)
+    # The job script runs the uv that runs apply. A recipe's own commands find uv by name, when it has that name.
+    env[UV_BIN_ENV] = _find_uv(request, env, runtime)
+    uv_home = str(Path(env[UV_BIN_ENV]).parent)
     path = env.get("PATH", os.defpath)
     if uv_home not in path.split(os.pathsep):
         env["PATH"] = path + os.pathsep + uv_home
@@ -272,7 +303,7 @@ def _find_uv(request: Request, env: dict[str, str], runtime: Path) -> str:
     for path in (env.get("PATH"), *homes):
         found = shutil.which(uv, path=path)
         if found is not None:
-            return found
+            return os.path.abspath(found)
     raise SetupError(
         f"ssh.uv executable is unavailable on the remote machine: {uv} (looked on PATH and in {', '.join(homes)}); "
         "install uv there (https://docs.astral.sh/uv/) or set ssh.uv to its path"
@@ -285,7 +316,7 @@ def _command(request: Request, directory: Path, env: dict[str, str], runtime: Pa
     if request["selector"]:
         recipe += ":" + request["selector"]
     return [
-        _find_uv(request, env, runtime),
+        env[UV_BIN_ENV],
         "run",
         "--project",
         str(runtime),
@@ -460,6 +491,10 @@ class Supervisor:
         self.write_failing = False
         return True
 
+    def add_error(self, message: str) -> None:
+        """Add to the job's error, keeping what an earlier step of its shutdown reported."""
+        self.state["error"] = "; ".join(filter(None, (self.state["error"], message)))
+
     def heartbeat(self) -> None:
         if time.monotonic() >= self.next_heartbeat:
             self.save()
@@ -509,26 +544,45 @@ class Supervisor:
         _signal_groups(_alive(groups), signal.SIGKILL)
         self.wait(lambda: not _alive(groups), FORCE_GRACE_SECONDS)
         survivors = ", ".join(map(str, sorted(_alive(groups))))
-        self.state["error"] = (
+        self.add_error(
             f"Apply exceeded {timeout}; its processes were terminated"
             + ("" if exited else " and the orchestrator killed, so host_setup.teardown may not have run")
             + (f". Process groups still running: {survivors}" if survivors else "")
         )
 
     def clean_up(self) -> None:
-        """Run the launcher's ``ssh_cleanup_command``: containers, which outlive the processes that started them."""
+        """Run the launcher's ``ssh_cleanup_command``: containers, which outlive the processes that started them.
+
+        A failure is added to the job's error: containers it left hold the GPUs and ports.
+        """
+        failure = self._cleanup_failure()
+        if failure is not None:
+            self.log(f"cleanup failed: {failure}")
+            self.add_error(f"Cleanup failed, so containers of this job may still be running: {failure}")
+
+    def _cleanup_failure(self) -> str | None:
+        """Run the cleanup command; None when it succeeded or there is none."""
         command = self.request.get("cleanup")
         if not command:
-            return
+            return None
         try:
-            process = subprocess.Popen(command, stdin=subprocess.DEVNULL, start_new_session=True)
+            with tempfile.TemporaryFile() as output:
+                process = subprocess.Popen(
+                    command, stdin=subprocess.DEVNULL, stdout=output, stderr=output, start_new_session=True
+                )
+                finished = self.wait(lambda: process.poll() is not None, CLEANUP_SECONDS)
+                if not finished:
+                    _signal_groups([process.pid], signal.SIGKILL)
+                process.wait()
+                output.seek(0)
+                text = output.read().decode(errors="replace").strip()
         except OSError as exc:
-            self.log(f"cleanup failed: {exc}")
-            return
-        if not self.wait(lambda: process.poll() is not None, CLEANUP_SECONDS):
-            _signal_groups([process.pid], signal.SIGKILL)
-        if process.wait():
-            self.log(f"cleanup exited {process.returncode}; containers of this job may still be running")
+            return str(exc)
+        if not finished:
+            return f"no answer after {CLEANUP_SECONDS:g} s" + (f": {text[-500:]}" if text else "")
+        if process.returncode:
+            return f"exit code {process.returncode}" + (f": {text[-500:]}" if text else "")
+        return None
 
     def run(self) -> None:
         def on_stop(_signum: int, _frame: Any) -> None:
@@ -562,13 +616,13 @@ class Supervisor:
                 self.save()
                 self.stop(child)
             exit_code = child.wait()
-            self.clean_up()
             self.state["exit_code"] = exit_code
             if exit_code == CONFIG_REJECTED_EXIT_CODE:
-                self.state["error"] = (
+                self.add_error(
                     f"The srtctl in {runtime} did not load the submitted srtslurm.yaml, so no job was started; "
                     "see apply.log, then update that checkout or remove the settings it does not know"
                 )
+            self.clean_up()
             if self.state["error"]:
                 self.state["state"] = "failed"
             elif self.state["stop_requested"]:
@@ -577,7 +631,7 @@ class Supervisor:
                 self.state["state"] = "succeeded" if exit_code == 0 else "failed"
         except Exception as exc:  # noqa: BLE001 - whatever failed, the job must end with a recorded state
             self.state["state"] = "failed"
-            self.state["error"] = str(exc)
+            self.add_error(str(exc))
             self.state["exit_code"] = 1
             self.log(f"job failed: {exc}")
         finally:
@@ -613,21 +667,17 @@ def logs(directory: Path, follow: bool) -> None:
 
 
 def _run_directories(directory: Path) -> Iterator[Path]:
-    """Output directories of the job's runs that ``--output`` or ``output_dir`` put outside ``directory``."""
-    seen = set()
-    with (directory / "apply.log").open(encoding="utf-8", errors="replace") as log:
-        for line in log:
-            if not line.startswith("{"):
-                continue
-            with contextlib.suppress(ValueError, KeyError, TypeError):
-                record = json.loads(line)
-                output = Path(record["output_dir"])
-                # An engine's output is in this log too, so take only what apply's own records look like.
-                is_run = "schema_version" in record and record["status"] in ("accepted", "submitted")
-                if is_run and output.is_absolute() and output.name == record["slurm_job_id"] and output not in seen:
-                    seen.add(output)
-                    if output.is_dir() and directory not in output.resolve().parents:
-                        yield output
+    """Output directories of the job's runs that ``--output`` or ``output_dir`` put outside ``directory``.
+
+    Only those that apply itself recorded: ``apply.log`` holds what engines print, too.
+    """
+    for output in map(Path, dict.fromkeys(_recorded_runs(directory / RUNS_FILE))):
+        if directory.resolve() in output.parents:
+            continue
+        if output.is_dir():
+            yield output
+        else:
+            print(f"SSH job: left out {output}: the directory is gone", file=sys.stderr)
 
 
 def _files_below(root: Path, prefix: str) -> Iterator[tuple[Path, str]]:

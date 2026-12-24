@@ -14,6 +14,7 @@ import signal
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 import uuid
 from dataclasses import replace
@@ -24,7 +25,7 @@ import pytest
 import tomli as tomllib
 import yaml
 
-from srtctl.cli import interactive, remote, submit
+from srtctl.cli import interactive, remote, remote_runtime, submit
 from srtctl.cli.remote_runtime import build_runtime_bundle
 from srtctl.contract.failures import FailureCode, SrtFailure
 from srtctl.core.config import load_cluster_config
@@ -203,6 +204,9 @@ def test_ssh_requires_a_launcher_that_supports_it():
     [
         {"host": "-oProxyCommand=bad", "workdir": "/repo"},
         {"host": "gpu box", "workdir": "/repo"},
+        {"host": "@gpu", "workdir": "/repo"},
+        {"host": "user@", "workdir": "/repo"},
+        {"host": "@", "workdir": "/repo"},
         {"host": "gpu", "workdir": "relative/repo"},
         {"host": "gpu", "bootstrap": "checkout"},
         {"host": "gpu", "bootstrap": "git"},
@@ -240,7 +244,8 @@ def test_remote_environment_reuses_existing_host_environment(tmp_path, monkeypat
     }
     with patch.dict(os.environ, environment, clear=True):
         actual = ssh_job._environment(request, tmp_path / "job", tmp_path)
-    # The job script looks uv up by name; the engine's directories still come first.
+    # The job script runs this uv; a recipe's commands find it by name, after the engine's directories.
+    assert actual[ssh_job.UV_BIN_ENV] == str(uv)
     assert actual["PATH"] == f"{environment['PATH']}:{uv_home}"
     assert "SRTCTL_TARGET" not in actual and actual[ssh_job.SSH_JOB_ENV] == request["job_id"]
     assert actual["VIRTUAL_ENV"] == environment["VIRTUAL_ENV"]
@@ -713,15 +718,19 @@ def real_target(request, tmp_path, monkeypatch):
 
     Only uv, vLLM and ssh are stand-ins: the staged supervisor runs the real ``srtctl apply``, which runs the
     real job script and orchestrator under ``launcher: host``, from a checkout there or from this srtctl uploaded.
+    With ``custom-uv`` the only uv is one that ``ssh.uv`` names, under another file name.
     """
     uploaded = request.param == "uploaded"
+    custom_uv = tmp_path / "tools" / "uv-custom" if request.param == "custom-uv" else None
     home, workdir, venv = tmp_path / "home", tmp_path / "checkout", tmp_path / "engine-venv"
     for directory in (home / ".local" / "bin", workdir, venv / "bin", tmp_path / "bin"):
         directory.mkdir(parents=True)
     for name in ("src", "configs"):
         if not uploaded:
             (workdir / name).symlink_to(REPO / name)
-    executable(home / ".local" / "bin" / "uv", PASSTHROUGH_UV)
+    if custom_uv is not None:
+        custom_uv.parent.mkdir()
+    executable(custom_uv or home / ".local" / "bin" / "uv", PASSTHROUGH_UV)
     executable(venv / "bin" / "vllm", FAKE_VLLM)
     engine_pid = tmp_path / "engine.pid"
     executable(
@@ -741,6 +750,7 @@ def real_target(request, tmp_path, monkeypatch):
             workdir=None if uploaded else str(workdir),
             bootstrap="auto" if uploaded else "checkout",
             python=sys.executable,
+            uv=str(custom_uv or "uv"),
             stop_timeout_seconds=60,
         )
     )
@@ -756,7 +766,9 @@ def real_target(request, tmp_path, monkeypatch):
         "default_bash_preamble": f"export PATH={venv / 'bin'}:$PATH",
     }
 
-    def submit_job() -> dict:
+    def submit_job(*args: str, **cluster_config) -> dict:
+        request["args"] = list(args)
+        request["cluster_config"] |= cluster_config
         result = client.run(request)
         assert isinstance(result, dict)
         return result
@@ -768,7 +780,7 @@ def real_target(request, tmp_path, monkeypatch):
         wait_for_state(client, request["job_id"], ssh_job.TERMINAL_STATES, seconds=90)
 
 
-@pytest.mark.parametrize("real_target", ["checkout", "uploaded"], indirect=True)
+@pytest.mark.parametrize("real_target", ["checkout", "uploaded", "custom-uv"], indirect=True)
 def test_stop_ends_a_real_host_job_whose_uv_and_engine_are_not_on_the_ssh_path(real_target):
     client, submit_job, _workdir, engine_pid = real_target
     state = submit_job()
@@ -879,7 +891,7 @@ def test_auto_bootstrap_prefers_the_checkout_in_workdir(target, capsys):
 
 
 def test_a_workdir_without_a_checkout_holds_the_jobs_of_an_uploaded_srtctl(bare_target, tmp_path, capsys):
-    client, _srtctl, home, actions = bare_target
+    client, _srtctl, _home, actions = bare_target
     client = remote.SSHClient(replace(client.config, workdir=str(tmp_path / "data")))
     client.prepare_runtime()
     assert actions == ["runtime", "stage"]
@@ -933,6 +945,51 @@ def test_a_bad_upload_leaves_nothing(request_, tmp_path, monkeypatch):
     assert [path for path in tmp_path.rglob("*") if path.is_file() or path.is_symlink()] == []
 
 
+@pytest.mark.parametrize("incomplete", [True, False], ids=["repair", "first"])
+def test_concurrent_uploads_of_one_srtctl_all_succeed(tmp_path, monkeypatch, incomplete):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    files = {f"src/srtctl/m{n}.py": b"x" * n for n in range(50)}
+    request = _stage_request(files)
+    runtime = ssh_job.runtime_directory(request["runtime"])
+    uploads = 4
+    # Every one finds the directory incomplete and unpacks its own copy before any of them publishes.
+    unpacked = threading.Barrier(uploads)
+    digest = ssh_job.tree_digest
+
+    def tree_digest(entries):
+        unpacked.wait(timeout=30)
+        return digest(entries)
+
+    monkeypatch.setattr(ssh_job, "tree_digest", tree_digest)
+    for _round in range(5):
+        if incomplete:
+            (runtime / "stale").mkdir(parents=True, exist_ok=True)
+            for n in range(200):
+                (runtime / "stale" / str(n)).touch()
+            (runtime / ssh_job.COMPLETE).unlink(missing_ok=True)
+        else:
+            shutil.rmtree(runtime, ignore_errors=True)
+        results: list[object] = []
+
+        def upload(results=results):
+            try:
+                results.append(ssh_job.stage(request))
+            except Exception as exc:  # noqa: BLE001 - reported by the assertion below
+                results.append(exc)
+
+        threads = [threading.Thread(target=upload) for _ in range(uploads)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=60)
+        assert results == [runtime] * uploads
+        assert {p.relative_to(runtime).as_posix() for p in runtime.rglob("*") if p.is_file()} == {
+            *files,
+            ssh_job.COMPLETE,
+        }
+        assert not list(runtime.parent.glob(".*"))
+
+
 def test_the_uploaded_srtctl_is_what_git_would_track(tmp_path):
     root = tmp_path / "repo"
     package = root / "src" / "srtctl"
@@ -957,11 +1014,84 @@ def test_the_uploaded_srtctl_is_what_git_would_track(tmp_path):
     bundle = build_runtime_bundle(package)
     assert {name for name, _, _ in bundle.files} == expected
     assert bundle.digest == plain.digest
-    pyproject = tomllib.loads(dict((name, text) for name, text, _ in bundle.files)["pyproject.toml"].decode())
+    pyproject = tomllib.loads({name: text for name, text, _ in bundle.files}["pyproject.toml"].decode())
     assert pyproject["project"]["version"] == package_version()
     assert any(requirement.startswith("pyyaml") for requirement in pyproject["project"]["dependencies"])
     (package / "new.py").write_text("changed = True")
     assert build_runtime_bundle(package).digest != bundle.digest
+
+
+def _source_tree(root: Path, *extra: str) -> Path:
+    """A minimal srt-slurm source tree without git, with ``extra`` files; returns its package."""
+    for name in ("pyproject.toml", "src/srtctl/__init__.py", "configs/setup.sh", *extra):
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(name)
+    return root / "src" / "srtctl"
+
+
+@pytest.mark.parametrize("git", [True, False], ids=["git", "plain"])
+@pytest.mark.parametrize("link", ["configs/notes.sh", "configs/data", "src/srtctl/extra.py"])
+def test_a_link_in_the_source_is_never_followed_into_the_upload(tmp_path, git, link):
+    root = tmp_path / "repo"
+    package = _source_tree(root)
+    secret = tmp_path / "secret"
+    secret.mkdir()
+    (secret / "key.sh").write_text("private")
+    (root / link).symlink_to(secret if link == "configs/data" else secret / "key.sh")
+    if git:
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+        subprocess.run(["git", "add", "."], cwd=root, check=True)
+    with pytest.raises(SrtFailure, match=f"{link} is a link") as failure:
+        build_runtime_bundle(package)
+    assert failure.value.code is FailureCode.SETUP_INCOMPLETE
+
+
+def test_a_tracked_directory_replaced_by_a_link_is_not_uploaded(tmp_path):
+    root = tmp_path / "repo"
+    package = _source_tree(root, "configs/patches/fix.sh")
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    subprocess.run(["git", "add", "."], cwd=root, check=True)
+    (root / "configs" / "patches").rename(tmp_path / "elsewhere")
+    (root / "configs" / "patches").symlink_to(tmp_path / "elsewhere")
+    with pytest.raises(SrtFailure, match="is a link or below one"):
+        build_runtime_bundle(package)
+
+
+def test_local_files_are_not_taken_for_source(tmp_path, caplog):
+    """Without git nothing says what is ignored, so only the kinds of file srtctl consists of are uploaded."""
+    local = (
+        "src/srtctl/.env",
+        "src/srtctl/credentials.json",
+        "configs/.env",
+        "configs/srtslurm.yaml",
+        "configs/token",
+        "configs/id_rsa.pem",
+        "configs/dg-cache/model.safetensors",
+        "configs/flashinfer-cache/kernel.so",
+        "srtslurm.yaml",
+        ".env",
+    )
+    root = tmp_path / "repo"
+    package = _source_tree(root, *local)
+    (root / "configs" / "dump.py").write_bytes(b"#" * (remote_runtime._MAX_SOURCE_BYTES + 1))
+    expected = {"pyproject.toml", "src/srtctl/__init__.py", "configs/setup.sh"}
+    assert {name for name, _, _ in build_runtime_bundle(package).files} == expected
+    # In a checkout, what git neither tracks nor ignores is held to the same, and named.
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    assert {name for name, _, _ in build_runtime_bundle(package).files} == expected
+    assert f"Not uploading {root / 'configs/token'}" in caplog.text
+
+
+def test_every_tracked_source_file_is_a_known_kind():
+    """An srtctl without git (a wheel, an uploaded one) must upload what a checkout does."""
+    tracked = subprocess.run(
+        ["git", "ls-files", "src/srtctl", "configs"], cwd=REPO, capture_output=True, text=True, check=True
+    ).stdout.split()
+    unknown = {name for name in tracked if not remote_runtime._is_source(name, (REPO / name).stat().st_size)}
+    # Nothing on a target reads these: a test recipe and git's own file.
+    assert unknown == {"configs/cpu-power-test.yaml", "configs/router-plugins/least-active/.gitignore"}, (
+        "add the kind of file to _SOURCE_KINDS in cli/remote_runtime.py"
+    )
 
 
 def test_an_installed_srtctl_can_be_uploaded_too(tmp_path):
@@ -1013,6 +1143,48 @@ def test_docker_jobs_run_over_ssh_and_leave_no_container(bare_target, tmp_path, 
     assert calls.read_text().splitlines() == [f"ps -aq --filter {label}", "rm -f c1 c2"]
 
 
+DOCKER_FAILURES = {
+    "inspection": ("print('Cannot connect to the Docker daemon', file=sys.stderr); sys.exit(1)", "Cannot connect"),
+    "removal": (
+        "sys.argv[1] == 'ps' and (print('c1'), sys.exit(0)); print('cannot remove c1', file=sys.stderr); sys.exit(1)",
+        "cannot remove c1",
+    ),
+    "timeout": ("import time; time.sleep(300)", "no answer after 0.5 s"),
+}
+
+
+@pytest.mark.parametrize("failure", DOCKER_FAILURES)
+def test_a_failed_container_cleanup_is_an_error_of_the_job(tmp_path, monkeypatch, failure):
+    source, reason = DOCKER_FAILURES[failure]
+    executable(tmp_path / "docker", f"import sys\n{source}\n")
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(ssh_job, "CLEANUP_SECONDS", 0.5 if failure == "timeout" else 30)
+    supervisor = _supervisor(tmp_path, cleanup=DockerLauncher.ssh_cleanup_command("ssh-" + "a" * 32))
+    supervisor.clean_up()
+    assert reason in supervisor.state["error"] and "may still be running" in supervisor.state["error"]
+    # What a forced stop had to say is kept.
+    supervisor.state["error"] = "Apply exceeded stop_timeout_seconds (1)"
+    supervisor.clean_up()
+    assert supervisor.state["error"].startswith("Apply exceeded stop_timeout_seconds (1); Cleanup failed")
+    assert reason in supervisor.state["error"]
+
+
+def test_a_stopped_job_whose_containers_may_remain_is_not_reported_as_stopped(target, tmp_path):
+    client, _launch = target
+    executable(tmp_path / "bin" / "docker", f"import sys\n{DOCKER_FAILURES['inspection'][0]}\n")
+    job_id = "ssh-" + uuid.uuid4().hex
+    request = client.request("submit", job_id)
+    request |= {"recipe": json.dumps({"sleep": True}), "recipe_name": "recipe.yaml"}
+    request |= {"cluster_config": {"launcher": "docker"}, "cleanup": DockerLauncher.ssh_cleanup_command(job_id)}
+    log = Path(client.run(request)["log_file"])
+    wait_until(lambda: "child=" in log.read_text())
+    client.run(client.request("stop", job_id))
+    state = wait_for_state(client, job_id, ssh_job.TERMINAL_STATES)
+    assert state["state"] == "failed" and state["stop_requested"] and state["exit_code"] == 0
+    assert "Cannot connect to the Docker daemon" in state["error"]
+    assert "Cannot connect to the Docker daemon" in log.read_text()
+
+
 def test_containers_of_an_ssh_job_carry_its_id(monkeypatch):
     spec = LaunchSpec(command=["true"], container_image="img")
     monkeypatch.setenv(ssh_job.SSH_JOB_ENV, "ssh-" + "a" * 32)
@@ -1039,13 +1211,18 @@ def test_pull_copies_results_wherever_the_job_put_them(ssh_cluster, tmp_path, ca
         (run / "logs" / "benchmark.out").write_bytes(b"\x00\xffresult")
         (run / "logs" / "latest").symlink_to("benchmark.out")
         (run / "logs" / "outside").symlink_to(secret)
+    # As the target's apply does; it starts the job without this variable.
+    monkeypatch.setenv(ssh_job.SSH_RUNS_ENV, str(root / ssh_job.RUNS_FILE))
+    for run in (inside, elsewhere):
+        ssh_job.record_run(run)
+    # An engine can print anything into this log, a copy of apply's own records included.
+    private = tmp_path / "private"
+    private.mkdir()
+    (private / "id_rsa").write_text("not a result")
     with (root / "apply.log").open("a") as log:
-        accepted = {"schema_version": 1, "status": "submitted"}
-        log.write(json.dumps({**accepted, "slurm_job_id": "host-1", "output_dir": str(inside)}) + "\n")
-        log.write(json.dumps({**accepted, "slurm_job_id": "host-2", "output_dir": str(elsewhere)}) + "\n")
-        # An engine can print anything into this log.
-        log.write(json.dumps({"output_dir": "/", "slurm_job_id": "host-3", "schema_version": 1}) + "\n")
-        log.write(json.dumps({**accepted, "output_dir": str(tmp_path / "bin"), "slurm_job_id": "x"}) + "\n")
+        for status in ("accepted", "submitted"):
+            record = {"schema_version": 1, "status": status, "slurm_job_id": "private", "output_dir": str(private)}
+            log.write(json.dumps(record) + "\n")
     dest = tmp_path / "here"
     assert srtctl("remote", "pull", job_id, "--dest", str(dest)) == 0
     captured = capsys.readouterr()
@@ -1068,6 +1245,7 @@ def test_pull_copies_results_wherever_the_job_put_them(ssh_cluster, tmp_path, ca
     assert (dest / job_id / "runs/host-1/recipe.lock.yaml").read_text() == "newer"
     assert (dest / job_id / "runs/host-1/logs/perf-analysis.md").read_text() == "mine"
     assert [path.name for path in dest.iterdir()] == [job_id]
+    assert (dest / job_id).stat().st_mode & 0o777 == 0o700
 
 
 def _archive(name: str, content: bytes = b"x", **member) -> bytes:
@@ -1120,6 +1298,45 @@ def test_pull_never_writes_through_a_link_in_the_destination(ssh_cluster, tmp_pa
     assert srtctl("remote", "pull", job_id, "--dest", str(tmp_path / "here")) == 1
     assert "is a link" in capsys.readouterr().err
     assert list(outside.iterdir()) == []
+
+
+def test_pull_replaces_nothing_when_a_file_is_where_a_directory_goes(ssh_cluster, tmp_path, capsys):
+    client, srtctl = ssh_cluster
+    assert srtctl("apply", "-f", str(VALID_RECIPE), "--json") == 0
+    job_id = json.loads(capsys.readouterr().out)["ssh_job_id"]
+    root = Path(wait_for_state(client, job_id, ("succeeded",))["output_dir"])
+    (root / "runs" / "host-1").mkdir(parents=True)
+    (root / "runs" / "host-1" / "x.log").touch()
+    here = tmp_path / "here" / job_id
+    here.mkdir(parents=True)
+    (here / "apply.log").write_text("an earlier pull")  # sorts before runs/
+    (here / "runs").write_text("mine")
+    assert srtctl("remote", "pull", job_id, "--dest", str(tmp_path / "here")) == 1
+    assert f"{here / 'runs'} is a file here" in capsys.readouterr().err
+    assert {path.name: path.read_text() for path in here.iterdir()} == {"apply.log": "an earlier pull", "runs": "mine"}
+
+
+@pytest.mark.parametrize("setting", ["--output", "output_dir"])
+def test_pull_finds_the_run_of_a_relative_output_directory(real_target, tmp_path, setting):
+    """The real apply, in ``ssh.workdir``, records where a relative path led; what it starts cannot."""
+    client, submit_job, workdir, engine_pid = real_target
+    base = workdir / "results" / "of this run"
+    relative = str(base.relative_to(workdir))
+    state = submit_job("--output", relative) if setting == "--output" else submit_job(output_dir=relative)
+    log = Path(state["log_file"])
+    wait_until(lambda: engine_pid.exists() and engine_pid.read_text() or not _supervising(client, state), seconds=60)
+    assert engine_pid.exists(), log.read_text()
+    (run,) = base.iterdir()
+    if Path("/proc").exists():
+        environment = Path(f"/proc/{engine_pid.read_text()}/environ").read_text()
+        assert ssh_job.SSH_JOB_ENV in environment and ssh_job.SSH_RUNS_ENV not in environment
+    client.run(client.request("stop", state["job_id"]))
+    wait_for_state(client, state["job_id"], ssh_job.TERMINAL_STATES, seconds=60)
+    records = [json.loads(line) for line in log.read_text().splitlines() if line.startswith('{"schema_version"')]
+    assert {record["output_dir"] for record in records if "output_dir" in record} == {str(run)}
+    pulled = client.pull(state["job_id"], tmp_path / "pulled")
+    assert Path("runs", run.name, "config.yaml") in pulled
+    assert Path("runs", run.name, "logs", f"sweep_{run.name}.log") in pulled
 
 
 @pytest.mark.parametrize("job_id", ["../../etc", "123", "ssh-" + "a" * 31])

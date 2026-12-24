@@ -448,3 +448,15 @@ def test_list_jobs_points_at_srtctl_remote_when_jobs_run_over_ssh(tmp_path: Path
     monkeypatch.setattr(job_tools, "_run", _Runner())
 
     assert job_tools.list_jobs()["command"] == ["srtctl", "remote", "list"]
+
+
+@pytest.mark.parametrize("target", [None, "spark"])
+def test_dry_run_takes_the_target_submit_job_takes(tmp_path: Path, monkeypatch, target) -> None:
+    recipe = tmp_path / "r.yaml"
+    recipe.write_text("name: x\n")
+    runner = _Runner(_done("SSH job plan"))
+    monkeypatch.setattr(job_tools, "_run", runner)
+    monkeypatch.setattr(job_tools, "_srtctl_command", lambda: ["srtctl"])
+    assert job_tools.dry_run(str(recipe), target=target)["ok"] is True
+    option = ["--target", target] if target else []
+    assert runner.commands == [["srtctl", "dry-run", "-f", str(recipe), *option]]

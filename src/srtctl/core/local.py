@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from srtctl.core.launcher import Launcher, LaunchSpec
+from srtctl.runtime_scripts.ssh_job import SSH_RUNS_ENV, UV_BIN_ENV
 
 if TYPE_CHECKING:
     from srtctl.core.runtime import Nodes
@@ -188,6 +189,10 @@ class LocalLauncher(Launcher):
 
         A host process (no ``container``) is a ``_ProcessGroup``: its group ends with it.
         """
+        if container is None and not spec.use_bash_wrapper:
+            # A missing binary then fails the process (exit 127, "not found" in its log), as in a
+            # container or an srun step, instead of raising from Popen inside the orchestrator.
+            cmd = ["bash", "-c", 'exec -- "$@"', "bash", *cmd]
         logger.info("%s launcher command: %s", self.name, shlex.join(cmd))
         popen_class = subprocess.Popen if container is not None else _ProcessGroup
         if spec.output:
@@ -337,7 +342,8 @@ class LocalLauncher(Launcher):
         script = job_output_dir / "sbatch_script.sh"
         log_path = job_output_dir / "logs" / f"sweep_{job_id}.log"
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        env = {k: v for k, v in os.environ.items() if not k.startswith("SLURM_")}
+        # Only this process records the runs of an SSH job; what it starts does not learn where.
+        env = {k: v for k, v in os.environ.items() if not k.startswith("SLURM_") and k != SSH_RUNS_ENV}
         env.update(self._job_environment())
         env[JOB_ID_ENV] = job_id
         with _interrupts_left_to_the_job(), open(log_path, "a") as log:
@@ -367,10 +373,13 @@ class LocalLauncher(Launcher):
         from srtctl.services.registry import get_service_kind
 
         problems = []
-        # The job script looks uv up on PATH after putting the checkout's bin/ and ~/.local/bin
-        # (where the standalone installer puts it) first.
+        # The job script runs UV_BIN_ENV when it is set (an SSH job's ssh.uv). Else it looks uv up on PATH after
+        # putting the checkout's bin/ and ~/.local/bin (where the standalone installer puts it) first.
         uv_homes = (srtctl_source / "bin" / "uv", Path.home() / ".local" / "bin" / "uv")
-        if shutil.which("uv") is None and not any(path.exists() for path in uv_homes):
+        if uv := os.environ.get(UV_BIN_ENV):
+            if shutil.which(uv) is None:
+                problems.append(f"uv, which runs the orchestrator: {UV_BIN_ENV}={uv} is not an executable")
+        elif shutil.which("uv") is None and not any(path.exists() for path in uv_homes):
             problems.append("uv, which runs the orchestrator: not on PATH, bin/ or ~/.local/bin")
         for entry in effective_services(config) if config is not None else ():
             service = entry.service

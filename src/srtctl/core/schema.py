@@ -719,6 +719,10 @@ class ChaosConfig:
         return bool(self.events or self.schedule is not None)
 
 
+# The names `launchers()` (core/launcher.py) registers.
+LauncherName = Literal["slurm", "docker", "host"]
+
+
 @dataclass(frozen=True)
 class SSHConfig:
     """Run a complete single-machine job (``launcher: host`` or ``docker``) on one passwordless SSH target.
@@ -736,9 +740,10 @@ class SSHConfig:
     # machine's srtctl, uploaded once per version to `~/.cache/srtctl/runtime/<hash>/`. `checkout` never uploads:
     # `workdir` must be an srt-slurm checkout.
     bootstrap: Literal["checkout", "auto"] = "auto"
-    # Remote Python 3.9+ used for the dependency-free job supervisor.
+    # Remote Python 3.9+ used for the dependency-free job supervisor: a name on the SSH session's PATH or an absolute
+    # path. `~` and variables are not expanded, unlike in `workdir` and `uv`.
     python: str = "python3"
-    # Remote uv executable used to run srtctl. When it is not on the SSH session's PATH, the checkout's bin/,
+    # Remote uv executable used to run srtctl and its orchestrator, under any file name. When it is not on the SSH session's PATH, the checkout's bin/,
     # ~/.local/bin and Homebrew's /opt/homebrew/bin are searched too.
     uv: str = "uv"
     # Seconds `srtctl remote stop` gives the job to shut down on its own (engines, telemetry flush,
@@ -750,6 +755,9 @@ class SSHConfig:
     def __post_init__(self) -> None:
         if not self.host or self.host.startswith("-") or any(c.isspace() or c == "\0" for c in self.host):
             raise ValueError("ssh.host must be a non-empty SSH destination, without whitespace or a leading '-'")
+        user, at, hostname = self.host.rpartition("@")
+        if at and not (user and hostname):
+            raise ValueError(f"ssh.host must be a host or user@host, got {self.host!r}")
         if self.workdir is None:
             if self.bootstrap == "checkout":
                 raise ValueError("ssh.workdir is required with bootstrap: checkout: the srt-slurm checkout to run from")
@@ -782,7 +790,7 @@ class TargetConfig:
     # What `srtctl targets list` prints next to the name.
     description: str | None = None
     # Launcher on the target. Default: `host` when `ssh` is set, else the one srtslurm.yaml sets.
-    launcher: Literal["slurm", "docker", "host"] | None = None
+    launcher: LauncherName | None = None
     # Run the entire job on this SSH machine.
     ssh: SSHConfig | None = None
     # GPUs per node for recipes that omit `resources.gpus_per_node`.
@@ -791,8 +799,8 @@ class TargetConfig:
     default_mounts: dict[str, str] | None = None
     # Shell snippet run before every process, e.g. to put an engine's virtualenv on PATH.
     default_bash_preamble: str | None = None
-    # Environment for every process of a job on this target (`default_environment` in srtslurm.yaml). A recipe's
-    # `environment` wins per variable.
+    # Defaults for the recipe's `environment`, which wins per variable, on this target (`default_environment` in
+    # srtslurm.yaml). Like it, for the workers and the benchmark; a service has its own `services[].env`.
     environment: dict[str, str] | None = None
     # Directory on the target for job outputs.
     output_dir: str | None = None
@@ -867,7 +875,8 @@ class ClusterConfig:
     # ``"ulimit -n 1048576 -s unlimited -u 1048576"``. Silently dropped for
     # sruns that bypass the bash wrapper (distroless containers).
     default_bash_preamble: str | None = None
-    # Environment for every process of every job, under the recipe's `environment`, which wins per variable.
+    # Defaults for the recipe's `environment`, which wins per variable. Like it, for the workers and the benchmark; a
+    # service has its own `services[].env`.
     default_environment: dict[str, str] | None = None
     # Commands run on every allocated node's bare host, outside the container,
     # before workers start. Recipes override with their own `host_setup:` block.
@@ -897,7 +906,7 @@ class ClusterConfig:
     # Where processes run: `slurm` (srun steps inside an sbatch allocation), `docker` (one job on this
     # machine, containers under `docker run`) or `host` (one job on this machine, every process on the
     # host without containers). See docs/cluster-config.md#launcher.
-    launcher: Literal["slurm", "docker", "host"] = "slurm"
+    launcher: LauncherName = "slurm"
     # With launcher: host or docker, run every job on this SSH machine unless `--target` names another place;
     # see docs/cluster-config.md#jobs-over-ssh.
     ssh: SSHConfig | None = None

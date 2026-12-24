@@ -927,7 +927,7 @@ Top-level keys of `srtslurm.yaml`. Recipes inherit these defaults and resolve al
 | `cloud` | dict[str, str] \| None | `None` | Free-form cloud settings. Accepted for compatibility; srtctl does not read it. |
 | `default_mounts` | dict[str, str] \| None | `None` | Cluster-level container mounts (host_path -> container_path) Applied to all jobs on this cluster, useful for cluster-specific paths |
 | `default_bash_preamble` | str \| None | `None` | Shell snippet prepended to every container srun (after env exports, before the main command). Useful for cluster-wide ulimits, e.g. ``"ulimit -n 1048576 -s unlimited -u 1048576"``. Silently dropped for sruns that bypass the bash wrapper (distroless containers). |
-| `default_environment` | dict[str, str] \| None | `None` | Environment for every process of every job, under the recipe's `environment`, which wins per variable. |
+| `default_environment` | dict[str, str] \| None | `None` | Defaults for the recipe's `environment`, which wins per variable. Like it, for the workers and the benchmark; a service has its own `services[].env`. |
 | `default_host_setup` | [HostSetupConfig](#hostsetupconfig) \| None | `None` | Commands run on every allocated node's bare host, outside the container, before workers start. Recipes override with their own `host_setup:` block. |
 | `reporting` | [ReportingConfig](#reportingconfig) \| None | `None` | Status collectors, S3 log upload, and failure analysis for every job on this cluster. |
 | `telemetry` | dict \| None | `None` | opaque dict, parsed by try_start_snapshotter |
@@ -950,8 +950,8 @@ Run a complete single-machine job (``launcher: host`` or ``docker``) on one pass
 | `host` | str | required | SSH destination, such as an alias in ~/.ssh/config or user@hostname. |
 | `workdir` | str \| None | `None` | Remote directory, absolute or ~/relative, that holds the job records (`outputs/ssh/`). When it is an srt-slurm checkout, jobs run from it. Required with `bootstrap: checkout`; default `~/.local/share/srtctl`. |
 | `bootstrap` | one of `'checkout'`, `'auto'` | `'auto'` | Where the target's srtctl comes from. `auto` runs from `workdir` when that is a checkout, else from this machine's srtctl, uploaded once per version to `~/.cache/srtctl/runtime/<hash>/`. `checkout` never uploads: `workdir` must be an srt-slurm checkout. |
-| `python` | str | `'python3'` | Remote Python 3.9+ used for the dependency-free job supervisor. |
-| `uv` | str | `'uv'` | Remote uv executable used to run srtctl. When it is not on the SSH session's PATH, the checkout's bin/, ~/.local/bin and Homebrew's /opt/homebrew/bin are searched too. |
+| `python` | str | `'python3'` | Remote Python 3.9+ used for the dependency-free job supervisor: a name on the SSH session's PATH or an absolute path. `~` and variables are not expanded, unlike in `workdir` and `uv`. |
+| `uv` | str | `'uv'` | Remote uv executable used to run srtctl and its orchestrator, under any file name. When it is not on the SSH session's PATH, the checkout's bin/, ~/.local/bin and Homebrew's /opt/homebrew/bin are searched too. |
 | `stop_timeout_seconds` | float | `900.0` | Seconds `srtctl remote stop` gives the job to shut down on its own (engines, telemetry flush, host_setup.teardown) before the supervisor terminates every process the job started. |
 
 ### TargetConfig
@@ -966,5 +966,5 @@ One named place to run jobs, selected with ``srtctl --target <name>``.
 | `gpus_per_node` | int \| None | `None` | GPUs per node for recipes that omit `resources.gpus_per_node`. |
 | `default_mounts` | dict[str, str] \| None | `None` | Mounts applied to every job on this target (host_path -> container_path), instead of srtslurm.yaml's. |
 | `default_bash_preamble` | str \| None | `None` | Shell snippet run before every process, e.g. to put an engine's virtualenv on PATH. |
-| `environment` | dict[str, str] \| None | `None` | Environment for every process of a job on this target (`default_environment` in srtslurm.yaml). A recipe's `environment` wins per variable. |
+| `environment` | dict[str, str] \| None | `None` | Defaults for the recipe's `environment`, which wins per variable, on this target (`default_environment` in srtslurm.yaml). Like it, for the workers and the benchmark; a service has its own `services[].env`. |
 | `output_dir` | str \| None | `None` | Directory on the target for job outputs. |

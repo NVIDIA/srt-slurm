@@ -33,7 +33,7 @@ from srtctl.ports import validate_port_bases
 from .lockfile import verify_lock_integrity
 from .roles import ROLE_NAMES
 from .schema import ClusterConfig, SrtConfig
-from .targets import read_yaml_mapping, resolve_target_cluster_config
+from .targets import CLUSTER_CONFIG_ENV, read_yaml_mapping, resolve_target_cluster_config
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +41,7 @@ logger = logging.getLogger(__name__)
 def find_cluster_config_path() -> Path | None:
     """Locate srtslurm.yaml using the standard search order."""
     # Check env var first (highest priority)
-    env_config = os.environ.get("SRTSLURM_CONFIG")
+    env_config = os.environ.get(CLUSTER_CONFIG_ENV)
     if env_config:
         env_path = Path(env_config)
         if env_path.exists():

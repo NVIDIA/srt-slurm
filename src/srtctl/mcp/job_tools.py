@@ -185,8 +185,12 @@ def dry_run(
     *,
     set_overrides: list[str] | None = None,
     unset: list[str] | None = None,
+    target: str | None = None,
 ) -> dict[str, Any]:
-    """Render a recipe with ``srtctl dry-run`` (sbatch script, services, mounts, env) without submitting."""
+    """Render a recipe with ``srtctl dry-run`` (sbatch script, services, mounts, env) without submitting.
+
+    ``target`` is the CLI's ``--target``, as for ``submit_job``; nothing connects to it.
+    """
     path = Path(config_path).expanduser()
     if not path.exists():
         return {"ok": False, "error": f"recipe not found: {path}"}
@@ -195,6 +199,8 @@ def dry_run(
         command += ["--set", item]
     for key in unset or []:
         command += ["--unset", key]
+    if target:
+        command += ["--target", target]
     try:
         result = _run(command, timeout=SUBMIT_TIMEOUT_SECONDS)
     except subprocess.TimeoutExpired:

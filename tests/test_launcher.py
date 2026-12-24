@@ -29,6 +29,7 @@ from srtctl.core.runtime import Nodes
 from srtctl.core.schema import SrtConfig
 from srtctl.core.slurm import get_hostname_ip, start_srun_process
 from srtctl.mock import MockOptions, run_mock_sweep
+from srtctl.runtime_scripts.ssh_job import UV_BIN_ENV
 
 SINGLE_NODE_DISAGG = {
     "schema": 2,
@@ -310,6 +311,32 @@ class TestLocalHostProcesses:
         assert proc.wait(timeout=10) == 0
         assert out.read_text().strip() == "hello world"
 
+    def test_a_missing_binary_fails_the_process_instead_of_the_orchestrator(self, docker, cluster, tmp_path):
+        """tachometer-scraper is not required to submit, so launching it without one must not raise."""
+        cluster(launcher="docker")
+        out = tmp_path / "tachometer.out"
+        spec = LaunchSpec(
+            command=[str(tmp_path / "bin" / "tachometer-scraper"), "--config", "a b.toml"],
+            use_bash_wrapper=False,
+            output=str(out),
+            step_name="tachometer",
+        )
+        assert docker.launch(spec).wait(timeout=10) == 127
+        assert "No such file" in out.read_text()
+
+    def test_an_unwrapped_command_gets_its_arguments_and_signals(self, docker, cluster, tmp_path):
+        cluster(launcher="docker")
+        out = tmp_path / "scraper.out"
+        source = "import os, sys, time; print(os.getpid(), sys.argv[1], flush=True); time.sleep(60)"
+        spec = LaunchSpec(command=[sys.executable, "-c", source, "a  $b"], use_bash_wrapper=False, output=str(out))
+        proc = docker.launch(spec)
+        deadline = time.monotonic() + 10
+        while not out.read_text() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert out.read_text() == f"{proc.pid} a  $b\n"  # bash replaced itself, so SIGTERM reaches the scraper
+        proc.terminate()
+        assert proc.wait(timeout=10) == -signal.SIGTERM
+
     def test_named_host_step_is_signalled_through_its_process_group(self, docker, cluster, tmp_path):
         cluster(launcher="docker")
         proc = docker.launch(LaunchSpec(command=["sleep", "60"], step_name="sleeper", output=str(tmp_path / "s.out")))
@@ -540,22 +567,18 @@ class TestHostCommand:
         assert LaunchSpec(command=["true"], container_image="img:1").uses_runtime
         assert not LaunchSpec(command=["true"]).uses_runtime
 
-    def test_unwrapped_command_is_rewritten_argument_by_argument(self, host, cluster):
+    def test_unwrapped_command_is_rewritten_argument_by_argument(self, host, cluster, tmp_path):
         cluster(launcher="host")
         spec = LaunchSpec(
             command=["/configs/nats-server", "-c", "/configs/nats.conf"],
             container_mounts={Path("/repo/configs"): Path("/configs")},
             use_bash_wrapper=False,
         )
-        assert host.host_command(spec)[0] == [
-            "bash",
-            "-c",
-            'exec -- "$@"',
-            "bash",
-            "/repo/configs/nats-server",
-            "-c",
-            "/repo/configs/nats.conf",
-        ]
+        rewritten = ["/repo/configs/nats-server", "-c", "/repo/configs/nats.conf"]
+        assert host.host_command(spec)[0] == rewritten
+        with patch("srtctl.core.local._ProcessGroup", return_value=MagicMock()) as popen:
+            host.launch(spec)
+        assert popen.call_args.args[0] == ["bash", "-c", 'exec -- "$@"', "bash", *rewritten]
 
     def test_exported_env_and_workdir_are_rewritten(self, host, cluster, caplog, tmp_path):
         cluster(launcher="host")
@@ -913,6 +936,31 @@ class TestHostSetup:
         (tmp_path / "home" / ".local" / "bin").mkdir(parents=True)
         (tmp_path / "home" / ".local" / "bin" / "uv").write_text("")
         assert HostLauncher().setup_problems(source, config) == []
+
+    def test_the_uv_an_ssh_job_names_is_the_one_checked(self, tmp_path, cluster, monkeypatch, source):
+        cluster(launcher="host")
+        config = _config(tmp_path, SINGLE_NODE_DISAGG)
+        monkeypatch.setenv("PATH", "/nonexistent")
+        custom = tmp_path / "tools" / "uv-custom"
+        monkeypatch.setenv(UV_BIN_ENV, str(custom))
+        (problem,) = HostLauncher().setup_problems(source, config)
+        assert str(custom) in problem
+        custom.parent.mkdir()
+        custom.write_text("#!/bin/sh\n")
+        custom.chmod(0o755)
+        assert HostLauncher().setup_problems(source, config) == []
+
+    @pytest.mark.parametrize("where", ["nowhere", "PATH", "bin"])
+    def test_a_missing_scraper_is_a_warning(self, tmp_path, cluster, monkeypatch, source, where, capsys):
+        cluster(launcher="docker")
+        binaries = {"uv", *(["tachometer-scraper"] if where == "PATH" else [])}
+        monkeypatch.setattr("shutil.which", lambda name: f"/usr/bin/{name}" if name in binaries else None)
+        if where == "bin":
+            (source / "bin").mkdir()
+            (source / "bin" / "tachometer-scraper").touch()
+        tachometer = {"observability": {"tachometer": {"enabled": True}}}
+        validate_setup(source, _config(tmp_path, {**SINGLE_NODE_DISAGG, **tachometer}))
+        assert ("tachometer-scraper not found" in capsys.readouterr().out) == (where == "nowhere")
 
     def test_a_dynamo_frontend_needs_its_critical_services_binaries(self, tmp_path, cluster, monkeypatch, source):
         cluster(launcher="host")

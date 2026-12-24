@@ -146,17 +146,19 @@ else
     UV_SYNC_ARGS=""
 fi
 
-if ! command -v uv &> /dev/null; then
-    echo "ERROR: uv not found. Run 'make setup ARCH=<compute_arch>' first."
+# An SSH job names the uv it was submitted with (ssh.uv), which may be called anything.
+UV_BIN="${SRTCTL_UV_BIN:-uv}"
+if ! command -v "${UV_BIN}" &> /dev/null; then
+    echo "ERROR: ${UV_BIN} not found. Run 'make setup ARCH=<compute_arch>' first."
     echo "  e.g., make setup ARCH=aarch64  (for GB200/Grace compute nodes)"
     exit 1
 fi
 
-echo "Using uv $(uv --version)..."
+echo "Using uv $("${UV_BIN}" --version)..."
 
 if [ -n "${DYNAMO_WHEEL_NAME:-}" ] || [ "${SRTCTL_PREFETCH_AI_DYNAMO:-0}" = "1" ]; then
     if [ -f "${SRTCTL_SOURCE}/src/srtctl/runtime_scripts/dynamo_wheels.py" ]; then
-        uv run --no-project --python "${DYNAMO_PYTHON_VERSION:-3.12}" --with pip \
+        "${UV_BIN}" run --no-project --python "${DYNAMO_PYTHON_VERSION:-3.12}" --with pip \
             python "${SRTCTL_SOURCE}/src/srtctl/runtime_scripts/dynamo_wheels.py" prefetch
     else
         echo "WARNING: ${SRTCTL_SOURCE}/src/srtctl/runtime_scripts/dynamo_wheels.py not found"
@@ -185,15 +187,15 @@ cd "${SRTCTL_SOURCE}"
 # before the actual sweep so jobs still run in parallel. macOS ships no flock(1); a
 # single-machine job there runs alone, so it syncs without the lock.
 if command -v flock &> /dev/null; then
-    flock -x "${UV_PROJECT_ENVIRONMENT}.lock" uv sync ${UV_PYTHON_ARGS} --no-dev ${UV_SYNC_ARGS}
+    flock -x "${UV_PROJECT_ENVIRONMENT}.lock" "${UV_BIN}" sync ${UV_PYTHON_ARGS} --no-dev ${UV_SYNC_ARGS}
 else
-    uv sync ${UV_PYTHON_ARGS} --no-dev ${UV_SYNC_ARGS}
+    "${UV_BIN}" sync ${UV_PYTHON_ARGS} --no-dev ${UV_SYNC_ARGS}
 fi
 # scancel signals only this shell: forward SIGTERM so the orchestrator can record it and clean up.
 # Ctrl-C (launcher: docker) already reaches the orchestrator; the INT trap only keeps this shell waiting.
 trap 'kill -TERM "${SWEEP_PID}" 2>/dev/null' TERM
 trap ':' INT
-uv run ${UV_PYTHON_ARGS} --no-dev --no-sync -m srtctl.cli.do_sweep "${OUTPUT_DIR}/{{ runtime_config_filename }}"{% if serve_only %} --serve-only{% endif %} &
+"${UV_BIN}" run ${UV_PYTHON_ARGS} --no-dev --no-sync -m srtctl.cli.do_sweep "${OUTPUT_DIR}/{{ runtime_config_filename }}"{% if serve_only %} --serve-only{% endif %} &
 SWEEP_PID=$!
 wait "${SWEEP_PID}"
 EXIT_CODE=$?

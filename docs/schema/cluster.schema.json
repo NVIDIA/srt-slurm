@@ -294,7 +294,7 @@
           "type": "null"
         }
       ],
-      "description": "Environment for every process of every job, under the recipe's `environment`, which wins per variable.",
+      "description": "Defaults for the recipe's `environment`, which wins per variable. Like it, for the workers and the benchmark; a service has its own `services[].env`.",
       "default": null
     },
     "default_host_setup": {
@@ -930,12 +930,12 @@
         },
         "python": {
           "type": "string",
-          "description": "Remote Python 3.9+ used for the dependency-free job supervisor.",
+          "description": "Remote Python 3.9+ used for the dependency-free job supervisor: a name on the SSH session's PATH or an absolute path. `~` and variables are not expanded, unlike in `workdir` and `uv`.",
           "default": "python3"
         },
         "uv": {
           "type": "string",
-          "description": "Remote uv executable used to run srtctl. When it is not on the SSH session's PATH, the checkout's bin/, ~/.local/bin and Homebrew's /opt/homebrew/bin are searched too.",
+          "description": "Remote uv executable used to run srtctl and its orchestrator, under any file name. When it is not on the SSH session's PATH, the checkout's bin/, ~/.local/bin and Homebrew's /opt/homebrew/bin are searched too.",
           "default": "uv"
         },
         "stop_timeout_seconds": {
@@ -1044,7 +1044,7 @@
               "type": "null"
             }
           ],
-          "description": "Environment for every process of a job on this target (`default_environment` in srtslurm.yaml). A recipe's `environment` wins per variable.",
+          "description": "Defaults for the recipe's `environment`, which wins per variable, on this target (`default_environment` in srtslurm.yaml). Like it, for the workers and the benchmark; a service has its own `services[].env`.",
           "default": null
         },
         "output_dir": {

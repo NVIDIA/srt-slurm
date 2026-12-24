@@ -47,6 +47,7 @@ from srtctl.contract.failures import FailureCode, InvocationError, SrtFailure, r
 from srtctl.core.config import (
     cluster_port_bases,
     expand_engine_config_defaults,
+    find_cluster_config_path,
     generate_override_configs,
     get_srtslurm_setting,
     load_cluster_config,
@@ -84,11 +85,12 @@ from srtctl.core.log_spool import SYNC_INTERVAL_SECONDS as SPOOL_SYNC_INTERVAL_S
 from srtctl.core.runtime import Nodes, resolve_local_model_mount, resolve_model_path
 from srtctl.core.schema import SrtConfig, installs_dynamo
 from srtctl.core.status import create_job_record
-from srtctl.core.targets import TARGET_ENV, select_target, selected_target
+from srtctl.core.targets import TARGET_ENV, job_config_environment, select_target, selected_target
 from srtctl.core.validation import preflight_config_variants
 from srtctl.frontends.dynamo import router_policy_config_path
 from srtctl.launch_plan import LAUNCH_PLAN_FILENAME, write_launch_plan
 from srtctl.ports import FRONTEND_PUBLIC_PORT, MOONCAKE_MASTER_PORT
+from srtctl.runtime_scripts import ssh_job
 from srtctl.runtime_scripts.dynamo_wheels import arch_from_binary, detect_target_arch
 from srtctl.status_server.server import add_arguments as add_status_server_arguments
 from srtctl.status_server.server import serve as serve_status_server
@@ -1047,9 +1049,9 @@ def _cpu_power_exporter_problem(srtctl_source: Path) -> str | None:
 def validate_setup(srtctl_source: Path, config: SrtConfig | None = None) -> None:
     """Validate that what the launcher's jobs need is installed.
 
-    The launcher names it (``Launcher.setup_problems``): under Slurm and docker, the NATS,
-    etcd, Tachometer and compute-arch uv binaries ``make setup`` installs. Raises SrtFailure
-    if anything is missing.
+    The launcher names it (``Launcher.setup_problems``): under Slurm, the NATS, etcd, Tachometer
+    and compute-arch uv binaries ``make setup`` installs; under docker and host, uv and the
+    binaries of the services the recipe runs. Raises SrtFailure if anything is missing.
 
     cpu-power-exporter is only required by recipes that configure
     telemetry.cpu_power_exporter; every other recipe submits without it.
@@ -1081,15 +1083,15 @@ def validate_setup(srtctl_source: Path, config: SrtConfig | None = None) -> None
             f"Required binaries not found for launcher: {launcher.name} ({srtctl_source}): {', '.join(missing)}",
         )
 
-    # The launchers of a single machine, which are the ones that support SSH, do not require the scraper.
+    # Only reached without the scraper under a launcher whose setup_problems does not require it.
     if (
-        launcher.supports_ssh
-        and config is not None
+        config is not None
         and config.observability.tachometer_enabled
         and not (srtctl_source / "bin" / "tachometer-scraper").exists()
+        and shutil.which("tachometer-scraper") is None
     ):
         console.print(
-            "[yellow]WARNING:[/] bin/tachometer-scraper not found; unless it is on PATH there will be no Tachometer "
+            "[yellow]WARNING:[/] tachometer-scraper not found in bin/ or on PATH; there will be no Tachometer "
             "metrics. On Linux, [bold]make setup ARCH=<arch>[/] installs it in an srt-slurm checkout."
         )
     # Optional: the default process exporter is host-native and skipped at launch
@@ -1100,6 +1102,13 @@ def validate_setup(srtctl_source: Path, config: SrtConfig | None = None) -> None
             "[yellow]WARNING:[/] configs/process-exporter not found; Tachometer will run without per-process/"
             "per-thread CPU telemetry. Re-run [bold]make setup ARCH=<compute_arch>[/] to install it."
         )
+
+
+def _output_base(output_dir: Path | None, srtctl_source: Path) -> Path:
+    """The absolute directory job directories go in: ``-o``, else srtslurm.yaml's ``output_dir``, else ``outputs/``."""
+    configured = get_srtslurm_setting("output_dir")
+    base = output_dir or (Path(os.path.expandvars(configured)) if configured else srtctl_source / "outputs")
+    return base.resolve()
 
 
 def generate_minimal_sbatch_script(
@@ -1140,16 +1149,7 @@ def generate_minimal_sbatch_script(
     # srtctl source is the parent of src/srtctl (i.e., the repo root)
     srtctl_source = Path(srtctl_root) if srtctl_root else Path(__file__).parent.parent.parent.parent
 
-    # Determine output base directory
-    # Priority: CLI -o flag > srtslurm.yaml output_dir > srtctl_root/outputs
-    if output_dir:
-        output_base = str(output_dir.resolve())
-    else:
-        custom_output_dir = get_srtslurm_setting("output_dir")
-        if custom_output_dir:
-            output_base = str(Path(os.path.expandvars(custom_output_dir)).resolve())
-        else:
-            output_base = str((srtctl_source / "outputs").resolve())
+    output_base = str(_output_base(output_dir, srtctl_source))
 
     env = Environment(loader=FileSystemLoader(str(template_dir)))
     template = env.get_template("job_script_minimal.j2")
@@ -1182,9 +1182,7 @@ def generate_minimal_sbatch_script(
     job_name = get_job_name(config)
     config_environment = config.dynamo.get_wheel_environment()
     config_environment.update(config.environment)
-    if (target := selected_target()) is not None:
-        # The orchestrator reads srtslurm.yaml again and has to resolve the same settings.
-        config_environment[TARGET_ENV] = target
+    config_environment.update(job_config_environment(find_cluster_config_path()))
 
     rendered = template.render(
         job_name=job_name,
@@ -1609,12 +1607,7 @@ def submit_with_orchestrator(
     console.print(f"[bold cyan]🚀 Submitting:[/] {config.name}")
     logger.debug("Script: %s", script_path)
 
-    # Priority: CLI -o flag > srtslurm.yaml output_dir > srtctl_root/outputs
-    if output_dir:
-        output_base = output_dir
-    else:
-        custom_output_dir = get_srtslurm_setting("output_dir")
-        output_base = Path(os.path.expandvars(custom_output_dir)) if custom_output_dir else srtctl_source / "outputs"
+    output_base = _output_base(output_dir, srtctl_source)
     job_name = get_job_name(config)
 
     keep_script = False
@@ -1630,6 +1623,7 @@ def submit_with_orchestrator(
 
         with reraise_as(FailureCode.JOB_PREPARATION_FAILED, OSError):
             job_output_dir.mkdir(parents=True, exist_ok=True)
+            ssh_job.record_run(job_output_dir)
             # Contents only: a share mounted with fixed modes (SMB/CIFS) refuses the chmod
             # shutil.copy does, and sbatch has already accepted the job at this point.
             shutil.copyfile(source_config_path or config_path, job_output_dir / "config.yaml")

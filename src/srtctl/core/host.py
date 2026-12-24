@@ -243,10 +243,6 @@ class HostLauncher(LocalLauncher):
         }
         paths = ContainerPaths(mounts)
         cmd = [paths.to_host(part) for part in self.build_task_command(spec)]
-        if not spec.use_bash_wrapper:
-            # A missing binary then fails the process (exit 127, "not found" in its log), as in a
-            # container or an srun step, instead of raising from Popen inside the orchestrator.
-            cmd = ["bash", "-c", 'exec -- "$@"', "bash", *cmd]
         env = host_environment(os.environ, _own_venv())
         env.update({key: paths.to_host(value) for key, value in (spec.srun_export_env or {}).items()})
         return cmd, env, self._working_directory(spec, paths)

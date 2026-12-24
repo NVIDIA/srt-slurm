@@ -149,9 +149,13 @@ def dry_run(
     config_path: str,
     set_overrides: list[str] | None = None,
     unset: list[str] | None = None,
+    target: str | None = None,
 ) -> dict[str, Any]:
-    """Render a recipe with `srtctl dry-run` (sbatch script, services, mounts, env) without submitting."""
-    return job_tools.dry_run(config_path, set_overrides=set_overrides, unset=unset)
+    """Render a recipe with `srtctl dry-run` (sbatch script, services, mounts, env) without submitting.
+
+    `target` is as for submit_job; a dry-run never connects to it.
+    """
+    return job_tools.dry_run(config_path, set_overrides=set_overrides, unset=unset, target=target)
 
 
 @mcp.tool()

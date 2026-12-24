@@ -20,6 +20,11 @@ from pathlib import Path
 from typing import Any, TypedDict
 
 COMMAND_SECONDS = 10
+# SoCs whose GPU has no memory of its own. Not Grace: a Grace Hopper or Grace Blackwell GPU has.
+_UNIFIED_MEMORY_SOC = re.compile(r"\b(GB10|Tegra|Orin|Thor)\b", re.IGNORECASE)
+# One GPU of the query in `_accelerators`; a name may contain commas. What the driver does not know is `[N/A]`,
+# `[Not Supported]` and the like.
+_GPU_LINE = re.compile(r"(?P<name>\S.*?)\s*,\s*(?P<size>\d+|N/A|\[[^\[\]]*\])\s*,\s*(?P<driver>[^,]+)")
 
 
 class ProbeRequest(TypedDict):
@@ -88,9 +93,10 @@ def _cpu() -> dict[str, Any]:
     if platform.system() == "Darwin":
         model = _output("sysctl", "-n", "machdep.cpu.brand_string")
     else:
-        names = re.findall(r"^model name\s*:\s*(.+)$", _read("/proc/cpuinfo"), re.MULTILINE)
-        listed = re.search(r"^Model name:\s*(.+)$", _output("lscpu") or "", re.MULTILINE)
-        model = names[0].strip() if names else listed.group(1).strip() if listed else None
+        named = re.search(r"^model name\s*:\s*(.+)$", _read("/proc/cpuinfo"), re.MULTILINE)
+        if named is None:  # Arm's cpuinfo has only part numbers
+            named = re.search(r"^Model name:\s*(.+)$", _output("lscpu") or "", re.MULTILINE)
+        model = named.group(1).strip() if named else None
     return {"model": model, "count": os.cpu_count()}
 
 
@@ -100,7 +106,11 @@ def _nvidia_smi() -> str | None:
 
 
 def _accelerators(memory: int | None) -> dict[str, Any]:
-    """GPUs and their driver. ``memory_type: unified`` means ``memory_gib`` is the machine's, shared with the CPU."""
+    """GPUs and their driver.
+
+    ``memory_type`` is ``dedicated``, ``unified`` (``memory_gib`` is the machine's, shared with the CPU) or None
+    when the driver does not report a size and the GPU is not known to share the machine's memory.
+    """
     found: dict[str, Any] = {"gpus": [], "driver_version": None, "cuda_version": None, "error": None}
     smi = _nvidia_smi()
     if smi is not None:
@@ -108,18 +118,22 @@ def _accelerators(memory: int | None) -> dict[str, Any]:
         if code != 0:
             found["error"] = f"nvidia-smi failed: {listing.splitlines()[0] if listing else 'no output'}"
             return found
-        for line in listing.splitlines():
-            name, size, driver = (field.strip() for field in line.rsplit(",", 2))
-            # An SoC such as GB10 has no memory of its own and answers [N/A].
-            dedicated = size.isdigit()
-            found["gpus"].append(
-                {
-                    "name": name,
-                    "memory_gib": round(int(size) / 1024, 1) if dedicated else _gib(memory),
-                    "memory_type": "dedicated" if dedicated else "unified",
-                }
-            )
-            found["driver_version"] = driver
+        unread = []
+        for line in filter(None, map(str.strip, listing.splitlines())):
+            gpu = _GPU_LINE.fullmatch(line)
+            if gpu is None:  # a warning among the answers
+                unread.append(line)
+                continue
+            size, memory_gib, memory_type = gpu["size"], None, None
+            if _UNIFIED_MEMORY_SOC.search(gpu["name"]):
+                memory_gib, memory_type = _gib(memory), "unified"
+            elif size.isdigit():
+                memory_gib, memory_type = round(int(size) / 1024, 1), "dedicated"
+            found["gpus"].append({"name": gpu["name"], "memory_gib": memory_gib, "memory_type": memory_type})
+            if gpu["driver"][0].isdigit():
+                found["driver_version"] = gpu["driver"].strip()
+        if unread:
+            found["error"] = f"nvidia-smi printed {len(unread)} line(s) that describe no GPU: {unread[0][:200]}"
         cuda = re.search(r"CUDA[A-Z ]*Version\s*:\s*([\d.]+)", _output(smi) or "")
         found["cuda_version"] = cuda.group(1) if cuda else None
     elif platform.system() == "Darwin" and platform.machine() == "arm64":
@@ -137,10 +151,11 @@ def _docker() -> dict[str, Any]:
 
 
 def _uv(request: ProbeRequest) -> dict[str, Any]:
-    name = os.path.expandvars(os.path.expanduser(request["uv"]))
+    name = os.path.expanduser(os.path.expandvars(request["uv"]))  # as ssh_job resolves ssh.uv for a job
     for path in (None, *(os.path.expanduser(directory) for directory in request["uv_directories"])):
         found = shutil.which(name, path=path)
         if found:
+            found = os.path.abspath(found)
             version = re.search(r"\d+\.\d+\S*", _output(found, "--version") or "")
             return {"available": True, "path": found, "version": version.group(0) if version else None}
     return {"available": False, "path": None, "version": None}

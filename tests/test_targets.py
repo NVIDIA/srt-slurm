@@ -8,6 +8,7 @@ from __future__ import annotations
 import ast
 import json
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -15,12 +16,15 @@ from unittest.mock import patch
 
 import pytest
 import yaml
+from test_ssh import PASSTHROUGH_UV, executable
 
 from srtctl.cli import remote, submit
 from srtctl.contract.failures import ClusterConfigError
 from srtctl.core.config import get_srtslurm_setting, load_cluster_config, read_cluster_config
-from srtctl.core.launcher import get_launcher
-from srtctl.core.targets import TARGET_ENV, select_target
+from srtctl.core.docker import DockerLauncher
+from srtctl.core.launcher import LaunchSpec, get_launcher
+from srtctl.core.targets import CLUSTER_CONFIG_ENV, TARGET_ENV, USER_TARGETS_ENV, select_target
+from srtctl.mock import MockOptions, run_mock_sweep
 from srtctl.runtime_scripts import ssh_job, target_probe
 
 REPO = Path(__file__).parents[1]
@@ -90,6 +94,31 @@ def test_localhost_entry_adds_settings_but_cannot_be_another_machine(configs):
     configs({"targets": {"localhost": {"ssh": {"host": "elsewhere"}}}})
     with select_target("localhost"), pytest.raises(ClusterConfigError, match="localhost is this machine"):
         load_cluster_config()
+
+
+def test_a_localhost_entry_cannot_select_slurm(configs):
+    configs({"targets": {"localhost": {"launcher": "slurm"}}})
+    with select_target("localhost"), pytest.raises(ClusterConfigError, match="launcher: slurm does not"):
+        load_cluster_config()
+    configs({"targets": {"localhost": {"launcher": "docker"}}})
+    with select_target("localhost"):
+        assert get_launcher().name == "docker"
+
+
+@pytest.mark.parametrize("entry", [False, [], None, "", 0, "spark01"])
+@pytest.mark.parametrize("where", ["srtslurm.yaml", "targets.yaml"])
+def test_an_entry_that_is_no_mapping_is_refused(configs, entry, where):
+    """Taken for an entry without settings, it would send the job to the Slurm cluster."""
+    inventory = {"targets": {"spark": entry}}
+    configs(*((inventory, None) if where == "srtslurm.yaml" else ({"launcher": "slurm"}, inventory)))
+    with select_target("spark"), pytest.raises(ClusterConfigError, match=rf"targets\.spark in .*{where}.*a mapping"):
+        load_cluster_config()
+
+
+def test_an_empty_mapping_is_a_target_without_settings(configs):
+    configs({"launcher": "docker", "targets": {"here": {}}})
+    with select_target("here"):
+        assert get_launcher().name == "docker" and remote.ssh_client() is None
 
 
 def test_a_named_target_overlays_the_cluster_settings(configs):
@@ -239,6 +268,84 @@ def test_a_local_target_runs_the_whole_job_with_its_settings(configs, monkeypatc
     assert records[0]["slurm_job_id"].startswith("host-")
 
 
+@pytest.mark.parametrize("inventory", ["srtslurm.yaml", "targets.yaml", "no target"])
+def test_the_orchestrator_finds_the_settings_apply_found_in_another_directory(monkeypatch, tmp_path, capfd, inventory):
+    """The real job script and orchestrator, in a checkout that is not where ``srtctl apply`` ran."""
+    checkout, project, bindir = tmp_path / "checkout", tmp_path / "it's a project", tmp_path / "bin"
+    for directory in (checkout, project, bindir, tmp_path / "home", tmp_path / "engine"):
+        directory.mkdir()
+    for name in ("src", "configs"):
+        (checkout / name).symlink_to(REPO / name)
+    executable(bindir / "uv", PASSTHROUGH_UV)
+    # It ends at once, which ends the job: getting here took the launcher and the preamble of the right settings.
+    executable(tmp_path / "engine" / "vllm", "import sys\nprint('the engine of this target')\nsys.exit(9)\n")
+    settings = {"launcher": "host", "default_bash_preamble": f"export PATH={tmp_path / 'engine'}:$PATH"}
+    cluster: dict = {"srtctl_root": str(checkout)}
+    if inventory == "no target":
+        cluster |= settings
+    elif inventory == "srtslurm.yaml":
+        cluster["targets"] = {"desk": settings}
+    else:
+        (project / "mine.yaml").write_text(yaml.safe_dump({"targets": {"desk": settings}}))
+    (project / "srtslurm.yaml").write_text(yaml.safe_dump(cluster))
+    recipe = yaml.safe_load(RECIPE.read_text())
+    recipe["model"]["path"] = str(tmp_path)
+    recipe["observability"] = {"tachometer": {"enabled": False}}
+    recipe["health_check"] = {"interval_seconds": 1}
+    (project / "recipe.yaml").write_text(yaml.safe_dump(recipe))
+    for name in (CLUSTER_CONFIG_ENV, TARGET_ENV, "VIRTUAL_ENV"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(USER_TARGETS_ENV, "mine.yaml")  # relative to where apply runs
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.chdir(project)
+    target = [] if inventory == "no target" else ["--target", "desk"]
+    assert run_cli(monkeypatch, "apply", "-f", "recipe.yaml", "-o", "out", *target) != 0
+    output = capfd.readouterr()
+    (job,) = (project / "out").iterdir()
+    assert job.name.startswith("host-")
+    logs = "".join(path.read_text() for path in (job / "logs").glob("*agg*.out"))
+    assert "the engine of this target" in logs, output.err
+    script = (job / "sbatch_script.sh").read_text()
+    assert f"export {CLUSTER_CONFIG_ENV}={shlex.quote(str(project / 'srtslurm.yaml'))}" in script
+    assert (f"export {USER_TARGETS_ENV}=" in script) == (inventory == "targets.yaml")
+
+
+def test_target_environment_is_for_workers_and_the_benchmark_not_for_services(configs, monkeypatch, tmp_path):
+    configs(
+        {
+            "launcher": "slurm",
+            "targets": {"box": {"launcher": "docker", "environment": {"HF_HOME": "/target", "FROM_TARGET": "yes"}}},
+        }
+    )
+    recipe = yaml.safe_load(RECIPE.read_text())
+    recipe["environment"] = {"HF_HOME": "/recipe"}
+    recipe["services"] = [{"name": "sidecar", "command": ["serve"], "env": {"OWN": "1"}}]
+    path = tmp_path / "recipe.yaml"
+    path.write_text(yaml.safe_dump(recipe))
+    monkeypatch.setenv(TARGET_ENV, "box")  # as in the job
+    launches: dict[str, dict] = {}
+    exit_code = run_mock_sweep(
+        config_path=path,
+        output_dir=tmp_path / "out",
+        job_id="docker-mock",
+        options=MockOptions(phase_pause_s=0, on_srun=lambda call: launches.update({str(call.get("step_name")): call})),
+    )
+    assert exit_code == 0
+    (worker,) = [call for name, call in launches.items() if name.startswith("agg_0")]
+    (benchmark,) = [call for name, call in launches.items() if name.startswith("benchmark")]
+    for call in (worker, benchmark):
+        assert call["env_to_set"]["FROM_TARGET"] == "yes"
+        assert call["env_to_set"]["HF_HOME"] == "/recipe"  # the recipe wins per variable
+    service = launches["service_sidecar"]
+    assert service["env_to_set"]["OWN"] == "1"
+    assert not {"FROM_TARGET", "HF_HOME"} & set(service["env_to_set"])
+    # Nor does the service's container get them any other way.
+    monkeypatch.setenv("FROM_TARGET", "yes")  # the job script exports it to the orchestrator
+    spec = LaunchSpec(command=["serve"], container_image="img", env_to_set=service["env_to_set"])
+    assert "FROM_TARGET" not in " ".join(DockerLauncher().docker_command(spec, "c"))
+
+
 # -- srtctl targets --------------------------------------------------------------
 
 
@@ -363,6 +470,69 @@ def test_probe_of_a_unified_memory_gpu_reports_the_machines_memory(monkeypatch):
     facts = target_probe.probe(PROBE_REQUEST)
     assert facts["gpus"] == [{"name": "NVIDIA GB10", "memory_gib": 120.0, "memory_type": "unified"}]
     assert (facts["driver_version"], facts["cuda_version"]) == ("580.95.05", "13.0")
+
+
+@pytest.mark.parametrize(
+    ("name", "size", "memory"),
+    [
+        ("Orin (nvgpu)", "[N/A]", (120.0, "unified")),
+        ("NVIDIA Thor", "[Not Supported]", (120.0, "unified")),
+        ("NVIDIA Tegra X1", "N/A", (120.0, "unified")),
+        ("NVIDIA GH200 480GB, Grace Hopper", "[N/A]", (None, None)),
+        ("NVIDIA GB100", "[Not Supported]", (None, None)),
+        ("NVIDIA A100-SXM4-80GB MIG 1g.10gb", "[Insufficient Permissions]", (None, None)),
+        ("NVIDIA GH200 480GB", "97871", (95.6, "dedicated")),
+    ],
+)
+def test_probe_calls_memory_unified_only_on_a_known_soc(monkeypatch, capsys, configs, name, size, memory):
+    _machine(
+        monkeypatch,
+        files=MEMINFO,
+        binaries=("nvidia-smi",),
+        commands={GPU_QUERY: (0, f"{name}, {size}, 580.95.05")},
+    )
+    (gpu,) = target_probe.probe(PROBE_REQUEST)["gpus"]
+    assert (gpu["name"], gpu["memory_gib"], gpu["memory_type"]) == (name, *memory)
+    configs()
+    assert run_cli(monkeypatch, "targets", "probe", "localhost") == 0
+    expected = f"{memory[0]} GiB {memory[1]} memory" if memory[0] else "unknown memory"
+    assert f"{name}, {expected}" in capsys.readouterr().out
+
+
+def test_probe_skips_and_reports_lines_that_are_no_gpu(monkeypatch):
+    listing = (
+        "Warning: infoROM is corrupted at gpu 0000:17:00.0\n"
+        "NVIDIA A100, 81920, 550.54\n\n"
+        "one, two\n"
+        "a, b, c, d\n"
+        "NVIDIA A100, 81920, [N/A]"
+    )
+    _machine(monkeypatch, files=MEMINFO, binaries=("nvidia-smi",), commands={GPU_QUERY: (0, listing)})
+    facts = target_probe.probe(PROBE_REQUEST)
+    assert [gpu["memory_gib"] for gpu in facts["gpus"]] == [80.0, 80.0]
+    assert facts["driver_version"] == "550.54"
+    assert "3 line(s)" in facts["error"] and "infoROM is corrupted" in facts["error"]
+
+
+def test_probe_asks_lscpu_only_when_cpuinfo_names_no_model(monkeypatch):
+    lscpu = {"lscpu": (0, "Architecture: aarch64\nModel name:   Neoverse-V2\n")}
+    _machine(monkeypatch, files={"/proc/cpuinfo": "CPU part\t: 0xd4f\n"}, commands=lscpu)
+    assert target_probe.probe(PROBE_REQUEST)["cpu"]["model"] == "Neoverse-V2"
+    _machine(monkeypatch, files={"/proc/cpuinfo": "model name\t: Xeon\nmodel name\t: Xeon\n"})
+    asked = []
+    monkeypatch.setattr(target_probe, "_run", lambda *command: asked.append(command[0]) or (1, ""))
+    assert target_probe.probe(PROBE_REQUEST)["cpu"]["model"] == "Xeon"
+    assert "lscpu" not in asked
+
+
+def test_probe_finds_the_uv_a_job_would_run(monkeypatch, tmp_path, configs, capsys):
+    custom = executable(tmp_path / "uv-custom", "print('uv 0.9.1')\n")
+    facts = target_probe.probe({**PROBE_REQUEST, "uv": str(custom)})
+    assert facts["uv"] == {"available": True, "path": str(custom), "version": "0.9.1"}
+    configs()
+    monkeypatch.setenv(ssh_job.UV_BIN_ENV, str(custom))
+    assert run_cli(monkeypatch, "targets", "probe", "localhost", "--json") == 0
+    assert json.loads(capsys.readouterr().out)["uv"]["path"] == str(custom)
 
 
 def test_probe_of_wsl2_and_a_gpu_with_its_own_memory(monkeypatch):
