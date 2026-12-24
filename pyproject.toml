@@ -14,24 +14,27 @@ dependencies = [
     "jinja2>=3.1.0",
     "marshmallow>=3.20.0",
     "marshmallow-dataclass>=8.6.0",
-    "mcp>=1.27.0",
+    "numpy>=1.24.0",
     "prometheus-client>=0.20.0",
     "pydantic>=2.5.0",
     "requests>=2.31.0",
     "rich>=13.0.0",
-    "questionary>=2.0.0",
     "ruamel.yaml>=0.18.0",
-    "matplotlib>=3.7.0",
-    "pyarrow>=25.0.0",
-    "tomli>=2.0",
+    "tomli>=2.0; python_version < '3.11'",
 ]
+
+[project.optional-dependencies]
+dsight = ["pyarrow>=25.0.0"]
+mcp = ["mcp>=1.27.0"]
+interactive = ["questionary>=2.0.0"]
+all = ["srtctl[dsight,mcp,interactive]"]
 
 [project.scripts]
 srtctl = "srtctl.cli.submit:main"
-srtctl-i = "srtctl.cli.interactive:main"
+srtctl-i = "srtctl._optional:interactive"
 srtctl-sweep = "srtctl.cli.do_sweep:main"
 srtctl-setup-head = "srtctl.cli.setup_head:main"
-srtctl-mcp = "srtctl.mcp.server:main"
+srtctl-mcp = "srtctl._optional:mcp"
 srtctl-validate-power = "srtctl.cli.validate_power_artifacts:main"
 
 [tool.hatch.build.targets.wheel]
@@ -61,6 +64,7 @@ version-file = "src/srtctl/_version.py"
 # =============================================================================
 [dependency-groups]
 dev = [
+    "srtctl[all]",
     "pytest>=8.0.0",
     "pytest-cov>=4.0",
     "ruff>=0.8.0",
@@ -123,9 +127,10 @@ testpaths = ["tests"]
 pythonpath = ["tests", "."]
 python_files = ["test_*.py"]
 python_functions = ["test_*"]
-addopts = "-v --tb=short -m 'not integration'"
+addopts = "-v --tb=short -m 'not integration and not packaging'"
 markers = [
     "integration: slow tests that run real aiperf against a mock server",
+    "packaging: build and install the project in a fresh virtual environment",
 ]
 
 # =============================================================================

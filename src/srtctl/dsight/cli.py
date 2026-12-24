@@ -11,6 +11,8 @@ import sqlite3
 import sys
 from pathlib import Path
 
+from srtctl._optional import MissingExtraError
+
 from .query import KINDS, TraceDataset
 
 
@@ -104,7 +106,7 @@ def run(args: argparse.Namespace) -> int:
             result = TraceDataset.from_path(args.dataset).query(args.kind, **options)
         print(json.dumps(result, ensure_ascii=False, allow_nan=False))
         return 0
-    except (OSError, ValueError, KeyError, sqlite3.Error) as exc:
+    except (MissingExtraError, OSError, ValueError, KeyError, sqlite3.Error) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
         return 2
 
