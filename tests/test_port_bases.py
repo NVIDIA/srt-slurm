@@ -16,6 +16,7 @@ from __future__ import annotations
 import ast
 import functools
 import re
+from collections import defaultdict
 from pathlib import Path
 
 import pytest
@@ -113,19 +114,31 @@ def _base_constant(kind: PortKind) -> str:
     raise AssertionError(f"no PortKind({kind.name!r}, <constant>) in ports.py")
 
 
-def _readers(constant: str) -> list[str]:
-    """Source files other than ports.py whose code uses ``constant`` (comments and imports do not count)."""
+@functools.cache
+def _files_by_name() -> dict[str, list[str]]:
+    """Every name read or attribute used in the source files other than ports.py -> the files that use it.
+
+    One pass over the source for all kinds. It keeps the names, not the syntax trees (about 70 MB).
+    """
     source = Path(ports.__file__).parent
-    found = []
+    files: defaultdict[str, list[str]] = defaultdict(list)
     for path in sorted(source.rglob("*.py")):
         if path.name == "ports.py":
             continue
+        names: set[str] = set()
         for node in ast.walk(ast.parse(path.read_text())):
-            used = isinstance(node, ast.Name) and node.id == constant and isinstance(node.ctx, ast.Load)
-            if used or (isinstance(node, ast.Attribute) and node.attr == constant):
-                found.append(path.relative_to(source).as_posix())
-                break
-    return found
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                names.add(node.id)
+            elif isinstance(node, ast.Attribute):
+                names.add(node.attr)
+        for name in names:
+            files[name].append(path.relative_to(source).as_posix())
+    return dict(files)
+
+
+def _readers(constant: str) -> list[str]:
+    """Source files other than ports.py whose code uses ``constant`` (comments and imports do not count)."""
+    return _files_by_name().get(constant, [])
 
 
 class TestConfigurableKinds:

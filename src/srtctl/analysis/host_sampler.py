@@ -44,6 +44,9 @@ logger = logging.getLogger(__name__)
 # process's own cmdline, so a wrapper script does not hide the real one.
 _PROC_PATTERNS = ("dynamo", "aiperf", "http-server", "trtllm")
 
+# How often the wait between samples looks at the caller's stop event (``stop()`` needs no polling).
+_STOP_EVENT_POLL_SECONDS = 0.2
+
 
 def _read(path: str) -> str | None:
     try:
@@ -236,6 +239,18 @@ class HostSampler:
             self._thread.join(timeout=timeout)
         logger.info("Host sampler stopped: %d samples -> %s", self.samples, self.output_path)
 
+    def _wait_for_next_sample(self, stop_event: threading.Event) -> None:
+        """Wait out the interval, or less if either stop event is set.
+
+        A thread can block on one event only. It blocks on ``stop()``'s own, because the
+        benchmark stage joins this thread there, and checks the caller's event in between.
+        """
+        deadline = time.monotonic() + self.interval_seconds
+        while not stop_event.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or self._own_stop.wait(min(remaining, _STOP_EVENT_POLL_SECONDS)):
+                return
+
     def _loop(self, stop_event: threading.Event) -> None:
         fd_limit = _fd_limit()
         try:
@@ -260,7 +275,7 @@ class HostSampler:
                         self.samples += 1
                     except Exception as exc:  # noqa: BLE001 - best effort
                         logger.debug("host sample failed: %s", exc)
-                    stop_event.wait(self.interval_seconds) or self._own_stop.wait(0)
+                    self._wait_for_next_sample(stop_event)
         except OSError as exc:
             logger.warning("Host sampler could not write %s: %s", self.output_path, exc)
 
