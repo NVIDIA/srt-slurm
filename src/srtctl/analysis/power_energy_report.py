@@ -29,13 +29,16 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import re
 import sys
+from abc import ABC, abstractmethod
+from array import array
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import TextIO, TypeVar
+from typing import Generic, TextIO, TypeVar
 
 import numpy as np
 
@@ -477,16 +480,47 @@ def load_concurrency_windows(paths: RunPaths) -> list[ConcurrencyWindow]:
 
 
 K = TypeVar("K")
+S = TypeVar("S")
 
 
-def _sorted_series(rows: dict[K, list[tuple[float, float]]]) -> dict[K, tuple[np.ndarray, np.ndarray]]:
-    series = {}
-    for key, points in rows.items():
-        points.sort(key=lambda p: p[0])
-        times = np.array([t for t, _ in points], dtype=float)
-        watts = np.array([w for _, w in points], dtype=float)
-        series[key] = (times, watts)
-    return series
+class _Column:
+    """Append-only ``(timestamp, value)`` samples held as packed doubles.
+
+    A live reader keeps these for the whole run, so a Python tuple and two
+    floats per sample would cost several times more memory.
+    """
+
+    __slots__ = ("times", "values")
+
+    def __init__(self) -> None:
+        self.times = array("d")
+        self.values = array("d")
+
+    def append(self, timestamp: float, value: float) -> None:
+        self.times.append(timestamp)
+        self.values.append(value)
+
+    def series(self) -> tuple[np.ndarray, np.ndarray]:
+        # np.array copies, so the snapshot is independent of later appends.
+        return _time_sorted(np.array(self.times), np.array(self.values))
+
+
+def _time_sorted(times: np.ndarray, values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Order a series by time, keeping file order among equal timestamps."""
+    if np.any(times[1:] < times[:-1]):
+        order = np.argsort(times, kind="stable")
+        times, values = times[order], values[order]
+    return times, values
+
+
+def _series_by_key(rows: dict[K, dict[float, float]]) -> dict[K, tuple[np.ndarray, np.ndarray]]:
+    return {
+        key: _time_sorted(
+            np.fromiter(points.keys(), dtype=float, count=len(points)),
+            np.fromiter(points.values(), dtype=float, count=len(points)),
+        )
+        for key, points in rows.items()
+    }
 
 
 # column -> (times, values); only columns that had at least one populated cell appear.
@@ -494,18 +528,44 @@ UtilizationSeries = dict[str, tuple[np.ndarray, np.ndarray]]
 
 
 def _collect_utilization(
-    row: dict[str, str], columns: tuple[str, ...], timestamp: float, store: dict[str, list[tuple[float, float]]]
+    row: dict[str, str], columns: tuple[str, ...], timestamp: float, store: dict[str, _Column]
 ) -> None:
     """Append populated utilization cells by column name; absent columns and blanks are skipped."""
     for column in columns:
         raw = row.get(column)
         if raw is None or raw == "":
             continue
-        store.setdefault(column, []).append((timestamp, float(raw)))
+        store.setdefault(column, _Column()).append(timestamp, float(raw))
 
 
-def _sorted_utilization(raw: dict[K, dict[str, list[tuple[float, float]]]]) -> dict[K, UtilizationSeries]:
-    return {key: _sorted_series(columns) for key, columns in raw.items() if columns}
+def _utilization_series(raw: dict[K, dict[str, _Column]]) -> dict[K, UtilizationSeries]:
+    return {key: {name: c.series() for name, c in columns.items()} for key, columns in raw.items() if columns}
+
+
+def _sample_timestamp(row: dict[str, str]) -> float:
+    """The row's epoch seconds. NaN has no place in a time-sorted series, so it is refused here."""
+    timestamp = float(row["timestamp_unix"])
+    if not math.isfinite(timestamp):
+        raise PowerReportError(f"power sample for {row['hostname']} has non-finite timestamp_unix {timestamp}")
+    return timestamp
+
+
+class SampleAccumulator(ABC, Generic[S]):
+    """Folds power CSV rows into series, in one pass or as the file grows.
+
+    Feeding a file's rows in several ``add`` calls yields the same ``samples``
+    as feeding them at once, so the live emitter and the terminal report share
+    one parser. After ``add`` raises, the instance holds part of the failed
+    batch and must be discarded.
+    """
+
+    @abstractmethod
+    def add(self, reader: csv.DictReader) -> None:
+        """Consume every remaining row of ``reader``."""
+
+    @abstractmethod
+    def samples(self) -> S:
+        """Snapshot everything added so far."""
 
 
 @dataclass(frozen=True)
@@ -530,7 +590,7 @@ def _is_wide_cpu_csv(fieldnames: Sequence[str] | None) -> bool:
 
 def _select_legacy_socket_series(
     by_sensor: dict[tuple[str, int], dict[str, dict[float, float]]],
-) -> dict[tuple[str, int], list[tuple[float, float]]]:
+) -> dict[tuple[str, int], dict[float, float]]:
     """Legacy long-format CSVs: pick ONE sensor per socket to be its power series.
 
     Those files hold one row per rail per instant (total envelope plus the
@@ -541,56 +601,62 @@ def _select_legacy_socket_series(
     classification come from ``cpu_rails`` so this never drifts from what
     the writers emit. Ties within a kind resolve by sensor name.
     """
-    selected: dict[tuple[str, int], list[tuple[float, float]]] = {}
-    for key, sensors in by_sensor.items():
-        best = min(sensors, key=lambda name: (legacy_rail_rank(name), name))
-        selected[key] = list(sensors[best].items())
-    return selected
+    return {
+        key: sensors[min(sensors, key=lambda name: (legacy_rail_rank(name), name))]
+        for key, sensors in by_sensor.items()
+    }
 
 
-def load_cpu_samples_from(handle: TextIO) -> CpuSamples:
-    """Load either CPU CSV layout into per-socket / per-node power series.
+class CpuSampleAccumulator(SampleAccumulator[CpuSamples]):
+    """Either CPU CSV layout as per-socket / per-node power series.
 
     Wide layout (current writers): ``power_w`` *is* the socket's power, so the
     row feeds the socket series directly. Long layout (legacy): rows are
     grouped by sensor and one rail per socket is selected afterwards.
     """
-    reader = csv.DictReader(handle)
-    wide = _is_wide_cpu_csv(reader.fieldnames)
-    # (host, socket) -> sensor -> timestamp -> watts. Keyed by timestamp so a
-    # repeated row for the same sensor/instant overwrites rather than
-    # double-counting. In the wide layout each socket has exactly one sensor.
-    by_sensor: dict[tuple[str, int], dict[str, dict[float, float]]] = {}
-    node_totals: dict[str, dict[float, float]] = {}
-    utilization: dict[tuple[str, int], dict[str, list[tuple[float, float]]]] = {}
-    sources: set[str] = set()
-    for row in reader:
-        timestamp = float(row["timestamp_unix"])
-        hostname = row["hostname"]
-        socket_raw = row["socket_id"]
-        if row.get("source"):
-            sources.add(row["source"])
-        if socket_raw != "":
-            key = (hostname, int(socket_raw))
-            sensor = "power_w" if wide else row["sensor"]
-            by_sensor.setdefault(key, {}).setdefault(sensor, {})[timestamp] = float(row["power_w"])
-            _collect_utilization(row, CPU_UTILIZATION_COLUMNS, timestamp, utilization.setdefault(key, {}))
-        # total_power_w is blank whenever an ACPI scrape has no `grace` channel
-        # (see contract.CPU_SAMPLES_HEADER); skip rather than crash on float("").
-        if row["total_power_w"] != "":
-            node_totals.setdefault(hostname, {})[timestamp] = float(row["total_power_w"])
 
-    if wide:
-        per_socket_rows = {key: list(next(iter(sensors.values())).items()) for key, sensors in by_sensor.items()}
-    else:
-        per_socket_rows = _select_legacy_socket_series(by_sensor)
-    per_node_rows = {host: list(values.items()) for host, values in node_totals.items()}
-    return CpuSamples(
-        per_socket=_sorted_series(per_socket_rows),
-        per_node=_sorted_series(per_node_rows),
-        per_socket_utilization=_sorted_utilization(utilization),
-        sources=frozenset(sources),
-    )
+    def __init__(self) -> None:
+        # (host, socket) -> sensor -> timestamp -> watts. Keyed by timestamp so a
+        # repeated row for the same sensor/instant overwrites rather than
+        # double-counting. In the wide layout each socket has exactly one sensor.
+        self._by_sensor: dict[tuple[str, int], dict[str, dict[float, float]]] = {}
+        self._node_totals: dict[str, dict[float, float]] = {}
+        self._utilization: dict[tuple[str, int], dict[str, _Column]] = {}
+        self._sources: set[str] = set()
+
+    def add(self, reader: csv.DictReader) -> None:
+        wide = _is_wide_cpu_csv(reader.fieldnames)
+        for row in reader:
+            timestamp = _sample_timestamp(row)
+            hostname = row["hostname"]
+            socket_raw = row["socket_id"]
+            if row.get("source"):
+                self._sources.add(row["source"])
+            if socket_raw != "":
+                key = (hostname, int(socket_raw))
+                # The wide layout's single sensor needs no selection: ranking one name returns it.
+                sensor = "power_w" if wide else row["sensor"]
+                self._by_sensor.setdefault(key, {}).setdefault(sensor, {})[timestamp] = float(row["power_w"])
+                _collect_utilization(row, CPU_UTILIZATION_COLUMNS, timestamp, self._utilization.setdefault(key, {}))
+            # total_power_w is blank whenever an ACPI scrape has no `grace` channel
+            # (see contract.CPU_SAMPLES_HEADER); skip rather than crash on float("").
+            if row["total_power_w"] != "":
+                self._node_totals.setdefault(hostname, {})[timestamp] = float(row["total_power_w"])
+
+    def samples(self) -> CpuSamples:
+        return CpuSamples(
+            per_socket=_series_by_key(_select_legacy_socket_series(self._by_sensor)),
+            per_node=_series_by_key(self._node_totals),
+            per_socket_utilization=_utilization_series(self._utilization),
+            sources=frozenset(self._sources),
+        )
+
+
+def load_cpu_samples_from(handle: TextIO) -> CpuSamples:
+    """Load either CPU CSV layout into per-socket / per-node power series."""
+    accumulator = CpuSampleAccumulator()
+    accumulator.add(csv.DictReader(handle))
+    return accumulator.samples()
 
 
 @dataclass(frozen=True)
@@ -616,41 +682,50 @@ def load_gpu_samples(path: Path, roles: dict[tuple[str, int], set[str]] | None) 
         return load_gpu_samples_from(handle, roles)
 
 
-def load_gpu_samples_from(handle: TextIO, roles: dict[tuple[str, int], set[str]] | None) -> GpuSamples:
-    per_device: dict[tuple[str, int], list[tuple[float, float]]] = {}
-    node_totals: dict[str, dict[float, float]] = {}
-    role_totals: dict[str, dict[str, dict[float, float]]] = {}
-    utilization: dict[tuple[str, int], dict[str, list[tuple[float, float]]]] = {}
-    for row in csv.DictReader(handle):
-        timestamp = float(row["timestamp_unix"])
-        hostname = row["hostname"]
-        gpu_index = int(row["gpu_index"])
-        watts = float(row["power_w"])
-        per_device.setdefault((hostname, gpu_index), []).append((timestamp, watts))
-        _collect_utilization(row, GPU_UTILIZATION_COLUMNS, timestamp, utilization.setdefault((hostname, gpu_index), {}))
-        # With a manifest, node and role totals count only the GPUs workers occupy; an idle
-        # GPU on an exclusive worker node keeps its per-device series so it stays visible.
-        if roles is not None and (hostname, gpu_index) not in roles:
-            continue
-        node_totals.setdefault(hostname, {})
-        node_totals[hostname][timestamp] = node_totals[hostname].get(timestamp, 0.0) + watts
-        if roles is not None:
-            for role in roles.get((hostname, gpu_index), ()):
-                by_host = role_totals.setdefault(role, {}).setdefault(hostname, {})
-                by_host[timestamp] = by_host.get(timestamp, 0.0) + watts
+class GpuSampleAccumulator(SampleAccumulator[GpuSamples]):
+    """GPU CSV rows as per-device, per-node and (with a manifest) per-role power series."""
 
-    per_node_rows = {host: list(values.items()) for host, values in node_totals.items()}
-    per_role = {
-        role: _sorted_series({host: list(values.items()) for host, values in by_host.items()})
-        for role, by_host in role_totals.items()
-    }
-    return GpuSamples(
-        per_device=_sorted_series(per_device),
-        per_node=_sorted_series(per_node_rows),
-        per_role=per_role,
-        per_device_utilization=_sorted_utilization(utilization),
-        device_roles=dict(roles) if roles is not None else {},
-    )
+    def __init__(self, roles: dict[tuple[str, int], set[str]] | None) -> None:
+        self._roles = roles
+        self._per_device: dict[tuple[str, int], _Column] = {}
+        self._node_totals: dict[str, dict[float, float]] = {}
+        self._role_totals: dict[str, dict[str, dict[float, float]]] = {}
+        self._utilization: dict[tuple[str, int], dict[str, _Column]] = {}
+
+    def add(self, reader: csv.DictReader) -> None:
+        roles = self._roles
+        for row in reader:
+            timestamp = _sample_timestamp(row)
+            hostname = row["hostname"]
+            key = (hostname, int(row["gpu_index"]))
+            watts = float(row["power_w"])
+            self._per_device.setdefault(key, _Column()).append(timestamp, watts)
+            _collect_utilization(row, GPU_UTILIZATION_COLUMNS, timestamp, self._utilization.setdefault(key, {}))
+            # With a manifest, node and role totals count only the GPUs workers occupy; an idle
+            # GPU on an exclusive worker node keeps its per-device series so it stays visible.
+            if roles is not None and key not in roles:
+                continue
+            node = self._node_totals.setdefault(hostname, {})
+            node[timestamp] = node.get(timestamp, 0.0) + watts
+            if roles is not None:
+                for role in roles[key]:
+                    by_host = self._role_totals.setdefault(role, {}).setdefault(hostname, {})
+                    by_host[timestamp] = by_host.get(timestamp, 0.0) + watts
+
+    def samples(self) -> GpuSamples:
+        return GpuSamples(
+            per_device={key: column.series() for key, column in self._per_device.items()},
+            per_node=_series_by_key(self._node_totals),
+            per_role={role: _series_by_key(by_host) for role, by_host in self._role_totals.items()},
+            per_device_utilization=_utilization_series(self._utilization),
+            device_roles=dict(self._roles) if self._roles is not None else {},
+        )
+
+
+def load_gpu_samples_from(handle: TextIO, roles: dict[tuple[str, int], set[str]] | None) -> GpuSamples:
+    accumulator = GpuSampleAccumulator(roles)
+    accumulator.add(csv.DictReader(handle))
+    return accumulator.samples()
 
 
 # ---------------------------------------------------------------------------
@@ -761,14 +836,19 @@ def windowed_utilization(
     Utilization is a gauge, not a rate to integrate, so no trapezoid and no
     boundary snapping: only samples actually inside the window count. Returns
     None when the window holds no samples; callers turn that into a warning.
+
+    ``times`` must be ascending, as in ``windowed_energy``; the sample loaders
+    guarantee it.
     """
-    mask = (times >= start) & (times <= end)
-    count = int(mask.sum())
-    if count == 0:
+    if not start <= end:  # reversed, or a NaN bound that searchsorted would place after every sample
         return None
-    inside = values[mask]
+    first = int(np.searchsorted(times, start, side="left"))
+    stop = int(np.searchsorted(times, end, side="right"))
+    if stop <= first:
+        return None
+    inside = values[first:stop]
     return UtilizationSummary(
-        label=label, column=column, mean=float(inside.mean()), max=float(inside.max()), samples=count
+        label=label, column=column, mean=float(inside.mean()), max=float(inside.max()), samples=stop - first
     )
 
 
