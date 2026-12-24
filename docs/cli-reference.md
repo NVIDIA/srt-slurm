@@ -125,7 +125,7 @@ Submit job(s) to SLURM
 | `--mock` |  | Stub sbatch and spawn a detached mock worker that runs the full SweepOrchestrator locally. For testing external harnesses without cluster access. |
 | `--mock-tick-s MOCK_TICK_S` | `0.2` | Per-phase wall time used by the detached mock worker. |
 | `--no-preflight` |  | Skip the pre-submit model.path / model.container / telemetry filesystem checks. Useful when those paths only exist on compute nodes (e.g. node-local NVMe like /scratch/models/...) and not on the node invoking srtctl. The framework itself will still fail loudly at runtime if a path is genuinely missing on the compute node. |
-| `--allow-shared-host` |  | launcher: host: start even though another host job is running on this machine (the same as host_exclusive: false in srtslurm.yaml, for this run). Its ports must still be free. |
+| `--allow-shared-host` |  | launcher: host: start even though another host job is running on this machine (the same as host_exclusive: false in srtslurm.yaml, for this run). Its ports must still be free, and while it runs, jobs without this flag are refused. |
 
 ## `srtctl dry-run`
 

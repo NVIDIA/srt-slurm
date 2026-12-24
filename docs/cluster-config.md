@@ -139,7 +139,7 @@ provision:
 | `kind` | Builds | Installed as |
 |---|---|---|
 | `uv` | a virtualenv with exactly `python`, and `packages` installed with `uv pip install` | the virtualenv; `VIRTUAL_ENV` names it |
-| `release` | the archive at `url`, then each of `companions`, after checking its `sha256`; a mismatch stops the job before anything is extracted | `bin/` and `lib/`. An archive without either directory, such as a llama.cpp release, goes into `bin/` whole, with its shared libraries linked from `lib/` |
+| `release` | the archive at `url`, then each of `companions`, after checking its `sha256`; a mismatch stops the job before anything is extracted, and so does an archive with a path or a symlink that leaves the environment | `bin/` and `lib/`. An archive without either directory, such as a llama.cpp release, goes into `bin/` whole, with its shared libraries linked from `lib/` |
 | `source` | `repo` at `rev`, with `patches` applied, by running `build_command` in the checkout | whatever `build_command` installs into `$SRT_PREFIX` |
 
 A llama.cpp release and the CUDA runtime published next to it:
@@ -156,13 +156,15 @@ provision:
 ```
 
 - The `lib/` of a `release` or `source` environment comes first on `LD_LIBRARY_PATH` (`DYLD_LIBRARY_PATH` on macOS), before a value the recipe sets.
-- The cache ID is a hash of the `kind`, the operating system and architecture, and what the block pins: the contents of local wheels and patches, the archives' digests, the commit. `srtctl apply` resolves `rev` to a commit and records it in the job's recipe. A Python requirement without `==` is allowed with a warning: the cached environment keeps the version that was current when it was first built, and so do unpinned dependencies. The manifest lists what was installed.
+- The cache ID is a hash of the `kind`, the operating system and architecture, and what the block pins: the contents of local wheels and patches, the archives' digests, the commit. `srtctl apply` resolves `rev` to a commit and records it in the job's recipe. A local wheel counts by its contents however `packages` names it (a path, or `name @ file:///...`). A Python requirement without `==`, or a URL without `#sha256=<digest>`, is allowed with a warning: the cached environment keeps what was current when it was first built, and so do unpinned dependencies. The manifest lists what was installed.
+- Jobs that need the same environment at once build it once: the others wait for the build, not for the job that runs it. A build that a killed job left behind keeps its lock until its last process has exited, and the next job waits for that, then builds from nothing. The log names the lock file, and `fuser -v` on it lists the processes.
+- A cached environment whose commands are missing, or whose `binaries` have changed since they were installed, is built again. The job stops instead if another job is running from it.
 - Build commands run with the system `PATH`, the [strict](#isolation) variable allowlist and your real `HOME` (for git and `~/.netrc` credentials). A toolchain elsewhere, such as `/usr/local/cuda/bin`, has to be added inside `build_command`. URLs with credentials in them are rejected, because the recipe is copied into the job's output. Build output is in `logs/provision_<kind>_<id>.log`.
 - `binaries` names the commands the environment must provide; a missing one stops the job before it starts anything.
 - `policy: ephemeral` builds the environment in the job's scratch directory and deletes it with the job.
-- `benchmark.provision` gives the benchmark client an environment of its own; without it the client uses the job's. srtctl's own host commands (`host_setup`, a service's git clone) use neither.
+- `benchmark.provision` gives the benchmark client an environment of its own; without it the client uses the job's. It is not built for a job that runs no client (`--serve-only`, `benchmark.type: manual`, `EVAL_ONLY`). srtctl's own host commands (`host_setup`, a service's git clone) use neither.
 - What a job ran from is in `logs/provision.json` and under `lock.provision` in `recipe.lock.yaml`: the ID, resolved versions or commit, and the SHA-256 of every command. [`srtctl env`](cli.md#srtctl-env) lists and deletes cached environments; one a running job uses is never deleted.
-- `slurm` and `docker` ignore `provision:` and run the image. `srtctl dry-run` prints the block, where its environment is or will be, and whether the launcher uses it.
+- `slurm` and `docker` ignore `provision:` and run the image, and `srtctl apply` does not resolve its `rev` for them. `srtctl dry-run` prints the block, where its environment is or will be, and whether the launcher uses it.
 
 ##### Isolation
 
@@ -173,19 +175,23 @@ provision:
 - A `HOME`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME` and `TMPDIR` of the job's own, removed when it ends. `HF_HOME` still names your Hugging Face cache, so models are not downloaded again. Any other cache a tool keeps in the home directory starts empty in every job.
 - `PYTHONNOUSERSITE=1`.
 
-An engine you installed yourself, in a virtualenv or elsewhere outside the system directories, is not found under `strict`. Describe it with `provision:`, or set `host_isolation: inherit` in `srtslurm.yaml` to give every process the environment and `PATH` of your shell. A `provision:` block still comes first on `PATH` then.
+Cloning a service's [`source`](services.md) is the exception: git gets your real `HOME`, `SSH_AUTH_SOCK` and `GIT_SSH_COMMAND`, so a private repository works as it does in your shell.
+
+The job's scratch directory (`srtctl-<job_id>-*` in the temporary directory, with these private directories and any `policy: ephemeral` environment) is deleted when the orchestrator exits. An orchestrator that is SIGKILLed, by the kernel's out-of-memory killer for one, cannot delete it, and nothing does later: remove it yourself once no process of that job is left (`rm -rf /tmp/srtctl-<job_id>-*`, after `chmod -R u+w` if a build left read-only directories).
+
+An engine you installed yourself, in a virtualenv or elsewhere outside the system directories, is not found under `strict`. Describe it with `provision:`, or set `host_isolation: inherit` in `srtslurm.yaml` to give every process the environment and `PATH` of your shell. A `provision:` block still comes first on `PATH` then, also in a login shell (`benchmark.type: custom` runs `bash -lc`) whose profile sets `PATH`. A job reads both host settings once, when it starts, so an edit of `srtslurm.yaml` applies to the next one.
 
 This is an environment, not a sandbox: a process can still read any file you can. srtctl warns when `/etc/llama.cpp/config.ini` exists, because llama.cpp [reads that file](https://github.com/ggml-org/llama.cpp/blob/d3c3e242c16b8cbf51400fad410cd69b22d64f35/common/arg.cpp) before its environment and command line.
 
 ##### Lease and ports
 
-A job holds a lock on the machine while it runs (`~/.cache/srtctl/leases/<hostname>.lock`, or under `SRTCTL_LEASE_DIR`), and `srtctl apply` refuses a second `host` job, naming the ID and PID of the running one. The kernel releases the lock when the orchestrator exits, however it exits. Set `host_exclusive: false`, or pass `srtctl apply --allow-shared-host` for one run, when two jobs use different GPUs and ports. The lock covers your own `launcher: host` jobs, not other users' and not `launcher: docker` ones.
+A job holds a lock on the machine while it runs (`~/.cache/srtctl/leases/<hostname>.lock`, or under `SRTCTL_LEASE_DIR`), and `srtctl apply` refuses a second `host` job, naming the ID and PID of the running one. The kernel releases the lock when the orchestrator exits, however it exits. Set `host_exclusive: false`, or pass `srtctl apply --allow-shared-host` for one run, when two jobs use different GPUs and ports. Such a job starts beside any other and holds a shared lease: more of them can join it, and a job without the setting is refused until the last one has ended. The lock covers your own `launcher: host` jobs, not other users' and not `launcher: docker` ones.
 
-Before anything starts, the job checks that nothing listens on its public port, its workers' API ports and the readiness ports of its critical services. A server left on port 8000 would otherwise answer the health check and be benchmarked in the new one's place. A taken port stops the job with the port and an `lsof` command that finds its owner; this check also applies with `--allow-shared-host`. A taken port among the job's others is logged as a warning. After teardown the same ports are checked again, and one still in use is reported as a surviving process.
+Before anything starts, the job checks that nothing listens on its public port, its workers' API ports, the port of `benchmark.target_service` and the ports its critical services are probed on. A server left on port 8000 would otherwise answer the health check and be benchmarked in the new one's place. A taken port stops the job with the port and an `lsof` command that finds its owner; this check also applies with `--allow-shared-host`. A taken port among the job's others is logged as a warning. After teardown all of them are checked again, except those that were taken before, and one still in use is reported as a surviving process.
 
 ##### Stopping processes
 
-Where your user has a systemd manager, each process runs in a transient scope named `srtctl-<job_id>-<step>-<n>.scope` (`systemd-run --user --scope`), and stopping the step ends everything in it, including a child that called `setsid` or daemonized. A daemon that a `host_setup` command starts therefore ends with that command, as it does in a Slurm step.
+Where your user has a systemd manager, each process runs in a transient scope named `srtctl-<job_id>-<step>-<id>-<n>.scope` (`systemd-run --user --scope`; `<id>` is random for each orchestrator), and stopping the step ends everything in it, including a child that called `setsid` or daemonized. A daemon that a `host_setup` command starts therefore ends with that command, as it does in a Slurm step.
 
 Containers, most CI runners and macOS have no such manager, and there processes are stopped by process group. A child that starts a session of its own is then not signalled with its step and can outlive the job if its parent is killed before stopping it. srtctl's Nsight Systems wrapper (`src/srtctl/core/nsys_keepalive.py`) runs `nsys` and the profiled engine this way: it stops them itself on SIGTERM, but a SIGKILL of the wrapper leaves them running with their GPU memory. After a profiled run that was killed on such a machine, check for leftovers with `nvidia-smi` or `ps`.
 

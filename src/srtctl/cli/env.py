@@ -103,7 +103,9 @@ def _gc(*, all_envs: bool, unused_days: int, dry_run: bool) -> int:
         print(f"{'Would delete' if dry_run else 'Deleted'} {env.kind}/{env.key} ({_size(size)}) {_summary(env)}")
     for env in result.in_use:
         print(f"Kept {env.kind}/{env.key}: a job is using or building it")
-    if not result.removed:
+    if result.removed:
+        print(f"Total: {_size(sum(size for _, size in result.removed))}")
+    else:
         print("Nothing to delete")
     return 0
 

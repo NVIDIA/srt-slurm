@@ -27,7 +27,8 @@ from srtctl.core.host_lease import (
 HOLD_LEASE = """
 import sys, time
 from srtctl.core.host_lease import acquire_host_lease
-lease = acquire_host_lease(job_id="host-other", recipe_name="other", gpus=[0])
+exclusive = sys.argv[1:] != ["shared"]
+lease = acquire_host_lease(job_id="host-other", recipe_name="other", gpus=[0], exclusive=exclusive)
 print("held", flush=True)
 time.sleep(60)
 """
@@ -100,6 +101,52 @@ class TestLease:
         monkeypatch.setenv("SRTCTL_LEASE_DIR", str(tmp_path / "file" / "leases"))
         with pytest.raises(SrtFailure, match="Set SRTCTL_LEASE_DIR to a writable local directory"):
             acquire_host_lease(job_id="host-1", recipe_name="r", gpus=())
+
+
+class TestSharedLease:
+    """Jobs started with ``--allow-shared-host`` run beside each other, and keep an exclusive one out."""
+
+    def test_an_exclusive_job_is_refused_while_a_shared_one_runs(self):
+        with subprocess.Popen([sys.executable, "-c", HOLD_LEASE, "shared"], stdout=subprocess.PIPE, text=True) as other:
+            try:
+                assert other.stdout is not None and other.stdout.readline() == "held\n"
+                assert (host_lease_holder() or {})["pid"] == other.pid
+                with pytest.raises(SrtFailure, match=rf"job host-other \(pid {other.pid}, recipe other") as excinfo:
+                    acquire_host_lease(job_id="host-2", recipe_name="mine", gpus=())
+                assert excinfo.value.subcode == "HOST_BUSY"
+            finally:
+                other.send_signal(signal.SIGKILL)
+        # Killed, so it left its file behind, which no longer counts.
+        assert host_lease_holder() is None
+        acquire_host_lease(job_id="host-2", recipe_name="mine", gpus=()).release()
+
+    def test_shared_jobs_coexist_and_the_last_one_frees_the_machine(self):
+        first = acquire_host_lease(job_id="host-1", recipe_name="a", gpus=(0,), exclusive=False)
+        second = acquire_host_lease(job_id="host-2", recipe_name="b", gpus=(1,), exclusive=False)
+        first.release()
+        assert (host_lease_holder() or {})["job_id"] == "host-2"
+        with pytest.raises(SrtFailure, match="job host-2"):
+            acquire_host_lease(job_id="host-3", recipe_name="c", gpus=())
+        second.release()
+        second.release()
+        assert host_lease_holder() is None
+        acquire_host_lease(job_id="host-3", recipe_name="c", gpus=()).release()
+
+    def test_a_shared_job_that_started_beside_an_exclusive_one_is_seen_after_it(self, caplog):
+        exclusive = acquire_host_lease(job_id="host-1", recipe_name="a", gpus=())
+        shared = acquire_host_lease(job_id="host-2", recipe_name="b", gpus=(), exclusive=False)
+        assert "Sharing this machine with job host-1" in caplog.text
+        exclusive.release()
+        with pytest.raises(SrtFailure, match="job host-2"):
+            acquire_host_lease(job_id="host-3", recipe_name="c", gpus=())
+        shared.release()
+        assert host_lease_holder() is None
+
+    def test_an_unusable_directory_does_not_stop_a_shared_job(self, monkeypatch, tmp_path, caplog):
+        (tmp_path / "file").write_text("")
+        monkeypatch.setenv("SRTCTL_LEASE_DIR", str(tmp_path / "file" / "leases"))
+        acquire_host_lease(job_id="host-1", recipe_name="r", gpus=(), exclusive=False).release()
+        assert "exclusive jobs will not see it" in caplog.text
 
 
 class TestPorts:

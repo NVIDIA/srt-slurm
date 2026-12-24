@@ -29,7 +29,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, ClassVar, Literal
 
 from srtctl.contract.failures import Cause, FailureCode, SrtFailure
 from srtctl.core import slurm as _slurm
@@ -125,8 +125,10 @@ class JobClaim:
         required_ports: ``{port: what listens on it}``; the job cannot run, or measures something else,
             when one is taken.
         optional_ports: Ports a taken one of which costs the job less than a run.
+        host_isolation: ``host_isolation`` of srtslurm.yaml, as read when the job started.
+        host_exclusive: Whether other host jobs are refused while this one runs.
         provision: The recipe's ``provision:``.
-        benchmark_provision: The recipe's ``benchmark.provision``.
+        benchmark_provision: The recipe's ``benchmark.provision``; None too when no benchmark client runs.
     """
 
     recipe_name: str
@@ -136,6 +138,8 @@ class JobClaim:
     optional_ports: Mapping[int, str] = field(default_factory=dict)
     provision: ProvisionConfig | None = None
     benchmark_provision: ProvisionConfig | None = None
+    host_isolation: Literal["inherit", "strict"] = "strict"
+    host_exclusive: bool = True
 
 
 class Launcher(ABC):

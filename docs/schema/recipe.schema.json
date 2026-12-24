@@ -2372,7 +2372,7 @@
           "items": {
             "type": "string"
           },
-          "description": "``uv``: what to install: pinned requirements (``vllm==0.11.0``), wheel files on this machine, or ``name @ git+https://...@<commit>``.",
+          "description": "``uv``: what to install: pinned requirements (``vllm==0.11.0``), wheel files on this machine (a path or ``name @ file:///...``), ``name @ https://...#sha256=<digest>``, or ``name @ git+https://...@<commit>``.",
           "default": []
         },
         "index_url": {

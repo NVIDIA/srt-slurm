@@ -6,8 +6,13 @@
 Slurm gives a job its nodes and a container job at least has a name to find it by. On a bare
 host two jobs would share GPUs and ports and both would report numbers. ``acquire_host_lease``
 holds an ``flock`` for the life of the orchestrator process, so the kernel releases it however
-that process ends; the JSON beside the lock only says who holds it. ``port_in_use`` finds what
+that process ends; the JSON in the locked file only says who holds it. ``port_in_use`` finds what
 the lease cannot: a server somebody started outside srtctl.
+
+An exclusive job (the default) locks the host's file ``LOCK_EX``. A job that shares the machine
+(``--allow-shared-host``) locks it ``LOCK_SH`` and also holds a locked file of its own in the
+``.shared`` directory beside it. That file names the job to one that is refused because of it, and makes
+the job visible when it started beside an exclusive one and could not get the shared lock.
 
 The lease file lives in the user's cache directory, so it covers one user's jobs.
 """
@@ -21,6 +26,7 @@ import logging
 import os
 import re
 import socket
+import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
@@ -50,28 +56,43 @@ def lease_dir() -> Path:
     return Path(configured).expanduser() if configured else Path.home() / ".cache" / "srtctl" / "leases"
 
 
-def lease_path(hostname: str | None = None) -> Path:
+def lease_path() -> Path:
     """This host's lease file; the name keeps machines that share a home directory apart."""
-    name = re.sub(r"[^\w.-]", "_", hostname or socket.gethostname())
+    name = re.sub(r"[^\w.-]", "_", socket.gethostname())
     return lease_dir() / f"{name}.lock"
 
 
-class HostLease:
-    """The held lock. ``release`` is idempotent; the kernel releases it if the process dies first."""
+def _shared_dir() -> Path:
+    """The files of the jobs that share this host, one locked file per job."""
+    return lease_path().with_suffix(".shared")
 
-    def __init__(self, path: Path, fd: int) -> None:
-        self.path = path
-        self._fd: int | None = fd
+
+class HostLease:
+    """The held locks. ``release`` is idempotent; the kernel releases them if the process dies first.
+
+    ``record`` is the descriptor of the file that describes this job, ``record_path`` the file itself when it
+    is this job's own (a shared lease), and ``shared_lock`` the host file's descriptor of such a lease.
+    """
+
+    def __init__(self, record: int | None, *, record_path: Path | None = None, shared_lock: int | None = None) -> None:
+        self._record = record
+        self._record_path = record_path
+        self._shared_lock = shared_lock
 
     def release(self) -> None:
-        if self._fd is None:
-            return
-        fd, self._fd = self._fd, None
-        # Never unlinked: a second job could then lock a new file of the same name while a third
-        # still waits on this one.
-        with suppress(OSError):
-            os.ftruncate(fd, 0)
-        os.close(fd)
+        record, self._record = self._record, None
+        shared_lock, self._shared_lock = self._shared_lock, None
+        if record is not None:
+            # The host's file is never unlinked: a second job could then lock a new file of the same
+            # name while a third still waits on this one.
+            with suppress(OSError):
+                if self._record_path is not None:
+                    self._record_path.unlink(missing_ok=True)
+                else:
+                    os.ftruncate(record, 0)
+            os.close(record)
+        if shared_lock is not None:
+            os.close(shared_lock)
 
 
 def _read_holder(fd: int) -> dict[str, Any]:
@@ -113,36 +134,58 @@ def _unavailable(path: Path, exc: OSError) -> SrtFailure:
     )
 
 
-def acquire_host_lease(*, job_id: str, recipe_name: str, gpus: Sequence[int]) -> HostLease:
-    """Take this host's lease, or raise ``SrtFailure`` naming the job that holds it.
+def _open_host_file() -> int:
+    path = lease_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
 
-    What an earlier holder left in the file means nothing once the lock is free, and is overwritten.
+
+def _try_flock(fd: int, operation: int) -> bool:
+    """Take the lock, waiting out a probe but not a job."""
+    for attempt in range(_ATTEMPTS):
+        try:
+            fcntl.flock(fd, operation | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            if attempt < _ATTEMPTS - 1:
+                time.sleep(_RETRY_SECONDS)
+    return False
+
+
+def acquire_host_lease(*, job_id: str, recipe_name: str, gpus: Sequence[int], exclusive: bool = True) -> HostLease:
+    """Take this host's lease for a job.
+
+    An ``exclusive`` one raises ``SrtFailure`` naming the job when any other holds a lease. A shared one is
+    never refused, sharing being what the user asked for, but keeps exclusive jobs from starting beside it.
     """
+    metadata = {
+        "job_id": job_id,
+        "pid": os.getpid(),
+        "hostname": socket.gethostname(),
+        "started_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "recipe_name": recipe_name,
+        "gpus": list(gpus),
+    }
+    record = json.dumps(metadata, indent=2).encode()
+    return _acquire_exclusive(record) if exclusive else _acquire_shared(record)
+
+
+def _acquire_exclusive(record: bytes) -> HostLease:
+    """What an earlier holder left in the file means nothing once the lock is free, and is overwritten."""
     path = lease_path()
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+        fd = _open_host_file()
     except OSError as exc:
         raise _unavailable(path, exc) from exc
     try:
-        for attempt in range(_ATTEMPTS):
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if attempt == _ATTEMPTS - 1:
-                    raise host_busy(_read_holder(fd)) from None
-                time.sleep(_RETRY_SECONDS)
-        metadata = {
-            "job_id": job_id,
-            "pid": os.getpid(),
-            "hostname": socket.gethostname(),
-            "started_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "recipe_name": recipe_name,
-            "gpus": list(gpus),
-        }
+        if not _try_flock(fd, fcntl.LOCK_EX):
+            raise host_busy(_first_shared_holder() or _read_holder(fd))
+        # After taking the lock: a shared job writes its file before it tries the lock, so of two that
+        # start together at least one sees the other.
+        if (holder := _first_shared_holder()) is not None:
+            raise host_busy(holder)
         os.ftruncate(fd, 0)
-        os.pwrite(fd, json.dumps(metadata, indent=2).encode(), 0)
+        os.pwrite(fd, record, 0)
     except OSError as exc:  # a filesystem without locks, or a full one
         os.close(fd)
         raise _unavailable(path, exc) from exc
@@ -150,23 +193,78 @@ def acquire_host_lease(*, job_id: str, recipe_name: str, gpus: Sequence[int]) ->
         os.close(fd)
         raise
     logger.info("Holding the lease on this host: %s", path)
-    return HostLease(path, fd)
+    return HostLease(fd)
+
+
+def _acquire_shared(record: bytes) -> HostLease:
+    directory = _shared_dir()
+    own: int | None = None
+    lock: int | None = None
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        # Locked and written before it gets the name that a scan looks at.
+        own, staged = tempfile.mkstemp(dir=directory, prefix=".")
+        fcntl.flock(own, fcntl.LOCK_EX)
+        os.pwrite(own, record, 0)
+        path = directory / f"{Path(staged).name.lstrip('.')}.json"
+        os.rename(staged, path)
+        lock = _open_host_file()
+        if not _try_flock(lock, fcntl.LOCK_SH):
+            logger.warning("Sharing this machine with %s, which was started to have it alone", _holder_of(lock))
+            os.close(lock)
+            lock = None
+    except OSError as exc:
+        # The user asked for no exclusivity, so a missing lease is no reason not to run.
+        logger.warning("Cannot record this job in %s, so exclusive jobs will not see it: %s", directory, exc)
+        for fd in (own, lock):
+            if fd is not None:
+                os.close(fd)
+        return HostLease(None)
+    logger.info("Holding a shared lease on this host: %s", path)
+    return HostLease(own, record_path=path, shared_lock=lock)
+
+
+def _holder_of(fd: int) -> str:
+    return _describe(_read_holder(fd))
+
+
+def _is_held(fd: int) -> bool:
+    """Whether a job holds the lock of an open file. The probe is shared, so two never see each other."""
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    return False
+
+
+def _first_shared_holder() -> dict[str, Any] | None:
+    """A running job that shares this host; the files of jobs that were killed are removed on the way."""
+    for path in sorted(_shared_dir().glob("*.json")):
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+        except FileNotFoundError:
+            continue  # released since the listing
+        try:
+            if _is_held(fd):
+                return _read_holder(fd)
+            path.unlink(missing_ok=True)
+        finally:
+            os.close(fd)
+    return None
 
 
 def host_lease_holder() -> dict[str, Any] | None:
-    """Who holds this host's lease right now; None when it is free."""
-    path = lease_path()
+    """A job that keeps an exclusive one from starting on this host right now; None when there is none."""
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+        fd = os.open(lease_path(), os.O_RDONLY | os.O_CLOEXEC)
     except FileNotFoundError:
-        return None
+        return _first_shared_holder()
     try:
-        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        return None
-    except BlockingIOError:
-        return _read_holder(fd)
+        if _is_held(fd):
+            return _read_holder(fd)
     finally:
         os.close(fd)
+    return _first_shared_holder()
 
 
 def port_in_use(port: int) -> bool:

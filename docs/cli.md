@@ -264,7 +264,7 @@ the frontend URL in the sweep log, and keeps the service running until the job i
 time limit. It ignores the recipe's configured benchmark for that submission. Use `scancel <job-id>` to stop the
 service; srtctl then cleans up the processes it started.
 
-Under `launcher: host`, `apply` refuses to start while another `host` job of yours runs on the machine. `--allow-shared-host` starts anyway, for two jobs that use different GPUs and ports; see [Lease and ports](cluster-config.md#lease-and-ports).
+Under `launcher: host`, `apply` refuses to start while another `host` job of yours runs on the machine. `--allow-shared-host` starts anyway, for two jobs that use different GPUs and ports, and jobs without the flag are refused while it runs; see [Lease and ports](cluster-config.md#lease-and-ports).
 
 ### `srtctl dry-run`
 
@@ -538,7 +538,7 @@ srtctl env gc --unused-days 7      # delete those no job has used for 7 days (de
 srtctl env gc --all                # delete every one
 ```
 
-`gc` also deletes what an interrupted build left behind. It keeps an environment that a running job uses or builds and says so, with `--all` too.
+`gc` also deletes what an interrupted build left behind, listed as `.staging-<id>-*`. It keeps an environment that a running job uses or builds and says so, with `--all` too. It touches only directories that srtctl named, so other tools' files in a shared `SRTCTL_ENV_CACHE_DIR` are safe. `--dry-run` prints the same list and total size as the real run.
 
 Every argument: [CLI Reference](cli-reference.md#srtctl-env).
 

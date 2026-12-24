@@ -54,6 +54,10 @@ ALLOWED_VARIABLES = frozenset(
 )
 ALLOWED_PREFIXES = ("LC_",)
 
+# Where git and ssh find the user's credentials: ~/.netrc, ~/.gitconfig and ~/.ssh, git's own files under
+# XDG_CONFIG_HOME, and the ssh agent. For a launch that clones a private repository, not for an engine.
+GIT_CREDENTIAL_VARIABLES = ("HOME", "XDG_CONFIG_HOME", "SSH_AUTH_SOCK", "GIT_SSH_COMMAND")
+
 # ``bash -l`` (a ``benchmark.type: custom`` command) runs /etc/profile, which on Debian and macOS
 # replaces or reorders PATH. The private home's .bash_profile puts this one back.
 LOGIN_PATH_ENV = "SRTCTL_LOGIN_PATH"
@@ -101,11 +105,11 @@ def isolated_environment(
 ) -> dict[str, str]:
     """The allowlisted part of ``base``, a private ``home`` and ``tmp``, and ``path``.
 
-    ``keep`` names further variables to take from ``base``, for a launch that asks for them.
+    ``keep`` names further variables a launch asks for. They are as in ``base``, unset included, also those
+    that would be private otherwise.
     User site-packages are off, and pip refuses to install outside a virtualenv.
     """
-    kept = set(keep)
-    env = {name: value for name, value in base.items() if name in kept or is_allowed(name)}
+    env = {name: value for name, value in base.items() if is_allowed(name)}
     env["HF_HOME"] = huggingface_home(base)
     env["HOME"] = str(home)
     env["XDG_CONFIG_HOME"] = str(home / ".config")
@@ -114,4 +118,9 @@ def isolated_environment(
     env["PYTHONNOUSERSITE"] = "1"
     env["PIP_REQUIRE_VIRTUALENV"] = "1"
     env["PATH"] = env[LOGIN_PATH_ENV] = os.pathsep.join(path)
+    for name in keep:
+        if name in base:
+            env[name] = base[name]
+        else:
+            env.pop(name, None)
     return env

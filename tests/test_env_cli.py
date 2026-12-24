@@ -78,12 +78,17 @@ def test_gc_deletes_what_is_unused_and_unfinished_builds(srtctl, tmp_path):
     broken = _build(tmp_path, "broken")
     (broken / ".complete").unlink()
 
-    code, out, _ = srtctl("gc", "--dry-run")
-    assert code == 0 and out.count("Would delete") == 2 and old.exists() and broken.exists()
+    staging = old.parent / f".staging-{'a' * 16}-x1"
+    staging.mkdir()
+    (staging / "partial").write_text("x" * 4096)
+
+    code, planned, _ = srtctl("gc", "--dry-run")
+    assert code == 0 and planned.count("Would delete") == 3 and old.exists() and broken.exists() and staging.exists()
+    assert f"release/{staging.name} (4 KiB) (unfinished build)" in planned and "\nTotal: " in planned
 
     code, out, _ = srtctl("gc")
-    assert code == 0 and out.count("Deleted") == 2
-    assert fresh.exists() and not old.exists() and not broken.exists()
+    assert code == 0 and out == planned.replace("Would delete", "Deleted")
+    assert fresh.exists() and not old.exists() and not broken.exists() and not staging.exists()
 
     assert "Nothing to delete" in srtctl("gc", "--unused-days", "11")[1]
     srtctl("gc", "--unused-days", "9")

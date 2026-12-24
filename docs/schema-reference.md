@@ -347,7 +347,7 @@ The software environment ``launcher: host`` builds and runs a job's processes fr
 | `policy` | one of `'cached'`, `'ephemeral'` | `'cached'` | ``cached`` keeps the environment under ``~/.cache/srtctl/envs`` for later jobs; ``ephemeral`` builds it in the job's scratch directory and deletes it with the job. |
 | `binaries` | list[str] | `[]` | Commands the environment must provide in its ``bin/``. The job fails before it starts anything when one is missing. |
 | `python` | str \| None | `None` | ``uv``: the Python version, e.g. ``3.12``. |
-| `packages` | list[str] | `[]` | ``uv``: what to install: pinned requirements (``vllm==0.11.0``), wheel files on this machine, or ``name @ git+https://...@<commit>``. |
+| `packages` | list[str] | `[]` | ``uv``: what to install: pinned requirements (``vllm==0.11.0``), wheel files on this machine (a path or ``name @ file:///...``), ``name @ https://...#sha256=<digest>``, or ``name @ git+https://...@<commit>``. |
 | `index_url` | str \| None | `None` | ``uv``: package index to use instead of PyPI. |
 | `extra_index_url` | str \| None | `None` | ``uv``: package index searched before ``index_url``. |
 | `url` | str \| None | `None` | ``release``: the archive to download (``https://``, ``http://`` or ``file://``; tar or zip). |
@@ -971,4 +971,4 @@ Top-level keys of `srtslurm.yaml`. Recipes inherit these defaults and resolve al
 | `docker_args` | list[str] \| None | `None` | Extra `docker run` arguments for every container under `launcher: docker`, e.g. `["--user", "1000:1000"]`. |
 | `docker_gpus` | str \| None | `None` | The `--gpus` value for every container under `launcher: docker` (default `all`), e.g. `"device=2,3,4,5"` on a shared or partly faulty machine. Docker renumbers the listed devices from 0, so the per-worker `CUDA_VISIBLE_DEVICES` masks the orchestrator computes stay valid. |
 | `host_isolation` | one of `'inherit'`, `'strict'` | `'strict'` | What a process under `launcher: host` inherits from this machine. `strict`: an allowlist of variables, the recipe's `provision:` environment first on a system-only PATH, and a private HOME, XDG directories and TMPDIR per run. `inherit`: the environment and PATH of the shell that ran `srtctl apply`. |
-| `host_exclusive` | bool | `True` | Under `launcher: host`, refuse a job while another host job of yours is running on this machine. `srtctl apply --allow-shared-host` lifts it for one run. |
+| `host_exclusive` | bool | `True` | Under `launcher: host`, refuse a job while another host job of yours is running on this machine. `false`, or `srtctl apply --allow-shared-host` for one run, starts it anyway; an exclusive job is then refused until it ends. |

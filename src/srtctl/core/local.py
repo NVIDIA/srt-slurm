@@ -24,7 +24,7 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from srtctl.core.launcher import Launcher, LaunchSpec
 
@@ -76,6 +76,8 @@ class _ProcessGroup(subprocess.Popen):
     """
 
     _group_ended = False
+    # Two threads can see the exit at once. Reentrant for a signal handler that polls on the same thread.
+    _ending: ClassVar[threading.RLock] = threading.RLock()
 
     def poll(self) -> int | None:
         returncode = super().poll()
@@ -89,9 +91,14 @@ class _ProcessGroup(subprocess.Popen):
         return returncode
 
     def _end_group(self) -> None:
-        if self._group_ended:
-            return
-        self._group_ended = True
+        with self._ending:
+            if self._group_ended:
+                return
+            self._group_ended = True
+        self._kill_group()
+
+    def _kill_group(self) -> None:
+        """End what the exited process left behind. Called once."""
         _killpg(self.pid, signal.SIGKILL)
 
 
@@ -219,7 +226,9 @@ class LocalLauncher(Launcher):
         ends what is left of it (``_ProcessGroup``).
         """
         with self._lock:
-            running = [popen for popen in self._groups if popen.poll() is None]
+            groups = list(self._groups)
+        # Not under the lock: a poll that sees an exit ends the group, which can take a systemctl call.
+        running = [popen for popen in groups if popen.poll() is None]
         if not running:
             return
         logger.warning(
@@ -247,11 +256,11 @@ class LocalLauncher(Launcher):
     ) -> dict[str, str] | None:
         # Step names are the registry keys, so they are unique by construction.
         with self._lock:
-            return {
-                name: step.container or str(step.popen.pid)
-                for name, step in self._steps.items()
-                if step.popen.poll() is None
-            }
+            steps = dict(self._steps)
+        # Not under the lock, as in stop_leftovers.
+        return {
+            name: step.container or str(step.popen.pid) for name, step in steps.items() if step.popen.poll() is None
+        }
 
     def _signal_container(self, container: str, sig: str) -> bool:
         """Deliver ``sig`` to a container this launcher started; only container launchers start any."""

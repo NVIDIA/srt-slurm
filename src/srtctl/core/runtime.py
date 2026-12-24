@@ -13,12 +13,12 @@ import os
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from srtctl.core.power.contract import CONTAINER_LOG_DIR
 from srtctl.ports import FRONTEND_PUBLIC_PORT
 
-from .config import cluster_port_bases, get_srtslurm_setting
+from .config import cluster_host_exclusive, cluster_host_isolation, cluster_port_bases, get_srtslurm_setting
 from .launcher import get_launcher
 from .slurm import (
     DEFAULT_CONTAINER_PREPARE_TIMEOUT_SECONDS,
@@ -466,6 +466,9 @@ class RuntimeContext:
     release_nodes_before_postprocess: bool = False
     # srtslurm.yaml port_bases: first port per port kind, merged into the job's NodePortAllocator bases.
     port_bases: dict[str, int] = field(default_factory=dict)
+    # srtslurm.yaml host_isolation and host_exclusive (with --allow-shared-host), for `launcher: host`.
+    host_isolation: Literal["inherit", "strict"] = "strict"
+    host_exclusive: bool = True
     # output.spool_dir: this attempt's directory on the orchestrator's node that srun writes step logs to.
     log_spool_dir: Path | None = None
 
@@ -720,6 +723,8 @@ class RuntimeContext:
             dynamo=config.dynamo,
             release_nodes_before_postprocess=release_nodes_before_postprocess,
             port_bases=port_bases,
+            host_isolation=cluster_host_isolation(),
+            host_exclusive=cluster_host_exclusive(),
             log_spool_dir=log_spool_dir,
         )
 

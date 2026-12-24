@@ -2051,9 +2051,10 @@ def materialize_config_path(config_path: Path, overrides: Sequence[Any] = (), *,
     Overrides are applied to the raw document (comments preserved) before any
     reader sees it, so they take effect identically for plain, sweep, and
     override-format files and end up in the config.yaml copied into the job
-    output directory. With ``pin_sources`` (submit only), every ``source.rev``
-    that is not already a commit is resolved with ``git ls-remote`` and recorded
-    as ``source.sha`` in that same document, so the job builds exactly the
+    output directory. With ``pin_sources`` (submit only), every ``source.rev``,
+    and every ``provision.rev`` under a launcher that builds ``provision:``, that
+    is not already a commit is resolved with ``git ls-remote`` and recorded as
+    ``sha`` beside it in that same document, so the job builds exactly the
     commit the lockfile names. The source file is never modified.
     """
     from_stdin = str(config_path) in {"-", "/dev/stdin"}
@@ -2089,7 +2090,10 @@ def materialize_config_path(config_path: Path, overrides: Sequence[Any] = (), *,
         if pin_sources and ("source" in payload or "provision" in payload):
             from srtctl.core.source import pin_source_revs
 
-            pinned = pin_source_revs(document)
+            # An image holds the software where the launcher runs one, and `provision:` is not built.
+            pin_provision = "provision" in payload and not get_launcher().uses_container_images
+            with reraise_as(FailureCode.RECIPE_INVALID, *_RECIPE_ERRORS):
+                pinned = pin_source_revs(document, pin_provision=pin_provision)
             for entry in pinned:
                 logger.info("Pinned source: %s", entry)
             _pinned_sources.extend(pinned)
@@ -2531,7 +2535,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "launcher: host: start even though another host job is running on this machine "
-            "(the same as host_exclusive: false in srtslurm.yaml, for this run). Its ports must still be free."
+            "(the same as host_exclusive: false in srtslurm.yaml, for this run). Its ports must still be free, and "
+            "while it runs, jobs without this flag are refused."
         ),
     )
 

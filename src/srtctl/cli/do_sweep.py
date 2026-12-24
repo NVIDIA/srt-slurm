@@ -56,7 +56,6 @@ from srtctl.core.slurm import resolve_container_name, start_srun_process
 from srtctl.core.status import JobStage, JobStatus, LogStreamer, StatusReporter, tachometer_outbox
 from srtctl.core.supervisor import WORKER_RESTARTS_FILENAME
 from srtctl.core.topology import Endpoint, NodePortAllocator, Process, allocate_endpoints_het
-from srtctl.frontends import FRONTEND_NONE, get_frontend
 from srtctl.logging_utils import setup_logging
 from srtctl.ports import (
     FRONTEND_PUBLIC_PORT,
@@ -846,25 +845,25 @@ class SweepOrchestrator(
         """
         required: dict[int, str] = {}
         optional: dict[int, str] = {}
-        if self.config.frontend.type != FRONTEND_NONE:
+        if (frontend := self.frontend) is not None:
             topology = self._compute_frontend_topology()
             required.update(dict.fromkeys(topology.frontend_ports, "frontend"))
             required[topology.public_port] = "public endpoint"
-            frontend = get_frontend(self.config.frontend.type)
             for process in self.backend_processes:
                 port = frontend.worker_endpoint_port(process, self.config, self.runtime)
                 if port is not None:
                     required.setdefault(port, f"{process.endpoint_mode} worker {process.endpoint_index}")
+        # An eval sends its requests to the benchmark's target as well.
+        if not self.serve_only and (target := self.config.resolve_benchmark_target_service()) is not None:
+            service, port = target
+            required.setdefault(port, f"benchmark target services[{service.name}]")
         for process in self.backend_processes:
-            for name, value in vars(process).items():
-                if name.endswith("_port") and value:
-                    optional.setdefault(value, f"{name} of {process.endpoint_mode} worker {process.endpoint_index}")
+            for name, port in process.ports.items():
+                optional.setdefault(port, f"{name} of {process.endpoint_mode} worker {process.endpoint_index}")
         for entry in effective_services(self.config):
-            service = entry.service
-            if not service.external:
-                ports = required if service.effective_critical else optional
-                for port in self._readiness_ports(service):
-                    ports.setdefault(port, f"services[{service.name}]")
+            ports = required if entry.service.effective_critical else optional
+            for port in self.instance_ports(entry.service):
+                ports.setdefault(port, f"services[{entry.service.name}]")
         return JobClaim(
             recipe_name=self.config.name,
             log_dir=self.runtime.log_dir,
@@ -872,8 +871,16 @@ class SweepOrchestrator(
             required_ports=required,
             optional_ports={port: owner for port, owner in optional.items() if port not in required},
             provision=self.config.provision,
-            benchmark_provision=self.config.benchmark.provision,
+            benchmark_provision=self.config.benchmark.provision if self._runs_benchmark else None,
+            host_isolation=self.runtime.host_isolation,
+            host_exclusive=self.runtime.host_exclusive,
         )
+
+    @property
+    def _runs_benchmark(self) -> bool:
+        """Whether this job launches the benchmark client: not when it only serves or only evaluates."""
+        eval_only = os.environ.get("EVAL_ONLY", "false").lower() == "true"
+        return not (self.serve_only or eval_only or self.config.benchmark.type == "manual")
 
     def run(self) -> int:
         """Run the complete sweep."""
@@ -1011,8 +1018,7 @@ class SweepOrchestrator(
             # BenchmarkStageMixin.run_benchmark). Only runs WITHOUT a discrete
             # load window — serve-only, manual, eval-only — keep the
             # whole-session capture, started here.
-            eval_only = os.environ.get("EVAL_ONLY", "false").lower() == "true"
-            if self.serve_only or eval_only or self.config.benchmark.type == "manual":
+            if not self._runs_benchmark:
                 tachometer_procs = self.start_tachometer()
                 for proc in tachometer_procs:
                     registry.add_process(proc)

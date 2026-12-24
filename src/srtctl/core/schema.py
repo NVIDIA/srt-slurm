@@ -822,7 +822,8 @@ class ClusterConfig:
     # per run. `inherit`: the environment and PATH of the shell that ran `srtctl apply`.
     host_isolation: Literal["inherit", "strict"] = "strict"
     # Under `launcher: host`, refuse a job while another host job of yours is running on this machine.
-    # `srtctl apply --allow-shared-host` lifts it for one run.
+    # `false`, or `srtctl apply --allow-shared-host` for one run, starts it anyway; an exclusive job is
+    # then refused until it ends.
     host_exclusive: bool = True
 
     Schema: ClassVar[type[Schema]] = Schema
@@ -1605,8 +1606,9 @@ class ProvisionConfig:
         binaries: Commands the environment must provide in its ``bin/``. The job fails before it starts
             anything when one is missing.
         python: ``uv``: the Python version, e.g. ``3.12``.
-        packages: ``uv``: what to install: pinned requirements (``vllm==0.11.0``), wheel files on this machine,
-            or ``name @ git+https://...@<commit>``.
+        packages: ``uv``: what to install: pinned requirements (``vllm==0.11.0``), wheel files on this machine
+            (a path or ``name @ file:///...``), ``name @ https://...#sha256=<digest>``, or
+            ``name @ git+https://...@<commit>``.
         index_url: ``uv``: package index to use instead of PyPI.
         extra_index_url: ``uv``: package index searched before ``index_url``.
         url: ``release``: the archive to download (``https://``, ``http://`` or ``file://``; tar or zip).

@@ -9,8 +9,13 @@ the cache key, and how the environment is built. ``provision`` turns a block int
 (``bin/``, ``lib/``) under ``~/.cache/srtctl/envs/<kind>/<key>``, built once and shared by every
 job whose block hashes to the same key.
 
-A prefix is complete once ``.complete`` exists in it. A build holds the key's lock exclusively, and
-a job holds it shared for as long as it runs, so ``srtctl env gc`` never removes an environment in use.
+A prefix is complete once ``.complete`` exists in it. Each key has two lock files:
+
+- ``<kind>-<key>`` is the lease of the jobs that use the environment. A job holds it shared for as long
+  as it runs; whoever deletes a complete environment holds it exclusively.
+- ``<kind>-<key>.build`` admits one builder. The build commands inherit its descriptor, so the kernel
+  keeps it locked until the last of them has exited, also when the orchestrator was SIGKILLed. A job that
+  waits for a build gets on as soon as the build is done, not when the job that ran it is.
 """
 
 from __future__ import annotations
@@ -18,6 +23,7 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import hashlib
+import http.client
 import json
 import logging
 import os
@@ -30,21 +36,22 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import urllib.request
 import zipfile
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Generator, Mapping
-from dataclasses import dataclass, field, fields
+from collections.abc import Callable, Generator, Iterable, Mapping
+from dataclasses import dataclass, field, fields, replace
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, ClassVar
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from marshmallow import ValidationError
 
 from srtctl.contract.failures import FailureCode, SrtFailure
 from srtctl.core.isolation import isolated_environment, make_private_home, system_path, user_cache_home
-from srtctl.core.source import is_commit_sha, resolve_rev, validate_ref
+from srtctl.core.source import is_commit_sha, reject_credentials, resolve_rev, validate_ref
 
 if TYPE_CHECKING:
     from srtctl.core.schema import ArchiveAsset, ProvisionConfig
@@ -63,11 +70,14 @@ _LAYOUT_VERSION = 1
 _LOCKS_DIR = ".locks"
 _STAGING_PREFIX = ".staging-"
 _KEY_LENGTH = 16
+# What this module creates in a cache directory. Anything else there belongs to somebody else.
+_KEY_NAME = re.compile(rf"[0-9a-f]{{{_KEY_LENGTH}}}", re.ASCII)
+_STAGING_NAME = re.compile(rf"{re.escape(_STAGING_PREFIX)}([0-9a-f]{{{_KEY_LENGTH}}})-.+", re.ASCII)
 _SHA256 = re.compile(r"[0-9a-f]{64}", re.ASCII)
-# Any user part of an http(s) URL, and a password of any other (``ssh://git@host`` names no secret).
-_URL_CREDENTIALS = re.compile(r"https?://[^/\s@]*@|://[^/\s@:]*:[^/\s@]*@", re.ASCII)
 _SHARED_LIBRARY = re.compile(r"\.(so(\.\d+)*|dylib)$", re.ASCII)
 _DOWNLOAD_TIMEOUT_SECONDS = 60
+# How long to wait for the jobs that only look at a damaged environment before calling it in use.
+_CONDEMN_SECONDS = 2.0
 _LOG_TAIL_LINES = 20
 
 # What a build may see besides the isolated allowlist: where uv keeps its download cache and Python
@@ -104,17 +114,11 @@ def _local_path(text: str) -> Path:
 # ============================================================================
 
 
-def _reject_credentials(url: str, *, where: str) -> None:
-    """A recipe is copied to the job's output and lockfile, so a token in a URL would be published."""
-    if _URL_CREDENTIALS.search(url):
-        raise ValidationError(f"{where} must not contain credentials; put them in ~/.netrc")
-
-
 def check_archive(url: str, sha256: str | None, *, where: str) -> None:
     """Reject an archive that is not pinned by a full SHA-256, or whose URL cannot be downloaded."""
+    reject_credentials(url, where=f"{where}.url")
     if urlsplit(url).scheme not in ("https", "http", "file"):
         raise ValidationError(f"{where}.url must be an https://, http:// or file:// URL, got {url!r}")
-    _reject_credentials(url, where=f"{where}.url")
     if sha256 is None or not _SHA256.fullmatch(sha256):
         raise ValidationError(f"{where}.sha256 must be the archive's SHA-256 (64 lowercase hex digits), got {sha256!r}")
 
@@ -134,6 +138,8 @@ class BuildContext:
         env: The isolated environment build commands run with.
         log: The file their output goes to.
         uv: The uv binary, found on the PATH the orchestrator runs with.
+        build_lock: Descriptor of the held build lock. Every command inherits it, so the lock outlives
+            this process for as long as one of them still writes into the prefix.
     """
 
     prefix: Path
@@ -141,6 +147,7 @@ class BuildContext:
     env: Mapping[str, str]
     log: Path
     uv: str | None = None
+    build_lock: int | None = None
 
     def run(self, cmd: list[str], *, cwd: Path | None = None, env: Mapping[str, str] | None = None) -> str:
         """Run ``cmd``; its output goes to the log and is returned. Raises ``SrtFailure`` when it fails."""
@@ -157,17 +164,17 @@ class BuildContext:
                     stdout=log,
                     stderr=subprocess.STDOUT,
                     start_new_session=True,
+                    pass_fds=() if self.build_lock is None else (self.build_lock,),
                 )
             except OSError as exc:
                 raise provision_failed(f"provision: cannot run {cmd[0]}: {exc}") from exc
             try:
                 returncode = proc.wait()
-            except BaseException:
-                # A signal ended the job: the build must not go on without it.
-                with contextlib.suppress(ProcessLookupError):
+            finally:
+                # What the command left in the background, or all of it when a signal ended the job.
+                with contextlib.suppress(ProcessLookupError, PermissionError):
                     os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait()
-                raise
             log.seek(start)
             output = log.read()
         if returncode != 0:
@@ -185,8 +192,8 @@ class BuildContext:
                 while chunk := response.read(1 << 20):
                     digest.update(chunk)
                     f.write(chunk)
-        except (OSError, ValueError) as exc:
-            raise provision_failed(f"provision: downloading {url} failed: {exc}") from exc
+        except (OSError, ValueError, http.client.HTTPException) as exc:
+            raise provision_failed(f"provision: downloading {url} failed: {exc or type(exc).__name__}") from exc
         if digest.hexdigest() != sha256:
             target.unlink()
             raise provision_failed(
@@ -252,6 +259,10 @@ class Provisioner(ABC):
         """What a user should know before the job runs."""
         return []
 
+    def unpinned_reason(self, spec: ProvisionConfig) -> str | None:
+        """Why ``identity`` cannot be computed without network access; None when it can."""
+        return None
+
 
 _COMMON_FIELDS = frozenset({"kind", "policy", "binaries"})
 _PROVISIONERS: dict[str, Provisioner] = {}
@@ -279,6 +290,64 @@ def get_provisioner(kind: str) -> Provisioner:
 
 
 _PINNED_REQUIREMENT = re.compile(r"[\w.-]+(\[[^\]]*\])?\s*===?\s*[^\s*]+", re.ASCII)
+# PEP 508 ``name[extras] @ location``. A bare ``git+https://...@rev`` has no name before the first ``@``.
+_DIRECT_REFERENCE = re.compile(r"([A-Za-z0-9][\w.-]*\s*(?:\[[^\]]*\])?)\s*@\s*(\S.*)", re.ASCII)
+# A URL may contain a semicolon; the one that starts a marker has whitespace beside it.
+_MARKER_SEPARATOR = re.compile(r"\s+;\s*|;\s+")
+_LOCAL_ARCHIVES = (".whl", ".tar.gz", ".zip")
+_URL_DIGEST = re.compile(r"sha256=[0-9a-f]{64}", re.ASCII)
+
+
+@dataclass(frozen=True)
+class _Requirement:
+    """One entry of ``provision.packages``.
+
+    Attributes:
+        text: The entry as written, without surrounding whitespace.
+        name: ``name[extras]`` of a ``name @ location`` entry; empty for a bare path or URL.
+        location: The URL or path it installs from; None for a requirement the index resolves.
+        marker: The environment marker after ``;``, or empty.
+    """
+
+    text: str
+    name: str = ""
+    location: str | None = None
+    marker: str = ""
+
+    @classmethod
+    def from_text(cls, text: str) -> _Requirement:
+        text = text.strip()
+        body, *rest = _MARKER_SEPARATOR.split(text, maxsplit=1)
+        marker = rest[0].strip() if rest else ""
+        if direct := _DIRECT_REFERENCE.fullmatch(body):
+            return cls(text, direct[1].strip(), direct[2].strip(), marker)
+        is_path = body.startswith((".", "/", "~", "$")) or body.endswith(".whl")
+        if is_path or "://" in body or body.startswith("file:"):
+            return cls(text, "", body, marker)
+        return cls(text)
+
+    @property
+    def is_git(self) -> bool:
+        return self.location is not None and self.location.startswith("git+")
+
+    @property
+    def local_path(self) -> Path | None:
+        """The file on this machine it installs, however the entry names it; None for anything else."""
+        if self.location is None:
+            return None
+        if self.location.startswith("file:"):
+            url = urlsplit(self.location)
+            return _local_path(unquote(url.path)) if url.netloc in ("", "localhost") else None
+        return None if "://" in self.location else _local_path(self.location)
+
+    def installable(self) -> str:
+        """What uv is given: the canonical spelling, with a local file by its absolute path."""
+        if self.location is None:
+            return self.text
+        path = self.local_path
+        location = self.location if path is None else path.as_uri() if self.name else str(path)
+        # uv needs whitespace before the semicolon: without it the end of the URL is ambiguous.
+        return (f"{self.name} @ " if self.name else "") + location + (f" ; {self.marker}" if self.marker else "")
 
 
 @register_provisioner("uv")
@@ -294,39 +363,45 @@ class UvProvisioner(Provisioner):
         if not spec.packages:
             raise ValidationError("provision.packages must list what kind: uv installs")
         for package in spec.packages:
-            if not package.strip() or package.startswith("-"):
+            if not package.strip() or package.strip().startswith("-"):
                 raise ValidationError(f"provision.packages takes requirements, not pip options: {package!r}")
-            _reject_credentials(package, where="provision.packages")
-            if "git+" in package:
-                location = package.partition("git+")[2].partition("#")[0]
-                rev = urlsplit(location).path.rpartition("@")[2] if "@" in urlsplit(location).path else ""
+            reject_credentials(package, where="provision.packages")
+            requirement = _Requirement.from_text(package)
+            if requirement.is_git:
+                assert requirement.location is not None
+                path = urlsplit(requirement.location.removeprefix("git+").partition("#")[0]).path
+                rev = path.rpartition("@")[2] if "@" in path else ""
                 validate_ref(rev, where=f"provision.packages[{package}]")
-            elif self._is_path(package) and not package.endswith((".whl", ".tar.gz", ".zip")):
+            local = requirement.local_path
+            if local is None and (requirement.location or "").startswith("file:"):
+                raise ValidationError(f"provision.packages: {package!r} names a file on another host")
+            if local is not None and not local.name.endswith(_LOCAL_ARCHIVES):
                 raise ValidationError(
                     f"provision.packages: {package!r} is a directory, whose contents the cache cannot pin; "
                     "build a wheel from it, or name a git commit"
                 )
         for name, url in (("index_url", spec.index_url), ("extra_index_url", spec.extra_index_url)):
             if url is not None:
-                _reject_credentials(url, where=f"provision.{name}")
-
-    @staticmethod
-    def _is_path(package: str) -> bool:
-        return package.startswith((".", "/", "~", "$")) or (package.endswith(".whl") and "://" not in package)
-
-    def _requirement(self, package: str) -> str:
-        return str(_local_path(package)) if self._is_path(package) else package
+                reject_credentials(url, where=f"provision.{name}")
 
     def identity(self, spec: ProvisionConfig) -> dict[str, Any]:
-        packages = []
+        packages: list[str | dict[str, str]] = []
         for package in spec.packages:
-            if self._is_path(package):
-                path = _local_path(package)
-                if not path.is_file():
-                    raise provision_failed(f"provision.packages: {path} is not a file")
-                packages.append({"file": path.name, "sha256": _file_sha256(path)})
-            else:
-                packages.append(package.strip())
+            requirement = _Requirement.from_text(package)
+            path = requirement.local_path
+            if path is None:
+                packages.append(requirement.installable())
+                continue
+            if not path.is_file():
+                raise provision_failed(f"provision.packages: {path} is not a file")
+            packages.append(
+                {
+                    "file": path.name,
+                    "sha256": _file_sha256(path),
+                    **({"name": requirement.name} if requirement.name else {}),
+                    **({"marker": requirement.marker} if requirement.marker else {}),
+                }
+            )
         return {
             "python": spec.python,
             "packages": packages,
@@ -346,7 +421,7 @@ class UvProvisioner(Provisioner):
             *(("--extra-index-url", spec.extra_index_url) if spec.extra_index_url else ()),
         ]
         python = str(context.prefix / "bin" / "python")
-        packages = [self._requirement(package) for package in spec.packages]
+        packages = [_Requirement.from_text(package).installable() for package in spec.packages]
         context.run([context.uv, "pip", "install", "--python", python, *indexes, "--", *packages])
         freeze = context.run([context.uv, "pip", "freeze", "--python", python])
         version = context.run([python, "-c", "import platform; print(platform.python_version())"])
@@ -357,16 +432,27 @@ class UvProvisioner(Provisioner):
         return f"Python {spec.python}: {', '.join(spec.packages)}"
 
     def notes(self, spec: ProvisionConfig) -> list[str]:
-        loose = [
-            package
-            for package in spec.packages
-            if not self._is_path(package) and " @ " not in package and "git+" not in package
-            if not _PINNED_REQUIREMENT.fullmatch(package.partition(";")[0].strip())
-        ]
-        if not loose:
-            return []
-        names = ", ".join(loose)
-        return [f"{names}: no exact version, so the cached environment keeps what was current when it was first built"]
+        loose, urls = [], []
+        for requirement in map(_Requirement.from_text, spec.packages):
+            if requirement.location is None:
+                if not _PINNED_REQUIREMENT.fullmatch(requirement.text.partition(";")[0].strip()):
+                    loose.append(requirement.text)
+                continue
+            fetched = not requirement.is_git and requirement.local_path is None
+            if fetched and not _URL_DIGEST.search(urlsplit(requirement.location).fragment):
+                urls.append(requirement.text)
+        notes = []
+        if loose:
+            notes.append(
+                f"{', '.join(loose)}: no exact version, so the cached environment keeps what was current when it "
+                "was first built"
+            )
+        if urls:
+            notes.append(
+                f"{', '.join(urls)}: the URL has no #sha256=<digest>, so the cached environment keeps what it served "
+                "when it was first built"
+            )
+        return notes
 
 
 @register_provisioner("release")
@@ -423,6 +509,10 @@ def _extract(archive: Path, target: Path) -> None:
 def _extract_zip(archive: Path, target: Path) -> None:
     with zipfile.ZipFile(archive) as zipped:
         for member in zipped.infolist():
+            # ``extract`` would drop these parts of the name and write the file somewhere else in ``target``.
+            name = PurePosixPath(member.filename)
+            if name.is_absolute() or ".." in name.parts:
+                raise provision_failed(f"provision: {archive.name} contains a path outside it ({member.filename})")
             mode = member.external_attr >> 16
             if stat.S_ISLNK(mode):
                 raise provision_failed(f"provision: {archive.name} contains a symlink ({member.filename})")
@@ -440,15 +530,36 @@ def _install_tree(tree: Path, prefix: Path) -> None:
     ``bin/`` whole: ggml, for one, looks for its backends in the directory of the executable.
     """
     entries = list(tree.iterdir())
-    while len(entries) == 1 and entries[0].is_dir() and entries[0].name not in ("bin", "lib"):
+    while (
+        len(entries) == 1
+        and entries[0].is_dir()
+        and not entries[0].is_symlink()
+        and entries[0].name not in ("bin", "lib")
+    ):
         tree = entries[0]
         entries = list(tree.iterdir())
     has_layout = any((tree / name).is_dir() for name in ("bin", "lib"))
     _merge(tree, prefix if has_layout else prefix / "bin")
+    _check_links(prefix)
+
+
+def _check_links(prefix: Path) -> None:
+    """Refuse a symlink that leaves ``prefix``: one that stayed inside its archive may not after the move."""
+    root = os.path.realpath(prefix)
+    for directory, subdirectories, files in os.walk(prefix):
+        for name in (*subdirectories, *files):
+            path = os.path.join(directory, name)
+            if os.path.islink(path) and not Path(os.path.realpath(path)).is_relative_to(root):
+                link = os.path.relpath(path, prefix)
+                raise provision_failed(f"provision: {link} is a symlink out of the environment ({os.readlink(path)})")
 
 
 def _merge(source: Path, target: Path) -> None:
     """Move ``source``'s contents into ``target``; a file an earlier archive installed is kept."""
+    if target.is_symlink():
+        raise provision_failed(
+            f"provision: an archive has a directory {target.name}/ where an earlier one installed a symlink"
+        )
     target.mkdir(parents=True, exist_ok=True)
     for entry in source.iterdir():
         destination = target / entry.name
@@ -480,7 +591,7 @@ class SourceProvisioner(Provisioner):
     def check_fields(self, spec: ProvisionConfig) -> None:
         if not spec.repo or not spec.repo.strip():
             raise ValidationError("provision.repo is required for kind: source")
-        _reject_credentials(spec.repo, where="provision.repo")
+        reject_credentials(spec.repo, where="provision.repo")
         validate_ref(spec.rev or "", where="provision")
         if spec.sha is not None and not is_commit_sha(spec.sha):
             raise ValidationError(f"provision.sha must be a commit SHA, got {spec.sha!r}")
@@ -504,7 +615,7 @@ class SourceProvisioner(Provisioner):
     def build(self, spec: ProvisionConfig, identity: Mapping[str, Any], context: BuildContext) -> dict[str, Any]:
         assert spec.repo is not None and spec.build_command is not None
         checkout = context.work / "source"
-        commit = self._checkout(spec.repo, identity["commit"], checkout, context)
+        commit = self._checkout(spec, identity["commit"], checkout, context)
         for patch in spec.patches:
             context.run(["git", "apply", "--", str(_local_path(patch))], cwd=checkout)
         context.prefix.mkdir(parents=True, exist_ok=True)
@@ -513,23 +624,31 @@ class SourceProvisioner(Provisioner):
         return {"repo": spec.repo, "rev": spec.rev, "commit": commit}
 
     @staticmethod
-    def _checkout(repo: str, commit: str, target: Path, context: BuildContext) -> str:
+    def _checkout(spec: ProvisionConfig, commit: str, target: Path, context: BuildContext) -> str:
         from srtctl.core.config import git_clone_command_prefix
 
-        git = git_clone_command_prefix()
+        assert spec.repo is not None and spec.rev is not None
+        git, rev = git_clone_command_prefix(), spec.rev.strip()
         context.run([*git, "init", "--quiet", str(target)])
-        context.run([*git, "remote", "add", "origin", repo], cwd=target)
+        context.run([*git, "remote", "add", "origin", spec.repo], cwd=target)
         try:
             context.run([*git, "fetch", "--quiet", "--depth", "1", "origin", commit], cwd=target)
         except SrtFailure:
-            # An abbreviated SHA, or a server that does not serve a commit by name.
-            context.run(
-                [*git, "fetch", "--quiet", "--tags", "origin", "+refs/heads/*:refs/remotes/origin/*"], cwd=target
-            )
+            # An abbreviated SHA, or a server that does not serve a commit by name. No branch or tag
+            # reaches the commit of an unmerged pull request, only the ref the recipe names.
+            refspecs = ["+refs/heads/*:refs/remotes/origin/*"]
+            if rev.startswith("refs/"):
+                refspecs.append(f"+{rev}:refs/srtctl/rev")
+            context.run([*git, "fetch", "--quiet", "--tags", "origin", *refspecs], cwd=target)
         # A shallow fetch creates no ref, but the commit itself is there under its SHA.
         context.run([*git, "checkout", "--quiet", "--detach", commit], cwd=target)
         context.run([*git, "submodule", "update", "--quiet", "--init", "--recursive"], cwd=target)
         return context.run(["git", "rev-parse", "HEAD"], cwd=target).strip()
+
+    def unpinned_reason(self, spec: ProvisionConfig) -> str | None:
+        if spec.sha is not None or is_commit_sha(spec.rev or ""):
+            return None
+        return f"cached by the commit {spec.rev} resolves to when the job is submitted"
 
     def summary(self, spec: ProvisionConfig) -> str:
         pinned = f" ({spec.sha[:12]})" if spec.sha else ""
@@ -581,9 +700,12 @@ def _write_manifest(prefix: Path, manifest: Mapping[str, Any]) -> None:
 
 
 @contextlib.contextmanager
-def _locked(root: Path, kind: str, key: str) -> Generator[int]:
-    """An open descriptor on the lock file of one environment; closing it drops the lock."""
-    path = root / _LOCKS_DIR / f"{kind}-{key}"
+def _locked(root: Path, kind: str, key: str, *, build: bool = False) -> Generator[int]:
+    """An open descriptor on a lock file of one environment: its users' lease, or its ``build`` lock.
+
+    Closing it drops the lock, unless a build command that inherited it still runs.
+    """
+    path = _lock_path(root, kind, key, build=build)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
     try:
@@ -592,12 +714,23 @@ def _locked(root: Path, kind: str, key: str) -> Generator[int]:
         os.close(fd)
 
 
+def _lock_path(root: Path, kind: str, key: str, *, build: bool = False) -> Path:
+    return root / _LOCKS_DIR / f"{kind}-{key}{'.build' if build else ''}"
+
+
 def _try_flock(fd: int, operation: int) -> bool:
     try:
         fcntl.flock(fd, operation | fcntl.LOCK_NB)
     except BlockingIOError:
         return False
     return True
+
+
+@contextlib.contextmanager
+def _claimed(root: Path, kind: str, key: str) -> Generator[bool]:
+    """Whether nobody uses or builds the environment, which stays so inside the block when true."""
+    with _locked(root, kind, key, build=True) as build, _locked(root, kind, key) as lease:
+        yield _try_flock(build, fcntl.LOCK_EX) and _try_flock(lease, fcntl.LOCK_EX)
 
 
 @dataclass
@@ -644,24 +777,50 @@ def _checked_binaries(spec: ProvisionConfig, prefix: Path) -> dict[str, str]:
     return {name: _file_sha256(path) for name, path in found.items()}
 
 
+def _damage(manifest: Mapping[str, Any], prefix: Path, declared: Iterable[str] = ()) -> str | None:
+    """What is wrong with the commands of a complete environment; None when they are what was built.
+
+    Each has to exist and be executable. The ``declared`` ones, which the job relies on, are also hashed.
+    """
+    recorded = manifest.get("binaries")
+    if not isinstance(recorded, dict):
+        return "its manifest lists no commands"
+    for name, sha256 in recorded.items():
+        path = prefix / "bin" / name
+        if not (path.is_file() and os.access(path, os.X_OK)):
+            return f"{name} is missing from bin/ or not executable"
+        if name in declared and _file_sha256(path) != sha256:
+            return f"{name} is not the file that was installed"
+    return None
+
+
 def _build(
-    spec: ProvisionConfig, provisioner: Provisioner, identity: Mapping[str, Any], prefix: Path, log: Path
-) -> dict[str, Any]:
-    """Build ``prefix`` from nothing and mark it complete, or leave nothing behind."""
+    spec: ProvisionConfig,
+    provisioner: Provisioner,
+    identity: Mapping[str, Any],
+    prefix: Path,
+    log: Path,
+    build_lock: int,
+) -> None:
+    """Build ``prefix`` from nothing and mark it complete, or leave nothing behind. Needs the held build lock."""
     digest = spec_hash(spec.kind, identity)
     parent = prefix.parent
     parent.mkdir(parents=True, exist_ok=True)
     log.parent.mkdir(parents=True, exist_ok=True)
     for leftover in parent.glob(f"{_STAGING_PREFIX}{digest[:_KEY_LENGTH]}-*"):
-        _remove_tree(leftover)
-    _remove_tree(prefix)
+        remove_tree(leftover)
+    remove_tree(prefix)
+    if os.path.lexists(prefix):
+        raise provision_failed(f"provision: cannot remove what is left of an earlier build in {prefix}")
     staging = Path(tempfile.mkdtemp(prefix=f"{_STAGING_PREFIX}{digest[:_KEY_LENGTH]}-", dir=parent))
     logger.info("provision: building %s environment %s (output: %s)", spec.kind, digest[:_KEY_LENGTH], log)
     target = staging / "prefix" if provisioner.relocatable else prefix
     try:
         work = staging / "work"
         work.mkdir()
-        context = BuildContext(prefix=target, work=work, env=_build_environment(work), log=log, uv=find_uv())
+        context = BuildContext(
+            prefix=target, work=work, env=_build_environment(work), log=log, uv=find_uv(), build_lock=build_lock
+        )
         resolved = provisioner.build(spec, identity, context)
         now = _now()
         manifest = {
@@ -678,12 +837,11 @@ def _build(
         if target != prefix:
             os.rename(target, prefix)
         (prefix / COMPLETE_FILENAME).touch()
-        return manifest
     except BaseException:
-        _remove_tree(prefix)
+        remove_tree(prefix)
         raise
     finally:
-        _remove_tree(staging)
+        remove_tree(staging)
 
 
 def _build_environment(work: Path) -> dict[str, str]:
@@ -708,18 +866,41 @@ def find_uv() -> str | None:
     return shutil.which("uv") or shutil.which("uv", path=str(Path.home() / ".local" / "bin"))
 
 
-def _remove_tree(path: Path) -> None:
-    """Remove a directory, including read-only ones a build may leave (a Go module cache)."""
+def remove_tree(path: Path) -> None:
+    """Remove a directory, including the read-only ones a build may leave (a Go module cache).
+
+    Symlinks in it are removed, never followed. What cannot be removed stays, with a warning.
+    """
     if path.is_symlink() or not path.exists():
         return
 
-    def make_writable(function: Callable[[str], Any], name: str, _: Any) -> None:
-        with contextlib.suppress(OSError):
-            os.chmod(os.path.dirname(name), 0o700)
-            os.chmod(name, 0o700)
-            function(name)
+    def open_up(directory: str) -> None:
+        # Deleting an entry takes write permission on its directory, not on the entry.
+        if not os.path.islink(directory):
+            with contextlib.suppress(OSError):
+                os.chmod(directory, 0o700)
 
-    shutil.rmtree(path, onerror=make_writable)
+    open_up(str(path))
+    # Top-down, so each directory is readable before the walk enters it.
+    for parent, directories, _ in os.walk(path):
+        for name in directories:
+            open_up(os.path.join(parent, name))
+    shutil.rmtree(path, ignore_errors=True)
+    if path.exists():
+        logger.warning("Could not remove all of %s", path)
+
+
+def _condemn(prefix: Path, lease: int) -> None:
+    """Mark a damaged environment incomplete, so it is built again; refuse while another job runs from it."""
+    deadline = time.monotonic() + _CONDEMN_SECONDS
+    while not _try_flock(lease, fcntl.LOCK_EX):
+        if time.monotonic() >= deadline:
+            raise provision_failed(
+                f"provision: {prefix} is damaged and another job is running from it, so it cannot be built again now"
+            )
+        time.sleep(0.05)
+    (prefix / COMPLETE_FILENAME).unlink(missing_ok=True)
+    fcntl.flock(lease, fcntl.LOCK_UN)
 
 
 def provision(spec: ProvisionConfig, *, scratch: Path, log_dir: Path | None = None) -> ProvisionedEnv:
@@ -736,18 +917,35 @@ def provision(spec: ProvisionConfig, *, scratch: Path, log_dir: Path | None = No
     root = scratch / "envs" if spec.policy == "ephemeral" else cache_root()
     prefix = root / spec.kind / key
     with contextlib.ExitStack() as held:
-        fd = held.enter_context(_locked(root, spec.kind, key))
-        # Shared from here on. Turning a build's exclusive lock into a shared one is not atomic, so
-        # what was built is looked up again; `env gc` can have run in between.
-        fcntl.flock(fd, fcntl.LOCK_SH)
-        while (manifest := read_manifest(prefix)) is None:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            if not _try_flock(fd, fcntl.LOCK_EX):
-                logger.info("provision: waiting for another job that builds %s environment %s", spec.kind, key)
-                fcntl.flock(fd, fcntl.LOCK_EX)
-            if read_manifest(prefix) is None:
-                _build(spec, provisioner, identity, prefix, log)
-            fcntl.flock(fd, fcntl.LOCK_SH)
+        lease = held.enter_context(_locked(root, spec.kind, key))
+        # Shared from here on. `env gc` can run between a build and this job's lease, so what was
+        # built is looked up again.
+        fcntl.flock(lease, fcntl.LOCK_SH)
+        while (manifest := read_manifest(prefix)) is None or _damage(manifest, prefix, spec.binaries):
+            fcntl.flock(lease, fcntl.LOCK_UN)
+            with _locked(root, spec.kind, key, build=True) as build_lock:
+                if not _try_flock(build_lock, fcntl.LOCK_EX):
+                    logger.info(
+                        "provision: waiting for another job that builds %s environment %s, or for what is left of an "
+                        "interrupted build (`fuser -v %s` lists the processes)",
+                        spec.kind,
+                        key,
+                        _lock_path(root, spec.kind, key, build=True),
+                    )
+                    fcntl.flock(build_lock, fcntl.LOCK_EX)
+                manifest, damage = read_manifest(prefix), "no manifest"
+                if manifest is not None and (damage := _damage(manifest, prefix, spec.binaries)):
+                    logger.warning("provision: %s is damaged (%s); building it again", prefix, damage)
+                    _condemn(prefix, lease)
+                    manifest = None
+                if manifest is None:
+                    _build(spec, provisioner, identity, prefix, log, build_lock)
+                    built = read_manifest(prefix)
+                    # The build's scratch directory is gone now, and a command may only have linked to it.
+                    if built is None or (damage := _damage(built, prefix, spec.binaries)):
+                        (prefix / COMPLETE_FILENAME).unlink(missing_ok=True)
+                        raise provision_failed(f"provision: the build left {prefix} incomplete: {damage}")
+                fcntl.flock(lease, fcntl.LOCK_SH)
         # A cached environment may have been built by a recipe that declared fewer binaries.
         if missing := [name for name in spec.binaries if name not in manifest["binaries"]]:
             raise provision_failed(f"provision: {prefix} does not provide {', '.join(missing)} in bin/")
@@ -790,23 +988,28 @@ class CachedEnv:
 
 
 def cached_envs() -> list[CachedEnv]:
-    """Every environment in the cache, unfinished builds included."""
+    """Every environment in the cache, unfinished builds included.
+
+    Only directories named by a cache key count: the root can be shared (``SRTCTL_ENV_CACHE_DIR``), where
+    ``uv/tools`` is somebody else's.
+    """
     root = cache_root()
     found = []
     for kind in sorted(_PROVISIONERS):
         directory = root / kind
         for prefix in sorted(directory.iterdir()) if directory.is_dir() else ():
-            if prefix.is_dir() and not prefix.name.startswith("."):
+            if _KEY_NAME.fullmatch(prefix.name) and prefix.is_dir() and not prefix.is_symlink():
                 found.append(CachedEnv(kind, prefix.name, prefix, read_manifest(prefix)))
     return found
 
 
-def _abandoned_staging(root: Path) -> list[tuple[str, str, Path]]:
-    """``(kind, key, directory)`` of every staging directory; the key's lock tells whether it is live."""
+def _staging_directories(root: Path) -> list[tuple[str, CachedEnv]]:
+    """``(key, directory)`` of every staging directory; the key's build lock tells whether it is live."""
     found = []
     for kind in sorted(_PROVISIONERS):
         for path in sorted((root / kind).glob(f"{_STAGING_PREFIX}*")):
-            found.append((kind, path.name.removeprefix(_STAGING_PREFIX)[:_KEY_LENGTH], path))
+            if (match := _STAGING_NAME.fullmatch(path.name)) and path.is_dir() and not path.is_symlink():
+                found.append((match[1], CachedEnv(kind, path.name, path, None)))
     return found
 
 
@@ -819,28 +1022,34 @@ class GcResult:
 def collect_garbage(*, unused_before: datetime | None, dry_run: bool = False) -> GcResult:
     """Remove environments last used before ``unused_before`` (None: all of them), and unfinished builds.
 
-    One a job holds is kept whatever its age.
+    One a job holds or builds is kept whatever its age. What an interrupted build left in its staging
+    directory is listed under that directory's name. ``dry_run`` reports the same and removes nothing.
     """
     root = cache_root()
     result = GcResult([], [])
-    for env in cached_envs():
-        last_used = env.last_used
-        if last_used is not None and unused_before is not None and last_used >= unused_before:
+
+    def recently_used(env: CachedEnv) -> bool:
+        return unused_before is not None and env.last_used is not None and env.last_used >= unused_before
+
+    # An environment before its staging directory: a `source` build leaves both.
+    candidates = [(env.key, env) for env in cached_envs()] + _staging_directories(root)
+    for key, env in candidates:
+        if recently_used(env):
             continue
-        with _locked(root, env.kind, env.key) as fd:
-            if not _try_flock(fd, fcntl.LOCK_EX):
+        with _claimed(root, env.kind, key) as claimed:
+            if not claimed:
                 result.in_use.append(env)
+                continue
+            # A job can have finished with it, or built it, since the directory was listed.
+            env = replace(env, manifest=read_manifest(env.prefix))
+            if recently_used(env) or not env.prefix.is_dir():
                 continue
             size = env.size_bytes()
             if not dry_run:
                 # The sentinel first: a removal cut short must not leave an environment that looks whole.
                 (env.prefix / COMPLETE_FILENAME).unlink(missing_ok=True)
-                _remove_tree(env.prefix)
+                remove_tree(env.prefix)
             result.removed.append((env, size))
-    for kind, key, path in _abandoned_staging(root):
-        with _locked(root, kind, key) as fd:
-            if not dry_run and _try_flock(fd, fcntl.LOCK_EX):
-                _remove_tree(path)
     return result
 
 
@@ -849,14 +1058,18 @@ def expected_prefix(spec: ProvisionConfig) -> tuple[Path | None, str]:
     if spec.policy == "ephemeral":
         return None, "built in the job's scratch directory, deleted with it"
     provisioner = get_provisioner(spec.kind)
-    if "rev" in provisioner.reads and spec.sha is None and not is_commit_sha(spec.rev or ""):
-        return None, f"cached by the commit {spec.rev} resolves to when the job is submitted"
+    if reason := provisioner.unpinned_reason(spec):
+        return None, reason
     try:
         key = spec_hash(spec.kind, provisioner.identity(spec))[:_KEY_LENGTH]
     except SrtFailure as exc:
         return None, exc.message
     prefix = cache_root() / spec.kind / key
-    return prefix, "cached" if read_manifest(prefix) is not None else "not built yet; the job builds it"
+    manifest = read_manifest(prefix)
+    if manifest is None:
+        return prefix, "not built yet; the job builds it"
+    damage = _damage(manifest, prefix, spec.binaries)
+    return prefix, f"cached but damaged: {damage}; the job builds it again" if damage else "cached"
 
 
 def write_job_provision(log_dir: Path, manifests: Mapping[str, Mapping[str, Any]]) -> None:

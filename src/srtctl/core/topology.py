@@ -214,6 +214,32 @@ class Process:
     moriio_notify_port: int | None = None
 
     @property
+    def ports(self) -> dict[str, int]:
+        """Every port allocated to this process, by field name."""
+        ports = {
+            "sys_port": self.sys_port,
+            "http_port": self.http_port,
+            "bootstrap_port": self.bootstrap_port,
+            "kv_events_port": self.kv_events_port,
+            "nixl_port": self.nixl_port,
+            "dp_rpc_port": self.dp_rpc_port,
+            "kvbm_zmq_port": self.kvbm_zmq_port,
+            "sidecar_grpc_port": self.sidecar_grpc_port,
+            "proxy_port": self.proxy_port,
+            "nccl_port": self.nccl_port,
+            "dist_init_port": self.dist_init_port,
+            "grpc_http_port": self.grpc_http_port,
+            "vllm_scan_port": self.vllm_scan_port,
+            "trtllm_dist_init_port": self.trtllm_dist_init_port,
+            "tokenspeed_port": self.tokenspeed_port,
+            "tokenspeed_zmq_port": self.tokenspeed_zmq_port,
+            "tokenspeed_metrics_port": self.tokenspeed_metrics_port,
+            "moriio_handshake_port": self.moriio_handshake_port,
+            "moriio_notify_port": self.moriio_notify_port,
+        }
+        return {name: port for name, port in ports.items() if port}
+
+    @property
     def is_leader(self) -> bool:
         """Whether this is the leader process for the endpoint."""
         return self.node_rank == 0

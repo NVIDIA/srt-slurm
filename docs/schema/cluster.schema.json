@@ -398,7 +398,7 @@
     },
     "host_exclusive": {
       "type": "boolean",
-      "description": "Under `launcher: host`, refuse a job while another host job of yours is running on this machine. `srtctl apply --allow-shared-host` lifts it for one run.",
+      "description": "Under `launcher: host`, refuse a job while another host job of yours is running on this machine. `false`, or `srtctl apply --allow-shared-host` for one run, starts it anyway; an exclusive job is then refused until it ends.",
       "default": true
     }
   },

@@ -27,8 +27,22 @@ logger = logging.getLogger(__name__)
 # Branch names that move out from under a build. Tags, SHAs, and PR head refs are fine.
 MOVING_REFS: frozenset[str] = frozenset({"main", "master", "HEAD"})
 
+# The user part of an http(s) URL, and a password of any other (``ssh://git@host`` names no secret).
+_URL_CREDENTIALS = re.compile(r"(https?://)[^/\s]*@|(://)[^/\s@:]*:[^/\s]*@")
+
 # 4 is git's minimum abbreviation; recipes may pin abbreviated hashes like "abc123".
 _SHA_RE = re.compile(r"^[0-9a-f]{4,40}$")
+
+
+def reject_credentials(url: str, *, where: str) -> None:
+    """A recipe is copied to the job's output and lockfile, so a token in a URL would be published."""
+    if _URL_CREDENTIALS.search(url):
+        raise ValidationError(f"{where} must not contain credentials; put them in ~/.netrc")
+
+
+def redact_credentials(text: str) -> str:
+    """``text`` with the credentials of every URL in it replaced, for logs and error messages."""
+    return _URL_CREDENTIALS.sub(lambda match: f"{match[1] or match[2]}***@", text)
 
 
 def is_commit_sha(rev: str) -> bool:
@@ -53,7 +67,7 @@ def resolve_rev(git: str, rev: str, *, timeout: float = 60.0) -> str:
     A SHA is returned as-is. For a tag the peeled commit (``<ref>^{}``) is
     preferred over the tag object so annotated and lightweight tags resolve
     the same way. Raises ``RuntimeError`` when the ref does not exist or the
-    remote cannot be reached.
+    remote cannot be reached; its message names no credentials of the URL.
     """
     rev = rev.strip()
     if is_commit_sha(rev):
@@ -73,9 +87,12 @@ def resolve_rev(git: str, rev: str, *, timeout: float = 60.0) -> str:
             env=git_env,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise RuntimeError(f"git ls-remote {git} {rev} failed: {exc}") from exc
+        # Not chained: the exception carries the command line, credentials included.
+        reason = f"timed out after {timeout:g}s" if isinstance(exc, subprocess.TimeoutExpired) else str(exc)
+        raise RuntimeError(redact_credentials(f"git ls-remote {git} {rev} failed: {reason}")) from None
     if result.returncode != 0:
-        raise RuntimeError(f"git ls-remote {git} {rev} failed (exit {result.returncode}): {result.stderr.strip()}")
+        message = f"git ls-remote {git} {rev} failed (exit {result.returncode}): {result.stderr.strip()}"
+        raise RuntimeError(redact_credentials(message))
     found: dict[str, str] = {}
     for line in result.stdout.splitlines():
         sha, _, ref = line.partition("\t")
@@ -85,7 +102,7 @@ def resolve_rev(git: str, rev: str, *, timeout: float = 60.0) -> str:
         for candidate in (f"{pattern}^{{}}", pattern):
             if candidate in found:
                 return found[candidate]
-    raise RuntimeError(f"ref {rev!r} not found in {git}")
+    raise RuntimeError(redact_credentials(f"ref {rev!r} not found in {git}"))
 
 
 @dataclass(frozen=True)
@@ -200,15 +217,19 @@ class DynamoSourceConfig:
 _PINNED_BLOCKS = {"source": "git", "provision": "repo"}
 
 
-def pin_source_revs(document: Any, *, resolve=None) -> list[str]:
+def pin_source_revs(document: Any, *, resolve=None, pin_provision: bool = True) -> list[str]:
     """Resolve every unpinned ``source.rev`` or ``provision.rev`` in a raw recipe document to a ``sha``, in place.
 
     Walks the whole document (plain, sweep, and override-format files alike),
     so it works on the comment-preserving ``ruamel`` tree before any reader
     sees it. A ``source`` mapping is any dict under the key ``source`` with
-    ``git`` and ``rev`` and no ``sha``; a ``provision`` one names its repository ``repo``. A resolution failure is logged and left
+    ``git`` and ``rev`` and no ``sha``; a ``provision`` one names its repository ``repo``. ``pin_provision=False`` skips
+    those, for a launcher that runs images and never builds them. A resolution failure is logged and left
     unpinned rather than blocking the submit; the install path then fetches
     the ref by name on the compute node.
+
+    Raises ``ValidationError`` before running git when a ``provision`` repository has credentials in its
+    URL: the document is not validated yet, and the schema would only reject it afterwards.
 
     Returns one human-readable note per pinned source.
     """
@@ -220,6 +241,10 @@ def pin_source_revs(document: Any, *, resolve=None) -> list[str]:
             for key, value in node.items():
                 url_key = _PINNED_BLOCKS.get(key)
                 if url_key and isinstance(value, dict) and value.get(url_key) and value.get("rev"):
+                    if key == "provision":
+                        if not pin_provision:
+                            continue
+                        reject_credentials(str(value[url_key]), where=".".join(map(str, (*path, key, url_key))))
                     if not value.get("sha"):
                         git, rev = str(value[url_key]), str(value["rev"])
                         dotted = ".".join(str(p) for p in (*path, key))
@@ -255,6 +280,8 @@ __all__ = [
     "SourceConfig",
     "is_commit_sha",
     "pin_source_revs",
+    "redact_credentials",
+    "reject_credentials",
     "resolve_rev",
     "validate_ref",
 ]
