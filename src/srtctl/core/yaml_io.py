@@ -15,7 +15,14 @@ else:
 
 
 def yaml_load(stream: str | bytes | IO[str]) -> Any:
-    return yaml.load(stream, Loader=SafeLoader)
+    data = stream if isinstance(stream, str | bytes) else stream.read()
+    try:
+        return yaml.load(data, Loader=SafeLoader)
+    except yaml.YAMLError:
+        if SafeLoader is yaml.SafeLoader:
+            raise
+        # libyaml rejects some compact flow mappings accepted by PyYAML, e.g. {agg:{nodes: 1}}.
+        return yaml.safe_load(data)
 
 
 def yaml_dump(data: Any, *, sort_keys: bool = True) -> str:

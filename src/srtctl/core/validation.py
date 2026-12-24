@@ -485,7 +485,7 @@ def preflight_config_variants(
     for suffix, variant in variants:
         try:
             resolved = resolve_config_with_defaults(variant, active_cluster_config)
-            cached_schema(SrtConfig.Schema).load(resolved)
+            cached_schema(SrtConfig).load(resolved)
         except (TypeError, ValueError, MarshmallowValidationError) as exc:
             # A pre-2.0 layout, a malformed block, or any rule the schema enforces is a
             # finding for this variant, not a crash of the whole preflight.

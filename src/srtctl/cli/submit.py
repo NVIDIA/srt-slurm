@@ -26,7 +26,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn, cast
@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     from rich.console import Console
 
     from srtctl.cli.apply_report import ApplyReport
+    from srtctl.core.git_state import GitSnapshotSource
     from srtctl.core.launcher import Launcher
     from srtctl.core.schema import SrtConfig
     from srtctl.core.validation import PreflightResult
@@ -95,6 +96,44 @@ def load_cluster_config() -> dict[str, Any] | None:
     from srtctl.core.config import load_cluster_config as load
 
     return load()
+
+
+def cluster_port_bases() -> dict[str, int]:
+    from srtctl.core.config import cluster_port_bases as bases
+
+    return bases()
+
+
+def generate_override_configs(
+    raw_config: dict[str, Any], selector: str | None = None
+) -> list[tuple[str, dict[str, Any]]]:
+    from srtctl.core.config import generate_override_configs as generate
+
+    return generate(raw_config, selector=selector)
+
+
+def resolve_config_with_defaults(user_config: dict[str, Any], cluster_config: dict[str, Any] | None) -> dict[str, Any]:
+    from srtctl.core.config import resolve_config_with_defaults as resolve
+
+    return resolve(user_config, cluster_config)
+
+
+def write_git_state_snapshot(output_path: Path, sources: Iterable[GitSnapshotSource]) -> bool:
+    from srtctl.core.git_state import write_git_state_snapshot as write
+
+    return write(output_path, sources)
+
+
+def capture_fingerprint(extra_probes: dict[str, Any] | None = None) -> dict[str, Any]:
+    from srtctl.core.fingerprint import capture_fingerprint as capture
+
+    return capture(extra_probes)
+
+
+def load_lockfile_fingerprints(path: Path) -> dict[str, Any] | None:
+    from srtctl.core.lockfile import load_lockfile_fingerprints as load
+
+    return load(path)
 
 
 def get_launcher() -> Launcher:
@@ -331,7 +370,6 @@ def show_config_details(config: SrtConfig) -> None:
 
     from srtctl.backends import SGLangBackend, TileRTBackend, VLLMBackend, VLLMMooncakeKVStoreConfig
     from srtctl.backends.base import WorkerMode
-    from srtctl.core.config import cluster_port_bases
     from srtctl.core.log_spool import SYNC_INTERVAL_SECONDS as SPOOL_SYNC_INTERVAL_SECONDS
     from srtctl.core.runtime import resolve_local_model_mount, resolve_model_path
     from srtctl.core.schema import installs_dynamo
@@ -1431,7 +1469,6 @@ def _render_to_dir(
     from srtctl.core.git_state import (
         GIT_STATE_FILENAME,
         git_snapshot_sources_from_extra_mounts,
-        write_git_state_snapshot,
     )
 
     console = _get_console()
@@ -1503,11 +1540,9 @@ def submit_with_orchestrator(
         None for dry_run.
     """
     from srtctl.contract.failures import FailureCode, SrtFailure, reraise_as
-    from srtctl.core.config import cluster_port_bases
     from srtctl.core.git_state import (
         GIT_STATE_FILENAME,
         git_snapshot_sources_from_extra_mounts,
-        write_git_state_snapshot,
     )
 
     console = _get_console()
@@ -1796,7 +1831,7 @@ def submit_single(
             with open(config_path) as f:
                 raw_config = yaml_load(f)
         else:
-            raw_config = cached_schema(SrtConfig.Schema).dump(config)
+            raw_config = cached_schema(SrtConfig).dump(config)
         _assert_preflight_passed(raw_config, label=str(config_path or "<inline-config>"))
 
     # Always use orchestrator mode
@@ -2239,8 +2274,6 @@ def submit_override(
     from srtctl.contract.failures import FailureCode, InvocationError, reraise_as
     from srtctl.core.config import (
         expand_engine_config_defaults,
-        generate_override_configs,
-        resolve_config_with_defaults,
     )
     from srtctl.core.schema import SrtConfig, cached_schema
     from srtctl.core.yaml_io import yaml_load
@@ -2295,7 +2328,7 @@ def submit_override(
                 # Same expansions load_config applies, so the dry-run details and the
                 # sbatch-time config match what the in-job loader will run with.
                 expand_engine_config_defaults(resolved_config)
-                config = cached_schema(SrtConfig.Schema).load(resolved_config)
+                config = cached_schema(SrtConfig).load(resolved_config)
 
             if "sweep" in config_cm:
                 if serve_only:
@@ -2998,7 +3031,6 @@ def _run(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     # Handle diff and check commands first (they don't use -f/config)
     if args.command == "diff":
         from srtctl.core.fingerprint import diff_fingerprints, format_diff
-        from srtctl.core.lockfile import load_lockfile_fingerprints
 
         fps_a = load_lockfile_fingerprints(args.path_a)
         fps_b = load_lockfile_fingerprints(args.path_b)
@@ -3026,8 +3058,7 @@ def _run(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
         return
 
     if args.command == "check":
-        from srtctl.core.fingerprint import capture_fingerprint, check_against_fingerprint, format_check_results
-        from srtctl.core.lockfile import load_lockfile_fingerprints
+        from srtctl.core.fingerprint import check_against_fingerprint, format_check_results
 
         fps = load_lockfile_fingerprints(args.path)
         if fps is None:

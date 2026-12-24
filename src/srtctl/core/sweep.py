@@ -90,7 +90,7 @@ def generate_sweep_configs(sweep_config: dict) -> list[tuple[dict, dict]]:
 
     require_current_schema(sweep_config)
     cluster_config = load_cluster_config()
-    schema = cached_schema(SrtConfig.Schema)
+    schema = cached_schema(SrtConfig)
 
     # Extract sweep parameters
     sweep_params = sweep_config["sweep"]

@@ -4,11 +4,15 @@
 """Repeated cluster lookups, schema reuse and plain YAML compatibility."""
 
 import os
+from concurrent.futures import ThreadPoolExecutor
+from io import StringIO
 from pathlib import Path
+from threading import Barrier
 from unittest.mock import patch
 
 import pytest
 import yaml
+from marshmallow_dataclass import dataclass
 
 from srtctl.core import config, yaml_io
 from srtctl.core.schema import ClusterConfig, SrtConfig, cached_schema
@@ -19,7 +23,7 @@ def test_cluster_cache_returns_independent_values(tmp_path: Path, monkeypatch: p
     path.write_text("containers: {engine: /test.sqsh}\n")
     monkeypatch.setenv("SRTSLURM_CONFIG", str(path))
 
-    with patch.object(config, "yaml_load", wraps=yaml_io.yaml_load) as read:
+    with patch.object(config, "yaml_load", wraps=yaml_io.yaml_load) as parse:
         first = config.load_cluster_config()
         assert first is not None
         first["containers"]["engine"] = "changed"
@@ -28,11 +32,11 @@ def test_cluster_cache_returns_independent_values(tmp_path: Path, monkeypatch: p
         assert second is not None and second is not first
         assert second["containers"] == {"engine": "/test.sqsh"}
         assert second["cluster"] is None
-        read.assert_called_once()
+        parse.assert_called_once()
 
         config.clear_cluster_config_cache()
         assert config.load_cluster_config() == second
-        assert read.call_count == 2
+        assert parse.call_count == 2
 
 
 def test_cluster_cache_tracks_file_metadata_and_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -59,6 +63,25 @@ def test_cluster_cache_tracks_file_metadata_and_path(tmp_path: Path, monkeypatch
     assert config.load_cluster_config() is None
 
 
+@pytest.mark.parametrize("atomic", [False, True])
+def test_cluster_cache_detects_changes_with_identical_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, atomic: bool
+) -> None:
+    path = tmp_path / "srtslurm.yaml"
+    monkeypatch.setenv("SRTSLURM_CONFIG", str(path))
+    path.write_text("cluster: alpha\n")
+    stamp = path.stat().st_mtime_ns
+    assert config.get_srtslurm_setting("cluster") == "alpha"
+
+    target = tmp_path / "replacement" if atomic else path
+    target.write_text("cluster: bravo\n")
+    os.utime(target, ns=(stamp, stamp))
+    if atomic:
+        os.replace(target, path)
+    assert path.stat().st_mtime_ns == stamp
+    assert config.get_srtslurm_setting("cluster") == "bravo"
+
+
 def test_cluster_cache_retries_failed_loads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     path = tmp_path / "srtslurm.yaml"
     path.write_text("cluster: working\n")
@@ -69,9 +92,33 @@ def test_cluster_cache_retries_failed_loads(tmp_path: Path, monkeypatch: pytest.
 
 
 def test_default_schemas_are_reused() -> None:
-    for schema in (SrtConfig.Schema, ClusterConfig.Schema):
-        assert cached_schema(schema) is cached_schema(schema)
-        assert cached_schema(schema) is not schema()
+    for model in (SrtConfig, ClusterConfig):
+        assert cached_schema(model) is cached_schema(model)
+        assert cached_schema(model) is not model.Schema()
+
+
+def test_concurrent_first_schema_access() -> None:
+    @dataclass(frozen=True)
+    class Example:
+        name: str
+
+    ready = Barrier(8)
+
+    def load_schema(_):
+        ready.wait(timeout=5)
+        return cached_schema(Example)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        schemas = list(pool.map(load_schema, range(8)))
+    assert all(schema is schemas[0] for schema in schemas)
+    assert schemas[0].load({"name": "example"}) == Example("example")
+
+
+def test_compact_flow_mapping_works_with_nonrewound_stream() -> None:
+    source = "roles: {agg:{nodes: 1, workers: 1, gpus: 1}}"
+    expected = {"roles": {"agg": {"nodes": 1, "workers": 1, "gpus": 1}}}
+    for data in (source, source.encode(), StringIO(source)):
+        assert yaml_io.yaml_load(data) == expected
 
 
 @pytest.mark.parametrize("sort_keys", [True, False])

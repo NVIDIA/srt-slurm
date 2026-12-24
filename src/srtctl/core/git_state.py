@@ -39,13 +39,15 @@ def _expand_path(path: str | Path) -> Path:
     return Path(os.path.expandvars(str(path))).expanduser()
 
 
-def _run_git(repo: Path, args: list[str], *, check: bool = False) -> subprocess.CompletedProcess[str] | None:
+def _run_git(
+    repo: Path, args: list[str], *, check: bool = False, timeout: float = _GIT_TIMEOUT_S
+) -> subprocess.CompletedProcess[str] | None:
     try:
         result = subprocess.run(
             ["git", "-C", str(repo), *args],
             capture_output=True,
             text=True,
-            timeout=_GIT_TIMEOUT_S,
+            timeout=timeout,
             check=False,
         )
     except Exception as e:  # noqa: BLE001
@@ -65,10 +67,10 @@ def _find_git_root(path: Path) -> Path | None:
     return Path(root).resolve() if root else None
 
 
-def head_commit(path: Path) -> tuple[Path, str] | None:
+def head_commit(path: Path, *, timeout: float = _GIT_TIMEOUT_S) -> tuple[Path, str] | None:
     """Git root containing ``path`` and its HEAD commit, when available."""
     candidate = path if path.is_dir() else path.parent
-    result = _run_git(candidate, ["rev-parse", "--show-toplevel", "HEAD"], check=True)
+    result = _run_git(candidate, ["rev-parse", "--show-toplevel", "HEAD"], check=True, timeout=timeout)
     if result is None:
         return None
     root, _, commit = result.stdout.rstrip().rpartition("\n")

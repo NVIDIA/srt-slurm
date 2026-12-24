@@ -21,10 +21,11 @@ import os
 import re
 import shlex
 import signal
+import threading
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import field
 from enum import Enum
-from functools import cache, cached_property
+from functools import cached_property
 from pathlib import Path, PurePosixPath
 from typing import (
     TYPE_CHECKING,
@@ -32,6 +33,7 @@ from typing import (
     Any,
     ClassVar,
     Literal,
+    Protocol,
     cast,
     get_args,
 )
@@ -850,10 +852,20 @@ class ProfilingType(str, Enum):
 # ============================================================================
 
 
-@cache
-def cached_schema(schema_type: type[Schema]) -> Schema:
-    """Reuse default schemas internally. Callers needing custom options still construct their own."""
-    return schema_type()
+class _SchemaModel(Protocol):
+    Schema: ClassVar[type[Schema]]
+
+
+_SCHEMAS: dict[type[_SchemaModel], Schema] = {}
+_SCHEMA_LOCK = threading.Lock()
+
+
+def cached_schema(model: type[_SchemaModel]) -> Schema:
+    """Serialize first access to marshmallow_dataclass's lazy Schema descriptor and its constructor."""
+    with _SCHEMA_LOCK:
+        if model not in _SCHEMAS:
+            _SCHEMAS[model] = model.Schema()
+        return _SCHEMAS[model]
 
 
 # backend.type value -> dataclass. Order is the documentation order.
@@ -917,13 +929,13 @@ class BackendConfigField(fields.Field):
         backend = _BACKENDS.get(backend_type) if isinstance(backend_type, str) else None
         if backend is None:
             raise ValidationError(f"Unknown engine type: {backend_type!r}. Supported types: {', '.join(_BACKENDS)}")
-        return cached_schema(backend.Schema).load(value)
+        return cached_schema(backend).load(value)
 
     def _serialize(self, value: Any | None, attr: str | None, obj: Any, **kwargs) -> Any:
         """Serialize the engine to a dict; the bound ``roles`` are left out (the recipe's ``roles:`` carries them)."""
         if value is None:
             return None
-        dumped = cached_schema(type(value).Schema).dump(value) if isinstance(value, BackendConfig) else value
+        dumped = cached_schema(type(value)).dump(value) if isinstance(value, BackendConfig) else value
         dumped.pop("roles", None)
         return dumped
 
@@ -1157,10 +1169,10 @@ class RestartPolicyField(fields.Field):
             value = {"policy": value}
         if not isinstance(value, dict):
             raise ValidationError("restart must be a policy name or a mapping")
-        return cached_schema(RestartPolicy.Schema).load(value)
+        return cached_schema(RestartPolicy).load(value)
 
     def _serialize(self, value: Any, attr: str | None, obj: Any, **kwargs: Any) -> dict[str, Any]:
-        return cached_schema(RestartPolicy.Schema).dump(value)
+        return cached_schema(RestartPolicy).dump(value)
 
 
 @dataclass(frozen=True)
@@ -5046,7 +5058,7 @@ class SrtConfig:
             data = yaml_load(f)
         resolved = resolve_config_with_defaults(data, None)
         expand_engine_config_defaults(resolved)
-        schema = cached_schema(cls.Schema)
+        schema = cached_schema(cls)
         return schema.load(resolved)
 
     @property

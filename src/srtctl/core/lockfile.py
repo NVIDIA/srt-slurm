@@ -82,9 +82,12 @@ _SLURM_ENV_KEYS = [
 
 
 @lru_cache(maxsize=1)
-def _job_head(root: Path, job_id: str) -> tuple[Path, str] | None:
-    """Stamp both lockfile writes with the revision observed at job start."""
-    return head_commit(root)
+def _job_head(root: Path, job_id: str) -> tuple[Path, str]:
+    """Reuse the first successful lookup but retry transient failures at job end."""
+    head = head_commit(root, timeout=2)
+    if head is None:
+        raise LookupError(f"No HEAD available for {root}")
+    return head
 
 
 def collect_slurm_context() -> dict[str, Any]:
@@ -115,7 +118,7 @@ def collect_slurm_context() -> dict[str, Any]:
         if not root.is_dir():
             return ctx
         job_id = ctx.get("job_id")
-        head = _job_head(root, job_id) if job_id else head_commit(root)
+        head = _job_head(root, job_id) if job_id else head_commit(root, timeout=2)
         if head:
             ctx["srtctl_commit"] = head[1]
 
@@ -247,7 +250,7 @@ def write_lockfile(
             from srtctl.core.schema import SrtConfig, cached_schema
 
             logger.warning("%s not found; the lockfile embeds the resolved config instead of the recipe", recipe_path)
-            config_dict = cached_schema(SrtConfig.Schema).dump(config)
+            config_dict = cached_schema(SrtConfig).dump(config)
             config_dict.pop("lock", None)
             recipe_text = yaml_dump(config_dict, sort_keys=False)
 

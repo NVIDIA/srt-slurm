@@ -40,12 +40,24 @@ def test_lockfile_looks_up_head_once_per_job(tmp_path: Path, monkeypatch) -> Non
         assert collect_slurm_context()["srtctl_commit"] == expected
         assert collect_slurm_context()["srtctl_commit"] == expected
         run.assert_called_once()
+        assert run.call_args.kwargs["timeout"] == 2
         monkeypatch.setenv("SLURM_JOB_ID", "456")
         assert collect_slurm_context()["srtctl_commit"] == expected
         assert run.call_count == 2
 
     monkeypatch.setenv("SRTCTL_ROOT", str(tmp_path))
     assert "srtctl_commit" not in collect_slurm_context()
+
+
+def test_lockfile_retries_transient_head_failure(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("SRTCTL_ROOT", str(tmp_path))
+    monkeypatch.setenv("SLURM_JOB_ID", "789")
+    with patch("srtctl.core.lockfile.head_commit", side_effect=[None, (tmp_path, "abc123")]) as head:
+        assert "srtctl_commit" not in collect_slurm_context()
+        assert collect_slurm_context()["srtctl_commit"] == "abc123"
+        assert collect_slurm_context()["srtctl_commit"] == "abc123"
+        assert head.call_count == 2
+        head.assert_called_with(tmp_path, timeout=2)
 
 
 def _dirty_repo(path: Path) -> None:

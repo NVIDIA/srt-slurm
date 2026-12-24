@@ -53,6 +53,8 @@ if TYPE_CHECKING:
 
     __version__: str
 
+_SUBMODULES = {"core", "backends", "logging_utils", "version"}
+
 __all__ = [
     # Backends
     "Backend",
@@ -89,7 +91,9 @@ __all__ = [
 
 def __getattr__(name: str) -> Any:
     """Resolve public names on demand, sharing the core package's export table."""
-    if name == "__version__":
+    if name in _SUBMODULES:
+        value = import_module(f"{__name__}.{name}")
+    elif name == "__version__":
         from srtctl.version import package_version
 
         value = package_version()
@@ -106,4 +110,4 @@ def __getattr__(name: str) -> Any:
 
 
 def __dir__() -> list[str]:
-    return sorted(set(globals()) | set(__all__))
+    return sorted(set(globals()) | set(__all__) | _SUBMODULES)

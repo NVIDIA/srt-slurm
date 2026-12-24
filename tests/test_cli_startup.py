@@ -34,6 +34,25 @@ assert not heavy.intersection(sys.modules), sorted(heavy.intersection(sys.module
     assert result.returncode == 0, result.stderr
 
 
+def test_lazy_package_submodules() -> None:
+    code = """
+import importlib
+import sys
+import srtctl
+assert "srtctl.core" not in sys.modules
+core = srtctl.core
+assert "srtctl.core.config" not in sys.modules
+for package, names in (
+    (core, "config schema slurm runtime processes topology health formatting ip_utils"),
+    (srtctl, "core backends logging_utils version"),
+):
+    assert set(names.split()) <= set(dir(package))
+    for name in names.split():
+        assert getattr(package, name) is importlib.import_module(f"{package.__name__}.{name}")
+"""
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
 def test_lazy_exports() -> None:
     import srtctl
     import srtctl.core

@@ -209,14 +209,20 @@ _EXPORTS = {
 }
 
 
+_SUBMODULES = {module.removeprefix(f"{__name__}.") for module in _EXPORTS.values() if module.startswith(f"{__name__}.")}
+
+
 def __getattr__(name: str) -> Any:
     """Import only the module that defines the requested public symbol."""
-    if name not in _EXPORTS:
+    if name in _SUBMODULES:
+        value = import_module(f"{__name__}.{name}")
+    elif name in _EXPORTS:
+        value = getattr(import_module(_EXPORTS[name]), name)
+    else:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    value = getattr(import_module(_EXPORTS[name]), name)
     globals()[name] = value
     return value
 
 
 def __dir__() -> list[str]:
-    return sorted(set(globals()) | set(__all__))
+    return sorted(set(globals()) | set(__all__) | _SUBMODULES)

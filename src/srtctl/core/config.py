@@ -60,11 +60,10 @@ def find_cluster_config_path() -> Path | None:
 
 
 @lru_cache(maxsize=8)
-def _validated_cluster_config(path: Path, mtime_ns: int, size: int) -> dict[str, Any]:
-    """Cache only successful reads. The file metadata is part of the cache key."""
-    with open(path) as f:
-        raw_config = yaml_load(f)
-    schema = cached_schema(ClusterConfig.Schema)
+def _validated_cluster_config(path: Path, raw_bytes: bytes) -> dict[str, Any]:
+    """Cache only successful parses and validations of the exact file contents."""
+    raw_config = yaml_load(raw_bytes)
+    schema = cached_schema(ClusterConfig)
     validated = schema.load(raw_config)
     logger.debug("Loaded cluster config from %s", path)
     return schema.dump(validated)
@@ -83,8 +82,8 @@ def load_cluster_config() -> dict[str, Any] | None:
 
     try:
         path = path.resolve()
-        stat = path.stat()
-        return copy.deepcopy(_validated_cluster_config(path, stat.st_mtime_ns, stat.st_size))
+        # A same-size edit or atomic replacement can preserve the modification time.
+        return copy.deepcopy(_validated_cluster_config(path, path.read_bytes()))
     except Exception as e:  # noqa: BLE001
         logger.warning(f"Failed to load or validate srtslurm.yaml: {e}")
         return None
@@ -706,7 +705,7 @@ def validate_config_file(path: Path | str) -> list[str]:
             return [f"{path}: failed to expand overrides: {e}"]
 
         cluster_config = load_cluster_config()
-        schema = cached_schema(SrtConfig.Schema)
+        schema = cached_schema(SrtConfig)
         for suffix, config_dict in variants:
             try:
                 schema.load(resolve_config_with_defaults(config_dict, cluster_config))
@@ -1070,7 +1069,7 @@ def load_config(path: Path | str) -> SrtConfig:
 
     # Parse with marshmallow schema to get typed SrtConfig
     try:
-        schema = cached_schema(SrtConfig.Schema)
+        schema = cached_schema(SrtConfig)
         config = schema.load(resolved_config)
         assert isinstance(config, SrtConfig)
         logger.info(f"Loaded config: {config.name}")

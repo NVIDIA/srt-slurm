@@ -37,8 +37,6 @@ from unittest.mock import patch
 
 import yaml
 
-from srtctl.core.yaml_io import SafeDumper
-
 if TYPE_CHECKING:
     from srtctl.cli.do_sweep import SweepOrchestrator
     from srtctl.core.topology import Process
@@ -600,7 +598,8 @@ def build_launch_plan(recording: Recording, *, srtctl_version: str) -> dict[str,
 # ---------------------------------------------------------------------------
 
 
-class _PlanDumper(SafeDumper):
+# libyaml escapes supplementary Unicode in literal blocks, changing the plan on disk.
+class _PlanDumper(yaml.SafeDumper):
     """Safe YAML with multi-line strings (scripts) as literal blocks and no anchors (each entry stands alone)."""
 
     def ignore_aliases(self, data: Any) -> bool:
@@ -622,7 +621,7 @@ def dump_launch_plan(plan: Mapping[str, Any]) -> str:
         Dumper=_PlanDumper,
         sort_keys=False,
         default_flow_style=False,
-        width=2**31 - 1,  # libyaml accepts a signed C int, not infinity.
+        width=float("inf"),
         allow_unicode=True,
     )
 

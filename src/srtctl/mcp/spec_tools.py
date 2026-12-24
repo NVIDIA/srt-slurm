@@ -145,7 +145,7 @@ def validate_config(
     raw = _load_raw_config(config=config, config_yaml=config_yaml)
     cluster_config = None
     context = _cluster_context()
-    schema = cached_schema(SrtConfig.Schema)
+    schema = cached_schema(SrtConfig)
 
     variants: list[tuple[str, dict[str, Any]]] = generate_override_configs(raw) if "base" in raw else [("base", raw)]
 
