@@ -21,7 +21,8 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -93,6 +94,27 @@ class _ProcessGroup(subprocess.Popen):
             return
         self._group_ended = True
         _killpg(self.pid, signal.SIGKILL)
+
+
+@contextmanager
+def _interrupts_left_to_the_job() -> Generator[None]:
+    """Ctrl+C while a foreground job runs: the job, in the same process group, gets it too and shuts down.
+
+    This process only keeps streaming the job's output meanwhile. A handler that returns does
+    that: the interrupted read is retried (PEP 475). A ``KeyboardInterrupt`` caught around the
+    loop does not, since one raised while the text layer decodes a chunk it has already read
+    from the pipe discards that chunk. Not ``SIG_IGN``, which the job would inherit; one
+    this process inherited (``srtctl apply &`` in a script) stays.
+    """
+    in_main_thread = threading.current_thread() is threading.main_thread()
+    if not in_main_thread or signal.getsignal(signal.SIGINT) == signal.SIG_IGN:
+        yield
+        return
+    previous = signal.signal(signal.SIGINT, lambda _signum, _frame: None)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
 
 
 @dataclass
@@ -317,22 +339,16 @@ class LocalLauncher(Launcher):
         env = {k: v for k, v in os.environ.items() if not k.startswith("SLURM_")}
         env.update(self._job_environment())
         env[JOB_ID_ENV] = job_id
-        with open(log_path, "a") as log:
+        with _interrupts_left_to_the_job(), open(log_path, "a") as log:
             proc = subprocess.Popen(
                 ["bash", str(script)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, text=True
             )
             assert proc.stdout is not None
-            while True:
-                try:
-                    for line in proc.stdout:
-                        log.write(line)
-                        log.flush()
-                        sys.stderr.write(line)
-                    return proc.wait()
-                except KeyboardInterrupt:
-                    # Ctrl+C also reached the orchestrator (same process group); keep
-                    # streaming while it cleans up. It may be sent again at any point.
-                    continue
+            for line in proc.stdout:
+                log.write(line)
+                log.flush()
+                sys.stderr.write(line)
+            return proc.wait()
 
     # -- validation ----------------------------------------------------------
 

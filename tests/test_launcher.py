@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import shlex
+import signal
 import socket
 import subprocess
 import sys
@@ -854,6 +855,22 @@ class TestHostJob:
         (tmp_path / "sbatch_script.sh").write_text('echo "job=${SLURM_JOB_ID:-$SRTCTL_JOB_ID}"\n')
         assert host.start("host-1", tmp_path) == 0
         assert (tmp_path / "logs" / "sweep_host-1.log").read_text() == "job=host-1\n"
+
+    def test_start_loses_no_output_to_ctrl_c(self, host, tmp_path):
+        """An interrupt while a chunk is decoded used to drop the chunk, with whatever the job logged in it."""
+        lines = 4000
+        interrupt = f"kill -INT {os.getpid()} 2>/dev/null"
+        (tmp_path / "sbatch_script.sh").write_text(
+            f"trap '' INT\nfor i in $(seq {lines}); do echo $i; [ $((i % 8)) = 0 ] && {interrupt}; done; exit 0\n"
+        )
+        previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+        try:
+            assert host.start("host-3", tmp_path) == 0
+            assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+        finally:
+            signal.signal(signal.SIGINT, previous)
+        log = (tmp_path / "logs" / "sweep_host-3.log").read_text()
+        assert log.split() == [str(i) for i in range(1, lines + 1)]
 
     def test_start_hands_the_job_this_shells_path_and_virtualenv(self, host, tmp_path, monkeypatch):
         monkeypatch.setenv("VIRTUAL_ENV", "/opt/vllm-env")
