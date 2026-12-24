@@ -105,7 +105,7 @@ def describe_power_default(config: SrtConfig) -> PowerDefaultDecision:
     """The decision a loaded config carries; reads nothing from the host."""
     legs = tuple(config.telemetry_legs())
     if config.telemetry.from_default:
-        return PowerDefaultDecision(True, legs, config._telemetry_default_reasons)
+        return PowerDefaultDecision(True, legs, config.telemetry_default_reasons)
     return PowerDefaultDecision(False, legs)
 
 
@@ -175,7 +175,7 @@ def _port_problems(
     )
     return [
         HostProblem(conflict, fix, FailureCode.RECIPE_INVALID)
-        for conflict in config._default_exporter_port_base_conflicts(name, exporter.port, port_bases)
+        for conflict in config.default_exporter_port_base_conflicts(name, exporter.port, port_bases)
     ]
 
 

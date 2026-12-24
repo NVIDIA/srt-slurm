@@ -3565,7 +3565,8 @@ class SrtConfig:
     reporting: ReportingConfig | None = None
 
     # Set by _apply_telemetry_default_gate: why a default-filled block lost a leg or was skipped.
-    # Not a recipe key (init=False keeps it out of the schema); read by core/power_default.py.
+    # Not a recipe key (init=False keeps it out of the schema); other modules read it through the
+    # telemetry_default_reasons property.
     # dataclasses.replace() does not copy it: the copy's gate reruns on an already-trimmed block and
     # records (). Read the reasons from the loaded config or the decision persisted at submit.
     _telemetry_default_reasons: tuple[str, ...] = field(default=(), init=False, repr=False, compare=False)
@@ -5085,7 +5086,7 @@ class SrtConfig:
             problems = self._telemetry_default_problems()
             if problems:
                 raise ValidationError(telemetry_default_error(problems))
-        # The declared field above, read by core/power_default.py for the dry-run table and the job record.
+        # The declared field above; core/power_default.py reads it (telemetry_default_reasons) for the dry-run table and the job record.
         object.__setattr__(self, "_telemetry_default_reasons", tuple(reasons))
 
     def _turn_telemetry_default_off(self) -> None:
@@ -5111,7 +5112,12 @@ class SrtConfig:
             legs.append("CPU")
         return legs
 
-    def _default_exporter_port_base_conflicts(self, name: str, port: int, port_bases: dict[str, int]) -> list[str]:
+    @property
+    def telemetry_default_reasons(self) -> tuple[str, ...]:
+        """Why the power telemetry default lost a leg or was skipped; () when it did neither."""
+        return self._telemetry_default_reasons
+
+    def default_exporter_port_base_conflicts(self, name: str, port: int, port_bases: dict[str, int]) -> list[str]:
         """Ports a default-filled exporter would share on a worker node beyond the load-time checks.
 
         The Tachometer process exporter, and every worker port as the job allocates it with the
