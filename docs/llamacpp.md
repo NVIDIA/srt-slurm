@@ -60,11 +60,14 @@ benchmark:
 
 The directory is mounted using SRT's existing model mount resolution, normally
 at `/model`. The generated command selects the GGUF within that mount and
-explicitly sets `--host 0.0.0.0` and the SRT public port (8000). The default
-executable is `/app/llama-server`, the location in the official server image;
-`engine.server_binary` selects an executable elsewhere. When `llama-server` runs
-on a bare host rather than in the official container, set
-`engine.server_binary: llama-server` to find it on `PATH`.
+explicitly sets `--host 0.0.0.0` and the SRT public port (8000).
+
+The worker runs `llama-server` from `PATH`, with `/app` appended: the official
+images install the server there without adding it to `PATH`, and an executable
+already on `PATH` wins. The same recipe therefore works with the official image
+under the Docker and Slurm launchers, and in any other environment that has
+`llama-server` on `PATH`. Set `engine.binary` only to run a specific build, for example
+`binary: /opt/llama.cpp/bin/llama-server`.
 
 ```bash
 uv run srtctl dry-run -f examples/docker/llamacpp-agg-1gpu.yaml
@@ -76,7 +79,7 @@ readiness message, then send requests to `http://127.0.0.1:8000/v1/chat/completi
 or `/v1/completions`. Ctrl+C uses the existing launcher/process-registry cleanup
 to stop the worker container. Logs are written under `outputs/<job_id>/logs/`.
 
-## Arguments, model names, and metrics
+## Arguments and model names
 
 Pass server flags in `roles.agg.args`, using names such as `ctx-size`,
 `batch-size`, `threads`, `n-gpu-layers`, `tensor-split`, and `parallel`.
@@ -85,8 +88,8 @@ Underscores are normalized to hyphens. For the value-taking options `flash-attn`
 explicit `on` or `off` values. This also handles unquoted YAML `on` and `off`;
 `auto` is passed through as a string for options that support it.
 
-For every other option, `true` emits a bare flag and `false` is rejected at config
-load, because omitting the flag would leave options such as `cache-prompt` and
+For every other option except [`metrics`](#metrics), `true` emits a bare flag and
+`false` is rejected at config load, because omitting the flag would leave options such as `cache-prompt` and
 `warmup` at their enabled default. Turn those off with the flag's own `no-*`
 form (`no-cache-prompt: true`, `no-warmup: true`), or omit the key (or set it to
 `null`) to keep the server's default.
@@ -111,14 +114,14 @@ A quoted JSON string also works. A mapping on any other option is rejected.
 `chat-template-kwargs: {enable_thinking: false}` works too, but upstream deprecates
 that key in favor of `reasoning: off`.
 
-SRT manages `model`, `host`, `port`, and `metrics`; setting those flags under
+SRT manages `model`, `host`, and `port`; setting those flags under
 `roles.agg.args` is rejected at config load. Model download flags (`hf-repo`,
 `hf-file`, `docker-repo`, `model-url`) and endpoint changes (`api-key`,
 `api-key-file`, `api-prefix`, `ssl-key-file`, `ssl-cert-file`) are also rejected.
-Their llama.cpp environment equivalents are rejected in both recipe
-`environment` and `roles.agg.env`, so the selected GGUF, HTTP readiness checks,
-and metrics setting remain consistent. Set `engine.model_file` or
-`engine.metrics` instead. Do not use llama.cpp's preset flags
+Their llama.cpp environment equivalents, and `LLAMA_ARG_ENDPOINT_METRICS`, are
+rejected in both recipe `environment` and `roles.agg.env`, so the selected GGUF,
+HTTP readiness checks, and metrics targets remain consistent. Set
+`engine.model_file` or `roles.agg.args.metrics` instead. Do not use llama.cpp's preset flags
 (`--gpt-oss-20b-default`, `--fim-qwen-*-default` and the other `--*-default`
 model presets) with a local GGUF recipe: they override the model and port that
 SRT set.
@@ -131,11 +134,13 @@ so `/v1/models` lists them alphabetically and reports the alphabetically first o
 as the model `id`, whatever their order in the recipe. It serves its one model
 under any of them.
 
-`engine.metrics` defaults to `true`, enabling `/metrics` on the same HTTP
+## Metrics
+
+SRT passes `--metrics` by default, which serves `/metrics` on the same HTTP
 port. The existing Tachometer and custom-benchmark metrics discovery use that
-endpoint. Setting it to `false` omits `--metrics` and removes the worker from
-the metrics targets; health checks and inference still work. This is engine
-telemetry, independent of the Slurm-only job monitor.
+endpoint. Setting `metrics: false` under `roles.agg.args` omits the flag and
+removes the worker from the metrics targets; health checks and inference still
+work. This is engine telemetry, independent of the Slurm-only job monitor.
 
 Field reference: [LlamaCppBackend](schema-reference.md#llamacppbackend).
 

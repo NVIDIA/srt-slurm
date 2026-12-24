@@ -12,6 +12,7 @@ Rules for `src/srtctl/backends/`. Every consumer asks a backend through `Backend
 3. Inherit optional defaults and override only where the engine needs different behavior:
    - `get_srun_config()` - Defaults to per-process launching without MPI; override MPI settings and launch strategy as needed
    - `get_config_for_mode(mode)` / `get_environment_for_mode(mode)` - Read the bound role's arguments and environment
+   - `get_worker_preamble(mode)` - Defaults to `None`; shell run in the worker's step before its command, for setup that must expand on the worker (llama.cpp appends the image's `/app` to `PATH`). Environment values are exported quoted, so `$PATH` in one stays literal
    - `get_process_environment(process)` - Defaults to `{}`; override for per-process env derived from `Process` ports
    - `mooncake_kv_store` / `get_mooncake_worker_env(...)` - Default to `None` / `{}`
    - `failover` / `get_failover_environment(...)` - Default to `None` / `{}`

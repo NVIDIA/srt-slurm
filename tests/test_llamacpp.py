@@ -6,7 +6,8 @@
 from __future__ import annotations
 
 import json
-from dataclasses import FrozenInstanceError, replace
+import subprocess
+from dataclasses import FrozenInstanceError
 from pathlib import Path
 from textwrap import indent
 
@@ -57,7 +58,7 @@ def test_backend_is_frozen_and_round_trips(recipe):
     assert config.served_model_name == "weights"
     assert load(SrtConfig.Schema().dump(config)) == config
     with pytest.raises(FrozenInstanceError):
-        backend.metrics = False
+        backend.binary = "llama-server"
 
 
 @pytest.mark.parametrize("model_file", ["", "../weights.gguf", "/model/weights.gguf", "weights.safetensors"])
@@ -118,7 +119,6 @@ def test_missing_model_file_is_required(recipe):
         "model",
         "host",
         "port",
-        "metrics",
         "hf-repo",
         "hf_file",
         "docker-repo",
@@ -287,7 +287,7 @@ def test_command_uses_gguf_mount_public_port_alias_and_arguments(recipe, tmp_pat
     command = config.backend.build_worker_command(
         process, processes, runtime, frontend_type="llamacpp", nsys_prefix=["nsys", "profile"]
     )
-    assert command[:3] == ["nsys", "profile", "/app/llama-server"]
+    assert command[:3] == ["nsys", "profile", "llama-server"]
     assert command[command.index("--model") + 1] == "/model/nested/weights.gguf"
     assert command[command.index("--port") + 1] == str(runtime.frontend_port)
     assert command[command.index("--alias") + 1] == config.served_model_name == "local-qwen"
@@ -306,14 +306,69 @@ def test_command_uses_gguf_mount_public_port_alias_and_arguments(recipe, tmp_pat
     assert "llama:server-cuda" in docker_command
 
 
-def test_custom_binary_and_metrics_opt_out(recipe, tmp_path):
-    recipe["engine"].update({"server_binary": "/usr/local/bin/llama-server", "metrics": False})
-    config = load(recipe)
+def worker_command(config: SrtConfig, tmp_path: Path) -> list[str]:
     runtime = RuntimeContext.from_config(config, "llama-test", log_dir_base=tmp_path / "out")
     processes = config.worker_processes(config.allocate_worker_endpoints(runtime.nodes.worker))
-    command = config.backend.build_worker_command(processes[0], processes, runtime, frontend_type="llamacpp")
-    assert command[0] == "/usr/local/bin/llama-server"
-    assert "--metrics" not in command
+    return config.backend.build_worker_command(processes[0], processes, runtime, frontend_type="llamacpp")
+
+
+def test_custom_binary_replaces_the_path_lookup(recipe, tmp_path):
+    recipe["engine"]["binary"] = "/usr/local/bin/llama-server"
+    config = load(recipe)
+    assert worker_command(config, tmp_path)[0] == "/usr/local/bin/llama-server"
+    assert config.backend.get_worker_preamble("agg") is None
+
+
+def test_empty_binary_is_rejected(recipe):
+    recipe["engine"]["binary"] = " "
+    with pytest.raises(ValidationError, match="engine.binary must not be empty"):
+        load(recipe)
+
+
+@pytest.mark.parametrize("on_path", [True, False])
+def test_default_binary_is_found_on_path_then_in_the_image_directory(recipe, tmp_path, monkeypatch, on_path):
+    """Run the real bash wrapper: a host's own llama-server wins, the image's /app is the fallback."""
+    image_dir, host_dir = tmp_path / "app", tmp_path / "host-bin"
+    for directory in (image_dir, *([host_dir] if on_path else [])):
+        directory.mkdir()
+        server = directory / "llama-server"
+        server.write_text(f'#!/bin/sh\necho "{directory.name} $1"\n')
+        server.chmod(0o755)
+    monkeypatch.setattr("srtctl.backends.llamacpp._IMAGE_BINARY_DIR", str(image_dir))
+    config = load(recipe)
+    spec = LaunchSpec(command=worker_command(config, tmp_path), bash_preamble=config.backend.get_worker_preamble("agg"))
+    result = subprocess.run(
+        DockerLauncher().build_task_command(spec),
+        env={"PATH": f"{host_dir}:/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.split() == ["host-bin" if on_path else "app", "--model"]
+
+
+@pytest.mark.parametrize(
+    ("argument", "enabled"), [("", True), ("metrics: true", True), ("metrics: null", True), ("metrics: off", False)]
+)
+def test_metrics_argument_drives_the_flag_and_the_scrape_path(recipe, tmp_path, argument, enabled):
+    config = load_yaml_arguments(recipe, tmp_path, f"ctx-size: 4096\n{argument}")
+    assert config.backend.metrics_enabled() is enabled
+    assert config.backend.get_metrics_path("agg") == ("/metrics" if enabled else None)
+    assert worker_command(config, tmp_path).count("--metrics") == int(enabled)
+
+
+@pytest.mark.parametrize("value", ["false", 0, [True], {"enabled": True}])
+def test_metrics_argument_must_be_a_boolean(recipe, value):
+    recipe["roles"]["agg"]["args"]["metrics"] = value
+    with pytest.raises(ValidationError, match="roles.agg.args.metrics must be true or false"):
+        load(recipe)
+
+
+@pytest.mark.parametrize("field", ["metrics", "server_binary"])
+def test_engine_has_no_metrics_or_server_binary_field(recipe, field):
+    recipe["engine"][field] = "x"
+    with pytest.raises(ValidationError, match=field):
+        load(recipe)
 
 
 @pytest.mark.parametrize(
@@ -360,7 +415,8 @@ def test_mock_docker_run_keeps_worker_and_benchmark_images_separate(recipe, tmp_
         options=MockOptions(child_duration_s=0, phase_pause_s=0, on_srun=launches.append),
     )
     assert exit_code == 0
-    worker = next(call for call in launches if call["command"][0] == "/app/llama-server")
+    worker = next(call for call in launches if call["command"][0] == "llama-server")
+    assert 'export PATH="$PATH:/app"' in worker["bash_preamble"]
     assert worker["container_image"] == "llama:server-cuda"
     assert worker["env_to_set"]["CUDA_VISIBLE_DEVICES"] == "0,1"
     assert worker["step_name"]
@@ -388,8 +444,8 @@ def test_manual_run_uses_existing_hold_and_cleanup(recipe, tmp_path):
 
 
 @pytest.mark.parametrize("metrics", [True, False])
-def test_metrics_targets_follow_the_engine_setting(recipe, tmp_path, metrics):
-    recipe["engine"]["metrics"] = metrics
+def test_metrics_targets_follow_the_role_argument(recipe, tmp_path, metrics):
+    recipe["roles"]["agg"]["args"]["metrics"] = metrics
     config = load(recipe)
     runtime = RuntimeContext.from_config(config, "llama-metrics", log_dir_base=tmp_path / "out")
     orchestrator = SweepOrchestrator(config=config, runtime=runtime)
@@ -403,4 +459,3 @@ def test_bound_arguments_remain_independent_copies(recipe):
     args = backend.get_config_for_mode("agg")
     args["ctx-size"] = 8192
     assert backend.get_config_for_mode("agg")["ctx-size"] == 4096
-    assert replace(backend, metrics=False).metrics is False

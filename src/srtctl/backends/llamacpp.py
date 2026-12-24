@@ -34,7 +34,6 @@ _RESERVED_OPTIONS = {
     "model": "LLAMA_ARG_MODEL",
     "host": "LLAMA_ARG_HOST",
     "port": "LLAMA_ARG_PORT",
-    "metrics": "LLAMA_ARG_ENDPOINT_METRICS",
     "hf-repo": "LLAMA_ARG_HF_REPO",
     "hf-file": "LLAMA_ARG_HF_FILE",
     "docker-repo": "LLAMA_ARG_DOCKER_REPO",
@@ -45,6 +44,10 @@ _RESERVED_OPTIONS = {
     "ssl-key-file": "LLAMA_ARG_SSL_KEY_FILE",
     "ssl-cert-file": "LLAMA_ARG_SSL_CERT_FILE",
 }
+# roles.agg.args.metrics is the one switch for the metrics endpoint, so its env spelling is reserved too.
+_RESERVED_ENV = frozenset({*_RESERVED_OPTIONS.values(), "LLAMA_ARG_ENDPOINT_METRICS"})
+# Where the official server images install llama-server without adding it to PATH (.devops/*.Dockerfile).
+_IMAGE_BINARY_DIR = "/app"
 # Shard names are "%s-%05d-of-%05d.gguf" (src/llama.cpp), and src/llama-model-loader.cpp
 # refuses to load a split model from any shard but the first.
 _GGUF_SHARD = re.compile(r"-(\d{5,})-of-(\d{5,})(\.gguf)$", re.IGNORECASE)
@@ -61,18 +64,16 @@ class LlamaCppBackend(Backend):
 
     ``roles.agg.args`` carries llama.cpp CLI options (for example ``ctx-size``,
     ``n-gpu-layers`` and ``parallel``); ``alias`` also sets the model name used
-    by benchmark clients. The official server images place the executable at
-    ``/app/llama-server`` and do not put it on PATH.
+    by benchmark clients, and ``metrics: false`` turns off the ``/metrics``
+    endpoint that is otherwise served.
     """
 
     # GGUF filename relative to the model.path directory (may include subdirectories).
     model_file: str
     # Engine type discriminator.
     type: Literal["llamacpp"] = "llamacpp"
-    # Server executable inside the container; override for a custom image.
-    server_binary: str = "/app/llama-server"
-    # Enable llama.cpp's /metrics endpoint on the server's HTTP port.
-    metrics: bool = True
+    # Server executable for a custom build; unset runs `llama-server` from PATH, then from the official images' `/app`.
+    binary: str | None = None
     # Per-role arguments and environment, bound from the recipe's roles block at load time.
     roles: Mapping[str, RoleSettings] = field(default_factory=dict, metadata={"marshmallow_field": BoundRolesField()})
 
@@ -90,14 +91,14 @@ class LlamaCppBackend(Backend):
                 f"engine.model_file names shard {int(shard[1])} of {int(shard[2])}; use the first shard, {first!r}: "
                 "llama-server loads the others from the same directory"
             )
-        if not self.server_binary.strip():
-            raise ValidationError("engine.server_binary must not be empty")
+        if self.binary is not None and not self.binary.strip():
+            raise ValidationError("engine.binary must not be empty; omit it to run llama-server from PATH or /app")
         for role, settings in self.roles.items():
             managed = {key.replace("_", "-") for key in settings.args} & _RESERVED_OPTIONS.keys()
             if managed:
                 raise ValidationError(
                     f"roles.{role}.args contains SRT-managed flags: {', '.join(sorted(managed))}; "
-                    "use engine.model_file and engine.metrics, and let SRT select the host and port; "
+                    "use engine.model_file, and let SRT select the host and port; "
                     "model downloads, API authentication, API prefixes and TLS are unsupported"
                 )
             for key, value in settings.args.items():
@@ -109,6 +110,10 @@ class LlamaCppBackend(Backend):
         """Reject YAML values that have no unambiguous llama-server spelling."""
         if option == "alias" and value is not None and not _split_aliases(value):
             raise ValidationError(f"{location} has no model name; omit it to serve the GGUF filename")
+        if option == "metrics":
+            if value is not None and not isinstance(value, bool):
+                raise ValidationError(f"{location} must be true or false")
+            return
         if value is False and option not in _ON_OFF_FLAGS:
             opposite = option.removeprefix("no-") if option.startswith("no-") else f"no-{option}"
             raise ValidationError(
@@ -131,11 +136,11 @@ class LlamaCppBackend(Backend):
     @staticmethod
     def validate_environment(environment: Mapping[str, str], location: str) -> None:
         """Keep explicit recipe environment overrides consistent with the managed server contract."""
-        reserved = environment.keys() & set(_RESERVED_OPTIONS.values())
+        reserved = environment.keys() & _RESERVED_ENV
         if reserved:
             raise ValidationError(
                 f"{location} contains SRT-managed llama.cpp environment variables: {', '.join(sorted(reserved))}; "
-                "use engine.model_file and engine.metrics with the local GGUF and unauthenticated HTTP endpoint"
+                "use engine.model_file and roles.agg.args.metrics with the local GGUF and unauthenticated HTTP endpoint"
             )
 
     def _model_aliases(self) -> list[str]:
@@ -148,14 +153,21 @@ class LlamaCppBackend(Backend):
     def required_model_files(self) -> dict[str, str]:
         return {"model_file": self.model_file}
 
+    def metrics_enabled(self, mode: WorkerMode = "agg") -> bool:
+        """Whether the server gets ``--metrics``: on unless ``roles.<role>.args`` sets ``metrics: false``."""
+        return self.get_config_for_mode(mode).get("metrics") is not False
+
     def get_metrics_path(self, mode: WorkerMode) -> str | None:
-        return super().get_metrics_path(mode) if self.metrics else None
+        return super().get_metrics_path(mode) if self.metrics_enabled(mode) else None
+
+    def get_worker_preamble(self, mode: WorkerMode) -> str | None:
+        # Appended, so a llama-server already on PATH wins over the image's.
+        return f'export PATH="$PATH:{_IMAGE_BINARY_DIR}"' if self.binary is None else None
 
     def launch_settings(self) -> dict[str, str]:
         return {
             "model_file": self.model_file,
-            "server_binary": self.server_binary,
-            "metrics": str(self.metrics).lower(),
+            "binary": self.binary or f"llama-server (from PATH, then {_IMAGE_BINARY_DIR})",
         }
 
     def allocate_endpoints(
@@ -225,6 +237,7 @@ class LlamaCppBackend(Backend):
             raise ValueError("llamacpp requires one aggregate server process on one node")
         config = self.get_config_for_mode(process.endpoint_mode)
         config["alias"] = ",".join(self._model_aliases())
+        config["metrics"] = self.metrics_enabled(process.endpoint_mode)
         for key, value in config.items():
             if isinstance(value, bool) and key.replace("_", "-") in _ON_OFF_FLAGS:
                 config[key] = "on" if value else "off"
@@ -233,17 +246,14 @@ class LlamaCppBackend(Backend):
         port = (
             runtime.frontend_port if frontend.worker_api_port(process.endpoint_mode) == "public" else process.http_port
         )
-        command = [
+        return [
             *(nsys_prefix or []),
-            self.server_binary,
+            self.binary or "llama-server",
             "--model",
             str(PurePosixPath(runtime.worker_model_arg) / self.model_file),
             "--host",
             "0.0.0.0",
             "--port",
             str(port),
+            *_config_to_cli_args(config),
         ]
-        if self.metrics:
-            command.append("--metrics")
-        command.extend(_config_to_cli_args(config))
-        return command

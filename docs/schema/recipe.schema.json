@@ -1762,15 +1762,17 @@
           "description": "Engine type discriminator.",
           "default": "llamacpp"
         },
-        "server_binary": {
-          "type": "string",
-          "description": "Server executable inside the container; override for a custom image.",
-          "default": "/app/llama-server"
-        },
-        "metrics": {
-          "type": "boolean",
-          "description": "Enable llama.cpp's /metrics endpoint on the server's HTTP port.",
-          "default": true
+        "binary": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Server executable for a custom build; unset runs `llama-server` from PATH, then from the official images' `/app`.",
+          "default": null
         }
       },
       "description": "Run one ``llama-server`` against a GGUF file inside ``model.path``.",

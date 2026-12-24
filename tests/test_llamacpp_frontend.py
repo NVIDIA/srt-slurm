@@ -75,7 +75,7 @@ def test_no_extra_frontend_and_correct_port_ownership():
     assert frontend.profiling_control_port(process, config, runtime) is None
     assert frontend.direct_endpoint_nodes(processes) == ["node"]
     assert frontend.start_frontends(None, runtime, config, config.backend, processes) == []
-    config = load(recipe(engine={"type": "llamacpp", "model_file": "model.gguf", "metrics": False}))
+    config = load(recipe(roles={"agg": {"nodes": 1, "workers": 1, "gpus": 1, "args": {"metrics": False}}}))
     assert frontend.worker_metrics_path(config.backend, "agg") is None
 
 

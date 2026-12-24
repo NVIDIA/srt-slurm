@@ -796,8 +796,7 @@ Run one ``llama-server`` against a GGUF file inside ``model.path``.
 |---|---|---|---|
 | `model_file` | str | required | GGUF filename relative to the model.path directory (may include subdirectories). |
 | `type` | one of `'llamacpp'` | `'llamacpp'` | Engine type discriminator. |
-| `server_binary` | str | `'/app/llama-server'` | Server executable inside the container; override for a custom image. |
-| `metrics` | bool | `True` | Enable llama.cpp's /metrics endpoint on the server's HTTP port. |
+| `binary` | str \| None | `None` | Server executable for a custom build; unset runs `llama-server` from PATH, then from the official images' `/app`. |
 
 ### SGLangBackend
 

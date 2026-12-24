@@ -1401,6 +1401,7 @@ class TestWorkerEnvironmentTemplating:
             mock_backend = MagicMock()
             mock_backend.get_environment_for_mode.side_effect = config.backend.get_environment_for_mode
             mock_backend.build_worker_command.return_value = ["echo", "test"]
+            mock_backend.get_worker_preamble.return_value = None
             mock_backend.failover = None
             mock_backend.mooncake_kv_store = None
 
@@ -1525,6 +1526,7 @@ class TestWorkerEnvironmentTemplating:
             mock_backend = MagicMock()
             mock_backend.get_environment_for_mode.side_effect = config.backend.get_environment_for_mode
             mock_backend.build_worker_command.return_value = ["echo", "test"]
+            mock_backend.get_worker_preamble.return_value = None
             mock_backend.failover = None
             mock_backend.mooncake_kv_store = None
 

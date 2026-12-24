@@ -210,15 +210,14 @@ def test_frontend_numa_bind_rejects_empty_or_negative_list(numa_bind):
         _make_config({"frontend": {"numa_bind": numa_bind}})
 
 
-def test_llamacpp_launch_inputs_and_model_mount_are_visible(capsys):
+@pytest.mark.parametrize(
+    ("engine", "binary"),
+    [({}, "llama-server (from PATH, then /app)"), ({"binary": "/opt/llama-server"}, "/opt/llama-server")],
+)
+def test_llamacpp_launch_inputs_and_model_mount_are_visible(capsys, engine, binary):
     config = _make_config(
         {
-            "engine": {
-                "type": "llamacpp",
-                "model_file": "nested/qwen.gguf",
-                "server_binary": "/app/llama-server",
-                "metrics": False,
-            },
+            "engine": {"type": "llamacpp", "model_file": "nested/qwen.gguf", **engine},
             "frontend": {"type": "llamacpp", "enable_multiple_frontends": False},
             "roles": {"prefill": None, "decode": None, "agg": {"nodes": 1, "workers": 1, "gpus": 1}},
         }
@@ -229,9 +228,7 @@ def test_llamacpp_launch_inputs_and_model_mount_are_visible(capsys):
         "Engine Launch Settings",
         "model_file",
         "nested/qwen.gguf",
-        "/app/llama-server",
-        "metrics",
-        "false",
+        binary,
         "/model",
     ):
         assert value in output

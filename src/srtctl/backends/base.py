@@ -260,6 +260,14 @@ class Backend(ABC):
         """The role's environment (``roles.<role>.env``) for a worker mode, before engine defaults."""
         return role_env(self.roles, mode)
 
+    def get_worker_preamble(self, mode: WorkerMode) -> str | None:
+        """Shell run in the worker's step before its command, or None.
+
+        For setup that must expand on the worker, such as extending the image's PATH:
+        environment values are exported quoted, so ``$PATH`` in one stays literal.
+        """
+        return None
+
     @abstractmethod
     def allocate_endpoints(
         self,

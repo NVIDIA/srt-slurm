@@ -128,11 +128,12 @@ def test_only_llamacpp_pins_a_frontend_and_reports_launch_inputs(backend):
         assert backend.required_frontend == "llamacpp"
         assert backend.required_model_files() == {"model_file": "model.gguf"}
         assert backend.launch_settings()["model_file"] == "model.gguf"
-        assert replace(backend, metrics=False).get_metrics_path("agg") is None
+        assert backend.get_worker_preamble("agg") == 'export PATH="$PATH:/app"'
     else:
         assert backend.required_frontend is None
         assert backend.required_model_files() == {}
         assert backend.launch_settings() == {}
+        assert backend.get_worker_preamble("agg") is None
     assert backend.get_metrics_path("agg") == backend.prometheus_metrics_path
 
 

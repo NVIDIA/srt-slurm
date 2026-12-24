@@ -6,7 +6,7 @@ job:
 processes:
   agg/0/0:
     command:
-    - /app/llama-server
+    - llama-server
     - --alias Qwen3-0.6B
     - --ctx-size 4096
     - --host 0.0.0.0
