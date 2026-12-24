@@ -19,10 +19,10 @@ env_to_set:
     VLLM_NIXL_SIDE_CHANNEL_PORT: 5400
     VLLM_PORT: 20000
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     vllm serve /model --host 0.0.0.0 --port 6100 --attention-config '{"indexer_kv_dtype":"mxfp4"}' --gpu-memory-utilization 0.85 --kv-cache-dtype nvfp4_ds_mla --kv-transfer-config '{"kv_connector":"TileRTConnector","kv_connector_module_path":"tilert.pd_vllm.prefill_connector",
      "kv_role":"kv_producer","kv_connector_extra_config":{
@@ -42,10 +42,10 @@ env_to_set:
     TILERT_DSV41_TP8XN: 1
     TILERT_MP_GROUP_SIZE: 8
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     env TILERT_PD_NNODES=2 TILERT_PD_NODE_RANK=0 TILERT_PD_RDZV=127.0.0.1:8300 python -m tilert.pd_vllm.decode_server --engine tilert --http-port 6100 --ctrl-port 5401 --model dsv41 --model-weights-dir /model --max-seq-len 1048576 --transport nvlink --with-mtp --num-mtp 5
 
@@ -63,10 +63,10 @@ env_to_set:
     TILERT_DSV41_TP8XN: 1
     TILERT_MP_GROUP_SIZE: 8
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     env TILERT_PD_NNODES=2 TILERT_PD_NODE_RANK=1 TILERT_PD_RDZV=127.0.0.1:8300 python -m tilert.pd_vllm.decode_server --engine tilert --http-port 6100 --ctrl-port 5402 --model dsv41 --model-weights-dir /model --max-seq-len 1048576 --transport nvlink --with-mtp --num-mtp 5
 

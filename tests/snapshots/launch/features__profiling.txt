@@ -23,10 +23,10 @@ env_to_set:
     SGLANG_PYSPY_DUMP_BEFORE_CRASH: 0
     SGLANG_TORCH_PROFILER_DIR: /logs/profiles/agg
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     python3 -m sglang.launch_server --model-path /model --served-model-name Qwen/Qwen3-0.6B --host 0.0.0.0 --port 6100 --nccl-port 17500 --enable-metrics --context-length 4096 --disable-piecewise-cuda-graph --mem-fraction-static 0.5 --tensor-parallel-size 1
 

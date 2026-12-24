@@ -173,10 +173,10 @@ env_to_set:
     VLLM_NIXL_SIDE_CHANNEL_PORT: 5400
     VLLM_PORT: 20000
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true ) && mkdir -p /dev/shm/srtctl-4242/agg_0
+     ) && mkdir -p /dev/shm/srtctl-4242/agg_0
 command: |
     python3 -m dynamo.vllm --model /model --served-model-name Qwen/Qwen3-0.6B --kv-transfer-config '{"kv_connector": "NixlConnector", "kv_role": "kv_both"}' --load-format gms --gms-shadow-mode --request-plane tcp --dump-config-to /logs/node-01_config.json --gpu-memory-utilization 0.4 --max-model-len 4096 --served-model-name Qwen/Qwen3-0.6B --tensor-parallel-size 1
 
@@ -213,10 +213,10 @@ env_to_set:
     VLLM_NIXL_SIDE_CHANNEL_PORT: 5401
     VLLM_PORT: 20050
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true ) && mkdir -p /dev/shm/srtctl-4242/agg_0
+     ) && mkdir -p /dev/shm/srtctl-4242/agg_0
 command: |
     python3 -m dynamo.vllm --model /model --served-model-name Qwen/Qwen3-0.6B --kv-transfer-config '{"kv_connector": "NixlConnector", "kv_role": "kv_both"}' --load-format gms --gms-shadow-mode --request-plane tcp --dump-config-to /logs/node-01_config_e1.json --gpu-memory-utilization 0.4 --max-model-len 4096 --served-model-name Qwen/Qwen3-0.6B --tensor-parallel-size 1
 
@@ -253,10 +253,10 @@ env_to_set:
     VLLM_NIXL_SIDE_CHANNEL_PORT: 5402
     VLLM_PORT: 20100
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true ) && mkdir -p /dev/shm/srtctl-4242/agg_1
+     ) && mkdir -p /dev/shm/srtctl-4242/agg_1
 command: |
     python3 -m dynamo.vllm --model /model --served-model-name Qwen/Qwen3-0.6B --kv-transfer-config '{"kv_connector": "NixlConnector", "kv_role": "kv_both"}' --load-format gms --gms-shadow-mode --request-plane tcp --dump-config-to /logs/node-01_config.json --gpu-memory-utilization 0.4 --max-model-len 4096 --served-model-name Qwen/Qwen3-0.6B --tensor-parallel-size 1
 
@@ -293,10 +293,10 @@ env_to_set:
     VLLM_NIXL_SIDE_CHANNEL_PORT: 5403
     VLLM_PORT: 20150
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true ) && mkdir -p /dev/shm/srtctl-4242/agg_1
+     ) && mkdir -p /dev/shm/srtctl-4242/agg_1
 command: |
     python3 -m dynamo.vllm --model /model --served-model-name Qwen/Qwen3-0.6B --kv-transfer-config '{"kv_connector": "NixlConnector", "kv_role": "kv_both"}' --load-format gms --gms-shadow-mode --request-plane tcp --dump-config-to /logs/node-01_config_e1.json --gpu-memory-utilization 0.4 --max-model-len 4096 --served-model-name Qwen/Qwen3-0.6B --tensor-parallel-size 1
 

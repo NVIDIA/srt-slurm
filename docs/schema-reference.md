@@ -72,8 +72,8 @@ Model configuration.
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `path` | str | required | Model weights directory, model_paths alias, or hf:<repo-id>. Local paths are mounted at /model. |
-| `container` | str | required | Container image (`.sqsh` path or registry URI), or a `containers` alias from srtslurm.yaml. |
 | `precision` | str | required | Weight precision (`fp4`, `fp8`, `fp16`, `bf16`). Recorded with results; engine flags set the actual dtype. |
+| `container` | str \| None | `None` | Container image (`.sqsh` path or registry URI), or a `containers` alias from srtslurm.yaml. Required under `launcher: slurm` and `launcher: docker`, which run every step in it; optional under `launcher: host`, which runs no containers and ignores it. A blank value is the same as leaving it out. |
 | `stage_dir` | str \| None | `None` | Optional: stage the model from shared storage to this node-local dir before workers start (e.g. "/raid/scratch/models"). None = use path directly. |
 | `hf_snapshot_path` | str \| None | `None` | TRT-LLM container path to an HF cache snapshot; pins weights and benchmark tokenizer. |
 
@@ -934,6 +934,6 @@ Top-level keys of `srtslurm.yaml`. Recipes inherit these defaults and resolve al
 | `git_http_version` | str \| None | `None` | Works around intermittent git smart-HTTP/HTTP2 failures cloning github.com (stalls, or truncated responses git misreports as "could not read Username" auth-prompt failures). See git_clone_command_prefix() in core/config.py -- applied to every git clone/fetch srtctl performs. |
 | `preflight` | bool | `True` | Run the pre-submit model.path / model.container / telemetry filesystem checks on ``srtctl apply``. Set false on clusters whose model or image paths exist only on compute nodes (node-local NVMe such as /raid), where the login node cannot stat them; every apply then behaves as if --no-preflight had been passed. The framework still fails loudly at runtime if a path is genuinely missing on the compute node. |
 | `release_nodes_before_postprocess` | bool | `False` | After workers stop, shrink the job to its batch host (`scontrol update NodeList=`) so the other nodes return to the scheduler before the S3 upload and AI analysis, which then run on the batch host. Needs job shrinking enabled (no `disable_job_shrink`); skipped for het jobs. |
-| `launcher` | one of `'slurm'`, `'docker'` | `'slurm'` | Where processes run: `slurm` (srun steps inside an sbatch allocation) or `local` (one job on this machine, containers under `docker run`). See docs/cluster-config.md#launcher. |
+| `launcher` | one of `'slurm'`, `'docker'`, `'host'` | `'slurm'` | Where processes run: `slurm` (srun steps inside an sbatch allocation), `docker` (one job on this machine, containers under `docker run`) or `host` (one job on this machine, every process on the host without containers). See docs/cluster-config.md#launcher. |
 | `docker_args` | list[str] \| None | `None` | Extra `docker run` arguments for every container under `launcher: docker`, e.g. `["--user", "1000:1000"]`. |
 | `docker_gpus` | str \| None | `None` | The `--gpus` value for every container under `launcher: docker` (default `all`), e.g. `"device=2,3,4,5"` on a shared or partly faulty machine. Docker renumbers the listed devices from 0, so the per-worker `CUDA_VISIBLE_DEVICES` masks the orchestrator computes stay valid. |

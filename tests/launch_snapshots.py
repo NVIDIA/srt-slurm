@@ -44,7 +44,7 @@ NOT_A_JOB = {"examples/features/override.yaml", "examples/features/sweep.yaml"}
 EXAMPLE_ENV = {"examples/trtllm/trtllm-serve-disagg-eval-only.yaml": {"EVAL_ONLY": "true"}}
 
 # The worker fingerprint script (core/fingerprint.py) is inlined into every worker preamble; keep one line.
-_FINGERPRINT_SCRIPT = re.compile(r"(<<'__FINGERPRINT_EOF__'\n).*?(__FINGERPRINT_EOF__\n)", re.DOTALL)
+_FINGERPRINT_SCRIPT = re.compile(r"(<<'__FINGERPRINT_EOF__'[^\n]*\n).*?(__FINGERPRINT_EOF__\n)", re.DOTALL)
 
 _RECORDED_KEYS = (
     "nodes",

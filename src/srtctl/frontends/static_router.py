@@ -326,7 +326,7 @@ class StaticRouterFrontend(Frontend):
             cmd = numactl_prefix(config) + cmd
             logger.info("Starting %s %d on %s: %s", self.type, idx, node, shlex.join(cmd))
 
-            container_image = getattr(config.frontend, "container_image", None) or str(runtime.container_image)
+            container_image = getattr(config.frontend, "container_image", None) or runtime.container_image
             router_env = dict(getattr(runtime, "environment", {}))
             router_env.update(config.frontend.env or {})
             step_name = f"{self.process_name}_{idx}"
@@ -335,6 +335,7 @@ class StaticRouterFrontend(Frontend):
                 nodelist=[node],
                 output=str(router_log),
                 container_image=container_image,
+                uses_runtime=True,
                 reuse_container=runtime.reuse_container,
                 container_prepare_timeout_seconds=runtime.container_prepare_timeout_seconds,
                 container_mounts=runtime.container_mounts,

@@ -49,10 +49,10 @@ env_to_set:
     OTEL_SERVICE_NAME: dynamo-prefill
     PYTHONUNBUFFERED: 1
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     python3 -m dynamo.tokenspeed --model /model --served-model-name Qwen/Qwen3-0.6B --host 127.0.0.1 --port 10000 --dist-init-addr 127.0.0.1:8300 --nnodes 1 --node-rank 0 --disaggregation-mode prefill --disaggregation-bootstrap-port 7200 --gpu-memory-utilization 0.5 --max-model-len 4096 --tensor-parallel-size 1
 
@@ -79,10 +79,10 @@ env_to_set:
     OTEL_SERVICE_NAME: dynamo-decode
     PYTHONUNBUFFERED: 1
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     python3 -m dynamo.tokenspeed --model /model --served-model-name Qwen/Qwen3-0.6B --host 127.0.0.1 --port 11024 --dist-init-addr 127.0.0.1:8307 --nnodes 1 --node-rank 0 --disaggregation-mode decode --gpu-memory-utilization 0.5 --max-model-len 4096 --tensor-parallel-size 1
 

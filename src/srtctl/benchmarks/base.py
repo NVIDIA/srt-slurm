@@ -79,6 +79,12 @@ class BenchmarkRunner(ABC):
     # at load, see SrtConfig._validate_benchmark_type.
     config_fields: ClassVar[frozenset[str]] = frozenset()
 
+    # Whether the runner's process also works straight on a machine, outside any container
+    # (``launcher: host``). A launcher that mounts nothing rewrites container paths on the
+    # command line and in the environment, never inside a script, so a script that names
+    # ``/logs`` (or installs its tools into the image) needs a container.
+    runs_without_container: ClassVar[bool] = False
+
     @property
     @abstractmethod
     def name(self) -> str:
@@ -117,7 +123,7 @@ class BenchmarkRunner(ABC):
         """
         ...
 
-    def get_container_image(self, config: SrtConfig, runtime: RuntimeContext) -> str | Path:
+    def get_container_image(self, config: SrtConfig, runtime: RuntimeContext) -> str | Path | None:
         """Get the container image used for the benchmark process."""
         return runtime.container_image
 

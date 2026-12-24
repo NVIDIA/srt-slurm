@@ -20,10 +20,10 @@ env_to_set:
     VLLM_PORT: 20000
 env_to_unset: VLLM_PORT
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     vllm serve /model --host 0.0.0.0 --port 6100 --data-parallel-rank 0 --data-parallel-address 127.0.0.1 --data-parallel-rpc-port 8400 --device-ids 0 --kv-events-config '{"publisher": "zmq", "topic": "kv@127.0.0.1:6100@Qwen/Qwen3-30B-A3B", "enable_kv_cache_events": true, "endpoint": "tcp://127.0.0.1:5557"}' --data-parallel-external-lb --data-parallel-size 16 --enable-expert-parallel --max-model-len 4096 --served-model-name Qwen/Qwen3-30B-A3B --tensor-parallel-size 1
 
@@ -45,10 +45,10 @@ env_to_set:
     VLLM_PORT: 20050
 env_to_unset: VLLM_PORT
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     vllm serve /model --host 0.0.0.0 --port 6132 --data-parallel-rank 1 --data-parallel-address 127.0.0.1 --data-parallel-rpc-port 8400 --device-ids 1 --kv-events-config '{"publisher": "zmq", "topic": "kv@127.0.0.1:6132@Qwen/Qwen3-30B-A3B", "enable_kv_cache_events": true, "endpoint": "tcp://127.0.0.1:5556"}' --data-parallel-external-lb --data-parallel-size 16 --enable-expert-parallel --max-model-len 4096 --served-model-name Qwen/Qwen3-30B-A3B --tensor-parallel-size 1
 
@@ -70,10 +70,10 @@ env_to_set:
     VLLM_PORT: 20100
 env_to_unset: VLLM_PORT
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     vllm serve /model --host 0.0.0.0 --port 6164 --data-parallel-rank 2 --data-parallel-address 127.0.0.1 --data-parallel-rpc-port 8400 --device-ids 2 --kv-events-config '{"publisher": "zmq", "topic": "kv@127.0.0.1:6164@Qwen/Qwen3-30B-A3B", "enable_kv_cache_events": true, "endpoint": "tcp://127.0.0.1:5555"}' --data-parallel-external-lb --data-parallel-size 16 --enable-expert-parallel --max-model-len 4096 --served-model-name Qwen/Qwen3-30B-A3B --tensor-parallel-size 1
 
@@ -95,10 +95,10 @@ env_to_set:
     VLLM_PORT: 20150
 env_to_unset: VLLM_PORT
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     vllm serve /model --host 0.0.0.0 --port 6196 --data-parallel-rank 3 --data-parallel-address 127.0.0.1 --data-parallel-rpc-port 8400 --device-ids 3 --kv-events-config '{"publisher": "zmq", "topic": "kv@127.0.0.1:6196@Qwen/Qwen3-30B-A3B", "enable_kv_cache_events": true, "endpoint": "tcp://127.0.0.1:5554"}' --data-parallel-external-lb --data-parallel-size 16 --enable-expert-parallel --max-model-len 4096 --served-model-name Qwen/Qwen3-30B-A3B --tensor-parallel-size 1
 
@@ -120,10 +120,10 @@ env_to_set:
     VLLM_PORT: 20200
 env_to_unset: VLLM_PORT
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     vllm serve /model --host 0.0.0.0 --port 6228 --data-parallel-rank 4 --data-parallel-address 127.0.0.1 --data-parallel-rpc-port 8400 --device-ids 4 --kv-events-config '{"publisher": "zmq", "topic": "kv@127.0.0.1:6228@Qwen/Qwen3-30B-A3B", "enable_kv_cache_events": true, "endpoint": "tcp://127.0.0.1:5553"}' --data-parallel-external-lb --data-parallel-size 16 --enable-expert-parallel --max-model-len 4096 --served-model-name Qwen/Qwen3-30B-A3B --tensor-parallel-size 1
 
@@ -145,10 +145,10 @@ env_to_set:
     VLLM_PORT: 20250
 env_to_unset: VLLM_PORT
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     vllm serve /model --host 0.0.0.0 --port 6260 --data-parallel-rank 5 --data-parallel-address 127.0.0.1 --data-parallel-rpc-port 8400 --device-ids 5 --kv-events-config '{"publisher": "zmq", "topic": "kv@127.0.0.1:6260@Qwen/Qwen3-30B-A3B", "enable_kv_cache_events": true, "endpoint": "tcp://127.0.0.1:5552"}' --data-parallel-external-lb --data-parallel-size 16 --enable-expert-parallel --max-model-len 4096 --served-model-name Qwen/Qwen3-30B-A3B --tensor-parallel-size 1
 
@@ -170,10 +170,10 @@ env_to_set:
     VLLM_PORT: 20300
 env_to_unset: VLLM_PORT
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     vllm serve /model --host 0.0.0.0 --port 6292 --data-parallel-rank 6 --data-parallel-address 127.0.0.1 --data-parallel-rpc-port 8400 --device-ids 6 --kv-events-config '{"publisher": "zmq", "topic": "kv@127.0.0.1:6292@Qwen/Qwen3-30B-A3B", "enable_kv_cache_events": true, "endpoint": "tcp://127.0.0.1:5551"}' --data-parallel-external-lb --data-parallel-size 16 --enable-expert-parallel --max-model-len 4096 --served-model-name Qwen/Qwen3-30B-A3B --tensor-parallel-size 1
 
@@ -195,10 +195,10 @@ env_to_set:
     VLLM_PORT: 20350
 env_to_unset: VLLM_PORT
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     vllm serve /model --host 0.0.0.0 --port 6324 --data-parallel-rank 7 --data-parallel-address 127.0.0.1 --data-parallel-rpc-port 8400 --device-ids 7 --kv-events-config '{"publisher": "zmq", "topic": "kv@127.0.0.1:6324@Qwen/Qwen3-30B-A3B", "enable_kv_cache_events": true, "endpoint": "tcp://127.0.0.1:5550"}' --data-parallel-external-lb --data-parallel-size 16 --enable-expert-parallel --max-model-len 4096 --served-model-name Qwen/Qwen3-30B-A3B --tensor-parallel-size 1
 
@@ -220,10 +220,10 @@ env_to_set:
     VLLM_PORT: 20400
 env_to_unset: VLLM_PORT
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     vllm serve /model --host 0.0.0.0 --port 6100 --data-parallel-rank 8 --data-parallel-address 127.0.0.1 --data-parallel-rpc-port 8400 --device-ids 0 --kv-events-config '{"publisher": "zmq", "topic": "kv@127.0.0.1:6100@Qwen/Qwen3-30B-A3B", "enable_kv_cache_events": true, "endpoint": "tcp://127.0.0.1:5549"}' --data-parallel-external-lb --data-parallel-size 16 --enable-expert-parallel --max-model-len 4096 --served-model-name Qwen/Qwen3-30B-A3B --tensor-parallel-size 1
 
@@ -245,10 +245,10 @@ env_to_set:
     VLLM_PORT: 20450
 env_to_unset: VLLM_PORT
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     vllm serve /model --host 0.0.0.0 --port 6132 --data-parallel-rank 9 --data-parallel-address 127.0.0.1 --data-parallel-rpc-port 8400 --device-ids 1 --kv-events-config '{"publisher": "zmq", "topic": "kv@127.0.0.1:6132@Qwen/Qwen3-30B-A3B", "enable_kv_cache_events": true, "endpoint": "tcp://127.0.0.1:5548"}' --data-parallel-external-lb --data-parallel-size 16 --enable-expert-parallel --max-model-len 4096 --served-model-name Qwen/Qwen3-30B-A3B --tensor-parallel-size 1
 
@@ -270,10 +270,10 @@ env_to_set:
     VLLM_PORT: 20500
 env_to_unset: VLLM_PORT
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     vllm serve /model --host 0.0.0.0 --port 6164 --data-parallel-rank 10 --data-parallel-address 127.0.0.1 --data-parallel-rpc-port 8400 --device-ids 2 --kv-events-config '{"publisher": "zmq", "topic": "kv@127.0.0.1:6164@Qwen/Qwen3-30B-A3B", "enable_kv_cache_events": true, "endpoint": "tcp://127.0.0.1:5547"}' --data-parallel-external-lb --data-parallel-size 16 --enable-expert-parallel --max-model-len 4096 --served-model-name Qwen/Qwen3-30B-A3B --tensor-parallel-size 1
 
@@ -295,10 +295,10 @@ env_to_set:
     VLLM_PORT: 20550
 env_to_unset: VLLM_PORT
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     vllm serve /model --host 0.0.0.0 --port 6196 --data-parallel-rank 11 --data-parallel-address 127.0.0.1 --data-parallel-rpc-port 8400 --device-ids 3 --kv-events-config '{"publisher": "zmq", "topic": "kv@127.0.0.1:6196@Qwen/Qwen3-30B-A3B", "enable_kv_cache_events": true, "endpoint": "tcp://127.0.0.1:5546"}' --data-parallel-external-lb --data-parallel-size 16 --enable-expert-parallel --max-model-len 4096 --served-model-name Qwen/Qwen3-30B-A3B --tensor-parallel-size 1
 
@@ -320,10 +320,10 @@ env_to_set:
     VLLM_PORT: 20600
 env_to_unset: VLLM_PORT
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     vllm serve /model --host 0.0.0.0 --port 6228 --data-parallel-rank 12 --data-parallel-address 127.0.0.1 --data-parallel-rpc-port 8400 --device-ids 4 --kv-events-config '{"publisher": "zmq", "topic": "kv@127.0.0.1:6228@Qwen/Qwen3-30B-A3B", "enable_kv_cache_events": true, "endpoint": "tcp://127.0.0.1:5545"}' --data-parallel-external-lb --data-parallel-size 16 --enable-expert-parallel --max-model-len 4096 --served-model-name Qwen/Qwen3-30B-A3B --tensor-parallel-size 1
 
@@ -345,10 +345,10 @@ env_to_set:
     VLLM_PORT: 20650
 env_to_unset: VLLM_PORT
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     vllm serve /model --host 0.0.0.0 --port 6260 --data-parallel-rank 13 --data-parallel-address 127.0.0.1 --data-parallel-rpc-port 8400 --device-ids 5 --kv-events-config '{"publisher": "zmq", "topic": "kv@127.0.0.1:6260@Qwen/Qwen3-30B-A3B", "enable_kv_cache_events": true, "endpoint": "tcp://127.0.0.1:5544"}' --data-parallel-external-lb --data-parallel-size 16 --enable-expert-parallel --max-model-len 4096 --served-model-name Qwen/Qwen3-30B-A3B --tensor-parallel-size 1
 
@@ -370,10 +370,10 @@ env_to_set:
     VLLM_PORT: 20700
 env_to_unset: VLLM_PORT
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     vllm serve /model --host 0.0.0.0 --port 6292 --data-parallel-rank 14 --data-parallel-address 127.0.0.1 --data-parallel-rpc-port 8400 --device-ids 6 --kv-events-config '{"publisher": "zmq", "topic": "kv@127.0.0.1:6292@Qwen/Qwen3-30B-A3B", "enable_kv_cache_events": true, "endpoint": "tcp://127.0.0.1:5543"}' --data-parallel-external-lb --data-parallel-size 16 --enable-expert-parallel --max-model-len 4096 --served-model-name Qwen/Qwen3-30B-A3B --tensor-parallel-size 1
 
@@ -395,10 +395,10 @@ env_to_set:
     VLLM_PORT: 20750
 env_to_unset: VLLM_PORT
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     vllm serve /model --host 0.0.0.0 --port 6324 --data-parallel-rank 15 --data-parallel-address 127.0.0.1 --data-parallel-rpc-port 8400 --device-ids 7 --kv-events-config '{"publisher": "zmq", "topic": "kv@127.0.0.1:6324@Qwen/Qwen3-30B-A3B", "enable_kv_cache_events": true, "endpoint": "tcp://127.0.0.1:5542"}' --data-parallel-external-lb --data-parallel-size 16 --enable-expert-parallel --max-model-len 4096 --served-model-name Qwen/Qwen3-30B-A3B --tensor-parallel-size 1
 

@@ -16,10 +16,10 @@ env_to_set:
     HEAD_NODE_IP: 127.0.0.1
     VLLM_KV_CACHE_LAYOUT: LBHNC
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     vllm serve /model --host 0.0.0.0 --port 6100 --device-ids 0,1,2,3 --kv-transfer-config '{"kv_connector": "MultiConnector", "kv_role": "kv_both", "kv_connector_extra_config": {"connectors": [{"kv_connector": "MoRIIOConnector", "kv_role": "kv_producer", "kv_connector_extra_config": {"read_mode": false, "proxy_ip": "", "proxy_ping_port": "36367", "http_port": "6100", "host_ip": "127.0.0.1", "handshake_port": "26000", "notify_port": "27000"}}, {"kv_connector": "SimpleCPUOffloadConnector", "kv_role": "kv_both", "kv_connector_extra_config": {"cpu_bytes_to_use": 4294967296}}]}}' --max-model-len 4096 --pipeline-parallel-size 4 --served-model-name model --tensor-parallel-size 1
 
@@ -37,10 +37,10 @@ env_to_set:
     HEAD_NODE_IP: 127.0.0.1
     VLLM_KV_CACHE_LAYOUT: LBHNC
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     vllm serve /model --host 0.0.0.0 --port 6132 --device-ids 4,5,6,7 --data-parallel-size 4 --kv-transfer-config '{"kv_connector": "MoRIIOConnector", "kv_role": "kv_consumer", "kv_connector_extra_config": {"read_mode": false, "proxy_ip": "", "proxy_ping_port": "36367", "http_port": "6132", "host_ip": "127.0.0.1", "handshake_port": "26004", "notify_port": "27004"}}' --max-model-len 4096 --served-model-name model --tensor-parallel-size 1
 

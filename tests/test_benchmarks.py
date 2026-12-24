@@ -3,6 +3,8 @@
 
 """Tests for benchmark runners."""
 
+import re
+
 import pytest
 
 from srtctl.benchmarks import get_runner, list_benchmarks
@@ -35,6 +37,22 @@ class TestBenchmarkRegistry:
         """Raises ValueError for unknown benchmark type."""
         with pytest.raises(ValueError, match="Unknown benchmark type"):
             get_runner("nonexistent-benchmark")
+
+    def test_runners_that_work_without_a_container(self):
+        """``launcher: host`` runs these; a new runner opts in only when its script needs no container path."""
+        assert {name for name in list_benchmarks() if get_runner(name).runs_without_container} == {
+            "custom",
+            "sglang-bench",
+        }
+
+    @pytest.mark.parametrize("name", list_benchmarks())
+    def test_a_script_with_a_container_path_or_an_install_needs_a_container(self, name):
+        script_dir = SCRIPTS_DIR / name
+        if not get_runner(name).runs_without_container or not script_dir.is_dir():
+            return
+        for script in script_dir.glob("*.sh"):
+            text = script.read_text()
+            assert not re.search(r"/(logs|model|configs)\b|pip install|\| sh\b", text), script
 
 
 class TestSABenchRunner:
@@ -2305,6 +2323,18 @@ class TestRunPostEval:
         assert launch["command"][2] == f"http://localhost:{topology.public_port}"
         assert launch["command"][1] == ("/eval.sh" if custom_command else "/srtctl-benchmarks/lm-eval/bench.sh")
 
+    def test_post_benchmark_eval_probes_a_local_host_by_ip(self):
+        """A single-machine job cannot count on its own hostname resolving (macOS)."""
+        from unittest.mock import patch
+
+        from srtctl.core.docker import DockerLauncher
+
+        orch = self._make_orchestrator()
+        with patch("srtctl.cli.do_sweep.get_launcher", return_value=DockerLauncher()):
+            _, port_ready, launch = self._run_eval_with_endpoint_probes(orch, eval_only=False)
+        port_ready.assert_called_once_with("127.0.0.1", 8000, timeout=30)
+        assert launch["nodelist"] == [orch._public_api_node()]
+
     @pytest.mark.parametrize("image", [None, "/images/eval.sqsh"], ids=["model-container", "post-eval-image"])
     def test_eval_runs_in_the_post_eval_image(self, image):
         """post_eval.container_image replaces model.container for the eval step only."""
@@ -2317,7 +2347,7 @@ class TestRunPostEval:
 
         _, _, launch = self._run_eval_with_endpoint_probes(orch, eval_only=True)
 
-        assert launch["container_image"] == (image or str(orch.runtime.container_image))
+        assert str(launch["container_image"]) == (image or str(orch.runtime.container_image))
 
     def test_eval_uses_the_frontend_heterogeneous_component(self):
         """A frontend on the decode side launches eval in the decode Slurm component."""

@@ -224,9 +224,10 @@ class SweepOrchestrator(
 
         targets: list[tuple[str, WorkerMode | None]] = [(self.runtime.nodes.head, None)]
         targets.extend((process.node, process.endpoint_mode) for process in self.backend_processes)
-        seen: set[tuple[str, str, str | None]] = set()
+        seen: set[tuple[str, str | None, str | None]] = set()
         for node, mode in targets:
-            image = self._worker_container_image(mode) if mode else str(self.runtime.container_image)
+            named = self._worker_container_image(mode) if mode else self.runtime.container_image
+            image = str(named) if named else None
             options = self._worker_srun_options(mode) if mode else self.runtime.srun_options
             resolved = resolve_container_name(
                 image,
@@ -581,7 +582,8 @@ class SweepOrchestrator(
                 command=["bash", "/srtctl-runtime/stage_model.sh", src, dest],
                 nodelist=[node],
                 output=str(log),
-                container_image=str(self.runtime.container_image),
+                container_image=self.runtime.container_image,
+                uses_runtime=True,
                 container_mounts=self.runtime.container_mounts,
                 reuse_container=self.runtime.reuse_container,
                 container_prepare_timeout_seconds=self.runtime.container_prepare_timeout_seconds,
@@ -689,7 +691,8 @@ class SweepOrchestrator(
                 command=download_cmd,
                 nodelist=[download_node],
                 output=str(download_log),
-                container_image=str(self.runtime.container_image),
+                container_image=self.runtime.container_image,
+                uses_runtime=True,
                 container_mounts=self.runtime.container_mounts,
                 reuse_container=self.runtime.reuse_container,
                 container_prepare_timeout_seconds=self.runtime.container_prepare_timeout_seconds,
@@ -745,7 +748,7 @@ class SweepOrchestrator(
         # server already served traffic; eval-only runs waited in _wait_for_eval_ready.
         eval_only = os.environ.get("EVAL_ONLY", "false").lower() == "true"
         if not eval_only:
-            probe_host = bench_runtime.benchmark_target_host or eval_node
+            probe_host = bench_runtime.benchmark_target_host or get_launcher().probe_host(eval_node)
             probe_port = bench_runtime.benchmark_port
             if not wait_for_port(probe_host, probe_port, timeout=30):
                 logger.error("Server health check failed before eval - skipping")
@@ -809,7 +812,8 @@ class SweepOrchestrator(
             step_name="eval",
             nodelist=[eval_node],
             output=str(eval_log),
-            container_image=str(self.config.post_eval.container_image or self.runtime.container_image),
+            container_image=self.config.post_eval.container_image or self.runtime.container_image,
+            uses_runtime=True,
             container_mounts=self.runtime.container_mounts,
             reuse_container=self.runtime.reuse_container,
             container_prepare_timeout_seconds=self.runtime.container_prepare_timeout_seconds,
@@ -1044,6 +1048,16 @@ class SweepOrchestrator(
                 cleanup.exit_code = 1
                 stop_event.set()
                 registry.cleanup()
+                # Whatever the job started and still runs (Slurm ends every step with the allocation;
+                # on one machine the launcher has to). Before the log spool's last copy, so what
+                # these processes write while they stop is in it.
+                try:
+                    get_launcher().stop_leftovers()
+                except Exception:
+                    logger.exception("Stopping leftover processes failed; some may still be running")
+                if registry.received_signal is not None:
+                    # Also one that arrived during that cleanup, which the handler let finish instead of exiting.
+                    exit_code = 1
                 # After cleanup so the GPUs are idle before node state is reverted.
                 self._run_host_teardown()
                 # Every step writing a spooled log has stopped. Failure details, post-processing and its own
@@ -1128,7 +1142,9 @@ def main():
 
         job_id = get_launcher().job_id()
         if not job_id:
-            logger.error("Not running inside a job (SLURM_JOB_ID, or SRTCTL_JOB_ID under launcher: docker, not set)")
+            logger.error(
+                "Not running inside a job (SLURM_JOB_ID, or SRTCTL_JOB_ID under launcher: docker or host, not set)"
+            )
             sys.exit(1)
 
         # Type narrowing: job_id is str after the check above

@@ -550,7 +550,8 @@ class LLMDFrontend(StaticRouterFrontend):
                 command=["python3", "/srtctl-runtime/llm_d_dp_rank_proxy.py", *node_routes],
                 nodelist=[node],
                 output=str(log_file),
-                container_image=str(runtime.container_image),
+                container_image=runtime.container_image,
+                uses_runtime=True,
                 reuse_container=runtime.reuse_container,
                 container_prepare_timeout_seconds=runtime.container_prepare_timeout_seconds,
                 container_mounts=runtime.container_mounts,
@@ -639,7 +640,7 @@ class LLMDFrontend(StaticRouterFrontend):
             # Avoid hot-restart socket collisions between Envoy instances on the host.
             "envoy": ["envoy", "-c", _container_path(ENVOY_CONFIG_FILE), "--disable-hot-restart"],
         }
-        container_image = config.frontend.container_image or str(runtime.container_image)
+        container_image = config.frontend.container_image or runtime.container_image
         env = {**runtime.environment, **(config.frontend.env or {})}
         processes = self.start_dp_rank_proxies(runtime, rank_routes)
         for idx, node in enumerate(topology.frontend_nodes):
@@ -653,6 +654,7 @@ class LLMDFrontend(StaticRouterFrontend):
                     nodelist=[node],
                     output=str(log_file),
                     container_image=container_image,
+                    uses_runtime=True,
                     reuse_container=runtime.reuse_container,
                     container_prepare_timeout_seconds=runtime.container_prepare_timeout_seconds,
                     container_mounts=runtime.container_mounts,

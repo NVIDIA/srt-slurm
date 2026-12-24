@@ -295,6 +295,40 @@ def test_job_script_picks_the_venv_for_the_launcher(recipe: Path, env: dict[str,
     assert result.stdout.strip() == f"/src/{venv}"
 
 
+@pytest.mark.parametrize(
+    ("env", "sync", "run"),
+    [
+        ({"SLURM_JOB_ID": "123"}, "sync --python 3.12 --no-dev", "run --python 3.12 --no-dev --no-sync"),
+        # .venv is the one `uv run srtctl` uses: the job must not switch its Python or drop its dev group.
+        ({"SRTCTL_JOB_ID": "host-1"}, "sync --no-dev --inexact", "run --no-dev --no-sync"),
+    ],
+    ids=["slurm", "local"],
+)
+@pytest.mark.parametrize("has_flock", [True, False])
+def test_job_script_only_rebuilds_a_venv_of_its_own(
+    recipe: Path, tmp_path: Path, env: dict[str, str], sync: str, run: str, has_flock: bool
+) -> None:
+    body = submit.generate_minimal_sbatch_script(config=SrtConfig.from_yaml(recipe), config_path=recipe)
+    venv = body.index('if [ -n "${SRTCTL_JOB_ID:-}" ]')
+    start = body.index("if command -v flock")
+    script = body[venv : body.index("\nfi\n", venv) + 4] + body[start : body.index(" &\nSWEEP_PID", start)]
+    prelude = 'uv() { echo "$*"; }\n'
+    if has_flock:
+        prelude += 'flock() { shift 2; "$@"; }\n'
+    else:
+        prelude += 'command() { [ "$2" != flock ]; }\n'
+    result = subprocess.run(
+        ["bash", "-c", prelude + script],
+        env={"PATH": "/usr/bin:/bin", "SRTCTL_SOURCE": "/src", "OUTPUT_DIR": "/out", **env},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    synced, ran = result.stdout.splitlines()
+    assert synced == sync
+    assert ran.startswith(f"{run} -m srtctl.cli.do_sweep /out/")
+
+
 _STUB_COORDINATOR = """\
 import pathlib, signal, sys, time
 marker = pathlib.Path(sys.argv[1])

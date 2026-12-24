@@ -35,10 +35,10 @@ env_to_set:
     SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK: 1
     SGLANG_PYSPY_DUMP_BEFORE_CRASH: 0
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     python3 -m sglang.launch_server --model-path /model --served-model-name Qwen/Qwen3-30B-A3B --host 0.0.0.0 --port 6100 --nccl-port 17500 --enable-metrics --disaggregation-mode prefill --skip-server-warmup --disaggregation-bootstrap-port 7200 --attn-dp-size 4 --context-length 4096 --disaggregation-transfer-backend nixl --mem-fraction-static 0.8 --tensor-parallel-size 4
 
@@ -59,10 +59,10 @@ env_to_set:
     SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK: 1
     SGLANG_PYSPY_DUMP_BEFORE_CRASH: 0
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     python3 -m sglang.launch_server --model-path /model --served-model-name Qwen/Qwen3-30B-A3B --host 0.0.0.0 --port 6132 --nccl-port 17501 --enable-metrics --disaggregation-mode decode --skip-server-warmup --attn-dp-size 4 --context-length 4096 --disaggregation-transfer-backend nixl --mem-fraction-static 0.8 --tensor-parallel-size 4
 

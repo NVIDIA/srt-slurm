@@ -24,10 +24,10 @@ env_to_set:
     TLLM_LLMAPI_ENABLE_NVTX: 1
     TLLM_PROFILE_START_STOP: 0-5
 bash_preamble: |
-    setup_script=install-nsys-cli.sh && script_path="/configs/${setup_script}" && patch_script_path="/configs/patches/${setup_script}" && echo "Running setup script: ${script_path} (fallback ${patch_script_path})" && if [ -f "${script_path}" ]; then bash "${script_path}"; elif [ -f "${patch_script_path}" ]; then bash "${patch_script_path}"; else echo "WARNING: ${script_path} or ${patch_script_path} not found"; fi && ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    setup_script=install-nsys-cli.sh && script_path="/configs/${setup_script}" && patch_script_path="/configs/patches/${setup_script}" && echo "Running setup script: ${script_path} (fallback ${patch_script_path})" && if [ -f "${script_path}" ]; then bash "${script_path}"; elif [ -f "${patch_script_path}" ]; then bash "${patch_script_path}"; else echo "WARNING: ${script_path} or ${patch_script_path} not found"; fi && ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     nsys profile -t cuda,nvtx --cuda-graph-trace=node -c cudaProfilerApi --capture-range-end stop --force-overwrite true -o /logs/profiles/agg/node-01_agg_w0_profile_gpu0 python3 -m sglang.launch_server --model-path /model --served-model-name Qwen/Qwen3-0.6B --host 0.0.0.0 --port 8000 --nccl-port 17500 --enable-metrics --context-length 4096 --disable-cuda-graph --mem-fraction-static 0.5 --tensor-parallel-size 1
 

@@ -47,10 +47,10 @@ mpi: pmix
 oversubscribe: True
 cpu_bind: verbose,none
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     trtllm-llmapi-launch trtllm-serve /model --host 0.0.0.0 --port 6100 --tensor_parallel_size 1 --config /logs/trtllm_config_prefill.yaml --served_model_name Qwen/Qwen3-0.6B
 
@@ -84,10 +84,10 @@ mpi: pmix
 oversubscribe: True
 cpu_bind: verbose,none
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     trtllm-llmapi-launch trtllm-serve /model --host 0.0.0.0 --port 6132 --tensor_parallel_size 1 --config /logs/trtllm_config_decode.yaml --served_model_name Qwen/Qwen3-0.6B
 

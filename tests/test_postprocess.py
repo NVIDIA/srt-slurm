@@ -246,6 +246,7 @@ class TestPostProcessStageMixin:
         for stem in ("first", "second"):
             (profiles / f"{stem}.nsys-rep").touch()
         registry = MagicMock(received_signal=None)
+        registry.cleaning_on_this_thread.return_value = False
         proc = MagicMock()
         proc.wait.side_effect = lambda **kwargs: signal.raise_signal(signal.SIGTERM)
         handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}

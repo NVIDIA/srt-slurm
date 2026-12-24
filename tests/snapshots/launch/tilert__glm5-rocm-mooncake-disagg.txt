@@ -23,10 +23,10 @@ env_to_set:
     VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS: 1
     VLLM_ROCM_USE_AITER_MOE: 1
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     vllm serve /model --host 0.0.0.0 --port 6100 --device-ids 0,1,2,3,4,5,6,7 --block-size 64 --enforce-eager --gpu-memory-utilization 0.85 --kv-cache-dtype bfloat16 --kv-transfer-config '{"kv_connector":"TileRTConnector","kv_connector_module_path":"tilert.pd_vllm.prefill_connector",
      "kv_role":"kv_producer","kv_connector_extra_config":{
@@ -46,10 +46,10 @@ env_to_set:
     HEAD_NODE_IP: 127.0.0.1
     RDMAV_FORK_SAFE: 1
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     python -m tilert.pd_vllm.decode_server --engine tilert --http-port 6100 --ctrl-port 5401 --model glm5_2 --model-weights-dir /models/GLM-5.3-tilert-tp8 --max-seq-len 1048576 --kv-cache-dtype bf16 --transport mooncake --with-mtp --num-mtp 3
 

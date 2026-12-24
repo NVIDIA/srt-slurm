@@ -316,7 +316,9 @@ def show_config_details(config: SrtConfig) -> None:
             )
     if config.role_backends or config.role_containers:
         for role, backend in config.active_role_backends():
-            console.print(f"{role}: engine={backend.type}, container={config.worker_container_for_role(role)}")
+            console.print(
+                f"{role}: engine={backend.type}, container={config.worker_container_for_role(role) or 'none'}"
+            )
 
     if config.frontend.type == "dynamo" and not config.dynamo.sidecar:
         from srtctl.backends.trtllm import TRTLLMBackend
@@ -1034,25 +1036,19 @@ def _cpu_power_exporter_problem(srtctl_source: Path) -> str | None:
 
 
 def validate_setup(srtctl_source: Path, config: SrtConfig | None = None) -> None:
-    """Validate that make setup has been run and required binaries exist.
+    """Validate that what the launcher's jobs need is installed.
 
-    Checks for NATS, etcd, Tachometer, and compute-arch uv binaries. Raises SrtFailure
+    The launcher names it (``Launcher.setup_problems``): under Slurm and docker, the NATS,
+    etcd, Tachometer and compute-arch uv binaries ``make setup`` installs. Raises SrtFailure
     if anything is missing.
 
     cpu-power-exporter is only required by recipes that configure
     telemetry.cpu_power_exporter; every other recipe submits without it.
     """
-    missing = []
+    launcher = get_launcher()
+    missing = launcher.setup_problems(srtctl_source, config)
 
     configs_dir = srtctl_source / "configs"
-    if not (configs_dir / "nats-server").exists():
-        missing.append("configs/nats-server")
-    if not (configs_dir / "etcd").exists():
-        missing.append("configs/etcd")
-    if not (srtctl_source / "bin" / "uv").exists():
-        missing.append("bin/uv (compute-arch uv)")
-    if not (srtctl_source / "bin" / "tachometer-scraper").exists():
-        missing.append("bin/tachometer-scraper (compute-arch Tachometer scraper)")
     cpu_power_enabled = (
         config is not None and config.telemetry.enabled and config.telemetry.cpu_power_exporter is not None
     )
@@ -1062,16 +1058,18 @@ def validate_setup(srtctl_source: Path, config: SrtConfig | None = None) -> None
             missing.append(problem)
 
     if missing:
-        console.print(f"\n[red bold]ERROR:[/] Required binaries not found in {srtctl_source}:")
+        console.print(
+            f"\n[red bold]ERROR:[/] Required binaries not found for launcher: {launcher.name} ({srtctl_source}):"
+        )
         for m in missing:
             console.print(f"  [red]✗[/] {m}")
-        console.print("\nRun [bold]make setup ARCH=<compute_arch>[/] first:")
-        console.print(f"  cd {srtctl_source}")
-        console.print("  make setup ARCH=aarch64  [dim]# for GB200/Grace compute nodes[/]")
-        console.print("  make setup ARCH=x86_64   [dim]# for x86_64 compute nodes[/]\n")
+        console.print()
+        for line in launcher.setup_hint(srtctl_source):
+            console.print(line, markup=False, highlight=False)
+        console.print()
         raise SrtFailure(
             FailureCode.SETUP_INCOMPLETE,
-            f"Required binaries not found in {srtctl_source}: {', '.join(missing)}",
+            f"Required binaries not found for launcher: {launcher.name} ({srtctl_source}): {', '.join(missing)}",
         )
 
     # Optional: the default process exporter is host-native and skipped at launch
@@ -1159,7 +1157,7 @@ def generate_minimal_sbatch_script(
     timestamp = datetime.now(tz=timezone.utc).strftime("%Y%m%d_%H%M%S")
 
     # Resolve container image path (expand aliases from srtslurm.yaml)
-    container_image = os.path.expandvars(config.model.container)
+    container_image = os.path.expandvars(config.model.container) if config.model.container else "none"
 
     job_name = get_job_name(config)
     config_environment = config.dynamo.get_wheel_environment()
@@ -1198,7 +1196,7 @@ def _print_running_summary(config: SrtConfig, console: Console, *, serve_only: b
     console.print()
     console.print("[bold]Running:[/]")
     console.print(f"  Model:     {config.model.path}")
-    console.print(f"  Container: {config.model.container}")
+    console.print(f"  Container: {config.model.container or 'none'}")
     worker_counts = {
         "prefill": config.topology.num_prefill,
         "decode": config.topology.num_decode,
@@ -1207,7 +1205,7 @@ def _print_running_summary(config: SrtConfig, console: Console, *, serve_only: b
     for mode, count in worker_counts.items():
         image = config.worker_container_for_role(mode)
         if count and (image != config.model.container or config.role_backends):
-            console.print(f"  {mode.capitalize()}: {config.backend_for_role(mode).type} in {image}")
+            console.print(f"  {mode.capitalize()}: {config.backend_for_role(mode).type} in {image or 'no container'}")
     console.print(f"  Backend:   {config.backend_type}")
     if serve_only:
         console.print("  Mode:      Serve only (no benchmark)")
@@ -1458,7 +1456,7 @@ def submit_with_orchestrator(
             console.print(f"[yellow]⚠ HF model: {hf_result.message}[/]")
 
     launcher = get_launcher()
-    launcher_problems = launcher.validate(config)
+    launcher_problems = launcher.validate(config, serve_only=serve_only)
     if launcher_problems:
         raise SrtFailure(
             FailureCode.RECIPE_INVALID,

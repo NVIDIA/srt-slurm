@@ -19,10 +19,10 @@ env_to_set:
     VLLM_NIXL_SIDE_CHANNEL_PORT: 5400
     VLLM_PORT: 20000
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     vllm serve /model --host 0.0.0.0 --port 6100 --device-ids 0 --gpu-memory-utilization 0.5 --kv-transfer-config '{"kv_connector": "MooncakeConnector", "kv_role": "kv_producer"}' --max-model-len 4096 --served-model-name Qwen/Qwen3-0.6B --tensor-parallel-size 1
 
@@ -42,10 +42,10 @@ env_to_set:
     VLLM_NIXL_SIDE_CHANNEL_PORT: 5401
     VLLM_PORT: 20050
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     vllm serve /model --host 0.0.0.0 --port 6132 --device-ids 1 --gpu-memory-utilization 0.5 --kv-transfer-config '{"kv_connector": "MooncakeConnector", "kv_role": "kv_consumer"}' --max-model-len 4096 --served-model-name Qwen/Qwen3-0.6B --tensor-parallel-size 1
 

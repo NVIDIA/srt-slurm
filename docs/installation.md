@@ -92,7 +92,7 @@ Models must be accessible from all compute nodes (typically on a shared filesyst
 
 ### Containers
 
-`model.container` in a recipe is either a registry reference, which pyxis pulls on the compute node at job start, or a path to an enroot `.sqsh` file:
+`model.container` in a recipe (optional only under [`launcher: host`](cluster-config.md#launcher-host), which runs no containers) is either a registry reference, which pyxis pulls on the compute node at job start, or a path to an enroot `.sqsh` file:
 
 ```yaml
 model:

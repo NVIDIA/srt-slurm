@@ -15,10 +15,10 @@ env_to_set:
     CUDA_VISIBLE_DEVICES: 0
     HEAD_NODE_IP: 127.0.0.1
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     env ATOM_HOST_IP=127.0.0.1 python3 -m atom.entrypoints.openai_server --model /model --host 0.0.0.0 --server-port 6100 -tp 1 --kv-transfer-config '{"kv_role":"kv_producer","kv_connector":"mooncake","proxy_ip":"127.0.0.1","handshake_port":5400,"protocol":"tcp"}'
 
@@ -35,10 +35,10 @@ env_to_set:
     CUDA_VISIBLE_DEVICES: 0
     HEAD_NODE_IP: 127.0.0.1
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     env ATOM_HOST_IP=127.0.0.1 python3 -m atom.entrypoints.openai_server --model /model --host 0.0.0.0 --server-port 6100 -tp 1 --kv-transfer-config '{"kv_role":"kv_consumer","kv_connector":"mooncake","proxy_ip":"127.0.0.1","handshake_port":5401,"protocol":"tcp"}'
 

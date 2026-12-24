@@ -32,6 +32,8 @@ class SGLangBenchRunner(BenchmarkRunner):
 
     # BenchmarkConfig fields this runner reads (beyond the shared ones); see benchmark_config_fields().
     config_fields: ClassVar[frozenset[str]] = frozenset({"isl", "osl", "concurrencies", "req_rate"})
+    # The script only runs ``sglang.bench_serving`` from the engine's Python and prints its results.
+    runs_without_container: ClassVar[bool] = True
 
     @property
     def name(self) -> str:

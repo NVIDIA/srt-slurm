@@ -726,9 +726,9 @@ def _as_given_paths() -> Generator[None]:
         except (FileNotFoundError, ValueError):
             return Path(os.path.expandvars(path)), path.startswith("hf:")
 
-    def container_image(image: str) -> Path:
+    def container_image(image: str, *, must_exist: bool = True) -> Path:
         try:
-            return resolve_image(image)
+            return resolve_image(image, must_exist=must_exist)
         except (FileNotFoundError, ValueError):
             return Path(os.path.expandvars(image))
 
@@ -780,7 +780,7 @@ def _launch(call: Mapping[str, Any], origin_of: Mapping[str, str]) -> Launch:
     image = call.get("container_image")
     mounts = (
         tuple(f"{host}:{str(target).split(':', 1)[0]}" for host, target in (call.get("container_mounts") or {}).items())
-        if image
+        if image or call.get("uses_runtime")
         else ()
     )
     return Launch(

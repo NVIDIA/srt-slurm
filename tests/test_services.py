@@ -345,7 +345,7 @@ services:
     kw = srun.call_args.kwargs
     assert kw["nodelist"] == ["node0"]
     assert kw["command"] == ["python3", "-m", "router", "--node", "node0", "--infra", "10.0.0.10"]
-    assert kw["container_image"] == "/job.sqsh"
+    assert str(kw["container_image"]) == "/job.sqsh"
     assert kw["env_to_set"]["ETCD_ENDPOINTS"] == "http://10.0.0.10:2379"
     assert "NATS_SERVER" not in kw["env_to_set"]  # tcp request plane, direct-ZMQ events: no NATS runs
     assert kw["env_to_set"]["LOG_LEVEL"] == "debug"
@@ -534,7 +534,7 @@ services:
     assert clone.kwargs["container_image"] is None
     assert "git -c http.version=HTTP/1.1 clone" in clone.kwargs["command"][-1]
     assert "refs/pull/1/head" in clone.kwargs["command"][-1]
-    assert build.kwargs["container_image"] == "/job.sqsh"
+    assert str(build.kwargs["container_image"]) == "/job.sqsh"
     assert build.kwargs["command"] == ["bash", "-lc", "pip install -e ."]
     # Build and launch run inside the container, where log_dir is mounted at /logs.
     assert "/logs/services/router/src/lib/router" in build.kwargs["bash_preamble"]
@@ -860,7 +860,7 @@ def test_dynamo_frontend_implies_etcd_and_nats_on_the_infra_node(tmp_path: Path)
         "http://10.0.0.10:2379",
     ]
     assert etcd["bash_preamble"] == "rm -rf /tmp/etcd && mkdir -p /tmp/etcd"
-    assert etcd["container_image"] == "/job.sqsh"
+    assert str(etcd["container_image"]) == "/job.sqsh"
     assert "ETCD_ENDPOINTS" not in etcd["env_to_set"]  # the plane does not point at itself
     assert nats["command"] == ["/configs/nats-server", "-js", "-sd", "/tmp/nats"]
     # One tcp probe per kind default port, against the node the service runs on.

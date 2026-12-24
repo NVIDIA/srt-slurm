@@ -12,6 +12,7 @@ import shlex
 import threading
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from srtctl.backends.base import WorkerMode
@@ -103,11 +104,11 @@ class WorkerStageMixin:
         """Runtime context passed to backend command builders."""
         return self.runtime
 
-    def _worker_container_image(self, mode: WorkerMode) -> str:
+    def _worker_container_image(self, mode: WorkerMode) -> str | Path | None:
         return (
             self.config.worker_container_for_role(mode)
             if mode in self.config.role_containers
-            else str(self.runtime.container_image)
+            else self.runtime.container_image
         )
 
     def _worker_srun_options(self, mode: WorkerMode) -> dict[str, str]:
@@ -539,6 +540,7 @@ class WorkerStageMixin:
             nodelist=[process.node],
             output=str(worker_log),
             container_image=self._worker_container_image(mode),
+            uses_runtime=True,
             reuse_container=self.runtime.reuse_container,
             container_prepare_timeout_seconds=self.runtime.container_prepare_timeout_seconds,
             container_prepare_nodes=self._worker_container_nodes(mode, process.het_group),
@@ -793,6 +795,7 @@ class WorkerStageMixin:
             nodelist=endpoint_nodes,
             output=str(worker_log),
             container_image=self._worker_container_image(mode),
+            uses_runtime=True,
             reuse_container=self.runtime.reuse_container,
             container_prepare_timeout_seconds=self.runtime.container_prepare_timeout_seconds,
             container_prepare_nodes=self._worker_container_nodes(mode, leader.het_group),

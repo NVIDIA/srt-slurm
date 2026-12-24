@@ -703,3 +703,16 @@ def test_recording_runs_other_programs() -> None:
         with pytest.raises(LaunchPlanError):
             subprocess.Popen(["/usr/bin/sbatch", "job.sh"])
     assert escaped == ["sbatch"]
+
+
+def test_paths_that_do_not_exist_here_are_written_as_given_whether_or_not_they_must() -> None:
+    from srtctl.core import runtime
+    from srtctl.launch_plan import _as_given_paths
+
+    image = "/containers/not-here/test.sqsh"
+    with _as_given_paths():
+        # slurm and docker require the image file; host, which runs no images, does not.
+        assert runtime.resolve_container_image(image) == Path(image)
+        assert runtime.resolve_container_image(image, must_exist=False) == Path(image)
+    with pytest.raises(FileNotFoundError):
+        runtime.resolve_container_image(image)
