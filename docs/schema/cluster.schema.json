@@ -387,6 +387,19 @@
       ],
       "description": "The `--gpus` value for every container under `launcher: docker` (default `all`), e.g. `\"device=2,3,4,5\"` on a shared or partly faulty machine. Docker renumbers the listed devices from 0, so the per-worker `CUDA_VISIBLE_DEVICES` masks the orchestrator computes stay valid.",
       "default": null
+    },
+    "host_isolation": {
+      "enum": [
+        "inherit",
+        "strict"
+      ],
+      "description": "What a process under `launcher: host` inherits from this machine. `strict`: an allowlist of variables, the recipe's `provision:` environment first on a system-only PATH, and a private HOME, XDG directories and TMPDIR per run. `inherit`: the environment and PATH of the shell that ran `srtctl apply`.",
+      "default": "strict"
+    },
+    "host_exclusive": {
+      "type": "boolean",
+      "description": "Under `launcher: host`, refuse a job while another host job of yours is running on this machine. `srtctl apply --allow-shared-host` lifts it for one run.",
+      "default": true
     }
   },
   "description": "Cluster configuration from srtslurm.yaml.",

@@ -157,6 +157,16 @@ def test_pin_source_revs_pins_every_unpinned_source_and_keeps_comments() -> None
     assert "# the PR under test" in text  # ruamel round-trip keeps the recipe's comments
 
 
+def test_pin_source_revs_pins_the_repository_of_a_provision_block() -> None:
+    document = {
+        "provision": {"kind": "source", "repo": "https://example.com/engine", "rev": "v3"},
+        "benchmark": {"provision": {"kind": "uv", "packages": ["client==1"]}},
+    }
+    notes = pin_source_revs(document, resolve=lambda git, rev: SHA if git == "https://example.com/engine" else "")
+    assert notes == [f"provision: v3 -> {SHA}"]
+    assert document["provision"]["sha"] == SHA and "sha" not in document["benchmark"]["provision"]
+
+
 def test_pin_source_revs_walks_override_format_and_leaves_failures_unpinned(caplog) -> None:
     document = load_yaml_text_with_comments(
         "base:\n  dynamo:\n    source:\n      git: https://example.com/d\n      rev: refs/pull/1/head\n"

@@ -25,8 +25,8 @@ import shlex
 import shutil
 import subprocess
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
@@ -36,7 +36,7 @@ from srtctl.core import slurm as _slurm
 
 if TYPE_CHECKING:
     from srtctl.core.runtime import Nodes, RuntimeContext
-    from srtctl.core.schema import SrtConfig
+    from srtctl.core.schema import ProvisionConfig, SrtConfig
 
 logger = logging.getLogger(__name__)
 
@@ -105,10 +105,37 @@ class LaunchSpec:
     cpu_bind: str | None = None
     het_group: int | None = None
     step_name: str | None = None
+    # A software environment of this launch's own, for a launcher that runs without images
+    # (``benchmark.provision``); None means the job's (``provision:``).
+    provision: ProvisionConfig | None = None
 
     def __post_init__(self) -> None:
         if self.container_image:
             object.__setattr__(self, "uses_runtime", True)
+
+
+@dataclass(frozen=True)
+class JobClaim:
+    """What a job needs from the machine, for a launcher with no scheduler to reserve it (``begin_job``).
+
+    Attributes:
+        recipe_name: The recipe's ``name``.
+        log_dir: The job's log directory.
+        gpus: Indices of the GPUs its workers use.
+        required_ports: ``{port: what listens on it}``; the job cannot run, or measures something else,
+            when one is taken.
+        optional_ports: Ports a taken one of which costs the job less than a run.
+        provision: The recipe's ``provision:``.
+        benchmark_provision: The recipe's ``benchmark.provision``.
+    """
+
+    recipe_name: str
+    log_dir: Path
+    gpus: tuple[int, ...] = ()
+    required_ports: Mapping[int, str] = field(default_factory=dict)
+    optional_ports: Mapping[int, str] = field(default_factory=dict)
+    provision: ProvisionConfig | None = None
+    benchmark_provision: ProvisionConfig | None = None
 
 
 class Launcher(ABC):
@@ -119,6 +146,8 @@ class Launcher(ABC):
     # opens an image, so ``model.container`` is optional, preflight does not stat the recipe's
     # images and the runtime does not require the file to exist.
     uses_container_images: ClassVar[bool] = True
+    # Whether ``begin_job`` has work to do: nothing else reserves the machine for the job.
+    claims_machine: ClassVar[bool] = False
 
     @classmethod
     def missing_container(cls, image: str | None) -> str | None:
@@ -259,6 +288,19 @@ class Launcher(ABC):
             "  make setup ARCH=aarch64  # for GB200/Grace compute nodes",
             "  make setup ARCH=x86_64   # for x86_64 compute nodes",
         ]
+
+    def describe(self) -> list[str]:
+        """Lines `srtctl dry-run` prints about settings of this launcher that change how a job runs."""
+        return []
+
+    def begin_job(self, claim: JobClaim) -> None:  # noqa: B027 - optional start-of-job hook
+        """Reserve and prepare the machine before the job's first launch; raise ``SrtFailure`` if it cannot run.
+
+        Nothing by default: Slurm reserved the nodes, and an image holds the software.
+        """
+
+    def end_job(self) -> None:  # noqa: B027 - optional end-of-job hook
+        """Give back what ``begin_job`` took, after the job's last launch. Safe to call more than once."""
 
     def stop_leftovers(self) -> None:  # noqa: B027 - optional end-of-job hook
         """Stop whatever the job started that still runs after the orchestrator stopped its processes.

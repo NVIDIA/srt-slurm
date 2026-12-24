@@ -283,6 +283,62 @@ def test_host_launcher_is_visible(tmp_path, monkeypatch, capsys):
     assert "Extra docker run args" not in out
 
 
+@pytest.mark.parametrize(
+    ("settings", "isolation", "machine"),
+    [
+        ({}, "host_isolation: strict (allowlisted variables, private HOME", "one host job at a time"),
+        (
+            {"host_isolation": "inherit", "host_exclusive": False},
+            "host_isolation: inherit (environment and PATH of this shell)",
+            "shared with other host jobs",
+        ),
+    ],
+)
+def test_host_isolation_and_lease_are_visible(tmp_path, monkeypatch, capsys, settings, isolation, machine):
+    path = tmp_path / "srtslurm.yaml"
+    path.write_text(yaml.safe_dump({"launcher": "host", **settings}))
+    monkeypatch.setenv("SRTSLURM_CONFIG", str(path))
+    show_config_details(_make_config())
+    out = " ".join(capsys.readouterr().out.split())
+    assert isolation in out and f"This machine: {machine}" in out
+
+
+def test_provisioned_environments_are_visible(tmp_path, monkeypatch, capsys):
+    config = _make_config(
+        {
+            "provision": {
+                "kind": "release",
+                "url": "https://example.com/server.tar.gz",
+                "sha256": "a" * 64,
+                "binaries": ["fake-server"],
+            },
+            "benchmark": {
+                "type": "custom",
+                "command": "client",
+                "provision": {"kind": "uv", "python": "3.12", "packages": ["client"], "policy": "ephemeral"},
+            },
+        }
+    )
+    show_config_details(config)
+    out = " ".join(capsys.readouterr().out.replace("│", " ").split())
+    assert "provision: release (cached): https://example.com/server.tar.gz (sha256 aaaaaaaaaaaa)" in out
+    assert "not built yet" in out and "must provide: fake-server" in out
+    assert "benchmark.provision: uv (ephemeral): Python 3.12: client" in out
+    assert "NOTE: client: no exact version" in out
+    assert "Not used: launcher: slurm runs the container image" in out
+
+    path = tmp_path / "srtslurm.yaml"
+    path.write_text(yaml.safe_dump({"launcher": "host"}))
+    monkeypatch.setenv("SRTSLURM_CONFIG", str(path))
+    show_config_details(config)
+    assert "Not used" not in capsys.readouterr().out
+
+
+def test_no_provision_block_prints_no_panel(capsys):
+    show_config_details(_make_config())
+    assert "Provisioned Environments" not in capsys.readouterr().out
+
+
 def test_default_launcher_is_slurm(tmp_path, monkeypatch, capsys):
     cluster_config = tmp_path / "srtslurm.yaml"
     cluster_config.write_text(yaml.safe_dump({}))

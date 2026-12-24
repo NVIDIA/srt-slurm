@@ -64,6 +64,7 @@ from srtctl.core.git_state import (
     git_snapshot_sources_from_extra_mounts,
     write_git_state_snapshot,
 )
+from srtctl.core.host_lease import ALLOW_SHARED_ENV
 from srtctl.core.image_bake import (
     DEFAULT_TIME_LIMIT as BAKE_DEFAULT_TIME_LIMIT,
 )
@@ -275,6 +276,29 @@ def _metrics_suffix(service) -> str:
     return " metrics=" + ",".join(parts)
 
 
+def _show_provision(config: SrtConfig) -> None:
+    """What `provision:` and `benchmark.provision` build, and where from the cache they run."""
+    from srtctl.core.provision import expected_prefix, get_provisioner
+
+    blocks = {"provision": config.provision, "benchmark.provision": config.benchmark.provision}
+    lines = []
+    for name, spec in blocks.items():
+        if spec is None:
+            continue
+        provisioner = get_provisioner(spec.kind)
+        prefix, state = expected_prefix(spec)
+        lines.append(f"{name}: {spec.kind} ({spec.policy}): {provisioner.summary(spec)}")
+        lines.append(f"  {prefix} ({state})" if prefix else f"  {state}")
+        if spec.binaries:
+            lines.append(f"  must provide: {', '.join(spec.binaries)}")
+        lines.extend(f"  NOTE: {note}" for note in provisioner.notes(spec))
+    if not lines:
+        return
+    if get_launcher().uses_container_images:
+        lines.append(f"Not used: launcher: {get_launcher().name} runs the container image")
+    console.print(Panel(Text("\n".join(lines)), title="Provisioned Environments", border_style="cyan"))
+
+
 def show_config_details(config: SrtConfig) -> None:
     """Display container mounts and environment variables for dry-run verification.
 
@@ -282,7 +306,10 @@ def show_config_details(config: SrtConfig) -> None:
     environment variables (global and backend per-mode) so users can verify their
     config is correct before submitting.
     """
-    console.print(f"Launcher: {get_launcher().name}")
+    launcher = get_launcher()
+    console.print(f"Launcher: {launcher.name}")
+    for line in launcher.describe():
+        console.print(line, crop=False, soft_wrap=True, markup=False)
     if config.output.spool_dir is None:
         console.print("Step logs: written into the log directory directly", crop=False)
     else:
@@ -587,6 +614,8 @@ def show_config_details(config: SrtConfig) -> None:
                 "[yellow]NOTE:[/] no host_setup.teardown configured — any node state set here "
                 "outlives this allocation and is inherited by the next job on these nodes."
             )
+
+    _show_provision(config)
 
     # --- Chaos fault injection (runs concurrently alongside the benchmark) ---
     if config.chaos.enabled:
@@ -1522,7 +1551,7 @@ def submit_with_orchestrator(
         try:
             job_id = launcher.submit(Path(script_path))
         except SrtFailure as e:
-            console.print(f"[bold red]❌ sbatch failed:[/] {e.cause.message if e.cause else e.message}")
+            console.print(f"[bold red]❌ Submission failed:[/] {e.cause.message if e.cause else e.message}")
             keep_script = True
             raise
         job_output_dir = output_base / job_id
@@ -2057,7 +2086,7 @@ def materialize_config_path(config_path: Path, overrides: Sequence[Any] = (), *,
             for entry in applied:
                 logger.info("Applied override: %s", entry)
             changed = True
-        if pin_sources and "source" in payload:
+        if pin_sources and ("source" in payload or "provision" in payload):
             from srtctl.core.source import pin_source_revs
 
             pinned = pin_source_revs(document)
@@ -2402,6 +2431,12 @@ def build_parser() -> argparse.ArgumentParser:
         )
     )
 
+    from srtctl.cli.env import add_commands as add_env_commands
+
+    add_env_commands(
+        subparsers.add_parser("env", help="List, inspect and delete the environments that provision: blocks built")
+    )
+
     def add_override_args(p):
         p.add_argument(
             "--set",
@@ -2488,6 +2523,15 @@ def build_parser() -> argparse.ArgumentParser:
             "NVMe like /scratch/models/...) and not on the node invoking srtctl. The "
             "framework itself will still fail loudly at runtime if a path is genuinely "
             "missing on the compute node."
+        ),
+    )
+
+    apply_parser.add_argument(
+        "--allow-shared-host",
+        action="store_true",
+        help=(
+            "launcher: host: start even though another host job is running on this machine "
+            "(the same as host_exclusive: false in srtslurm.yaml, for this run). Its ports must still be free."
         ),
     )
 
@@ -2760,9 +2804,14 @@ def main():
     """Run the CLI; on every exit path restore the console and reset the report to an inactive one."""
     global console, _report
     original_console = console
+    allow_shared = os.environ.get(ALLOW_SHARED_ENV)
     try:
         _run()
     finally:
+        if allow_shared is None:
+            os.environ.pop(ALLOW_SHARED_ENV, None)
+        else:
+            os.environ[ALLOW_SHARED_ENV] = allow_shared
         console = original_console
         _report = ApplyReport()
 
@@ -2783,6 +2832,14 @@ def _run():
         from srtctl.dsight.cli import run as run_dashboard
 
         raise SystemExit(run_dashboard(args))
+
+    if args.command == "env":
+        from srtctl.cli.env import run as run_env
+
+        raise SystemExit(run_env(args))
+
+    if getattr(args, "allow_shared_host", False):
+        os.environ[ALLOW_SHARED_ENV] = "1"  # the launcher, the job script and the orchestrator read it
 
     json_mode = bool(getattr(args, "json_output", False))
     render_dir: Path | None = getattr(args, "render_dir", None)

@@ -817,6 +817,13 @@ class ClusterConfig:
     # on a shared or partly faulty machine. Docker renumbers the listed devices from 0, so the per-worker
     # `CUDA_VISIBLE_DEVICES` masks the orchestrator computes stay valid.
     docker_gpus: str | None = None
+    # What a process under `launcher: host` inherits from this machine. `strict`: an allowlist of variables, the
+    # recipe's `provision:` environment first on a system-only PATH, and a private HOME, XDG directories and TMPDIR
+    # per run. `inherit`: the environment and PATH of the shell that ran `srtctl apply`.
+    host_isolation: Literal["inherit", "strict"] = "strict"
+    # Under `launcher: host`, refuse a job while another host job of yours is running on this machine.
+    # `srtctl apply --allow-shared-host` lifts it for one run.
+    host_exclusive: bool = True
 
     Schema: ClassVar[type[Schema]] = Schema
 
@@ -1564,6 +1571,81 @@ class PlacementConfig:
 
 
 @dataclass(frozen=True)
+class ArchiveAsset:
+    """One pinned archive of a ``release`` environment.
+
+    Attributes:
+        url: Where to download it: ``https://``, ``http://`` or ``file://``. Tar (gz, bz2, xz) and zip archives.
+        sha256: SHA-256 of the archive file. Checked before anything is extracted.
+    """
+
+    url: str
+    sha256: str
+
+    Schema: ClassVar[builtins.type[Schema]] = Schema
+
+    def __post_init__(self) -> None:
+        from srtctl.core.provision import check_archive
+
+        check_archive(self.url, self.sha256, where="provision.companions[]")
+
+
+@dataclass(frozen=True)
+class ProvisionConfig:
+    """The software environment ``launcher: host`` builds and runs a job's processes from.
+
+    An environment is cached by the hash of what this block pins, so a second job with the
+    same block starts at once and one with a changed block gets its own. See docs/cluster-config.md.
+
+    Attributes:
+        kind: How the environment is built: ``uv`` (a Python environment), ``release`` (a prebuilt archive)
+            or ``source`` (a git checkout and its build command). Each kind accepts only its own fields.
+        policy: ``cached`` keeps the environment under ``~/.cache/srtctl/envs`` for later jobs; ``ephemeral``
+            builds it in the job's scratch directory and deletes it with the job.
+        binaries: Commands the environment must provide in its ``bin/``. The job fails before it starts
+            anything when one is missing.
+        python: ``uv``: the Python version, e.g. ``3.12``.
+        packages: ``uv``: what to install: pinned requirements (``vllm==0.11.0``), wheel files on this machine,
+            or ``name @ git+https://...@<commit>``.
+        index_url: ``uv``: package index to use instead of PyPI.
+        extra_index_url: ``uv``: package index searched before ``index_url``.
+        url: ``release``: the archive to download (``https://``, ``http://`` or ``file://``; tar or zip).
+        sha256: ``release``: SHA-256 of that archive. Required, and checked before extraction.
+        companions: ``release``: more archives installed next to it, such as a CUDA runtime.
+        repo: ``source``: git repository to build.
+        rev: ``source``: immutable ref: a commit SHA, a tag, or ``refs/pull/<n>/head``. Branch names are rejected.
+        sha: ``source``: the commit ``rev`` resolved to. Filled in by ``srtctl apply`` at submit time.
+        patches: ``source``: patch files applied in order with ``git apply``. Relative paths start at the
+            srt-slurm checkout.
+        build_command: ``source``: shell command run in the checkout. It must install into ``$SRT_PREFIX``
+            (``bin/``, ``lib/``).
+    """
+
+    kind: str
+    policy: Literal["cached", "ephemeral"] = "cached"
+    binaries: list[str] = field(default_factory=list)
+    python: str | None = None
+    packages: list[str] = field(default_factory=list)
+    index_url: str | None = None
+    extra_index_url: str | None = None
+    url: str | None = None
+    sha256: str | None = None
+    companions: list[ArchiveAsset] = field(default_factory=list)
+    repo: str | None = None
+    rev: str | None = None
+    sha: str | None = None
+    patches: list[str] = field(default_factory=list)
+    build_command: str | None = None
+
+    Schema: ClassVar[builtins.type[Schema]] = Schema
+
+    def __post_init__(self) -> None:
+        from srtctl.core.provision import get_provisioner
+
+        get_provisioner(self.kind).check(self)
+
+
+@dataclass(frozen=True)
 class BenchmarkConfig:
     """Benchmark configuration."""
 
@@ -1647,6 +1729,8 @@ class BenchmarkConfig:
     command: str | None = None
     # Image the benchmark client runs in (custom, agentperf); unset uses `model.container`.
     container_image: str | None = None
+    # Software environment of the benchmark client under `launcher: host`; unset uses the recipe's `provision:`.
+    provision: ProvisionConfig | None = None
     # Extra environment variables for the benchmark client (custom, agentperf). A value of $SRT_FRONTEND_URLS
     # or ${SRT_FRONTEND_URLS} resolves to the discovered endpoint list and requires frontend.load_balancer: client.
     env: dict[str, str] = field(default_factory=dict)
@@ -3419,6 +3503,10 @@ class SrtConfig:
     # worker starts. Cluster-wide default lives in srtslurm.yaml as
     # default_host_setup; a recipe that sets this block replaces that default.
     host_setup: HostSetupConfig = field(default_factory=HostSetupConfig)
+
+    # Software environment of the engine, frontend and services under `launcher: host`, which
+    # has no container image to take them from. Other launchers use the image and ignore it.
+    provision: ProvisionConfig | None = None
 
     # Concurrent fault injection timeline (kill/freeze/rolling_restart) run
     # alongside the benchmark; recorded in `chaos_events.json`. See docs/chaos.md.

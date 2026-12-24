@@ -17,13 +17,21 @@ environment and the working directory to the host directories behind them. A hos
 directory whose path a shell would split (a space, a quote) is reached through a
 shell-safe symlink instead, since the rewritten path lands inside ``bash -c`` scripts.
 
-A container also keeps whatever a step installs (``pip install`` in a benchmark
-script, the Dynamo install, a setup script) out of the machine; on the host there is
-no such boundary. ``host_environment`` hands every process the ``PATH`` of the shell
-that ran ``srtctl apply`` instead of srtctl's own, and stops ``pip`` from installing
-into a Python that is not a virtualenv, and ``HostLauncher.validate`` turns away the
-steps that need the container: those that install into it, and bundled benchmark scripts
-that write to ``/logs`` themselves.
+The software comes from the recipe's ``provision:`` block (``core/provision.py``), and under
+``host_isolation: strict``, the default, a process sees that and the system's own directories,
+not the shell ``srtctl apply`` ran in (``core/isolation.py``). ``host_isolation: inherit``
+hands every process that shell's environment and ``PATH`` instead (``host_environment``).
+
+A container also ends with everything started in it and keeps whatever a step installs
+(``pip install`` in a benchmark script, the Dynamo install, a setup script) out of the
+machine. Here each process runs in a systemd scope of its own where there is a user manager
+(``_ScopedProcessGroup``), and in a process group otherwise. ``pip`` cannot install into a
+Python that is not a virtualenv, and ``HostLauncher.validate`` turns away the steps that need
+the container: those that install into it, and bundled benchmark scripts that write to
+``/logs`` themselves.
+
+Nothing reserves the machine either, so ``HostLauncher.begin_job`` takes a lease on it and
+refuses to start while something else listens on the job's ports (``core/host_lease.py``).
 """
 
 from __future__ import annotations
@@ -37,16 +45,37 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Mapping
+from dataclasses import replace
+from functools import cache
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from srtctl.core.launcher import LaunchSpec
-from srtctl.core.local import LocalLauncher
+from srtctl.core.host_lease import (
+    ALLOW_SHARED_ENV,
+    HostLease,
+    acquire_host_lease,
+    host_busy,
+    host_lease_holder,
+    ports_in_use,
+    require_free_ports,
+)
+from srtctl.core.isolation import (
+    LOGIN_PATH_ENV,
+    SYSTEM_CONFIG_FILES,
+    is_allowed,
+    isolated_environment,
+    make_private_home,
+    system_path,
+)
+from srtctl.core.launcher import JobClaim, LaunchSpec
+from srtctl.core.local import LocalLauncher, _ProcessGroup
+from srtctl.core.provision import ProvisionedEnv, library_path_variable, provision, write_job_provision
 
 if TYPE_CHECKING:
     from srtctl.core.runtime import RuntimeContext
-    from srtctl.core.schema import SrtConfig
+    from srtctl.core.schema import ProvisionConfig, SrtConfig
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +93,13 @@ HOST_VIRTUAL_ENV_ENV = "SRTCTL_HOST_VIRTUAL_ENV"
 _OWN_VENV_VARS = ("VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT")
 # Characters a shell takes literally in an unquoted word (shlex.quote leaves such a string alone).
 _SHELL_UNSAFE = re.compile(r"[^\w@%+=:,./-]", re.ASCII)
+_UNIT_UNSAFE = re.compile(r"[^\w.-]", re.ASCII)
+
+
+# A Unix socket path holds about 104 bytes, and engines put sockets named by a UUID in TMPDIR (vLLM's ZMQ IPC).
+_MAX_TMPDIR_LENGTH = 60
+# How long a port may stay held after the job's processes are gone before it counts as a survivor's.
+_PORT_RELEASE_SECONDS = 5.0
 
 
 def _real(path: str) -> str:
@@ -131,6 +167,86 @@ def _own_venv() -> str | None:
     return sys.prefix if sys.prefix != sys.base_prefix else None
 
 
+# How to reach the user's systemd manager. The scope's process does not get them unless its own environment has them.
+_BUS_VARIABLES = ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
+_SYSTEMCTL_TIMEOUT_SECONDS = 15
+
+
+# systemd-run before version 254 leaves `$x` in a command alone and does not know the option.
+_SCOPE_OPTIONS = (("--expand-environment=no",), ())
+# Succeeds only if the script reached the shell unexpanded, as every `bash -c` wrapper has to.
+_SCOPE_PROBE = ["sh", "-c", 'x=1; [ "${x}" = 1 ]']
+
+
+@cache
+def scope_options() -> tuple[str, ...] | None:
+    """The ``systemd-run`` options that run a process in a transient user scope; None where that fails. Asked once.
+
+    It fails in most containers and CI runners, over some ssh logins, and there is no systemd on macOS.
+    """
+    if not sys.platform.startswith("linux") or not (shutil.which("systemd-run") and shutil.which("systemctl")):
+        return None
+    for extra in _SCOPE_OPTIONS:
+        options = ("--user", "--scope", "--quiet", "--collect", *extra)
+        try:
+            probe = subprocess.run(
+                ["systemd-run", *options, "--", *_SCOPE_PROBE],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if probe.returncode == 0:
+            return options
+    return None
+
+
+def scope_command(options: tuple[str, ...], unit: str, cmd: list[str], env: Mapping[str, str]) -> list[str]:
+    """``cmd`` in the transient scope ``unit``; ``env`` is the environment ``cmd`` is meant to have.
+
+    ``systemd-run --scope`` creates the scope, moves itself into it and becomes ``cmd``, so the
+    process keeps its pid, process group, output and working directory.
+    """
+    hidden = [option for name in _BUS_VARIABLES if name not in env for option in ("-u", name)]
+    wrapped = ["/usr/bin/env", *hidden, *cmd] if hidden else cmd
+    return [shutil.which("systemd-run") or "systemd-run", *options, f"--unit={unit}", "--", *wrapped]
+
+
+def stop_scope(unit: str) -> None:
+    """End every process of ``unit``, sessions of their own included. A scope already empty is gone, not an error."""
+    # SIGKILL first: `stop` alone would send SIGTERM and wait up to 90 s. The step's own process had its SIGTERM.
+    for action in (["kill", "--signal=KILL"], ["stop"]):
+        try:
+            subprocess.run(
+                ["systemctl", "--user", *action, unit],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=_SYSTEMCTL_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            logger.warning("systemctl --user %s %s failed: %s", action[0], unit, exc)
+
+
+class _ScopedProcessGroup(_ProcessGroup):
+    """A ``_ProcessGroup`` inside a systemd scope, which a descendant cannot leave with ``setsid``."""
+
+    def __init__(
+        self, cmd: list[str], *, scope: tuple[str, ...], unit: str, env: Mapping[str, str], **options: Any
+    ) -> None:
+        self._unit = unit
+        bus = {name: os.environ[name] for name in _BUS_VARIABLES if name in os.environ}
+        super().__init__(scope_command(scope, unit, cmd, env), env={**bus, **env}, **options)
+
+    def _end_group(self) -> None:
+        first = not self._group_ended
+        super()._end_group()
+        if first:
+            stop_scope(self._unit)
+
+
 # A container path starts a value or follows one of these: whitespace, a quote, or shell/flag
 # punctuation (`--model=/model`, `PATH=/configs:$PATH`, `$(cat /logs/x)`, `curl -d @/logs/x`).
 _NOT_PATH_START = r"""[^\s"'`=:,;(\[{<>|&@]"""
@@ -170,14 +286,15 @@ class ContainerPaths:
 class HostLauncher(LocalLauncher):
     """One job on the current machine: every process runs on the host under ``bash``, without containers.
 
-    Commands find their binaries on the ``PATH`` of the shell that ran ``srtctl apply``
-    (see ``host_environment``), so the engine, the benchmark clients and anything
-    ``host_setup`` installs must be on this machine. Each worker's
+    A launch that would have run in a container gets the recipe's ``provision:`` environment;
+    ``host_isolation`` decides what else it sees. srtctl's own host commands (``host_setup``,
+    a service's git clone) get no provisioned environment, only the isolation. Each worker's
     ``CUDA_VISIBLE_DEVICES`` (set by the bash wrapper) still selects its GPUs.
     """
 
     name = "host"
     uses_container_images = False
+    claims_machine = True
 
     def __init__(self) -> None:
         super().__init__()
@@ -185,9 +302,143 @@ class HostLauncher(LocalLauncher):
         self._aliases: dict[str, Path] = {}
         self._missing_workdirs: set[str] = set()
         self._scratch_dir: Path | None = None
+        self._extra_tmp: Path | None = None
+        self._claim: JobClaim | None = None
+        # Ports to find free again once the job has stopped its processes.
+        self._ports_to_release: Mapping[int, str] = {}
+        self._lease: HostLease | None = None
+        # Provisioned environments by spec; a spec is a frozen dataclass of lists, so not hashable.
+        self._envs: list[tuple[ProvisionConfig, ProvisionedEnv]] = []
+        self._scope_count = 0
+
+    # -- the job -------------------------------------------------------------
+
+    @property
+    def isolated(self) -> bool:
+        """Whether processes are kept from the environment ``srtctl apply`` ran in (``host_isolation``)."""
+        from srtctl.core.config import get_srtslurm_setting
+
+        return get_srtslurm_setting("host_isolation", "strict") == "strict"
+
+    @staticmethod
+    def _exclusive() -> bool:
+        from srtctl.core.config import get_srtslurm_setting
+
+        return get_srtslurm_setting("host_exclusive", True) and os.environ.get(ALLOW_SHARED_ENV) != "1"
+
+    def describe(self) -> list[str]:
+        isolation = (
+            f"host_isolation: strict (allowlisted variables, private HOME and TMPDIR, PATH of provision: and "
+            f"{os.pathsep.join(system_path())})"
+            if self.isolated
+            else "host_isolation: inherit (environment and PATH of this shell)"
+        )
+        exclusive = "one host job at a time" if self._exclusive() else "shared with other host jobs"
+        return [isolation, f"This machine: {exclusive}"]
+
+    def submit(self, script_path: Path) -> str:
+        """Refuse before anything is staged when a job is running here; the job itself takes the lease."""
+        if self._exclusive() and (holder := host_lease_holder()) is not None:
+            raise host_busy(holder)
+        return super().submit(script_path)
+
+    def begin_job(self, claim: JobClaim) -> None:
+        """Take the machine, check the job's ports, and build the environments its processes run from."""
+        self._hook_exit()
+        if self._exclusive():
+            self._lease = acquire_host_lease(job_id=self.job_id() or "", recipe_name=claim.recipe_name, gpus=claim.gpus)
+        require_free_ports(claim.required_ports)
+        for port, owner in ports_in_use(claim.optional_ports).items():
+            logger.warning("Port %d, allocated for %s, is already in use on this machine", port, owner)
+        self._claim, self._ports_to_release = claim, claim.required_ports
+        if self.isolated:
+            self._warn_isolation(claim)
+        environments = {"server": claim.provision, "benchmark": claim.benchmark_provision}
+        manifests = {
+            role: {"prefix": str(env.prefix), **env.manifest}
+            for role, spec in environments.items()
+            if spec is not None and (env := self._provisioned(spec)) is not None
+        }
+        if manifests:
+            write_job_provision(claim.log_dir, manifests)
+
+    def _warn_isolation(self, claim: JobClaim) -> None:
+        for path in SYSTEM_CONFIG_FILES:
+            if path.exists():
+                logger.warning(
+                    "%s exists: the engine reads it whatever its environment and command line say, and "
+                    "host_isolation: strict cannot hide it. Move it away for a reproducible run",
+                    path,
+                )
+        dropped = sorted(name for name in os.environ if not is_allowed(name))
+        logger.info("host_isolation: strict keeps these variables of your shell from the job: %s", ", ".join(dropped))
+        if claim.provision is None:
+            logger.warning(
+                "The recipe has no provision: block, so processes find only what is in %s. An engine in a virtualenv "
+                "or elsewhere on your PATH needs provision:, or host_isolation: inherit in srtslurm.yaml",
+                os.pathsep.join(system_path()),
+            )
+
+    def end_job(self) -> None:
+        with self._lock:
+            envs, self._envs = self._envs, []
+            lease, self._lease = self._lease, None
+        for _, env in envs:
+            env.release()
+        if self._scratch_dir is not None:
+            # Environments with policy: ephemeral.
+            shutil.rmtree(self._scratch_dir / "envs", ignore_errors=True)
+        if lease is not None:
+            lease.release()
+
+    def stop_leftovers(self, grace: float = 10.0) -> None:
+        super().stop_leftovers(grace)
+        ports, self._ports_to_release = self._ports_to_release, {}
+        deadline = time.monotonic() + _PORT_RELEASE_SECONDS
+        while held := ports_in_use(ports):
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.2)
+        for port, owner in held.items():
+            logger.warning(
+                "Port %d (%s) is still in use after the job stopped its processes: one survived, and the next job "
+                "will be refused. Find it with `lsof -nP -iTCP:%d -sTCP:LISTEN`",
+                port,
+                owner,
+                port,
+            )
+
+    def _provisioned(self, spec: ProvisionConfig | None) -> ProvisionedEnv | None:
+        if spec is None:
+            return None
+        with self._lock:
+            for known, env in self._envs:
+                if known == spec:
+                    return env
+            self._hook_exit()
+            env = provision(spec, scratch=self.scratch_dir(), log_dir=self._claim.log_dir if self._claim else None)
+            self._envs.append((spec, env))
+            return env
+
+    # -- one launch ----------------------------------------------------------
+
+    def _start_group(self, cmd: list[str], spec: LaunchSpec, **options: Any) -> subprocess.Popen:
+        scope = scope_options()
+        if scope is None:
+            return super()._start_group(cmd, spec, **options)
+        with self._lock:
+            self._scope_count += 1
+            count = self._scope_count
+        # The count keeps a relaunched step's unit apart from the one before it.
+        name = f"srtctl-{self.job_id() or 'host'}-{spec.step_name or 'step'}"
+        unit = f"{_UNIT_UNSAFE.sub('_', name)[:200]}-{count}.scope"
+        return _ScopedProcessGroup(cmd, scope=scope, unit=unit, **options)
 
     def _at_exit(self) -> None:
         super()._at_exit()
+        self.end_job()
+        if self._extra_tmp is not None:
+            shutil.rmtree(self._extra_tmp, ignore_errors=True)
         if self._scratch_dir is not None:
             # After the processes that use it are gone; removes the aliases, never what they point at.
             shutil.rmtree(self._scratch_dir, ignore_errors=True)
@@ -210,6 +461,7 @@ class HostLauncher(LocalLauncher):
                     shutil.rmtree(path, ignore_errors=True)
                     raise ValueError(f"launcher: host found no shell-safe temporary directory (tried {path})")
                 self._scratch_dir = path
+                self._hook_exit()
             return self._scratch_dir
 
     def shell_safe_path(self, host: Path) -> Path:
@@ -241,14 +493,66 @@ class HostLauncher(LocalLauncher):
             self.shell_safe_path(Path(host)): container for host, container in (spec.container_mounts or {}).items()
         }
         paths = ContainerPaths(mounts)
+        provisioned = None
+        if spec.container_image:
+            job = self._claim.provision if self._claim else None
+            provisioned = self._provisioned(spec.provision or job)
+        libraries: dict[str, str] = {}
+        if provisioned is not None and provisioned.lib is not None:
+            name = library_path_variable()
+            other = (spec.env_to_set or {}).get(name) or (None if self.isolated else os.environ.get(name))
+            libraries = {name: os.pathsep.join(filter(None, (str(provisioned.lib), other)))}
+            # Exported by the bash wrapper too: macOS drops DYLD_* from what /bin/bash inherits.
+            spec = replace(spec, env_to_set={**(spec.env_to_set or {}), **libraries})
         cmd = [paths.to_host(part) for part in self.build_task_command(spec)]
         if not spec.use_bash_wrapper:
             # A missing binary then fails the process (exit 127, "not found" in its log), as in a
             # container or an srun step, instead of raising from Popen inside the orchestrator.
             cmd = ["bash", "-c", 'exec -- "$@"', "bash", *cmd]
-        env = host_environment(os.environ, _own_venv())
+        env = self._isolated_environment(spec, provisioned) if self.isolated else self._host_environment(provisioned)
+        env.update(libraries)
         env.update({key: paths.to_host(value) for key, value in (spec.srun_export_env or {}).items()})
         return cmd, env, self._working_directory(spec, paths)
+
+    @staticmethod
+    def _host_environment(provisioned: ProvisionedEnv | None) -> dict[str, str]:
+        """``host_isolation: inherit``: the environment of the shell, with ``provisioned`` in front."""
+        env = host_environment(os.environ, _own_venv())
+        if provisioned is not None:
+            env["PATH"] = os.pathsep.join(filter(None, (str(provisioned.bin), env.get("PATH"))))
+            env.pop("VIRTUAL_ENV", None)
+            if provisioned.is_virtualenv:
+                env["VIRTUAL_ENV"] = str(provisioned.prefix)
+        return env
+
+    def _isolated_environment(self, spec: LaunchSpec, provisioned: ProvisionedEnv | None) -> dict[str, str]:
+        """``host_isolation: strict``: the allowlist, a private home, and ``provisioned`` before the system's PATH."""
+        path = [str(provisioned.bin)] if provisioned is not None else []
+        path += system_path()
+        if not spec.container_image:
+            # srtctl's own probes run `python3`; its interpreter serves where the machine has none.
+            path += [str(Path(venv) / "bin") for venv in (_own_venv(),) if venv]
+        home, tmp = self._private_directories()
+        env = isolated_environment(os.environ, home=home, tmp=tmp, path=path, keep=spec.env_to_pass_through or ())
+        if provisioned is not None and provisioned.is_virtualenv:
+            env["VIRTUAL_ENV"] = str(provisioned.prefix)
+        if recipe_path := (spec.env_to_set or {}).get("PATH"):
+            env[LOGIN_PATH_ENV] = recipe_path
+        return env
+
+    def _private_directories(self) -> tuple[Path, Path]:
+        """The job's own HOME and TMPDIR, in its scratch directory; the latter elsewhere if its path is too long."""
+        with self._lock:
+            home = self.scratch_dir() / "home"
+            if not home.exists():
+                make_private_home(home)
+            tmp = self.scratch_dir() / "tmp"
+            if len(str(tmp)) > _MAX_TMPDIR_LENGTH:
+                if self._extra_tmp is None:
+                    self._extra_tmp = Path(tempfile.mkdtemp(prefix="srtctl-", dir="/tmp"))
+                return home, self._extra_tmp
+            tmp.mkdir(exist_ok=True)
+            return home, tmp
 
     def _working_directory(self, spec: LaunchSpec, paths: ContainerPaths) -> str | None:
         """The recipe's ``container-workdir`` on this host, or where ``spec`` starts without one.
@@ -287,7 +591,7 @@ class HostLauncher(LocalLauncher):
                 first = image not in self._ignored_images
                 self._ignored_images.add(image)
             if first:
-                logger.info("launcher: host ignores container image %s; commands run with this machine's PATH", image)
+                logger.info("launcher: host ignores container image %s; commands run on this machine", image)
         cmd, env, cwd = self.host_command(spec)
         return self._start(cmd, spec, env=env, cwd=cwd)
 
@@ -328,7 +632,8 @@ class HostLauncher(LocalLauncher):
                 "frontend.type: dynamo installs ai-dynamo into the worker's Python before it starts "
                 "(dynamo.install: true) and marks it done there; launcher: host has no container to "
                 "throw away, so that would change your own environment and a later job would skip its "
-                "install. Install ai-dynamo where your engine runs and set dynamo.install: false"
+                "install. Add ai-dynamo to provision.packages (or install it where your engine runs) and set "
+                "dynamo.install: false"
             )
         reporting = get_srtslurm_setting("reporting") or {}
         ai_analysis = reporting.get("ai_analysis") if isinstance(reporting, dict) else None

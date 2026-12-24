@@ -41,7 +41,7 @@ from srtctl.core.config import load_config
 from srtctl.core.event_log import EventLog
 from srtctl.core.failure_log import FailureLog
 from srtctl.core.health import wait_for_port
-from srtctl.core.launcher import get_launcher
+from srtctl.core.launcher import JobClaim, get_launcher
 from srtctl.core.lockfile import write_lockfile
 from srtctl.core.log_spool import LogSpool, live_path
 from srtctl.core.processes import (
@@ -56,12 +56,13 @@ from srtctl.core.slurm import resolve_container_name, start_srun_process
 from srtctl.core.status import JobStage, JobStatus, LogStreamer, StatusReporter, tachometer_outbox
 from srtctl.core.supervisor import WORKER_RESTARTS_FILENAME
 from srtctl.core.topology import Endpoint, NodePortAllocator, Process, allocate_endpoints_het
+from srtctl.frontends import FRONTEND_NONE, get_frontend
 from srtctl.logging_utils import setup_logging
 from srtctl.ports import (
     FRONTEND_PUBLIC_PORT,
     SIDECAR_GRPC_PORTS,
 )
-from srtctl.services.implicit import uses_discovery_plane
+from srtctl.services.implicit import effective_services, uses_discovery_plane
 
 logger = logging.getLogger(__name__)
 
@@ -836,6 +837,44 @@ class SweepOrchestrator(
         self.failures.flush_process_failures()
         self.failures.write(SrtFailure(FailureCode.TERMINATED, f"Received {sig}", subcode=sig))
 
+    def _job_claim(self) -> JobClaim:
+        """What this job takes from the one machine it runs on (``Launcher.begin_job``).
+
+        Required are the ports a leftover server on would be benchmarked in this job's place or
+        would keep it from becoming ready: the public endpoint, each worker's API, and what the
+        services it cannot run without are probed on.
+        """
+        required: dict[int, str] = {}
+        optional: dict[int, str] = {}
+        if self.config.frontend.type != FRONTEND_NONE:
+            topology = self._compute_frontend_topology()
+            required.update(dict.fromkeys(topology.frontend_ports, "frontend"))
+            required[topology.public_port] = "public endpoint"
+            frontend = get_frontend(self.config.frontend.type)
+            for process in self.backend_processes:
+                port = frontend.worker_endpoint_port(process, self.config, self.runtime)
+                if port is not None:
+                    required.setdefault(port, f"{process.endpoint_mode} worker {process.endpoint_index}")
+        for process in self.backend_processes:
+            for name, value in vars(process).items():
+                if name.endswith("_port") and value:
+                    optional.setdefault(value, f"{name} of {process.endpoint_mode} worker {process.endpoint_index}")
+        for entry in effective_services(self.config):
+            service = entry.service
+            if not service.external:
+                ports = required if service.effective_critical else optional
+                for port in self._readiness_ports(service):
+                    ports.setdefault(port, f"services[{service.name}]")
+        return JobClaim(
+            recipe_name=self.config.name,
+            log_dir=self.runtime.log_dir,
+            gpus=tuple(sorted({gpu for process in self.backend_processes for gpu in process.gpu_indices})),
+            required_ports=required,
+            optional_ports={port: owner for port, owner in optional.items() if port not in required},
+            provision=self.config.provision,
+            benchmark_provision=self.config.benchmark.provision,
+        )
+
     def run(self) -> int:
         """Run the complete sweep."""
         logger.info("Sweep Orchestrator")
@@ -887,10 +926,14 @@ class SweepOrchestrator(
 
             # Stage 0: Bare-host node setup (GPU clocks, kernel modules). Runs
             # before anything containerized so workers see the prepared node.
+            launcher = get_launcher()
             with self.events.stage(
                 EventStage.PREFLIGHT,
-                when=self._host_setup_has_work() or self._clock_sync_enabled(),
+                when=launcher.claims_machine or self._host_setup_has_work() or self._clock_sync_enabled(),
             ):
+                # First, so a job refused because the machine is busy changes nothing on it.
+                if launcher.claims_machine:
+                    launcher.begin_job(self._job_claim())
                 self._run_host_setup()
 
                 # Stage 0b: power runs compare clocks across nodes; refuse to spend
@@ -1089,6 +1132,10 @@ class SweepOrchestrator(
                 # push logs_url to the status API. Runs before report_completed so
                 # the final PUT can reassert the artifact pointer.
                 self.run_postprocess(exit_code, reporter=reporter, received_signal=registry.received_signal)
+                try:
+                    get_launcher().end_job()
+                except Exception:
+                    logger.exception("Releasing this machine failed; it is released when this process exits")
                 cleanup.exit_code = 1 if registry.received_signal else exit_code
             if log_streamer is not None:
                 log_streamer.stop()

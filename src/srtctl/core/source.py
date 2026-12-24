@@ -196,13 +196,17 @@ class DynamoSourceConfig:
         return self.sha or self.rev.strip()
 
 
+# Recipe blocks whose ``rev`` is pinned at submit time -> the key holding their repository.
+_PINNED_BLOCKS = {"source": "git", "provision": "repo"}
+
+
 def pin_source_revs(document: Any, *, resolve=None) -> list[str]:
-    """Resolve every unpinned ``source.rev`` in a raw recipe document to a ``sha``, in place.
+    """Resolve every unpinned ``source.rev`` or ``provision.rev`` in a raw recipe document to a ``sha``, in place.
 
     Walks the whole document (plain, sweep, and override-format files alike),
     so it works on the comment-preserving ``ruamel`` tree before any reader
     sees it. A ``source`` mapping is any dict under the key ``source`` with
-    ``git`` and ``rev`` and no ``sha``. A resolution failure is logged and left
+    ``git`` and ``rev`` and no ``sha``; a ``provision`` one names its repository ``repo``. A resolution failure is logged and left
     unpinned rather than blocking the submit; the install path then fetches
     the ref by name on the compute node.
 
@@ -214,9 +218,10 @@ def pin_source_revs(document: Any, *, resolve=None) -> list[str]:
     def walk(node: Any, path: tuple[Any, ...]) -> None:
         if isinstance(node, dict):
             for key, value in node.items():
-                if key == "source" and isinstance(value, dict) and value.get("git") and value.get("rev"):
+                url_key = _PINNED_BLOCKS.get(key)
+                if url_key and isinstance(value, dict) and value.get(url_key) and value.get("rev"):
                     if not value.get("sha"):
-                        git, rev = str(value["git"]), str(value["rev"])
+                        git, rev = str(value[url_key]), str(value["rev"])
                         dotted = ".".join(str(p) for p in (*path, key))
                         if is_commit_sha(rev):
                             continue

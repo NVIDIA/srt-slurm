@@ -264,6 +264,8 @@ the frontend URL in the sweep log, and keeps the service running until the job i
 time limit. It ignores the recipe's configured benchmark for that submission. Use `scancel <job-id>` to stop the
 service; srtctl then cleans up the processes it started.
 
+Under `launcher: host`, `apply` refuses to start while another `host` job of yours runs on the machine. `--allow-shared-host` starts anyway, for two jobs that use different GPUs and ports; see [Lease and ports](cluster-config.md#lease-and-ports).
+
 ### `srtctl dry-run`
 
 Preview what would be submitted without actually submitting.
@@ -524,6 +526,22 @@ to modify `PATH`. Both sides read the package list and venv path from
 `src/srtctl/benchmarks/scripts/sa-bench/deps.sh`, which keeps a baked image
 aligned with what the benchmark expects.
 
+### `srtctl env`
+
+The environments that recipes' [`provision:`](cluster-config.md#provisioned-environments) blocks built for `launcher: host`, cached under `~/.cache/srtctl/envs`.
+
+```bash
+srtctl env list                    # ID, kind, size, last use and contents, most recently used first
+srtctl env inspect 3f2a            # the manifest of one, as JSON; any unique prefix of an ID works
+srtctl env gc --dry-run            # what gc would delete
+srtctl env gc --unused-days 7      # delete those no job has used for 7 days (default: 30)
+srtctl env gc --all                # delete every one
+```
+
+`gc` also deletes what an interrupted build left behind. It keeps an environment that a running job uses or builds and says so, with `--all` too.
+
+Every argument: [CLI Reference](cli-reference.md#srtctl-env).
+
 ### `srtctl status-server`
 
 Run the native status collector. Point `reporting.status.endpoint` in `srtslurm.yaml` or a recipe at it and every `srtctl apply` shows up as a job row with an ordered event feed (`submitted`, `starting`, `workers`, `frontend`, `benchmark`, then `completed` or `failed`, each with its stage and message). Jobs and events persist in one SQLite file and the process prints one line per transition. The endpoints are in [Status API](status-api-spec.md).
@@ -605,7 +623,7 @@ In failure records, values that were not observed are omitted, never `null`.
 | `recipe_invalid` | The recipe is not valid YAML or fails validation, or cannot run under the selected launcher. |
 | `recipe_schema_unsupported` | The recipe declares a schema this srtctl does not load. |
 | `setup_incomplete` | The srtctl installation is missing required binaries. |
-| `preflight_failed` | Pre-submit checks of model, container or telemetry paths failed. |
+| `preflight_failed` | Pre-submit checks of model, container or telemetry paths failed; or, with `subcode` `HOST_BUSY`, another `launcher: host` job is running on this machine. |
 | `sbatch_rejected` | `sbatch` refused the job; `subcode` names the Slurm error when recognised. |
 | `submission_failed` | Submission failed for another reason, including `sbatch` exiting 0 without printing a job ID. Slurm may still have queued that job; `cause.message` holds what `sbatch` printed. |
 | `job_preparation_failed` | The job was accepted but preparing its output directory failed. |

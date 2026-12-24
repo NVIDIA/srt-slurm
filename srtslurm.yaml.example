@@ -105,6 +105,12 @@ default_time_limit: "04:00:00"
 # launcher: docker
 # docker_args: ["--user", "1000:1000"]
 # docker_gpus: "device=2,3,4,5"   # `--gpus` for every container; default: all
+# With `launcher: host`: `strict` (default) gives processes an allowlisted environment, a private
+# HOME and only the recipe's `provision:` and system directories on PATH; `inherit` gives them
+# the environment and PATH of your shell.
+# host_isolation: inherit
+# Allow a second host job on this machine while one is running (default: true refuses it).
+# host_exclusive: false
 
 # SLURM directive compatibility
 # Set to false if your cluster doesn't support --gpus-per-node
