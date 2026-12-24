@@ -479,13 +479,13 @@ def preflight_config_variants(
     variants = (
         generate_override_configs(raw_config, selector=selector) if "base" in raw_config else [("base", raw_config)]
     )
-    from srtctl.core.schema import SrtConfig
+    from srtctl.core.schema import SrtConfig, cached_schema
 
     results: list[PreflightResult] = []
     for suffix, variant in variants:
         try:
             resolved = resolve_config_with_defaults(variant, active_cluster_config)
-            SrtConfig.Schema().load(resolved)
+            cached_schema(SrtConfig.Schema).load(resolved)
         except (TypeError, ValueError, MarshmallowValidationError) as exc:
             # A pre-2.0 layout, a malformed block, or any rule the schema enforces is a
             # finding for this variant, not a crash of the whole preflight.

@@ -24,7 +24,7 @@ import signal
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import field
 from enum import Enum
-from functools import cached_property
+from functools import cache, cached_property
 from pathlib import Path, PurePosixPath
 from typing import (
     TYPE_CHECKING,
@@ -36,7 +36,6 @@ from typing import (
     get_args,
 )
 
-import yaml
 from marshmallow import Schema, ValidationError, fields, validate
 from marshmallow_dataclass import dataclass
 
@@ -77,8 +76,10 @@ from srtctl.core.power.contract import (
 from srtctl.core.power.mapping import DCGM_POWER_MAPPING, PowerMetricMapping
 from srtctl.core.roles import COLOCATE, PER_ROLE_ENGINE_KEYS, ROLE_NAMES, ROLE_TO_MODE
 from srtctl.core.source import DynamoSourceConfig, is_commit_sha
+from srtctl.core.yaml_io import yaml_load
 from srtctl.ports import DYNAMO_SIDECAR_GRPC_PORT
 from srtctl.services.config import ServiceConfig
+from srtctl.version import CURRENT_SCHEMA_VERSION, SUPPORTED_SCHEMA_VERSIONS
 
 if TYPE_CHECKING:
     from srtctl.core.topology import Endpoint, NodePortAllocator, Process
@@ -849,6 +850,25 @@ class ProfilingType(str, Enum):
 # ============================================================================
 
 
+@cache
+def cached_schema(schema_type: type[Schema]) -> Schema:
+    """Reuse default schemas internally. Callers needing custom options still construct their own."""
+    return schema_type()
+
+
+# backend.type value -> dataclass. Order is the documentation order.
+BACKEND_TYPES: tuple[tuple[str, type], ...] = (
+    ("atom", AtomBackend),
+    ("sglang", SGLangBackend),
+    ("tilert", TileRTBackend),
+    ("tokenspeed", TokenSpeedBackend),
+    ("trtllm", TRTLLMBackend),
+    ("vllm", VLLMBackend),
+    ("mocker", MockerBackend),
+)
+_BACKENDS = dict(BACKEND_TYPES)
+
+
 class BackendConfigField(fields.Field):
     """Marshmallow field for the polymorphic engine: a type string or a mapping with ``type``.
 
@@ -875,16 +895,7 @@ class BackendConfigField(fields.Field):
         if value is None:
             return SGLangBackend()
 
-        if isinstance(
-            value,
-            AtomBackend
-            | SGLangBackend
-            | TileRTBackend
-            | TokenSpeedBackend
-            | TRTLLMBackend
-            | VLLMBackend
-            | MockerBackend,
-        ):
+        if isinstance(value, BackendConfig):
             return value
 
         if isinstance(value, str):
@@ -903,54 +914,18 @@ class BackendConfigField(fields.Field):
 
         backend_type = value.get("type", "sglang")
 
-        if backend_type == "atom":
-            return AtomBackend.Schema().load(value)
-        elif backend_type == "tilert":
-            return TileRTBackend.Schema().load(value)
-        elif backend_type == "tokenspeed":
-            return TokenSpeedBackend.Schema().load(value)
-        elif backend_type == "sglang":
-            schema = SGLangBackend.Schema()
-            return schema.load(value)
-        elif backend_type == "trtllm":
-            schema = TRTLLMBackend.Schema()
-            return schema.load(value)
-        elif backend_type == "vllm":
-            schema = VLLMBackend.Schema()
-            return schema.load(value)
-        elif backend_type == "mocker":
-            schema = MockerBackend.Schema()
-            return schema.load(value)
-        else:
-            raise ValidationError(
-                f"Unknown engine type: {backend_type!r}. Supported types: atom, sglang, tilert, tokenspeed, trtllm, vllm, mocker"
-            )
+        backend = _BACKENDS.get(backend_type) if isinstance(backend_type, str) else None
+        if backend is None:
+            raise ValidationError(f"Unknown engine type: {backend_type!r}. Supported types: {', '.join(_BACKENDS)}")
+        return cached_schema(backend.Schema).load(value)
 
     def _serialize(self, value: Any | None, attr: str | None, obj: Any, **kwargs) -> Any:
         """Serialize the engine to a dict; the bound ``roles`` are left out (the recipe's ``roles:`` carries them)."""
         if value is None:
             return None
-        dumped = self._dump(value)
+        dumped = cached_schema(type(value).Schema).dump(value) if isinstance(value, BackendConfig) else value
         dumped.pop("roles", None)
         return dumped
-
-    @staticmethod
-    def _dump(value: Any) -> dict[str, Any]:
-        if isinstance(value, AtomBackend):
-            return AtomBackend.Schema().dump(value)
-        if isinstance(value, TileRTBackend):
-            return TileRTBackend.Schema().dump(value)
-        if isinstance(value, TokenSpeedBackend):
-            return TokenSpeedBackend.Schema().dump(value)
-        if isinstance(value, SGLangBackend):
-            return SGLangBackend.Schema().dump(value)
-        if isinstance(value, TRTLLMBackend):
-            return TRTLLMBackend.Schema().dump(value)
-        if isinstance(value, VLLMBackend):
-            return VLLMBackend.Schema().dump(value)
-        if isinstance(value, MockerBackend):
-            return MockerBackend.Schema().dump(value)
-        return value
 
 
 class SweepConfigField(fields.Field):
@@ -1182,10 +1157,10 @@ class RestartPolicyField(fields.Field):
             value = {"policy": value}
         if not isinstance(value, dict):
             raise ValidationError("restart must be a policy name or a mapping")
-        return RestartPolicy.Schema().load(value)
+        return cached_schema(RestartPolicy.Schema).load(value)
 
     def _serialize(self, value: Any, attr: str | None, obj: Any, **kwargs: Any) -> dict[str, Any]:
-        return RestartPolicy.Schema().dump(value)
+        return cached_schema(RestartPolicy.Schema).dump(value)
 
 
 @dataclass(frozen=True)
@@ -3318,15 +3293,8 @@ class HealthCheckConfig:
 # Main Configuration Dataclass
 # ============================================================================
 
-# Recipe schema versions. Version 2 is the 2.0 layout and the only one the
-# loader accepts; a recipe without a top-level `schema:` key is the pre-2.0
-# layout (version 1) and is rejected by `srtctl.core.config.require_current_schema`.
-# `srtctl migrate` still reads version 1 and rewrites it to the current one.
-CURRENT_SCHEMA_VERSION = 2
-
 # Service kinds that form the discovery plane and share the infra node.
 INFRA_SERVICE_TYPES: tuple[str, ...] = ("etcd", "nats")
-SUPPORTED_SCHEMA_VERSIONS: tuple[int, ...] = (CURRENT_SCHEMA_VERSION,)
 
 
 @dataclass(frozen=True)
@@ -5075,10 +5043,10 @@ class SrtConfig:
         from srtctl.core.config import expand_engine_config_defaults, resolve_config_with_defaults
 
         with open(yaml_path) as f:
-            data = yaml.safe_load(f)
+            data = yaml_load(f)
         resolved = resolve_config_with_defaults(data, None)
         expand_engine_config_defaults(resolved)
-        schema = cls.Schema()
+        schema = cached_schema(cls.Schema)
         return schema.load(resolved)
 
     @property

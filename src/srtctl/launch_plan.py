@@ -37,6 +37,8 @@ from unittest.mock import patch
 
 import yaml
 
+from srtctl.core.yaml_io import SafeDumper
+
 if TYPE_CHECKING:
     from srtctl.cli.do_sweep import SweepOrchestrator
     from srtctl.core.topology import Process
@@ -598,14 +600,14 @@ def build_launch_plan(recording: Recording, *, srtctl_version: str) -> dict[str,
 # ---------------------------------------------------------------------------
 
 
-class _PlanDumper(yaml.SafeDumper):
+class _PlanDumper(SafeDumper):
     """Safe YAML with multi-line strings (scripts) as literal blocks and no anchors (each entry stands alone)."""
 
     def ignore_aliases(self, data: Any) -> bool:
         return True
 
 
-def _represent_str(dumper: yaml.SafeDumper, data: str) -> yaml.ScalarNode:
+def _represent_str(dumper: _PlanDumper, data: str) -> yaml.ScalarNode:
     style = "|" if "\n" in data else None
     return dumper.represent_scalar("tag:yaml.org,2002:str", data, style=style)
 
@@ -620,7 +622,7 @@ def dump_launch_plan(plan: Mapping[str, Any]) -> str:
         Dumper=_PlanDumper,
         sort_keys=False,
         default_flow_style=False,
-        width=float("inf"),
+        width=2**31 - 1,  # libyaml accepts a signed C int, not infinity.
         allow_unicode=True,
     )
 

@@ -13,6 +13,7 @@ import yaml
 
 from srtctl.cli.submit import submit_single
 from srtctl.core.git_state import GIT_STATE_FILENAME, GitSnapshotSource, write_git_state_snapshot
+from srtctl.core.lockfile import collect_slurm_context
 
 
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -28,6 +29,23 @@ def _init_repo(path: Path) -> Path:
     _git(path, "add", "tracked.txt")
     _git(path, "commit", "-m", "base commit")
     return path
+
+
+def test_lockfile_looks_up_head_once_per_job(tmp_path: Path, monkeypatch) -> None:
+    repo = _init_repo(tmp_path / "repo")
+    expected = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    monkeypatch.setenv("SRTCTL_ROOT", str(repo))
+    monkeypatch.setenv("SLURM_JOB_ID", "123")
+    with patch("srtctl.core.git_state.subprocess.run", wraps=subprocess.run) as run:
+        assert collect_slurm_context()["srtctl_commit"] == expected
+        assert collect_slurm_context()["srtctl_commit"] == expected
+        run.assert_called_once()
+        monkeypatch.setenv("SLURM_JOB_ID", "456")
+        assert collect_slurm_context()["srtctl_commit"] == expected
+        assert run.call_count == 2
+
+    monkeypatch.setenv("SRTCTL_ROOT", str(tmp_path))
+    assert "srtctl_commit" not in collect_slurm_context()
 
 
 def _dirty_repo(path: Path) -> None:

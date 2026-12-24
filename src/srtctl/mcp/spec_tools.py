@@ -12,7 +12,7 @@ from srtctl.core.config import (
     generate_override_configs,
     resolve_config_with_defaults,
 )
-from srtctl.core.schema import SrtConfig
+from srtctl.core.schema import SrtConfig, cached_schema
 from srtctl.core.schema_docs import (
     BACKEND_TYPES,
     authoring_rows,
@@ -145,7 +145,7 @@ def validate_config(
     raw = _load_raw_config(config=config, config_yaml=config_yaml)
     cluster_config = None
     context = _cluster_context()
-    schema = SrtConfig.Schema()
+    schema = cached_schema(SrtConfig.Schema)
 
     variants: list[tuple[str, dict[str, Any]]] = generate_override_configs(raw) if "base" in raw else [("base", raw)]
 

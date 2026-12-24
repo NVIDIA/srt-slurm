@@ -86,11 +86,11 @@ def generate_sweep_configs(sweep_config: dict) -> list[tuple[dict, dict]]:
         require_current_schema,
         resolve_config_with_defaults,
     )
-    from srtctl.core.schema import SrtConfig
+    from srtctl.core.schema import SrtConfig, cached_schema
 
     require_current_schema(sweep_config)
     cluster_config = load_cluster_config()
-    schema = SrtConfig.Schema()
+    schema = cached_schema(SrtConfig.Schema)
 
     # Extract sweep parameters
     sweep_params = sweep_config["sweep"]

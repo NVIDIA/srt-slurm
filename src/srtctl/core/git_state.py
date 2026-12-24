@@ -67,12 +67,12 @@ def _find_git_root(path: Path) -> Path | None:
 
 def head_commit(path: Path) -> tuple[Path, str] | None:
     """Git root containing ``path`` and its HEAD commit, when available."""
-    root = _find_git_root(path)
-    if root is None:
+    candidate = path if path.is_dir() else path.parent
+    result = _run_git(candidate, ["rev-parse", "--show-toplevel", "HEAD"], check=True)
+    if result is None:
         return None
-    result = _run_git(root, ["rev-parse", "HEAD"], check=True)
-    commit = result.stdout.strip() if result else ""
-    return (root, commit) if commit else None
+    root, _, commit = result.stdout.rstrip().rpartition("\n")
+    return (Path(root).resolve(), commit) if root and commit else None
 
 
 def _split_mount(mount_spec: str) -> tuple[str, str] | None:
