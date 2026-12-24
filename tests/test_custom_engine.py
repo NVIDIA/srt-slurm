@@ -16,7 +16,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -31,8 +31,10 @@ from srtctl.backends import CustomBackend
 from srtctl.cli.do_sweep import SweepOrchestrator
 from srtctl.cli.submit import show_config_details
 from srtctl.core.config import resolve_config_with_defaults
-from srtctl.core.health import wait_for_model
+from srtctl.core.health import WorkerHealthResult, wait_for_model
 from srtctl.core.launcher import LaunchSpec, SlurmLauncher
+from srtctl.core.readiness import ReadinessWait, probe_command
+from srtctl.core.runtime import preview_worker_model_arg, resolve_model_path
 from srtctl.core.schema import CustomReadinessConfig, SrtConfig
 from srtctl.core.topology import Process
 from srtctl.frontends import CustomFrontend, get_frontend
@@ -196,6 +198,28 @@ def test_a_local_model_is_named_by_the_path_the_worker_sees(tmp_path: Path) -> N
     assert env["SRT_MODEL_NAME"] == "My-Model"
 
 
+@pytest.mark.parametrize("source", ["hf", "local", "hf-cache", "staged"])
+def test_dry_run_previews_the_environment_the_worker_gets(source: str, tmp_path: Path) -> None:
+    model: dict[str, Any] = {}
+    if source != "hf":
+        path = tmp_path / ("models--org--m/snapshots/abc" if source == "hf-cache" else "My-Model")
+        path.mkdir(parents=True)
+        if source == "hf-cache":
+            (tmp_path / "models--org--m" / "blobs").mkdir()
+        model["path"] = str(path)
+    if source == "staged":
+        model["stage_dir"] = str(tmp_path / "nvme" / "stage")
+    recipe = _recipe(model=model)
+    config = _load(recipe)
+    preview = config.backend.preview_launch_environment(
+        config, preview_worker_model_arg(config.model, *resolve_model_path(config.model.path))
+    )
+    _, calls, _ = _mock_run(recipe, tmp_path)
+    env = next(call for call in _worker_calls(calls) if "SRT_PORT" in call["env_to_set"])["env_to_set"]
+    assert preview.pop("SRT_GPUS") == "<assigned GPUs>"
+    assert preview == {key: env[key] for key in env if key.startswith("SRT_") and key != "SRT_GPUS"}
+
+
 @pytest.mark.parametrize("command", ['echo "$SRT_PORT"', ["echo", "$SRT_PORT", "a b", '{"x": [1]}']])
 def test_a_string_expands_variables_and_a_list_does_not(command: str | list[str], tmp_path: Path) -> None:
     """Through the same bash wrapper an srun step runs."""
@@ -304,6 +328,7 @@ class FakeServer(ThreadingHTTPServer):
     def __init__(self) -> None:
         super().__init__(("127.0.0.1", 0), _Handler)
         self.models: list[str] | None = ["served"]
+        self.accepted: set[str] | None = None  # model names a completion may use; None accepts any
         self.failing_completions = 0
         self.completion_delay = 0.0
         self.requests: list[tuple[str, dict[str, Any] | None]] = []
@@ -341,7 +366,9 @@ class _Handler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.requests.append((self.path, body))
         time.sleep(self.server.completion_delay)
-        if len(self.server.completions) <= self.server.failing_completions:
+        if self.server.accepted is not None and body["model"] not in self.server.accepted:
+            self._reply(404, {"error": "model not found"})
+        elif len(self.server.completions) <= self.server.failing_completions:
             self._reply(503, {"error": "loading weights"})
         else:
             self._reply(200, {"choices": [{"message": {"content": "x"}}]})
@@ -375,29 +402,51 @@ def _wait(
     log_dir: Path,
     *,
     stop_event: threading.Event | None = None,
+    abort_when: Callable[[], str | None] | None = None,
+    poll_interval: float = 0.02,
     timeout: float = 5.0,
+    after_probe: Callable[[], None] = lambda: None,
 ) -> bool:
-    """``wait_for_model`` with the probe the benchmark stage would hand it."""
+    """``wait_for_model`` with the probe the benchmark stage would hand it; ``after_probe`` runs as each one ends."""
     runtime: Any = SimpleNamespace(log_dir=log_dir)
-    probe = get_frontend("custom").readiness_probe(config, runtime, [_worker()], stop_event)
+    recipe_probe = get_frontend("custom").readiness_probe(config, runtime, [_worker()])
+    assert recipe_probe is not None
+
+    def probe(host: str, port: int, wait: ReadinessWait) -> WorkerHealthResult:
+        result = recipe_probe(host, port, wait)
+        after_probe()
+        return result
+
     return wait_for_model(
         "127.0.0.1",
         port,
-        poll_interval=0.02,
+        poll_interval=poll_interval,
         timeout=timeout,
         frontend_type="custom",
         config=config,
         stop_event=stop_event,
+        abort_when=abort_when,
         probe=probe,
     )
 
 
-def _wait_aborts(config: SrtConfig, port: int, log_dir: Path) -> float:
-    """Set ``stop_event`` 0.3 s into a wait that cannot succeed; seconds until the wait returned False."""
-    stop_event = threading.Event()
-    threading.Timer(0.3, stop_event.set).start()
+def _wait_aborts(
+    config: SrtConfig, port: int, log_dir: Path, *, poll_interval: float = 0.02, worker_exits: bool = False
+) -> float:
+    """End the run, or only its worker, 0.3 s into a wait that cannot succeed; seconds until the wait returned False."""
+    ended = threading.Event()
+    threading.Timer(0.3, ended.set).start()
     started = time.monotonic()
-    assert _wait(config, port, log_dir, stop_event=stop_event, timeout=30) is False
+    ready = _wait(
+        config,
+        port,
+        log_dir,
+        stop_event=None if worker_exits else ended,
+        abort_when=(lambda: "agg_0 exited with code 0" if ended.is_set() else None) if worker_exits else None,
+        poll_interval=poll_interval,
+        timeout=30,
+    )
+    assert ready is False
     return time.monotonic() - started
 
 
@@ -409,7 +458,7 @@ def test_openai_waits_for_a_generated_token_not_for_health(
     assert _wait(_load(_recipe(readiness=readiness)), server.port, tmp_path)
     assert len(server.completions) == 3
     assert server.completions[-1]["max_tokens"] == 1
-    assert server.completions[-1]["model"] == "served"
+    assert server.completions[-1]["model"] == "Qwen3-0.6B"
 
 
 def test_openai_without_smoke_prompt_sends_no_completion(server: FakeServer, tmp_path: Path) -> None:
@@ -429,12 +478,12 @@ def test_openai_is_not_ready_until_a_model_is_listed(
 @pytest.mark.parametrize(
     ("listed", "served_model_name", "requested"),
     [
-        (["other", "Qwen3-0.6B"], None, "Qwen3-0.6B"),  # the name benchmark clients send, when it is listed
-        (["first", "second"], None, "first"),
-        (["first"], "alias", "alias"),  # an explicit name is what clients send, listed or not
+        (["other", "Qwen3-0.6B"], None, "Qwen3-0.6B"),
+        (["first", "second"], None, "Qwen3-0.6B"),
+        (["first"], "alias", "alias"),
     ],
 )
-def test_smoke_prompt_model(
+def test_smoke_prompt_uses_the_name_benchmark_clients_send(
     server: FakeServer, tmp_path: Path, listed: list[str], served_model_name: str | None, requested: str
 ) -> None:
     server.models = listed
@@ -443,9 +492,58 @@ def test_smoke_prompt_model(
     assert server.completions[-1]["model"] == requested
 
 
-def test_a_name_the_server_does_not_list_is_reported(server: FakeServer, tmp_path: Path, caplog) -> None:
+def _engine(served_model_name: str | None) -> dict[str, Any]:
+    return {"type": "custom", "command": "serve", "served_model_name": served_model_name}
+
+
+@pytest.mark.parametrize("served_model_name", [None, "wanted"])
+def test_a_server_that_only_serves_an_unrelated_model_is_not_ready(
+    server: FakeServer, tmp_path: Path, caplog, served_model_name: str | None
+) -> None:
+    server.models, server.accepted = ["cached", "other"], {"cached", "other"}
+    config = _load(_recipe(engine=_engine(served_model_name)))
+    assert not _wait(config, server.port, tmp_path, timeout=0.5)
+    assert len(server.completions) > 1
+    assert {body["model"] for body in server.completions} == {config.served_model_name}
+    assert caplog.text.count("set engine.served_model_name") == 1, "once per wait, not per poll"
+
+
+def test_an_unrelated_model_does_not_hide_the_one_still_being_pulled(server: FakeServer, tmp_path: Path) -> None:
+    server.models, server.accepted = ["cached"], {"cached"}
+    threading.Timer(0.3, lambda: server.accepted.add("wanted")).start()
+    assert _wait(_load(_recipe(engine=_engine("wanted"))), server.port, tmp_path)
+    assert server.completions[-1]["model"] == "wanted"
+
+
+def test_a_server_still_loading_is_not_blamed_on_the_model_name(server: FakeServer, tmp_path: Path, caplog) -> None:
+    server.failing_completions = 2
     assert _wait(_load(_recipe()), server.port, tmp_path)
-    assert "set engine.served_model_name" in caplog.text
+    assert "engine.served_model_name" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("listed", "served_model_name", "ready", "warnings"),
+    [
+        (["cached", "wanted"], "wanted", True, 0),
+        (["cached"], "wanted", False, 1),  # an explicit name must be listed
+        (["cached"], None, True, 1),  # the name derived from model.path is a guess
+        (["cached", "Qwen3-0.6B"], None, True, 0),
+    ],
+)
+def test_without_a_smoke_prompt_an_explicit_name_must_be_listed(
+    server: FakeServer,
+    tmp_path: Path,
+    caplog,
+    listed: list[str],
+    served_model_name: str | None,
+    ready: bool,
+    warnings: int,
+) -> None:
+    server.models = listed
+    recipe = _recipe(engine=_engine(served_model_name), readiness={"openai": True, "smoke_prompt": False})
+    assert _wait(_load(recipe), server.port, tmp_path, timeout=5 if ready else 0.5) is ready
+    assert caplog.text.count("set engine.served_model_name") == warnings
+    assert server.completions == []
 
 
 def test_a_slow_first_token_is_awaited_not_retried(server: FakeServer, tmp_path: Path) -> None:
@@ -529,12 +627,86 @@ def test_a_failing_or_missing_probe_command_says_why(tmp_path: Path) -> None:
     assert "could not start" in message(["/no/such/probe"])
 
 
-def test_stop_event_kills_a_probe_command_in_flight(tmp_path: Path) -> None:
+@pytest.mark.parametrize("worker_exits", [False, True])
+def test_a_probe_command_in_flight_is_killed_when_the_run_or_the_worker_ends(
+    tmp_path: Path, worker_exits: bool
+) -> None:
     config = _load(_recipe(readiness={"command": "echo $$ > pid; sleep 30 & wait"}))
-    assert _wait_aborts(config, 1, tmp_path) < 2
+    assert _wait_aborts(config, 1, tmp_path, poll_interval=3, worker_exits=worker_exits) < 1
     pid = int((tmp_path / "pid").read_text())
     with pytest.raises(ProcessLookupError):
         os.killpg(pid, 0)
+
+
+@pytest.mark.parametrize("worker_exits", [False, True])
+def test_the_pause_between_polls_ends_with_the_run_or_the_worker(tmp_path: Path, worker_exits: bool) -> None:
+    config = _load(_recipe(readiness={"command": "exit 1"}))
+    assert _wait_aborts(config, 1, tmp_path, poll_interval=10, worker_exits=worker_exits) < 1
+
+
+@pytest.mark.parametrize("worker_exits", [False, True])
+def test_a_probe_that_succeeds_as_the_run_or_the_worker_ends_does_not_count(tmp_path: Path, worker_exits: bool) -> None:
+    ended = threading.Event()
+    config = _load(_recipe(readiness={"command": "touch probed; exit 0"}))
+    ready = _wait(
+        config,
+        1,
+        tmp_path,
+        stop_event=None if worker_exits else ended,
+        abort_when=(lambda: "agg_0 exited with code 0" if ended.is_set() else None) if worker_exits else None,
+        after_probe=ended.set,
+    )
+    assert ready is False
+    assert (tmp_path / "probed").exists()
+
+
+def test_a_probe_that_succeeds_after_the_deadline_does_not_count(tmp_path: Path) -> None:
+    config = _load(_recipe(readiness={"command": "exit 0"}))
+    assert _wait(config, 1, tmp_path, timeout=0.5)
+    assert not _wait(config, 1, tmp_path, timeout=0.5, after_probe=lambda: time.sleep(0.6))
+
+
+def test_a_probe_command_is_bound_by_the_health_check_budget(tmp_path: Path) -> None:
+    recipe = _recipe(
+        readiness={"command": "sleep 1.3; exit 0"}, health_check={"max_attempts": 1, "interval_seconds": 1}
+    )
+    _, _, orchestrator = _mock_run(recipe, tmp_path)
+    registry: Any = SimpleNamespace(early_exits=list)
+    started = time.monotonic()
+    assert orchestrator._wait_for_service_ready(threading.Event(), registry) is False
+    assert 0.9 < time.monotonic() - started < 1.3
+
+
+@pytest.mark.parametrize("readiness", [{"http": "/health"}, {"openai": True}])
+def test_a_server_that_never_answers_is_bound_by_the_health_check_budget(
+    tmp_path: Path, readiness: dict[str, Any]
+) -> None:
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        started = time.monotonic()
+        assert not _wait(_load(_recipe(readiness=readiness)), listener.getsockname()[1], tmp_path, timeout=0.5)
+        assert time.monotonic() - started < 1
+
+
+def test_the_smoke_prompt_gets_only_what_is_left_of_the_budget(server: FakeServer, tmp_path: Path) -> None:
+    server.completion_delay = 3
+    started = time.monotonic()
+    assert not _wait(_load(_recipe()), server.port, tmp_path, timeout=0.5)
+    assert time.monotonic() - started < 1
+    assert len(server.completions) == 1
+
+
+@pytest.mark.parametrize(("then", "ready"), [("sleep 30", False), ("exit 0", True)])
+def test_a_detached_child_holding_stdout_does_not_hold_up_the_probe(tmp_path: Path, then: str, ready: bool) -> None:
+    """In its own session the child survives the kill of the command's process group and keeps its output open."""
+    detach = "import subprocess; subprocess.Popen(['sleep', '5'], start_new_session=True)"
+    script = f"{shlex.quote(sys.executable)} -c {shlex.quote(detach)}; echo detached > started; {then}"
+    started = time.monotonic()
+    result, _ = probe_command(["bash", "-c", script], {}, ReadinessWait(30), cwd=tmp_path, timeout=1.5)
+    assert time.monotonic() - started < 3
+    assert result is ready
+    assert (tmp_path / "started").exists()
 
 
 # ---------------------------------------------------------------------------

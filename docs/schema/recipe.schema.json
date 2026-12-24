@@ -1112,7 +1112,7 @@
               "type": "null"
             }
           ],
-          "description": "``true``: ``GET /v1/models`` lists at least one model and, unless ``smoke_prompt`` is ``false``, a one-token ``POST /v1/chat/completions`` returns 200.",
+          "description": "``true``: ``GET /v1/models`` lists at least one model and, unless ``smoke_prompt`` is ``false``, a one-token ``POST /v1/chat/completions`` for the model name benchmark clients send returns 200.",
           "default": null
         },
         "http": {
@@ -1178,12 +1178,12 @@
               "type": "null"
             }
           ],
-          "description": "Probe command, run on the orchestrator's host rather than in the worker's container, with ``SRT_FRONTEND_HOST`` and ``SRT_FRONTEND_PORT`` set. Exit code 0 means ready; an attempt is killed after 60 seconds. A string runs under ``bash -c``, a list as is.",
+          "description": "Probe command, run on the orchestrator's host rather than in the worker's container, with ``SRT_FRONTEND_HOST`` and ``SRT_FRONTEND_PORT`` set. Exit code 0 means ready; an attempt is killed after 60 seconds, or when the ``health_check`` time is up. A string runs under ``bash -c``, a list as is.",
           "default": null
         },
         "smoke_prompt": {
           "type": "boolean",
-          "description": "Whether the ``openai`` probe also generates a token. A server can list its model before the weights are loaded.",
+          "description": "Whether the ``openai`` probe also requests a one-token completion. A server can list its model before the weights are loaded. With ``false``, a name set in ``engine.served_model_name`` must be among the listed models.",
           "default": true
         }
       },

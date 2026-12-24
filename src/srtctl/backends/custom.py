@@ -16,7 +16,7 @@ from marshmallow import Schema, ValidationError
 from marshmallow_dataclass import dataclass
 
 from srtctl.backends.base import Backend, BoundRolesField, RoleSettings, WorkerMode
-from srtctl.ports import DYN_SYSTEM_PORT_BASE
+from srtctl.ports import DYN_SYSTEM_PORT_BASE, FRONTEND_PUBLIC_PORT
 
 if TYPE_CHECKING:
     from srtctl.core.runtime import RuntimeContext
@@ -71,20 +71,58 @@ class CustomBackend(Backend):
 
     def launch_settings(self) -> dict[str, str]:
         command = self.command if isinstance(self.command, str) else shlex.join(self.command)
-        return {"command": command.strip(), "metrics_path": self.metrics_path or "none (server not scraped)"}
+        return {
+            "command": command.strip(),
+            "served_model_name": self.served_model_name or "unset (last component of model.path)",
+            "metrics_path": self.metrics_path or "none (server not scraped)",
+        }
 
     def get_launch_environment(self, process: Process, runtime: RuntimeContext, config: Any) -> dict[str, str]:
+        return self._launch_environment(
+            config,
+            process.endpoint_mode,
+            public_port=str(runtime.frontend_port),
+            allocated_port=str(process.http_port),
+            model_arg=runtime.worker_model_arg,
+            log_dir=str(runtime.container_log_dir),
+            gpus=process.cuda_visible_devices,
+        )
+
+    def preview_launch_environment(self, config: Any, model_arg: str) -> dict[str, str]:
+        from srtctl.core.power.contract import CONTAINER_LOG_DIR
+
+        return self._launch_environment(
+            config,
+            "agg",
+            public_port=str(FRONTEND_PUBLIC_PORT),
+            allocated_port="<allocated port>",
+            model_arg=model_arg,
+            log_dir=CONTAINER_LOG_DIR,
+            gpus="<assigned GPUs>",
+        )
+
+    @staticmethod
+    def _launch_environment(
+        config: Any,
+        mode: WorkerMode,
+        *,
+        public_port: str,
+        allocated_port: str,
+        model_arg: str,
+        log_dir: str,
+        gpus: str,
+    ) -> dict[str, str]:
+        """The variables every launch command can rely on; the one definition for the worker and for dry-run."""
         from srtctl.frontends import get_frontend
 
-        frontend = get_frontend(config.frontend.type)
-        public = frontend.worker_api_port(process.endpoint_mode) == "public"
+        public = get_frontend(config.frontend.type).worker_api_port(mode) == "public"
         return {
             "SRT_HOST": "0.0.0.0",
-            "SRT_PORT": str(runtime.frontend_port if public else process.http_port),
-            "SRT_MODEL_PATH": runtime.worker_model_arg,
+            "SRT_PORT": public_port if public else allocated_port,
+            "SRT_MODEL_PATH": model_arg,
             "SRT_MODEL_NAME": config.served_model_name,
-            "SRT_LOG_DIR": str(runtime.container_log_dir),
-            "SRT_GPUS": process.cuda_visible_devices,
+            "SRT_LOG_DIR": log_dir,
+            "SRT_GPUS": gpus,
         }
 
     def allocate_endpoints(

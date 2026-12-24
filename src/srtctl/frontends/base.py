@@ -206,16 +206,12 @@ class Frontend(ABC):
         """Prepare the run on the orchestrator before any worker starts."""
 
     def readiness_probe(
-        self,
-        config: Any,
-        runtime: "RuntimeContext",
-        processes: list["Process"],
-        stop_event: "threading.Event | None" = None,
+        self, config: Any, runtime: "RuntimeContext", processes: list["Process"]
     ) -> "ReadinessProbe | None":
         """A readiness check bound to this run, or ``None`` when ``probe_ready`` is all there is.
 
-        For a frontend whose check needs more than the endpoint's address: the run's
-        log directory, or ``stop_event`` to abandon a long request. ``wait_for_model``
+        For a frontend whose check needs more than the endpoint's address: the run's log
+        directory, or the ``ReadinessWait`` that bounds a long check. ``wait_for_model``
         then calls it instead of ``probe_ready``, under the same contract.
         """
         return None

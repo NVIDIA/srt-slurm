@@ -346,7 +346,7 @@ class BenchmarkStageMixin:
         timeout = float(hc.max_attempts * hc.interval_seconds)
         deadline = time.monotonic() + timeout
         frontend = get_frontend(self.config.frontend.type)
-        probe = frontend.readiness_probe(self.config, self.runtime, self.backend_processes, stop_event)
+        probe = frontend.readiness_probe(self.config, self.runtime, self.backend_processes)
         for node in [self._public_api_node(), *self._additional_public_api_nodes()]:
             if not wait_for_model(
                 host=node,

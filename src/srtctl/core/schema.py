@@ -3122,8 +3122,8 @@ class CustomReadinessConfig:
 
     Attributes:
         openai: ``true``: ``GET /v1/models`` lists at least one model and, unless
-            ``smoke_prompt`` is ``false``, a one-token ``POST /v1/chat/completions``
-            returns 200.
+            ``smoke_prompt`` is ``false``, a one-token ``POST /v1/chat/completions`` for the
+            model name benchmark clients send returns 200.
         http: Path on the server, such as ``/health``, that must return 200.
         tcp: ``true``: the public port accepts a connection.
         log: Regular expression searched for in the worker's log.
@@ -3132,9 +3132,11 @@ class CustomReadinessConfig:
             of the same job is removed before the worker starts.
         command: Probe command, run on the orchestrator's host rather than in the worker's
             container, with ``SRT_FRONTEND_HOST`` and ``SRT_FRONTEND_PORT`` set. Exit code 0 means ready;
-            an attempt is killed after 60 seconds. A string runs under ``bash -c``, a list as is.
-        smoke_prompt: Whether the ``openai`` probe also generates a token. A server can
-            list its model before the weights are loaded.
+            an attempt is killed after 60 seconds, or when the ``health_check`` time is up. A string
+            runs under ``bash -c``, a list as is.
+        smoke_prompt: Whether the ``openai`` probe also requests a one-token completion. A server
+            can list its model before the weights are loaded. With ``false``, a name set in
+            ``engine.served_model_name`` must be among the listed models.
     """
 
     openai: bool | None = None
@@ -3194,8 +3196,10 @@ class CustomReadinessConfig:
         if self.command is not None:
             shown = self.command if isinstance(self.command, str) else shlex.join(self.command)
             return f"command exits 0: {shown}"
-        return "GET /v1/models lists a model" + (
-            ", then a one-token chat completion returns 200" if self.smoke_prompt else ""
+        return "GET /v1/models lists " + (
+            "a model, then a one-token chat completion returns 200"
+            if self.smoke_prompt
+            else "a model (engine.served_model_name, if set)"
         )
 
 

@@ -326,6 +326,14 @@ class Backend(ABC):
         """
         return {}
 
+    def preview_launch_environment(self, config: Any, model_arg: str) -> dict[str, str]:
+        """``get_launch_environment`` as far as the recipe alone decides it, for dry-run.
+
+        ``model_arg`` is the model as the worker will see it. A value only the run
+        knows is a ``<placeholder>``.
+        """
+        return {}
+
     def get_kv_events_config_for_mode(self, mode: WorkerMode) -> dict[str, Any] | None:
         """``roles.<role>.kv_events`` for a worker mode over the engine's defaults; None when it publishes none.
 

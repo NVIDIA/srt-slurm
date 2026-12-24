@@ -276,11 +276,13 @@ def test_the_worker_stage_adds_the_frontend_worker_environment() -> None:
     process = _process("node0", "decode")
 
     def defaults(frontend_type: str) -> dict[str, str]:
+        runtime = SimpleNamespace(head_node_ip="10.0.0.2")
         stage = SimpleNamespace(
             config=SimpleNamespace(
                 frontend=SimpleNamespace(type=frontend_type), backend_for_role=lambda mode: SGLangBackend()
             ),
-            runtime=SimpleNamespace(head_node_ip="10.0.0.2"),
+            runtime=runtime,
+            worker_runtime=runtime,
         )
         return WorkerStageMixin._worker_environment_defaults(stage, process)
 

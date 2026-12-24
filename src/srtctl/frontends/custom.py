@@ -7,12 +7,11 @@ from __future__ import annotations
 
 import logging
 import threading
-import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from srtctl.core.health import ReadinessProbe, WorkerHealthResult, probe_http_ok, probe_openai_server
-from srtctl.core.readiness import probe_command, probe_file, probe_log, probe_tcp
+from srtctl.core.readiness import ReadinessWait, probe_command, probe_file, probe_log, probe_tcp
 from srtctl.core.topology import worker_log_name
 from srtctl.frontends.base import Frontend, agg_leader_nodes, register_frontend
 from srtctl.ports import FRONTEND_PUBLIC_PORT
@@ -73,20 +72,12 @@ class CustomFrontend(Frontend):
         if marker is not None:
             (runtime.log_dir / marker).unlink(missing_ok=True)
 
-    def readiness_probe(
-        self,
-        config: Any,
-        runtime: RuntimeContext,
-        processes: list[Process],
-        stop_event: threading.Event | None = None,
-    ) -> ReadinessProbe:
+    def readiness_probe(self, config: Any, runtime: RuntimeContext, processes: list[Process]) -> ReadinessProbe:
         leader = next(process for process in processes if process.is_leader)
         log_file = runtime.log_dir / worker_log_name(leader.node, leader.endpoint_mode, leader.endpoint_index)
-        health_check = config.health_check
-        deadline = time.monotonic() + health_check.max_attempts * health_check.interval_seconds
 
-        def probe(host: str, port: int) -> WorkerHealthResult:
-            return self._probe(host, port, config, log_file, deadline, stop_event)
+        def probe(host: str, port: int, wait: ReadinessWait) -> WorkerHealthResult:
+            return self._probe(host, port, config, log_file, wait)
 
         return probe
 
@@ -94,59 +85,44 @@ class CustomFrontend(Frontend):
         self, host: str, port: int, expected_prefill: int, expected_decode: int, config: Any
     ) -> WorkerHealthResult:
         """The recipe's probe without a run: ``log`` and ``file`` have nowhere to look and report not ready."""
-        return self._probe(host, port, config, None, None, None)
+        return self._probe(host, port, config, None, ReadinessWait(60.0))
 
     def _probe(
-        self,
-        host: str,
-        port: int,
-        config: Any,
-        log_file: Path | None,
-        deadline: float | None,
-        stop_event: threading.Event | None,
+        self, host: str, port: int, config: Any, log_file: Path | None, wait: ReadinessWait
     ) -> WorkerHealthResult:
         readiness = _readiness(config)
         if readiness.http is not None:
-            return probe_http_ok(host, port, readiness.http, f"GET {readiness.http} returned 200")
+            path = readiness.http
+            result = wait.run(
+                lambda: probe_http_ok(host, port, path, f"GET {path} returned 200", timeout=wait.budget(5.0))
+            )
+            return result or WorkerHealthResult(ready=False, message=f"GET {path} was abandoned: the wait is over")
         if readiness.command is not None:
             command = readiness.command
             ready, outcome = probe_command(
                 ["bash", "-c", command] if isinstance(command, str) else command,
                 {"SRT_FRONTEND_HOST": host, "SRT_FRONTEND_PORT": str(port)},
+                wait,
                 cwd=log_file.parent if log_file is not None else None,
-                stop_event=stop_event,
             )
             return WorkerHealthResult(ready=ready, message=f"readiness command: {outcome}")
         if readiness.uses_openai:
-            # A first request may load the weights, so it gets whatever is left of the health_check budget.
             return probe_openai_server(
                 host,
                 port,
-                lambda models: self._smoke_model(config, models),
+                wait,
+                model=config.served_model_name,
+                # A name derived from model.path is a guess; one the recipe sets must be right.
+                require_listed=bool(config.backend.get_served_model_name("")),
                 smoke_prompt=readiness.smoke_prompt,
-                generation_timeout=max(1.0, deadline - time.monotonic()) if deadline is not None else 60.0,
-                stop_event=stop_event,
             )
         if readiness.log is not None:
             ready = probe_log(log_file, readiness.log)
         elif readiness.file is not None:
             ready = probe_file(log_file, readiness.file)
         else:
-            ready = probe_tcp(host, port)
+            ready = probe_tcp(host, port, connect_timeout=wait.budget(1.0))
         return WorkerHealthResult(ready=ready, message=f"{'ready' if ready else 'waiting'}: {readiness.describe()}")
-
-    @staticmethod
-    def _smoke_model(config: Any, models: list[str]) -> str:
-        """The name benchmark clients will send, unless only a guess from ``model.path`` that the server does not list."""
-        name = config.served_model_name
-        model = config.backend.get_served_model_name(name if name in models else models[0])
-        if model != name:
-            logger.warning(
-                "The server lists %s, not %r, the name benchmark clients send; set engine.served_model_name",
-                models,
-                name,
-            )
-        return model
 
     def validate(self, config: Any) -> None:
         if config.frontend.enable_multiple_frontends:

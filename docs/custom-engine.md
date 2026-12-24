@@ -63,7 +63,10 @@ The server must listen on `$SRT_HOST:$SRT_PORT`. srtctl sets these variables in 
 | `SRT_LOG_DIR` | The run's logs directory in the container |
 | `SRT_GPUS` | Comma-separated indices of the GPUs assigned to the worker |
 
-`roles.agg.env` and the top-level `environment` are applied on top and win over these values.
+`roles.agg.env` and the top-level `environment` are applied on top and win over these values. An override
+changes only what the worker sees: setting `SRT_PORT` does not move the port that benchmarks and the
+readiness probe connect to, and setting `SRT_MODEL_NAME` does not change the name benchmark clients send.
+Use `engine.served_model_name` for the latter.
 
 Serve the model under `SRT_MODEL_NAME`. When the server fixes its own name, as Ollama does with tags
 such as `qwen3:0.6b`, set `engine.served_model_name` to that name; clients and `SRT_MODEL_NAME` then use it.
@@ -74,23 +77,43 @@ such as `qwen3:0.6b`, set `engine.served_model_name` to that name; clients and `
 
 | Probe | Ready when |
 | --- | --- |
-| `openai: true` | `GET /v1/models` lists a model and a one-token `POST /v1/chat/completions` returns 200 |
+| `openai: true` | `GET /v1/models` lists a model and a one-token `POST /v1/chat/completions` for `SRT_MODEL_NAME` returns 200 |
 | `http: /health` | The path returns 200 |
 | `tcp: true` | The public port accepts a connection |
 | `log: "listening on"` | The regular expression matches the worker's log |
 | `file: ready` | The server created this file under `$SRT_LOG_DIR` |
 | `command: ...` | The command exits 0 |
 
-The generated token matters because many servers answer HTTP, and list the model, before its weights are
-loaded. For a server without a chat route, set `smoke_prompt: false` next to `openai: true` to skip it,
-or use another probe.
+The completion matters because many servers answer HTTP, and list the model, before its weights are
+loaded. It passes on an HTTP 200, whatever the body holds, so a reasoning model that returns only
+`reasoning_content` passes too. It names the model as benchmark clients do. A server that rejects that name
+is not ready, even when it lists another model; srtctl then logs once which models it lists, and
+`engine.served_model_name` is the setting to fix.
+
+For a server without a chat route, set `smoke_prompt: false` next to `openai: true` to skip the completion,
+or use another probe. A listed model is then enough, unless `engine.served_model_name` is set: that name
+must be listed.
 
 `command` runs on the host of the orchestrator, not in the worker's container, with `SRT_FRONTEND_HOST`
 and `SRT_FRONTEND_PORT` set and the logs directory as its working directory. Each attempt is killed after
-60 seconds.
+60 seconds. The other probes send no credentials, so use `command` for a server that requires them:
+
+```yaml
+frontend:
+  type: custom
+  enable_multiple_frontends: false
+  readiness:
+    command: >-
+      curl -sf -H "Authorization: Bearer $MY_API_KEY"
+      "http://$SRT_FRONTEND_HOST:$SRT_FRONTEND_PORT/v1/models"
+```
+
+The command inherits the orchestrator's environment. Set the key there, not in the recipe, which is copied
+into the run's logs.
 
 [`health_check`](schema-reference.md#healthcheckconfig) sets the polling interval and the total time allowed.
-If the server process exits, the run fails at once instead of waiting for that time, unless
+That time covers the probes as well: one still running when it ends is abandoned, and a late success does
+not count. If the server process exits, the run fails at once instead of waiting for that time, unless
 [`roles.agg.restart`](topology.md#restart) relaunches it.
 
 ## Metrics
@@ -105,4 +128,5 @@ the server is not scraped. srtctl does not translate metric names.
 - After a relaunch by `roles.agg.restart`, srtctl records when `/health` on the public port returns 200. It does
   not repeat `frontend.readiness`, so a server without `/health` is reported as never ready and left running.
 
-`srtctl dry-run -f <recipe>` prints the command and the readiness condition.
+`srtctl dry-run -f <recipe>` prints the command, the served model name, the `SRT_*` variables and the
+readiness condition. `<assigned GPUs>` stands for a value only the run knows.

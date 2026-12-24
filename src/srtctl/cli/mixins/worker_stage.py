@@ -217,7 +217,7 @@ class WorkerStageMixin:
         env = {"HEAD_NODE_IP": self.runtime.head_node_ip, **frontend.worker_environment(process, self.runtime)}
         env.update(
             self.config.backend_for_role(process.endpoint_mode).get_launch_environment(
-                process, self.runtime, self.config
+                process, self.worker_runtime, self.config
             )
         )
         if frontend.worker_launch == "dynamo":

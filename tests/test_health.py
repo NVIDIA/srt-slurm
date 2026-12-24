@@ -547,6 +547,19 @@ class TestFrontendProbes:
         assert waiting.ready is False and "HTTP 503" in waiting.message
         assert ready.ready is True
 
+    def test_a_plain_200_probe_brackets_an_ipv6_host(self, monkeypatch):
+        from srtctl.core import health
+
+        seen: list[str] = []
+
+        def fake_get(url, timeout):
+            seen.append(url)
+            return _http(200)
+
+        monkeypatch.setattr(health.requests, "get", fake_get)
+        assert health.probe_http_ok("fd00::1", 8000, "/health", "up").ready
+        assert seen == ["http://[fd00::1]:8000/health"]
+
     def test_the_probe_receives_the_recipe(self, monkeypatch):
         """A frontend whose readiness contract depends on the recipe gets it; the loop passes it through unchanged."""
         from srtctl.core import health

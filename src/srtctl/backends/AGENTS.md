@@ -22,6 +22,7 @@ Rules for `src/srtctl/backends/`. Every consumer asks a backend through `Backend
    - `get_metrics_path(mode)` - Defaults to `prometheus_metrics_path`; return `None` when the mode's workers serve no metrics, and they are not scraped
    - `required_frontend` - Defaults to `None`; the only `frontend.type` that can front this engine (`custom`), checked at load
    - `get_launch_environment(process, runtime, config)` - Defaults to `{}`; worker environment that needs the run or the recipe (`custom`'s `SRT_*`), merged beneath the recipe's environment
+   - `preview_launch_environment(config, model_arg)` - Defaults to `{}`; the same variables for `srtctl dry-run`, with a `<placeholder>` where only the run knows the value. Build both from one function
    - `launch_settings()` - Defaults to `{}`; engine-wide settings `srtctl dry-run` prints
    - `is_grpc_mode(mode)` - Defaults to `False`; override when the mode's workers serve gRPC (static routers advertise `grpc://` from it)
    - `direct_worker_scheme(mode)` / `router_worker_address(process, frontend_node)` - Default to HTTP/gRPC and a positive worker HTTP port on `process.node`; override for a transport whose listener belongs to the gateway. Static routers consume this address without changing physical worker topology. `Frontend.worker_scheme` selects URL transport independently of `worker_launch`.

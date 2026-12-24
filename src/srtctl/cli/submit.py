@@ -81,7 +81,7 @@ from srtctl.core.image_bake import (
 from srtctl.core.launcher import get_launcher
 from srtctl.core.lockfile import load_lockfile_fingerprints
 from srtctl.core.log_spool import SYNC_INTERVAL_SECONDS as SPOOL_SYNC_INTERVAL_SECONDS
-from srtctl.core.runtime import Nodes, resolve_local_model_mount, resolve_model_path
+from srtctl.core.runtime import Nodes, preview_worker_model_arg, resolve_local_model_mount, resolve_model_path
 from srtctl.core.schema import CustomReadinessConfig, SrtConfig, installs_dynamo
 from srtctl.core.status import create_job_record
 from srtctl.core.validation import preflight_config_variants
@@ -500,8 +500,19 @@ def show_config_details(config: SrtConfig) -> None:
     has_env = bool(config.environment or dynamo_environment)
     backend = config.backend
     mode_envs: list[tuple[str, dict[str, str]]] = []
+    launch_envs: list[tuple[str, dict[str, str]]] = []
+    model_arg = preview_worker_model_arg(config.model, model_path, is_hf_model)
     for role, role_backend in config.active_role_backends():
         env = config.roles[role].env
+        # Defaults the recipe's own environment replaces are left out: its row shows the value the worker gets.
+        launch_env = {
+            key: value
+            for key, value in role_backend.preview_launch_environment(config, model_arg).items()
+            if key not in env and key not in config.environment
+        }
+        if launch_env:
+            has_env = True
+            launch_envs.append((f"srtctl ({role})", launch_env))
         if isinstance(role_backend, TileRTBackend):
             env = role_backend.get_environment_for_mode(cast(WorkerMode, role))
         if env:
@@ -527,6 +538,10 @@ def show_config_details(config: SrtConfig) -> None:
 
         for var, val in sorted(config.environment.items()):
             env_table.add_row("global", var, val)
+
+        for scope, env in launch_envs:
+            for var, val in env.items():
+                env_table.add_row(scope, var, escape(val))
 
         for mode_name, env in mode_envs:
             for var, val in sorted(env.items()):
