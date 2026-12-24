@@ -181,7 +181,7 @@ Before submitting, you'll be asked to confirm:
 ? Submit to SLURM? (y/N)
 ```
 
-When `srtslurm.yaml` sets [`ssh`](cluster-config.md#jobs-over-ssh), the prompt names that host and the job starts there, as with `srtctl apply`.
+When `default_target` in `srtslurm.yaml` is an [SSH machine](cluster-config.md#jobs-over-ssh), the prompt names that host and the job starts there, as with `srtctl apply`.
 
 For sweeps, the confirmation shows:
 - Full configuration summary
@@ -459,21 +459,21 @@ srtctl monitor --once                   # Snapshot and exit
 srtctl monitor --resume KEY             # Resume a previous session
 ```
 
-### `srtctl targets`
+### `srtctl target`
 
 List and inspect the machines [`--target`](cluster-config.md#targets) can name.
 
 ```bash
-srtctl targets list                     # Named targets, their launcher and SSH host, and the file that defines each
-srtctl targets probe spark              # OS, CPU, memory, GPUs, driver, Docker, uv and srtctl on that machine
-srtctl targets probe localhost --json   # The same as JSON
+srtctl target list                      # Named targets, their launcher and SSH host, the default, and the file that defines each
+srtctl target probe spark               # OS, CPU, memory, GPUs, driver, Docker, uv and srtctl on that machine
+srtctl target probe localhost --json    # The same as JSON
 ```
 
 `probe` takes whatever `--target` does and changes nothing on the target. It needs only passwordless SSH and Python 3.9 there. GPU memory is reported as `dedicated` or, where the GPU shares the machine's memory (DGX Spark, Apple silicon), as `unified` with the machine's total. The memory of any other GPU whose driver reports no size is `unknown`. A GPU, Docker or `uv` that is missing is part of the report; the command fails only when it cannot reach the target.
 
 ### `srtctl remote`
 
-Inspect, stop and copy jobs that `srtctl apply` started on another machine. The commands act on the machine `--target` names, else on `ssh` in `srtslurm.yaml`, by the `ssh-<id>` that apply printed. See [Jobs over SSH](cluster-config.md#jobs-over-ssh) for the setup, the job's lifecycle and where its files are.
+Inspect, stop and copy jobs that `srtctl apply` started on another machine. The commands act on the machine `--target` names, else on [`default_target`](cluster-config.md#targets), by the `ssh-<id>` that apply printed. See [Jobs over SSH](cluster-config.md#jobs-over-ssh) for the setup, the job's lifecycle and where its files are.
 
 ```bash
 srtctl remote list --target spark       # Every submission on the target: ID, recipe, state (JSON)
@@ -482,9 +482,10 @@ srtctl remote logs ssh-<id>             # The apply log so far
 srtctl remote logs ssh-<id> --follow    # Follow it until the job ends; Ctrl+C leaves the job running
 srtctl remote stop ssh-<id>             # Ask for a graceful shutdown; returns before the job has stopped
 srtctl remote pull ssh-<id>             # Copy its logs, lockfile and results to outputs/ssh/ssh-<id>/
+srtctl remote pull ssh-<id> -o results  # The same to results/ssh-<id>/
 ```
 
-`pull` copies the apply log, the recipe, and the output directories of the job's runs into `<--dest>/<ssh-id>/`, the runs under `runs/`, including runs that `--output` or `output_dir` put elsewhere on the target. It takes these directories from what `srtctl apply` on the target recorded, never from the job's output. A running job can be pulled; its logs then end where they were. Pulling again updates the files and keeps others you added beside them. A new `<ssh-id>/` is readable only by you. The files appear only once all of them have arrived. An archive entry that is not a plain file inside that directory (an absolute path, `..`, a link) is refused, and with it the whole transfer; on the target, links to files outside the job's directories are left out and named.
+`pull` copies the apply log, the recipe, and the output directories of the job's runs into `<ssh-id>/` below the directory `-o`/`--output` names (default `outputs/ssh`), the runs under `runs/`, including runs that `srtctl apply --output` or `output_dir` put elsewhere on the target. It takes these directories from what `srtctl apply` on the target recorded, never from the job's output. A running job can be pulled; its logs then end where they were. Pulling again updates the files and keeps others you added beside them. A new `<ssh-id>/` is readable only by you. The files appear only once all of them have arrived. An archive entry that is not a plain file inside that directory (an absolute path, `..`, a link) is refused, and with it the whole transfer; on the target, links to files outside the job's directories are left out and named.
 
 | State | Meaning |
 | --- | --- |
@@ -610,13 +611,13 @@ The JSON Schema checks shape only (unknown keys, types, enums, required keys). C
 
 ### `srtctl-mcp`
 
-The MCP server (`srtctl-mcp`, stdio by default, `SRTCTL_MCP_TRANSPORT=streamable-http` with `SRTCTL_MCP_HOST` / `SRTCTL_MCP_PORT` for HTTP) exposes the schema tools anywhere and the job lifecycle tools (`submit_job`, `dry_run`, `job_status`, `job_logs`, `list_jobs`, `cancel_job`) when it runs on a Slurm login node in a checkout with `srtslurm.yaml`. `job_status` returns the Slurm accounting row, the job metadata, the orchestrator's current stage, any `[ERROR]` lines, the benchmark rollup, and the sweep-log tail; `job_logs` lists `outputs/<job_id>/logs` or tails one file. `submit_job` and `dry_run` take a `target`, as `--target` does. When that or `srtslurm.yaml` names an SSH machine, `submit_job` returns the `ssh_job_id` of the job it started there, and the other tools answer for that ID with the [`srtctl remote`](#srtctl-remote) command to run.
+The MCP server (`srtctl-mcp`, stdio by default, `SRTCTL_MCP_TRANSPORT=streamable-http` with `SRTCTL_MCP_HOST` / `SRTCTL_MCP_PORT` for HTTP) exposes the schema tools anywhere and the job lifecycle tools (`submit_job`, `dry_run`, `job_status`, `job_logs`, `list_jobs`, `cancel_job`) when it runs on a Slurm login node in a checkout with `srtslurm.yaml`. `job_status` returns the Slurm accounting row, the job metadata, the orchestrator's current stage, any `[ERROR]` lines, the benchmark rollup, and the sweep-log tail; `job_logs` lists `outputs/<job_id>/logs` or tails one file. `submit_job` and `dry_run` take a `target`, as `--target` does. When that or `default_target` names an SSH machine, `submit_job` returns the `ssh_job_id` of the job it started there, and the other tools answer for that ID with the [`srtctl remote`](#srtctl-remote) command to run.
 
 ## Machine-readable output (`--json`)
 
 `srtctl apply --json` writes newline-delimited JSON records to stdout and sends all prose to stderr. Each record has `schema_version` (`1`) and a `status`:
 
-- `accepted`: Slurm accepted a job. Carries `slurm_job_id`, `job_name`, `output_dir` and the submission identity. Printed as soon as the job ID exists, before the post-submit bookkeeping, so a later failure never hides the job. For a [job over SSH](cluster-config.md#jobs-over-ssh) the target accepted it: the record carries `ssh_job_id`, `ssh_host`, `output_dir` and `log_file` (paths on the target) instead of `slurm_job_id`, and `target` when `--target` selected it, which `srtctl remote` needs too. It covers the whole recipe file, sweeps and variants included, and no `submitted` record follows; the target's own records are in `log_file`.
+- `accepted`: Slurm accepted a job. Carries `slurm_job_id`, `job_name`, `output_dir` and the submission identity. Printed as soon as the job ID exists, before the post-submit bookkeeping, so a later failure never hides the job. For a [job over SSH](cluster-config.md#jobs-over-ssh) the target accepted it: the record carries `ssh_job_id`, `ssh_host`, `output_dir` and `log_file` (paths on the target) instead of `slurm_job_id`, and `target`, the name to give `srtctl remote` as `--target`. It covers the whole recipe file, sweeps and variants included, and no `submitted` record follows; the target's own records are in `log_file`.
 - `submitted`: the submission finished. Carries `slurm_job_id`, `job_name`, `output_dir`, `metadata_path`, `config_path` and `tags` (`null` without `--tags`), plus `applied_overrides` and `pinned_sources` when present.
 - `error`: a failure record, described below.
 - `no-submissions`: nothing was submitted and nothing failed, for example an empty directory.

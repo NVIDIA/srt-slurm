@@ -187,6 +187,9 @@ model_paths:
 #     ssh:
 #       host: user@workstation
 #     default_bash_preamble: 'export PATH=/path/to/venv/bin:$PATH'  # where the engine is on that machine
+#     model_paths:           # like every other key here, replaces the one at the top level
+#       qwen3-0.6b: /data/models/Qwen3-0.6B
+# default_target: spark      # what commands without --target use
 
 # Usage:
 # In your job config, you can now use:

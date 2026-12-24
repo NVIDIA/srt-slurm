@@ -13,7 +13,7 @@ CLI and the log directory say.
 Output directories follow ``srtctl apply``: an explicit ``output_dir`` argument,
 else ``output_dir`` from ``srtslurm.yaml``, else ``<srtctl_root>/outputs``.
 
-When ``target`` or ``ssh`` in ``srtslurm.yaml`` names an SSH machine, ``submit_job`` starts the job
+When ``target`` or ``default_target`` in ``srtslurm.yaml`` names an SSH machine, ``submit_job`` starts the job
 there and returns its ``ssh-<id>``. Slurm does not know that job and its files are not here, so the
 other tools answer with the ``srtctl remote`` command to run instead.
 """
@@ -29,7 +29,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from srtctl.core.config import get_srtslurm_setting
+from srtctl.core.config import get_srtslurm_setting, selected_target
 from srtctl.runtime_scripts.ssh_job import is_job_id as is_ssh_job_id
 
 SLURM_TIMEOUT_SECONDS = 30
@@ -68,7 +68,7 @@ def outputs_dir(output_dir: str | None = None) -> Path:
 def _use_srtctl_remote(action: str, job_id: str = "") -> dict[str, Any]:
     """The answer for a job on an SSH target: the ``srtctl remote`` command that does what was asked."""
     command = ["srtctl", "remote", action, *([job_id] if job_id else [])]
-    subject = f"{job_id} is a job" if job_id else "srtslurm.yaml sets ssh, so jobs run"
+    subject = f"{job_id} is a job" if job_id else "the default target is an SSH machine, so jobs run"
     return {
         "ok": False,
         "error": f"{subject} on the SSH target, not in Slurm; run `{' '.join(command)}`, with the `--target` it was "
@@ -165,7 +165,8 @@ def submit_job(
         }
     over_ssh = [r for r in records if r.get("status") == "accepted" and "ssh_job_id" in r]
     if over_ssh:
-        option = f" --target {shlex.quote(target)}" if target else ""
+        name = over_ssh[0].get("target") or target
+        option = f" --target {shlex.quote(name)}" if name else ""
         return {
             "ok": True,
             "submissions": over_ssh,
@@ -320,7 +321,7 @@ def cancel_job(job_id: str) -> dict[str, Any]:
 
 def list_jobs(user: str | None = None) -> dict[str, Any]:
     """Pending and running Slurm jobs of ``user`` (default: the current user) with state, elapsed, nodes."""
-    if get_srtslurm_setting("ssh"):
+    if selected_target().ssh is not None:
         return _use_srtctl_remote("list")
     if shutil.which("squeue") is None:
         return {"ok": False, "error": "squeue is not on PATH; run the MCP server on a Slurm login node"}

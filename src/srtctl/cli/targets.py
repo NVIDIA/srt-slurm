@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""``srtctl targets``: what ``--target`` can name, and what one of those machines is."""
+"""``srtctl target``: what ``--target`` can name, and what one of those machines is."""
 
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ PROBE_TIMEOUT_SECONDS = 90
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
-    commands = parser.add_subparsers(dest="targets_action", required=True)
+    commands = parser.add_subparsers(dest="target_action", required=True)
     listing = commands.add_parser("list", help="List the named targets in srtslurm.yaml and your own targets file")
     probe = commands.add_parser(
         "probe", help="Report a target's hardware, driver, Docker, uv and srtctl, without changing it"
@@ -40,7 +40,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def list_targets() -> list[dict[str, Any]]:
-    """One row per named target, with the launcher it resolves to."""
+    """One row per named target, with the launcher it resolves to and whether it is ``default_target``."""
     path = find_cluster_config_path()
     cluster = (read_yaml_mapping(path, "cluster config") if path else None) or {}
     launcher = cluster.get("launcher") or DEFAULT_LAUNCHER
@@ -49,6 +49,7 @@ def list_targets() -> list[dict[str, Any]]:
             "name": entry.name,
             "launcher": launcher_for(entry.config, entry.name, launcher),
             "ssh_host": entry.config.ssh.host if entry.config.ssh else None,
+            "default": entry.name == cluster.get("default_target"),
             "description": entry.config.description,
             "source": str(entry.source),
         }
@@ -127,13 +128,14 @@ def _print_list(targets: list[dict[str, Any]], console: Console) -> None:
         return
     table = Table("Name", "Launcher", "SSH host", "Description", "Defined in")
     for target in targets:
-        row = (target["name"], target["launcher"], target["ssh_host"], target["description"], target["source"])
+        name = f"{target['name']} (default)" if target["default"] else target["name"]
+        row = (name, target["launcher"], target["ssh_host"], target["description"], target["source"])
         table.add_row(*(Text(value or "-") for value in row))
     console.print(table)
 
 
-def run_targets_command(args: argparse.Namespace, console: Console) -> int:
-    if args.targets_action == "list":
+def run_target_command(args: argparse.Namespace, console: Console) -> int:
+    if args.target_action == "list":
         targets = list_targets()
         if args.json_output:
             print(json.dumps(targets, indent=2))

@@ -129,8 +129,8 @@ def submit_job(
 
     On failure, `errors` holds the failure records and `accepted` the IDs of jobs Slurm accepted anyway;
     check them before retrying. After a timeout `accepted` lists only the IDs printed before it, so an empty
-    list there does not mean no job was accepted. `target` is `localhost`, a name `srtctl targets list` prints, or an
-    SSH destination. A job on an SSH machine (that, or ssh in srtslurm.yaml) has an ssh_job_id instead of a
+    list there does not mean no job was accepted. `target` is `localhost`, a name `srtctl target list` prints, or an
+    SSH destination. A job on an SSH machine (that, or default_target in srtslurm.yaml) has an ssh_job_id instead of a
     slurm_job_id: use `srtctl remote status|logs|stop|pull <ssh_job_id>` for it, as `next` says.
     """
     return job_tools.submit_job(

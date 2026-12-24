@@ -53,6 +53,7 @@ from srtctl.core.config import (
     load_cluster_config,
     load_config,
     resolve_config_with_defaults,
+    selected_target,
 )
 from srtctl.core.fingerprint import (
     capture_fingerprint,
@@ -85,7 +86,7 @@ from srtctl.core.log_spool import SYNC_INTERVAL_SECONDS as SPOOL_SYNC_INTERVAL_S
 from srtctl.core.runtime import Nodes, resolve_local_model_mount, resolve_model_path
 from srtctl.core.schema import SrtConfig, installs_dynamo
 from srtctl.core.status import create_job_record
-from srtctl.core.targets import TARGET_ENV, job_config_environment, select_target, selected_target
+from srtctl.core.targets import TARGET_ENV, job_config_environment, select_target
 from srtctl.core.validation import preflight_config_variants
 from srtctl.frontends.dynamo import router_policy_config_path
 from srtctl.launch_plan import LAUNCH_PLAN_FILENAME, write_launch_plan
@@ -196,7 +197,7 @@ def _spawn_mock_worker(submission: dict, tick_s: float) -> None:
     job_id = submission["slurm_job_id"]
     log_path = output_dir / "mock_worker.log"
     log_fh = log_path.open("w")
-    target = selected_target()
+    target = selected_target().name
     subprocess.Popen(
         [
             sys.executable,
@@ -215,7 +216,7 @@ def _spawn_mock_worker(submission: dict, tick_s: float) -> None:
         stderr=subprocess.STDOUT,
         stdin=subprocess.DEVNULL,
         # As the job script does for a real job.
-        env=None if target is None else {**os.environ, TARGET_ENV: target},
+        env={**os.environ, TARGET_ENV: target or ""},
         start_new_session=True,
         close_fds=True,
     )
@@ -290,10 +291,10 @@ def show_config_details(config: SrtConfig) -> None:
     config is correct before submitting.
     """
     console.print(f"Launcher: {get_launcher().name}")
-    if (target := selected_target()) is not None:
-        ssh = get_srtslurm_setting("ssh")
-        where = f"over SSH to {ssh['host']}" if ssh else "from this machine"
-        console.print(f"Target: {target}, jobs start {where}", markup=False, crop=False)
+    target = selected_target()
+    if target.name is not None:
+        where = f"over SSH to {target.ssh.host}" if target.ssh else "from this machine"
+        console.print(f"Target: {target.name}, jobs start {where}", markup=False, crop=False)
     if config.output.spool_dir is None:
         console.print("Step logs: written into the log directory directly", crop=False)
     else:
@@ -1182,7 +1183,7 @@ def generate_minimal_sbatch_script(
     job_name = get_job_name(config)
     config_environment = config.dynamo.get_wheel_environment()
     config_environment.update(config.environment)
-    config_environment.update(job_config_environment(find_cluster_config_path()))
+    config_environment.update(job_config_environment(find_cluster_config_path(), selected_target().name))
 
     rendered = template.render(
         job_name=job_name,
@@ -1558,7 +1559,7 @@ def submit_with_orchestrator(
 
     launcher = get_launcher()
     _check_launcher(config, serve_only=serve_only)
-    if not dry_run and get_srtslurm_setting("ssh"):
+    if not dry_run and selected_target().ssh is not None:
         # The last stop for any caller that did not dispatch to the target.
         raise InvocationError("The target is an SSH machine, so jobs do not start on this machine; use srtctl apply")
 
@@ -2459,8 +2460,8 @@ def build_parser() -> argparse.ArgumentParser:
   srtctl preflight -f config.yaml                # Check model/container availability
   srtctl dry-run -f config.yaml                  # Dry run
   srtctl apply -f config.yaml --target my-gpu-box  # Run it on another machine over SSH (or `localhost`)
-  srtctl targets list                            # Named targets in srtslurm.yaml and ~/.config/srtctl/targets.yaml
-  srtctl targets probe my-gpu-box                # Hardware, driver, Docker and uv of a target
+  srtctl target list                             # Named targets in srtslurm.yaml and ~/.config/srtctl/targets.yaml
+  srtctl target probe my-gpu-box                 # Hardware, driver, Docker and uv of a target
   srtctl remote list                             # List jobs submitted over SSH
   srtctl remote logs ssh-<id> --follow           # Follow an SSH job; Ctrl+C leaves it running
   srtctl remote stop ssh-<id>                    # Request graceful shutdown of an SSH job
@@ -2499,7 +2500,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     remote.add_arguments(subparsers.add_parser("remote", help="Inspect, stop and copy back jobs submitted over SSH"))
-    targets.add_arguments(subparsers.add_parser("targets", help="List and probe the machines --target can name"))
+    targets.add_arguments(subparsers.add_parser("target", help="List and probe the machines --target can name"))
 
     def add_override_args(p):
         p.add_argument(
@@ -3102,12 +3103,12 @@ def _run_command(parser: argparse.ArgumentParser, args: argparse.Namespace) -> N
         )
         return
 
-    if args.command in ("remote", "targets"):
+    if args.command in ("remote", "target"):
         try:
             if args.command == "remote":
                 exit_code = remote.run_remote_command(args)
             else:
-                exit_code = targets.run_targets_command(args, console)
+                exit_code = targets.run_target_command(args, console)
         except KeyboardInterrupt:
             exit_code = 130
         except SrtFailure as exc:

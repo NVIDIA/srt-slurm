@@ -24,10 +24,9 @@ from rich.console import Console
 from srtctl.cli.remote_pull import UnsafeArchiveError, receive_job
 from srtctl.cli.remote_runtime import RuntimeBundle, build_runtime_bundle
 from srtctl.contract.failures import Cause, FailureCode, InvocationError, SrtFailure
-from srtctl.core.config import load_cluster_config, read_cluster_config
-from srtctl.core.launcher import DEFAULT_LAUNCHER, launchers
+from srtctl.core.config import load_cluster_config, read_cluster_config, selected_target
+from srtctl.core.launcher import launchers
 from srtctl.core.schema import SSHConfig
-from srtctl.core.targets import DISPATCH_KEYS, selected_target
 from srtctl.runtime_scripts import ssh_job
 from srtctl.runtime_scripts.ssh_job import JobState, Request
 
@@ -51,7 +50,7 @@ def add_target_argument(parser: argparse.ArgumentParser) -> None:
         dest="target_name",
         metavar="NAME",
         help="Where to run: `localhost`, a name in `targets`, or an SSH destination such as an alias in ~/.ssh/config "
-        "(default: what srtslurm.yaml sets)",
+        "(default: `default_target` in srtslurm.yaml)",
     )
 
 
@@ -74,7 +73,9 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "--follow", action="store_true", help="Follow output until the job ends; Ctrl+C leaves it running"
     )
     parsers["pull"].add_argument(
-        "--dest",
+        "-o",
+        "--output",
+        dest="output_dir",
         type=Path,
         default=Path("outputs/ssh"),
         metavar="DIR",
@@ -87,7 +88,7 @@ class SSHClient:
     """One SSH destination, with no local shell, environment forwarding, or password prompts."""
 
     config: SSHConfig
-    # The ``--target`` that selected it, which every follow-up command needs too.
+    # The target's name, which every follow-up command takes as ``--target``.
     target: str | None = None
 
     @cached_property
@@ -335,18 +336,17 @@ def _target_cluster_config() -> dict[str, Any]:
     """The srtslurm.yaml settings the target runs with: only the keys the user wrote.
 
     A target whose srtctl is older rejects keys it does not know, even null ones, so the
-    defaults of this version's schema stay here; so do the keys that are about reaching it.
+    defaults of this version's schema stay here. ``resolve_target`` leaves out ``targets`` and
+    ``default_target``, so the job sent there runs there and is not sent on.
     """
-    written = {key: value for key, value in (read_cluster_config() or {}).items() if key not in DISPATCH_KEYS}
-    return {"launcher": DEFAULT_LAUNCHER, **written}
+    return read_cluster_config() or {}
 
 
 def ssh_client() -> SSHClient | None:
-    """The SSH machine that ``--target``, or ``ssh`` in srtslurm.yaml, selects; None when jobs run from this one."""
-    settings = (load_cluster_config() or {}).get("ssh")
-    if settings is None:
-        return None
-    return SSHClient(cast(SSHConfig, SSHConfig.Schema().load(settings)), selected_target())
+    """The SSH machine of the selected target; None when jobs run from this one."""
+    load_cluster_config()  # an invalid srtslurm.yaml is refused before anything connects
+    target = selected_target()
+    return None if target.ssh is None else SSHClient(target.ssh, target.name)
 
 
 def submission_from_args(args: argparse.Namespace, config_path: Path, selector: str | None) -> Submission | None:
@@ -359,10 +359,11 @@ def submission_from_args(args: argparse.Namespace, config_path: Path, selector: 
         return None
     if args.command not in ("apply", "dry-run", "preflight"):
         raise InvocationError(
-            f"SSH targets support apply, dry-run and preflight, not {args.command}; use srtctl remote for job control"
+            f"SSH targets support apply, dry-run and preflight, not {args.command}; set SRTCTL_TARGET to "
+            "a target without ssh, such as localhost, to run it on this machine, or use srtctl remote for job control"
         )
     if getattr(args, "mock_mode", False):
-        raise InvocationError("SSH submission does not support --mock; omit ssh to run a local mock")
+        raise InvocationError("SSH submission does not support --mock; add --target localhost to run a local mock")
     if config_path.exists() and not config_path.is_file() or str(config_path) == "-":
         raise InvocationError("SSH apply expects one recipe file (override selectors and --sweep are supported)")
     forwarded: list[str] = []
@@ -444,13 +445,14 @@ def print_submitted(client: SSHClient, state: JobState, console: Console) -> Non
 def run_remote_command(args: argparse.Namespace) -> int:
     client = ssh_client()
     if client is None:
-        where = f"target {args.target_name} is not an SSH machine" if args.target_name else "srtslurm.yaml sets no ssh"
+        name = selected_target().name
+        where = f"target {name} is not an SSH machine" if name else "srtslurm.yaml sets no default_target"
         raise InvocationError(f"{where}; name the one the job runs on with --target")
     job_id = getattr(args, "job_id", "")
     if job_id and not ssh_job.is_job_id(job_id):
         raise InvocationError(f"{job_id!r} is not an SSH job ID; use the ssh-<32 hex digits> printed by apply")
     if args.remote_action == "pull":
-        destination = args.dest / job_id
+        destination = args.output_dir / job_id
         files = client.pull(job_id, destination)
         print(json.dumps({"job_id": job_id, "destination": str(destination), "files": len(files)}, indent=2))
         return 0

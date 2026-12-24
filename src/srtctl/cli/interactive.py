@@ -276,7 +276,7 @@ def run_interactive() -> int:
     from srtctl.contract.failures import SrtFailure
 
     try:
-        # Set when srtslurm.yaml names an SSH target: jobs then run there, never on this machine.
+        # Set when default_target is an SSH machine: jobs then run there, never on this machine.
         ssh = remote.ssh_client()
     except SrtFailure as e:
         console.print(e.human_line(), style="bold red", markup=False)

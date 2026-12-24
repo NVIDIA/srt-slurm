@@ -4,6 +4,10 @@
 # Each target needs passwordless SSH (authentication and ports come from ~/.ssh/config), a POSIX shell (Linux, macOS,
 # or Windows through WSL2 running sshd; not native Windows), Python 3.9+ and uv.
 # It needs no srt-slurm checkout: the first submission uploads this machine's srtctl to ~/.cache/srtctl/runtime/.
+
+# The target of commands without --target; --target and SRTCTL_TARGET take precedence. In srtslurm.yaml only.
+# default_target: workstation
+
 targets:
   # Engine and benchmark client installed on the machine, no containers.
   workstation:
@@ -21,6 +25,10 @@ targets:
     # A non-interactive SSH session has a minimal PATH, so name the virtualenv the engine (vllm,
     # sglang, ...) and benchmark client are installed in on the target. Runs before every process.
     default_bash_preamble: 'export PATH=/path/to/venv/bin:$PATH'
+    # Every setting here has the name it has at the top level of srtslurm.yaml, and replaces it on this machine.
+    # A recipe's `model.path: qwen3-0.6b` then finds the model wherever each machine keeps it.
+    model_paths:
+      qwen3-0.6b: /data/models/Qwen3-0.6B
 
   # Every process in a container; needs Docker with the NVIDIA Container Toolkit.
   spark:
@@ -30,8 +38,15 @@ targets:
       host: user@spark
       bootstrap: auto            # the default
     gpus_per_node: 1
-    environment:
+    default_gpu_type: gb10
+    default_environment:
       HF_HUB_ENABLE_HF_TRANSFER: "0"
+    model_paths:
+      qwen3-0.6b: /home/user/models/Qwen3-0.6B
+    containers:
+      vllm: vllm/vllm-openai:v0.11.0
+    # docker_gpus: "device=0"
+    # docker_args: ["--user", "1000:1000"]
 
   # Run from a checkout there instead, for example for the etcd that `make setup` installs.
   # lab:
@@ -41,14 +56,9 @@ targets:
   #     workdir: /home/user/srt-slurm
   #     bootstrap: checkout
 
-# To send every command to one machine without --target, write `launcher` and `ssh` at the top level instead:
-# launcher: host
-# ssh:
-#   host: workstation
-
 # Run from the submitting machine:
-#   srtctl targets list
-#   srtctl targets probe spark
+#   srtctl target list
+#   srtctl target probe spark
 #   srtctl dry-run -f examples/docker/vllm-agg-1gpu.yaml --target spark
 #   srtctl apply -f examples/docker/vllm-agg-1gpu.yaml --target spark --json
 #   srtctl apply -f examples/host/vllm-agg-1gpu.yaml --target workstation --json
@@ -57,6 +67,6 @@ targets:
 #   srtctl remote status ssh-<id> --target spark
 #   srtctl remote logs ssh-<id> --follow --target spark
 #   srtctl remote stop ssh-<id> --target spark
-#   srtctl remote pull ssh-<id> --target spark
+#   srtctl remote pull ssh-<id> --target spark -o outputs/ssh
 #
 # See docs/cluster-config.md#jobs-over-ssh for path and lifecycle semantics.

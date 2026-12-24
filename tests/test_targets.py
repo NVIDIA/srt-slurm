@@ -1,11 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""``--target`` resolution, ``srtctl targets`` and the machine probe."""
+"""``--target`` resolution, ``srtctl target`` and the machine probe."""
 
 from __future__ import annotations
 
 import ast
+import dataclasses
 import json
 import os
 import shlex
@@ -20,9 +21,10 @@ from test_ssh import PASSTHROUGH_UV, executable, host_recipe
 
 from srtctl.cli import remote, submit
 from srtctl.contract.failures import ClusterConfigError
-from srtctl.core.config import get_srtslurm_setting, load_cluster_config, read_cluster_config
+from srtctl.core.config import get_srtslurm_setting, load_cluster_config, read_cluster_config, selected_target
 from srtctl.core.docker import DockerLauncher
 from srtctl.core.launcher import LaunchSpec, get_launcher
+from srtctl.core.schema import ClusterConfig, TargetConfig
 from srtctl.core.targets import CLUSTER_CONFIG_ENV, TARGET_ENV, USER_TARGETS_ENV, select_target
 from srtctl.mock import MockOptions, run_mock_sweep
 from srtctl.runtime_scripts import ssh_job, target_probe
@@ -61,12 +63,19 @@ def run_cli(monkeypatch, *argv: str) -> int:
 # -- resolution ------------------------------------------------------------------
 
 SSH = {"host": "default-box", "workdir": "/repo"}
+DEFAULT_SSH = {"default_target": "box", "targets": {"box": {"ssh": SSH}}}
+
+
+def selected_ssh_host() -> str | None:
+    ssh = selected_target().ssh
+    return None if ssh is None else ssh.host
 
 
 def test_without_a_target_srtslurm_yaml_applies_as_written(configs):
-    configs({"launcher": "host", "ssh": SSH, "targets": {"spark": {"launcher": "docker"}}})
-    assert read_cluster_config() == {"launcher": "host", "ssh": SSH, "targets": {"spark": {"launcher": "docker"}}}
-    assert get_srtslurm_setting("ssh")["host"] == "default-box"
+    written = {"launcher": "host", "targets": {"spark": {"launcher": "docker", "ssh": SSH}}}
+    configs(written)
+    assert read_cluster_config() == written and get_launcher().name == "host"
+    assert selected_target().name is None and remote.ssh_client() is None
     configs()
     assert read_cluster_config() is None and load_cluster_config() is None
 
@@ -76,15 +85,15 @@ def test_without_a_target_srtslurm_yaml_applies_as_written(configs):
     [
         (None, "host"),
         ({"launcher": "slurm"}, "host"),
-        ({"launcher": "host", "ssh": SSH}, "host"),
-        ({"launcher": "docker", "ssh": SSH}, "docker"),
+        ({"launcher": "host", **DEFAULT_SSH}, "host"),
+        ({"launcher": "docker", **DEFAULT_SSH}, "docker"),
     ],
 )
 def test_localhost_is_this_machine_without_ssh(configs, cluster, launcher):
     configs(cluster)
     with select_target("localhost"):
         assert get_launcher().name == launcher
-        assert get_srtslurm_setting("ssh") is None and remote.ssh_client() is None
+        assert remote.ssh_client() is None
 
 
 def test_localhost_entry_adds_settings_but_cannot_be_another_machine(configs):
@@ -125,12 +134,12 @@ def test_a_named_target_overlays_the_cluster_settings(configs):
     configs(
         {
             "launcher": "slurm",
-            "ssh": None,
             "cluster": "lab",
             "gpus_per_node": 8,
             "default_mounts": {"/lustre": "/lustre"},
             "output_dir": "/lustre/out",
-            "model_paths": {"qwen": "/lustre/qwen"},
+            "model_paths": {"qwen": "/lustre/qwen", "llama": "/lustre/llama"},
+            "network_interface": "ib0",
             "targets": {
                 "spark": {
                     "description": "desk",
@@ -139,8 +148,13 @@ def test_a_named_target_overlays_the_cluster_settings(configs):
                     "gpus_per_node": 1,
                     "default_mounts": {"/data": "/data"},
                     "default_bash_preamble": "ulimit -n 65536",
-                    "environment": {"HF_HOME": "/data/hf"},
+                    "default_environment": {"HF_HOME": "/data/hf"},
                     "output_dir": None,
+                    "default_gpu_type": "gb10",
+                    "model_paths": {"qwen": "/data/qwen"},
+                    "containers": {"vllm": "vllm/vllm-openai:v0.11.0"},
+                    "docker_args": ["--ipc=host"],
+                    "docker_gpus": "device=0",
                 }
             },
         }
@@ -148,29 +162,81 @@ def test_a_named_target_overlays_the_cluster_settings(configs):
     with select_target("spark"):
         assert read_cluster_config() == {
             "launcher": "docker",
-            "ssh": {"host": "spark01"},
             "cluster": "lab",
             "gpus_per_node": 1,
             "default_mounts": {"/data": "/data"},  # replaced, not merged
             "default_bash_preamble": "ulimit -n 65536",
             "default_environment": {"HF_HOME": "/data/hf"},
             "output_dir": None,  # null clears the cluster's
-            "model_paths": {"qwen": "/lustre/qwen"},
+            "default_gpu_type": "gb10",
+            "model_paths": {"qwen": "/data/qwen"},  # so no alias leads to a path of another machine
+            "containers": {"vllm": "vllm/vllm-openai:v0.11.0"},
+            "docker_args": ["--ipc=host"],
+            "docker_gpus": "device=0",
+            "network_interface": "ib0",  # everything else still applies
         }
+        assert get_srtslurm_setting("docker_gpus") == "device=0"
         client = remote.ssh_client()
     assert client is not None and client.config.host == "spark01" and client.config.workdir is None
     assert client.remote_command("status", "ssh-1") == "srtctl remote status ssh-1 --target spark"
 
 
+def test_target_fields_are_the_cluster_fields_of_the_same_name():
+    """One vocabulary: what a target can override is spelled and typed as at the top level."""
+    cluster = {f.name: f.type for f in dataclasses.fields(ClusterConfig)}
+    own = {f.name: f.type for f in dataclasses.fields(TargetConfig) if f.name not in ("description", "ssh")}
+    assert own.pop("launcher") == cluster["launcher"] | None  # None: the cluster's, or `host` with ssh
+    assert {name: cluster.get(name) for name in own} == own
+    assert "ssh" not in cluster
+
+
+def test_default_target_applies_unless_another_is_named(configs, monkeypatch):
+    targets = {"box": {"ssh": SSH}, "desk": {"launcher": "docker"}, "lab": {"launcher": "host"}}
+    configs({"launcher": "slurm", "default_target": "box", "targets": targets})
+    assert (selected_target().name, selected_ssh_host()) == ("box", "default-box")
+    assert read_cluster_config() == {"launcher": "host"}  # nothing that selects a target again
+    client = remote.ssh_client()
+    assert client is not None and client.remote_command("list") == "srtctl remote list --target box"
+    monkeypatch.setenv(TARGET_ENV, "desk")
+    assert (selected_target().name, get_launcher().name, remote.ssh_client()) == ("desk", "docker", None)
+    with select_target("lab"):
+        assert (selected_target().name, get_launcher().name) == ("lab", "host")
+
+
+def test_a_job_submitted_without_a_target_ignores_a_default_target_added_later(configs, monkeypatch, capsys):
+    configs({"launcher": "slurm"})
+    assert run_cli(monkeypatch, "dry-run", "-f", str(REPO / "examples" / "docker" / "vllm-agg-1gpu.yaml")) == 0
+    assert f"export {TARGET_ENV}='' " in capsys.readouterr().out
+    configs({"launcher": "slurm", **DEFAULT_SSH})
+    monkeypatch.setenv(TARGET_ENV, "")  # inside the job
+    assert get_launcher().name == "slurm" and selected_target().name is None
+
+
+def test_default_target_may_be_the_users_or_localhost(configs):
+    configs({"launcher": "slurm", "default_target": "mac"}, {"targets": {"mac": {"ssh": {"host": "mac.local"}}}})
+    assert selected_ssh_host() == "mac.local"
+    configs({"launcher": "slurm", "default_target": "localhost"})
+    assert get_launcher().name == "host" and remote.ssh_client() is None
+
+
+@pytest.mark.parametrize(("name", "message"), [("sparc", "no such target"), ("", "no such target"), (7, "expected a")])
+def test_a_wrong_default_target_is_neither_an_ssh_destination_nor_ignored(configs, name, message):
+    configs({"launcher": "slurm", "default_target": name, "targets": {"spark": {"ssh": SSH}}})
+    with pytest.raises(ClusterConfigError, match=message):
+        load_cluster_config()
+
+
 def test_a_target_never_inherits_another_machines_ssh(configs):
-    configs({"launcher": "host", "ssh": SSH, "targets": {"desk": {"launcher": "docker"}}})
+    box = {"ssh": SSH, "gpus_per_node": 4}
+    configs({"launcher": "host", "default_target": "box", "targets": {"box": box, "desk": {"launcher": "docker"}}})
     with select_target("desk"):
         assert remote.ssh_client() is None and get_launcher().name == "docker"
+        assert get_srtslurm_setting("gpus_per_node") is None
 
 
 @pytest.mark.parametrize("name", ["mac-studio-m4", "bench@10.0.0.7"])
 def test_any_other_name_is_an_ssh_destination(configs, name):
-    configs({"launcher": "docker", "ssh": SSH})
+    configs({"launcher": "docker", **DEFAULT_SSH})
     with select_target(name):
         client = remote.ssh_client()
         assert client is not None
@@ -193,13 +259,13 @@ def test_user_targets_are_merged_under_the_projects(configs):
         {"targets": {"shared": {"ssh": {"host": "user-box"}, "gpus_per_node": 4}, "mine": {"ssh": {"host": "mac"}}}},
     )
     with select_target("mine"):
-        assert get_srtslurm_setting("ssh")["host"] == "mac"
+        assert selected_ssh_host() == "mac"
     with select_target("shared"):
-        assert get_srtslurm_setting("ssh")["host"] == "project-box"
+        assert selected_ssh_host() == "project-box"
         assert get_srtslurm_setting("gpus_per_node") is None  # the project's entry replaces the user's
     configs(None, {"targets": {"mine": {"ssh": {"host": "mac"}}}})
     with select_target("mine"):
-        assert get_srtslurm_setting("ssh")["host"] == "mac"
+        assert selected_ssh_host() == "mac"
 
 
 @pytest.mark.parametrize(
@@ -225,6 +291,12 @@ def test_the_job_resolves_the_target_it_was_submitted_with(configs, monkeypatch,
     out = capsys.readouterr().out
     assert f"export {TARGET_ENV}=desk" in out and "Target: desk, jobs start from this machine" in out
     assert TARGET_ENV not in os.environ and get_launcher().name == "slurm"  # nothing outlives the command
+    # A job keeps the default it was submitted with, whatever default_target says when it starts.
+    settings = {"launcher": "slurm", "targets": {"desk": {"launcher": "host", "gpus_per_node": 2}}}
+    configs({**settings, "default_target": "desk"})
+    assert run_cli(monkeypatch, "dry-run", "-f", str(RECIPE)) == 0
+    assert f"export {TARGET_ENV}=desk" in capsys.readouterr().out
+    configs({**settings, "default_target": "localhost"})
     monkeypatch.setenv(TARGET_ENV, "desk")  # inside the job
     assert get_launcher().name == "host" and get_srtslurm_setting("gpus_per_node") == 2
     # A job that cannot find its target must not take the name for an SSH machine and dispatch again.
@@ -248,7 +320,7 @@ def test_a_local_target_runs_the_whole_job_with_its_settings(configs, monkeypatc
     settings = {
         "launcher": "slurm",
         "srtctl_root": str(root),
-        "targets": {"localhost": {"environment": {"FROM_TARGET": "yes"}}},
+        "targets": {"localhost": {"default_environment": {"FROM_TARGET": "yes"}}},
     }
     configs(settings)
     args = (
@@ -315,7 +387,9 @@ def test_target_environment_is_for_workers_and_the_benchmark_not_for_services(co
     configs(
         {
             "launcher": "slurm",
-            "targets": {"box": {"launcher": "docker", "environment": {"HF_HOME": "/target", "FROM_TARGET": "yes"}}},
+            "targets": {
+                "box": {"launcher": "docker", "default_environment": {"HF_HOME": "/target", "FROM_TARGET": "yes"}}
+            },
         }
     )
     recipe = host_recipe()
@@ -346,39 +420,40 @@ def test_target_environment_is_for_workers_and_the_benchmark_not_for_services(co
     assert "FROM_TARGET" not in " ".join(DockerLauncher().docker_command(spec, "c"))
 
 
-# -- srtctl targets --------------------------------------------------------------
+# -- srtctl target ---------------------------------------------------------------
 
 
-def test_targets_list(configs, monkeypatch, capsys):
+def test_target_list(configs, monkeypatch, capsys):
     configs(
-        {"launcher": "docker", "targets": {"desk": {"description": "under the desk"}}},
+        {"launcher": "docker", "default_target": "mac", "targets": {"desk": {"description": "under the desk"}}},
         {"targets": {"mac": {"ssh": {"host": "mac.local"}}}},
     )
-    assert run_cli(monkeypatch, "targets", "list", "--json") == 0
+    assert run_cli(monkeypatch, "target", "list", "--json") == 0
     desk, mac = json.loads(capsys.readouterr().out)
     assert (desk["name"], desk["launcher"], desk["ssh_host"]) == ("desk", "docker", None)
     assert desk["description"] == "under the desk" and desk["source"].endswith("srtslurm.yaml")
     assert (mac["name"], mac["launcher"], mac["ssh_host"]) == ("mac", "host", "mac.local")
     assert mac["source"].endswith("targets.yaml")
+    assert (desk["default"], mac["default"]) == (False, True)
     monkeypatch.setenv("COLUMNS", "200")
-    assert run_cli(monkeypatch, "targets", "list") == 0
+    assert run_cli(monkeypatch, "target", "list") == 0
     out = capsys.readouterr().out
-    assert "under the desk" in out and "mac.local" in out
+    assert "under the desk" in out and "mac (default)" in out and "mac.local" in out
     configs()
-    assert run_cli(monkeypatch, "targets", "list") == 0
+    assert run_cli(monkeypatch, "target", "list") == 0
     assert "No named targets" in capsys.readouterr().out
 
 
 def test_probe_localhost_reports_this_machine_and_writes_nothing(configs, monkeypatch, capsys, tmp_path):
-    configs({"launcher": "host", "ssh": SSH})
+    configs({"launcher": "host", **DEFAULT_SSH})
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    assert run_cli(monkeypatch, "targets", "probe", "localhost", "--json") == 0
+    assert run_cli(monkeypatch, "target", "probe", "localhost", "--json") == 0
     facts = json.loads(capsys.readouterr().out)
     assert facts["ssh_host"] is None and facts["cpu"]["count"] == os.cpu_count() and facts["memory_gib"] > 0
     assert facts["srtctl"]["checkout"] == str(REPO) and facts["srtctl"]["checkout_ready"] is True
     assert facts["srtctl"]["runtime"] is None
     assert not (tmp_path / "home").exists()
-    assert run_cli(monkeypatch, "targets", "probe", "localhost") == 0
+    assert run_cli(monkeypatch, "target", "probe", "localhost") == 0
     assert "none: this machine" in capsys.readouterr().out
 
 
@@ -400,7 +475,7 @@ def test_probe_over_ssh(configs, monkeypatch, capsys, tmp_path):
     monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
     ssh = {"host": "spark01", "workdir": "~/srt-slurm", "python": sys.executable}
     configs({"targets": {"spark": {"launcher": "docker", "ssh": ssh}}})
-    assert run_cli(monkeypatch, "targets", "probe", "spark", "--json") == 0
+    assert run_cli(monkeypatch, "target", "probe", "spark", "--json") == 0
     facts = json.loads(capsys.readouterr().out)
     assert facts["ssh_host"] == "spark01" and facts["arch"]
     own = facts["srtctl"]
@@ -413,7 +488,7 @@ def test_probe_over_ssh(configs, monkeypatch, capsys, tmp_path):
     uv.chmod(0o755)
     (tmp_path / "home" / "srt-slurm" / ssh_job.CHECKOUT_MARKER).parent.mkdir(parents=True)
     (tmp_path / "home" / "srt-slurm" / ssh_job.CHECKOUT_MARKER).touch()
-    assert run_cli(monkeypatch, "targets", "probe", "spark") == 0
+    assert run_cli(monkeypatch, "target", "probe", "spark") == 0
     out = capsys.readouterr().out
     assert f"yes (0.9.1, {uv})" in out and "~/srt-slurm: yes" in out
 
@@ -428,7 +503,7 @@ def test_probe_of_an_unreachable_target_is_a_clear_error(configs, monkeypatch, c
         return subprocess.CompletedProcess(command, 255, "", "ssh: Could not resolve hostname typo")
 
     with patch.object(remote.subprocess, "run", side_effect=answer):
-        assert run_cli(monkeypatch, "targets", "probe", "typo") == 1
+        assert run_cli(monkeypatch, "target", "probe", "typo") == 1
     assert "SSH probe of typo failed: ssh: Could not resolve hostname typo" in capsys.readouterr().err
 
 
@@ -494,7 +569,7 @@ def test_probe_calls_memory_unified_only_on_a_known_soc(monkeypatch, capsys, con
     (gpu,) = target_probe.probe(PROBE_REQUEST)["gpus"]
     assert (gpu["name"], gpu["memory_gib"], gpu["memory_type"]) == (name, *memory)
     configs()
-    assert run_cli(monkeypatch, "targets", "probe", "localhost") == 0
+    assert run_cli(monkeypatch, "target", "probe", "localhost") == 0
     expected = f"{memory[0]} GiB {memory[1]} memory" if memory[0] else "unknown memory"
     assert f"{name}, {expected}" in capsys.readouterr().out
 
@@ -531,7 +606,7 @@ def test_probe_finds_the_uv_a_job_would_run(monkeypatch, tmp_path, configs, caps
     assert facts["uv"] == {"available": True, "path": str(custom), "version": "0.9.1"}
     configs()
     monkeypatch.setenv(ssh_job.UV_BIN_ENV, str(custom))
-    assert run_cli(monkeypatch, "targets", "probe", "localhost", "--json") == 0
+    assert run_cli(monkeypatch, "target", "probe", "localhost", "--json") == 0
     assert json.loads(capsys.readouterr().out)["uv"]["path"] == str(custom)
 
 

@@ -3,7 +3,7 @@
 
 """Dependency-free, read-only description of the machine it runs on (Python 3.9+).
 
-``srtctl targets probe`` calls it here, or sends this source to an SSH target's Python with a request on
+``srtctl target probe`` calls it here, or sends this source to an SSH target's Python with a request on
 stdin. A fact it cannot establish is ``None``, never zero or a guess. Serial numbers and GPU UUIDs are not read.
 """
 

@@ -50,7 +50,7 @@ def _merge(names: list[Path], staging: Path, destination: Path) -> None:
     for name in names:
         for parent in [destination, *(destination / p for p in reversed(name.parents[:-1]))]:
             if parent.is_symlink():
-                raise UnsafeArchiveError(f"{parent} is a link; pull into another --dest")
+                raise UnsafeArchiveError(f"{parent} is a link; pull into another --output")
             if parent.exists() and not parent.is_dir():
                 raise UnsafeArchiveError(f"{parent} is a file here and a directory on the target")
         if (destination / name).is_dir():

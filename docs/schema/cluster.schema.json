@@ -376,18 +376,6 @@
       "description": "Where processes run: `slurm` (srun steps inside an sbatch allocation), `docker` (one job on this machine, containers under `docker run`) or `host` (one job on this machine, every process on the host without containers). See docs/cluster-config.md#launcher.",
       "default": "slurm"
     },
-    "ssh": {
-      "anyOf": [
-        {
-          "$ref": "#/$defs/SSHConfig"
-        },
-        {
-          "type": "null"
-        }
-      ],
-      "description": "With launcher: host or docker, run every job on this SSH machine unless `--target` names another place; see docs/cluster-config.md#jobs-over-ssh.",
-      "default": null
-    },
     "targets": {
       "type": "object",
       "additionalProperties": {
@@ -395,6 +383,18 @@
       },
       "description": "Named places to run jobs, by the name `--target` takes. ~/.config/srtctl/targets.yaml can hold more; an entry here replaces one of the same name there. See docs/cluster-config.md#targets.",
       "default": {}
+    },
+    "default_target": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The target of commands without `--target` (or `SRTCTL_TARGET`): a name in `targets`, or `localhost`.",
+      "default": null
     },
     "docker_args": {
       "anyOf": [
@@ -962,7 +962,7 @@
               "type": "null"
             }
           ],
-          "description": "What `srtctl targets list` prints next to the name.",
+          "description": "What `srtctl target list` prints next to the name.",
           "default": null
         },
         "launcher": {
@@ -1005,6 +1005,60 @@
           "description": "GPUs per node for recipes that omit `resources.gpus_per_node`.",
           "default": null
         },
+        "default_gpu_type": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "GPU type for recipes that omit `resources.gpu_type`.",
+          "default": null
+        },
+        "output_dir": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Directory on the target for job outputs.",
+          "default": null
+        },
+        "model_paths": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Alias -> path on the target, for a recipe's `model.path`.",
+          "default": null
+        },
+        "containers": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Alias -> image on the target, for every container key in a recipe.",
+          "default": null
+        },
         "default_mounts": {
           "anyOf": [
             {
@@ -1017,7 +1071,7 @@
               "type": "null"
             }
           ],
-          "description": "Mounts applied to every job on this target (host_path -> container_path), instead of srtslurm.yaml's.",
+          "description": "Mounts applied to every job on this target (host_path -> container_path).",
           "default": null
         },
         "default_bash_preamble": {
@@ -1032,7 +1086,7 @@
           "description": "Shell snippet run before every process, e.g. to put an engine's virtualenv on PATH.",
           "default": null
         },
-        "environment": {
+        "default_environment": {
           "anyOf": [
             {
               "type": "object",
@@ -1044,10 +1098,25 @@
               "type": "null"
             }
           ],
-          "description": "Defaults for the recipe's `environment`, which wins per variable, on this target (`default_environment` in srtslurm.yaml). Like it, for the workers and the benchmark; a service has its own `services[].env`.",
+          "description": "Defaults for the recipe's `environment`, which wins per variable. For the workers and the benchmark; a service has its own `services[].env`.",
           "default": null
         },
-        "output_dir": {
+        "docker_args": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Extra `docker run` arguments for every container under `launcher: docker`.",
+          "default": null
+        },
+        "docker_gpus": {
           "anyOf": [
             {
               "type": "string"
@@ -1056,11 +1125,11 @@
               "type": "null"
             }
           ],
-          "description": "Directory on the target for job outputs.",
+          "description": "The `--gpus` value for every container under `launcher: docker`, e.g. `\"device=2,3\"`.",
           "default": null
         }
       },
-      "description": "One named place to run jobs, selected with ``srtctl --target <name>``."
+      "description": "One named place to run jobs, selected with ``srtctl --target <name>`` or ``default_target``."
     },
     "TelemetryExporterConfig": {
       "type": "object",

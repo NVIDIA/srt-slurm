@@ -32,13 +32,19 @@ SSH_RECIPE = {
 }
 
 
-SSH_CLUSTER = "launcher: host\ncluster: lab\nssh:\n  host: gpu-box\n  workdir: /remote/repo\n"
+SSH_CLUSTER = """\
+cluster: lab
+default_target: box
+targets:
+  box:
+    ssh: {host: gpu-box, workdir: /remote/repo}
+"""
 
 
 def _ssh_dry_run(
     tmp_path, monkeypatch, capsys, recipe_text: str, *args: str, cluster_text: str = SSH_CLUSTER
 ) -> tuple[int, str]:
-    """``srtctl dry-run`` with an SSH target configured, failing on any connection."""
+    """``srtctl dry-run`` with an SSH machine as ``default_target``, failing on any connection."""
     cluster = tmp_path / "cluster.yaml"
     cluster.write_text(cluster_text)
     monkeypatch.setenv("SRTSLURM_CONFIG", str(cluster))
@@ -68,7 +74,7 @@ def test_ssh_dry_run_prints_the_plan_and_the_normal_dry_run_offline(tmp_path, mo
     # Where the job goes, and what is sent there.
     assert "gpu-box" in out and "/remote/repo" in out and "no connection" in out
     assert "--set name=renamed" in out
-    assert "Cluster settings sent: launcher, cluster" in out
+    assert "Cluster settings sent: cluster, launcher" in out
     # The usual dry-run: job script, mounts and environment, with paths that exist only on the target.
     assert "Generated sbatch Script" in out and "srtctl.cli.do_sweep" in out
     assert "/only/on/remote/data" in out and "MARKER_ENV" in out and "renamed" in out
@@ -97,12 +103,16 @@ def test_ssh_dry_run_fails_on_invalid_yaml(tmp_path, monkeypatch, capsys):
 TARGETS = """\
 cluster: lab
 default_mounts: {/cluster/only: /cluster}
+model_paths: {qwen: /cluster/models/qwen}
+containers: {vllm: "cluster/vllm:1"}
 targets:
   spark:
     launcher: docker
     ssh: {host: user@spark}
     default_mounts: {/spark/cache: /cache}
-    environment: {FROM_TARGET: target-value, MARKER_ENV: overridden}
+    model_paths: {qwen: /spark/models/qwen}
+    containers: {vllm: "spark/vllm:1"}
+    default_environment: {FROM_TARGET: target-value, MARKER_ENV: overridden}
 """
 
 

@@ -936,10 +936,30 @@ Top-level keys of `srtslurm.yaml`. Recipes inherit these defaults and resolve al
 | `preflight` | bool | `True` | Run the pre-submit model.path / model.container / telemetry filesystem checks on ``srtctl apply``. Set false on clusters whose model or image paths exist only on compute nodes (node-local NVMe such as /raid), where the login node cannot stat them; every apply then behaves as if --no-preflight had been passed. The framework still fails loudly at runtime if a path is genuinely missing on the compute node. |
 | `release_nodes_before_postprocess` | bool | `False` | After workers stop, shrink the job to its batch host (`scontrol update NodeList=`) so the other nodes return to the scheduler before the S3 upload and AI analysis, which then run on the batch host. Needs job shrinking enabled (no `disable_job_shrink`); skipped for het jobs. |
 | `launcher` | one of `'slurm'`, `'docker'`, `'host'` | `'slurm'` | Where processes run: `slurm` (srun steps inside an sbatch allocation), `docker` (one job on this machine, containers under `docker run`) or `host` (one job on this machine, every process on the host without containers). See docs/cluster-config.md#launcher. |
-| `ssh` | [SSHConfig](#sshconfig) \| None | `None` | With launcher: host or docker, run every job on this SSH machine unless `--target` names another place; see docs/cluster-config.md#jobs-over-ssh. |
 | `targets` | dict[str, [TargetConfig](#targetconfig)] | `{}` | Named places to run jobs, by the name `--target` takes. ~/.config/srtctl/targets.yaml can hold more; an entry here replaces one of the same name there. See docs/cluster-config.md#targets. |
+| `default_target` | str \| None | `None` | The target of commands without `--target` (or `SRTCTL_TARGET`): a name in `targets`, or `localhost`. |
 | `docker_args` | list[str] \| None | `None` | Extra `docker run` arguments for every container under `launcher: docker`, e.g. `["--user", "1000:1000"]`. |
 | `docker_gpus` | str \| None | `None` | The `--gpus` value for every container under `launcher: docker` (default `all`), e.g. `"device=2,3,4,5"` on a shared or partly faulty machine. Docker renumbers the listed devices from 0, so the per-worker `CUDA_VISIBLE_DEVICES` masks the orchestrator computes stay valid. |
+
+### TargetConfig
+
+One named place to run jobs, selected with ``srtctl --target <name>`` or ``default_target``.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `description` | str \| None | `None` | What `srtctl target list` prints next to the name. |
+| `launcher` | one of `'slurm'`, `'docker'`, `'host'` \| None | `None` | Launcher on the target. Default: `host` when `ssh` is set, else the one srtslurm.yaml sets. |
+| `ssh` | [SSHConfig](#sshconfig) \| None | `None` | Run the entire job on this SSH machine. |
+| `gpus_per_node` | int \| None | `None` | GPUs per node for recipes that omit `resources.gpus_per_node`. |
+| `default_gpu_type` | str \| None | `None` | GPU type for recipes that omit `resources.gpu_type`. |
+| `output_dir` | str \| None | `None` | Directory on the target for job outputs. |
+| `model_paths` | dict[str, str] \| None | `None` | Alias -> path on the target, for a recipe's `model.path`. |
+| `containers` | dict[str, str] \| None | `None` | Alias -> image on the target, for every container key in a recipe. |
+| `default_mounts` | dict[str, str] \| None | `None` | Mounts applied to every job on this target (host_path -> container_path). |
+| `default_bash_preamble` | str \| None | `None` | Shell snippet run before every process, e.g. to put an engine's virtualenv on PATH. |
+| `default_environment` | dict[str, str] \| None | `None` | Defaults for the recipe's `environment`, which wins per variable. For the workers and the benchmark; a service has its own `services[].env`. |
+| `docker_args` | list[str] \| None | `None` | Extra `docker run` arguments for every container under `launcher: docker`. |
+| `docker_gpus` | str \| None | `None` | The `--gpus` value for every container under `launcher: docker`, e.g. `"device=2,3"`. |
 
 ### SSHConfig
 
@@ -953,18 +973,3 @@ Run a complete single-machine job (``launcher: host`` or ``docker``) on one pass
 | `python` | str | `'python3'` | Remote Python 3.9+ used for the dependency-free job supervisor: a name on the SSH session's PATH or an absolute path. `~` and variables are not expanded, unlike in `workdir` and `uv`. The default `python3` runs /opt/homebrew/bin/python3 or /usr/local/bin/python3 when one is there, else `python3` on the PATH; any other value runs as written. |
 | `uv` | str | `'uv'` | Remote uv executable used to run srtctl and its orchestrator, under any file name. When it is not on the SSH session's PATH, the checkout's bin/, ~/.local/bin and Homebrew's /opt/homebrew/bin are searched too. |
 | `stop_timeout_seconds` | float | `900.0` | Seconds `srtctl remote stop` gives the job to shut down on its own (engines, telemetry flush, host_setup.teardown) before the supervisor terminates every process the job started. |
-
-### TargetConfig
-
-One named place to run jobs, selected with ``srtctl --target <name>``.
-
-| Key | Type | Default | Description |
-|---|---|---|---|
-| `description` | str \| None | `None` | What `srtctl targets list` prints next to the name. |
-| `launcher` | one of `'slurm'`, `'docker'`, `'host'` \| None | `None` | Launcher on the target. Default: `host` when `ssh` is set, else the one srtslurm.yaml sets. |
-| `ssh` | [SSHConfig](#sshconfig) \| None | `None` | Run the entire job on this SSH machine. |
-| `gpus_per_node` | int \| None | `None` | GPUs per node for recipes that omit `resources.gpus_per_node`. |
-| `default_mounts` | dict[str, str] \| None | `None` | Mounts applied to every job on this target (host_path -> container_path), instead of srtslurm.yaml's. |
-| `default_bash_preamble` | str \| None | `None` | Shell snippet run before every process, e.g. to put an engine's virtualenv on PATH. |
-| `environment` | dict[str, str] \| None | `None` | Defaults for the recipe's `environment`, which wins per variable, on this target (`default_environment` in srtslurm.yaml). Like it, for the workers and the benchmark; a service has its own `services[].env`. |
-| `output_dir` | str \| None | `None` | Directory on the target for job outputs. |

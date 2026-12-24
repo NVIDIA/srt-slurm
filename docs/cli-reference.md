@@ -14,8 +14,8 @@ Examples:
   srtctl preflight -f config.yaml                # Check model/container availability
   srtctl dry-run -f config.yaml                  # Dry run
   srtctl apply -f config.yaml --target my-gpu-box  # Run it on another machine over SSH (or `localhost`)
-  srtctl targets list                            # Named targets in srtslurm.yaml and ~/.config/srtctl/targets.yaml
-  srtctl targets probe my-gpu-box                # Hardware, driver, Docker and uv of a target
+  srtctl target list                             # Named targets in srtslurm.yaml and ~/.config/srtctl/targets.yaml
+  srtctl target probe my-gpu-box                 # Hardware, driver, Docker and uv of a target
   srtctl remote list                             # List jobs submitted over SSH
   srtctl remote logs ssh-<id> --follow           # Follow an SSH job; Ctrl+C leaves it running
   srtctl remote stop ssh-<id>                    # Request graceful shutdown of an SSH job
@@ -92,7 +92,7 @@ List SSH submissions on the target, with their recipe and state
 
 | Argument | Default | Description |
 | --- | --- | --- |
-| `--target NAME` |  | Where to run: `localhost`, a name in `targets`, or an SSH destination such as an alias in ~/.ssh/config (default: what srtslurm.yaml sets) |
+| `--target NAME` |  | Where to run: `localhost`, a name in `targets`, or an SSH destination such as an alias in ~/.ssh/config (default: `default_target` in srtslurm.yaml) |
 
 ### `srtctl remote status`
 
@@ -101,7 +101,7 @@ Read an SSH job's state and output directory
 | Argument | Default | Description |
 | --- | --- | --- |
 | `job_id` | required | ssh-<id> printed by apply |
-| `--target NAME` |  | Where to run: `localhost`, a name in `targets`, or an SSH destination such as an alias in ~/.ssh/config (default: what srtslurm.yaml sets) |
+| `--target NAME` |  | Where to run: `localhost`, a name in `targets`, or an SSH destination such as an alias in ~/.ssh/config (default: `default_target` in srtslurm.yaml) |
 
 ### `srtctl remote logs`
 
@@ -110,7 +110,7 @@ Read the saved apply log on the SSH target
 | Argument | Default | Description |
 | --- | --- | --- |
 | `job_id` | required | ssh-<id> printed by apply |
-| `--target NAME` |  | Where to run: `localhost`, a name in `targets`, or an SSH destination such as an alias in ~/.ssh/config (default: what srtslurm.yaml sets) |
+| `--target NAME` |  | Where to run: `localhost`, a name in `targets`, or an SSH destination such as an alias in ~/.ssh/config (default: `default_target` in srtslurm.yaml) |
 | `--follow` |  | Follow output until the job ends; Ctrl+C leaves it running |
 
 ### `srtctl remote stop`
@@ -120,7 +120,7 @@ Request graceful shutdown through the remote job supervisor
 | Argument | Default | Description |
 | --- | --- | --- |
 | `job_id` | required | ssh-<id> printed by apply |
-| `--target NAME` |  | Where to run: `localhost`, a name in `targets`, or an SSH destination such as an alias in ~/.ssh/config (default: what srtslurm.yaml sets) |
+| `--target NAME` |  | Where to run: `localhost`, a name in `targets`, or an SSH destination such as an alias in ~/.ssh/config (default: `default_target` in srtslurm.yaml) |
 
 ### `srtctl remote pull`
 
@@ -129,14 +129,14 @@ Copy an SSH job's logs, lockfile and results to this machine
 | Argument | Default | Description |
 | --- | --- | --- |
 | `job_id` | required | ssh-<id> printed by apply |
-| `--target NAME` |  | Where to run: `localhost`, a name in `targets`, or an SSH destination such as an alias in ~/.ssh/config (default: what srtslurm.yaml sets) |
-| `--dest DIR` | `outputs/ssh` | Local directory to put the job's directory, <ssh-id>/, in |
+| `--target NAME` |  | Where to run: `localhost`, a name in `targets`, or an SSH destination such as an alias in ~/.ssh/config (default: `default_target` in srtslurm.yaml) |
+| `-o, --output DIR` | `outputs/ssh` | Local directory to put the job's directory, <ssh-id>/, in |
 
-## `srtctl targets`
+## `srtctl target`
 
 List and probe the machines --target can name
 
-### `srtctl targets list`
+### `srtctl target list`
 
 List the named targets in srtslurm.yaml and your own targets file
 
@@ -144,7 +144,7 @@ List the named targets in srtslurm.yaml and your own targets file
 | --- | --- | --- |
 | `--json` |  | Print JSON |
 
-### `srtctl targets probe`
+### `srtctl target probe`
 
 Report a target's hardware, driver, Docker, uv and srtctl, without changing it
 
@@ -165,7 +165,7 @@ Submit job(s) to SLURM
 | `-y, --yes` |  | Skip confirmation prompts |
 | `--set KEY=VALUE` |  | Override a recipe value by dotted path before validation (repeatable), e.g. --set health_check.max_attempts=720 or --set 'roles.prefill.args.dist-timeout=1800'. Values parse as YAML scalars or lists; mappings stay literal strings. On override files the value is written into base and every variant. |
 | `--unset KEY` |  | Remove a recipe key by dotted path before validation (repeatable), e.g. --unset health_check |
-| `--target NAME` |  | Where to run: `localhost`, a name in `targets`, or an SSH destination such as an alias in ~/.ssh/config (default: what srtslurm.yaml sets) |
+| `--target NAME` |  | Where to run: `localhost`, a name in `targets`, or an SSH destination such as an alias in ~/.ssh/config (default: `default_target` in srtslurm.yaml) |
 | `--setup-script SETUP_SCRIPT` |  | Custom setup script in configs/ |
 | `--tags TAGS` |  | Comma-separated tags |
 | `--serve-only` |  | Deploy the inference endpoint without running a benchmark; keep serving until the job is cancelled. |
@@ -187,7 +187,7 @@ Validate without submitting
 | `-y, --yes` |  | Skip confirmation prompts |
 | `--set KEY=VALUE` |  | Override a recipe value by dotted path before validation (repeatable), e.g. --set health_check.max_attempts=720 or --set 'roles.prefill.args.dist-timeout=1800'. Values parse as YAML scalars or lists; mappings stay literal strings. On override files the value is written into base and every variant. |
 | `--unset KEY` |  | Remove a recipe key by dotted path before validation (repeatable), e.g. --unset health_check |
-| `--target NAME` |  | Where to run: `localhost`, a name in `targets`, or an SSH destination such as an alias in ~/.ssh/config (default: what srtslurm.yaml sets) |
+| `--target NAME` |  | Where to run: `localhost`, a name in `targets`, or an SSH destination such as an alias in ~/.ssh/config (default: `default_target` in srtslurm.yaml) |
 
 ## `srtctl render`
 
@@ -215,7 +215,7 @@ Check model and container availability without submitting
 | `-f, --file CONFIG` | required | YAML config file, or file:selector for overrides |
 | `--set KEY=VALUE` |  | Override a recipe value by dotted path before validation (repeatable), e.g. --set health_check.max_attempts=720 or --set 'roles.prefill.args.dist-timeout=1800'. Values parse as YAML scalars or lists; mappings stay literal strings. On override files the value is written into base and every variant. |
 | `--unset KEY` |  | Remove a recipe key by dotted path before validation (repeatable), e.g. --unset health_check |
-| `--target NAME` |  | Where to run: `localhost`, a name in `targets`, or an SSH destination such as an alias in ~/.ssh/config (default: what srtslurm.yaml sets) |
+| `--target NAME` |  | Where to run: `localhost`, a name in `targets`, or an SSH destination such as an alias in ~/.ssh/config (default: `default_target` in srtslurm.yaml) |
 
 ## `srtctl cache-inputs`
 

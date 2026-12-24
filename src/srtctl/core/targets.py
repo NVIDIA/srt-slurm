@@ -1,11 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Where a command's jobs run: ``--target``, the ``targets:`` inventory and the settings each one selects.
+"""Where a command's jobs run: ``--target``, ``default_target``, the ``targets:`` inventory and what each one sets.
 
-``resolve_target_cluster_config`` is the only reader of ``targets``. ``read_cluster_config`` and
-``load_cluster_config`` (``core/config.py``) call it, so everything that reads srtslurm.yaml sees the
-selected target's settings as if they were written there, and nothing else knows targets exist.
+``resolve_target`` is the only reader of ``targets`` and ``default_target``. ``selected_target``,
+``read_cluster_config`` and ``load_cluster_config`` (``core/config.py``) call it, so everything that
+reads srtslurm.yaml sees the selected target's settings as if they were written there.
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ import yaml
 
 from srtctl.contract.failures import ClusterConfigError
 from srtctl.core.launcher import DEFAULT_LAUNCHER, SINGLE_MACHINE_LAUNCHER, launchers
-from srtctl.core.schema import TargetConfig
+from srtctl.core.schema import SSHConfig, TargetConfig
 
 # This machine, without any ``ssh``. Always a target; an inventory entry of this name adds settings to it.
 LOCALHOST = "localhost"
@@ -29,10 +29,11 @@ LOCALHOST = "localhost"
 TARGET_ENV = "SRTCTL_TARGET"
 CLUSTER_CONFIG_ENV = "SRTSLURM_CONFIG"
 USER_TARGETS_ENV = "SRTCTL_TARGETS_CONFIG"
-# srtslurm.yaml keys about reaching a target; they mean nothing to a job that is already there.
-DISPATCH_KEYS = ("ssh", "targets")
-# TargetConfig fields named differently in ClusterConfig; ``description`` has no counterpart.
-_CLUSTER_KEYS = {"environment": "default_environment"}
+# srtslurm.yaml keys that choose a target. The selected target's settings are without them: a job sent there must
+# not be sent on.
+_SELECTION_KEYS = ("default_target", "targets")
+# The TargetConfig fields that are about the target itself; every other one is a ClusterConfig field.
+_TARGET_ONLY_KEYS = ("description", "ssh")
 
 _cli_target: str | None = None
 
@@ -47,6 +48,18 @@ class NamedTarget:
     source: Path
 
 
+@dataclass(frozen=True)
+class ResolvedTarget:
+    """Where a command's jobs run, and the srtslurm.yaml settings that apply there."""
+
+    # None when nothing selects a target: srtslurm.yaml then applies as written.
+    name: str | None
+    # The SSH machine the whole job runs on; None when jobs start from this one.
+    ssh: SSHConfig | None
+    # The keys as written, without schema defaults; None when nothing sets any.
+    settings: dict[str, Any] | None
+
+
 @contextmanager
 def select_target(name: str | None) -> Generator[None]:
     """Resolve the cluster configuration for ``name`` (``--target``) meanwhile; None changes nothing."""
@@ -59,9 +72,16 @@ def select_target(name: str | None) -> Generator[None]:
         _cli_target = previous
 
 
-def selected_target() -> str | None:
-    """The target this process resolves settings for: ``--target``, else the one its job was submitted with."""
-    return _cli_target if _cli_target is not None else os.environ.get(TARGET_ENV) or None
+def _selected_name(cluster: Mapping[str, Any], cluster_path: Path | None) -> tuple[str | None, str]:
+    """The target's name and what selected it: ``--target``, else ``SRTCTL_TARGET``, else ``default_target``."""
+    if _cli_target is not None:
+        return _cli_target, "--target"
+    if (name := os.environ.get(TARGET_ENV)) is not None:
+        return name or None, TARGET_ENV  # empty: no target, whatever default_target says
+    name = cluster.get("default_target")
+    if name is not None and not isinstance(name, str):
+        raise ClusterConfigError(f"Invalid default_target in {cluster_path}: expected a target name, got {name!r}")
+    return name, "default_target"
 
 
 def user_targets_path() -> Path:
@@ -70,15 +90,17 @@ def user_targets_path() -> Path:
     return Path(configured) if configured else Path.home() / ".config" / "srtctl" / "targets.yaml"
 
 
-def job_config_environment(cluster_path: Path | None) -> dict[str, str]:
+def job_config_environment(cluster_path: Path | None, target: str | None) -> dict[str, str]:
     """What a job script exports so that the orchestrator, in another directory, reads the same settings.
 
-    ``cluster_path`` is the srtslurm.yaml this process found, which it may have found from its own directory.
+    ``cluster_path`` is the srtslurm.yaml this process found, which it may have found from its own directory, and
+    ``target`` the target it resolved. The job gets that one, or none, whatever ``default_target`` says by then.
     """
     environment = {}
     if cluster_path is not None:
         environment[CLUSTER_CONFIG_ENV] = str(cluster_path.absolute())
-    if (target := selected_target()) is not None:
+        environment[TARGET_ENV] = ""
+    if target is not None:
         environment[TARGET_ENV] = target
         if (user_targets := user_targets_path()).exists():
             environment[USER_TARGETS_ENV] = str(user_targets.absolute())
@@ -160,31 +182,31 @@ def launcher_for(target: TargetConfig, name: str, cluster_launcher: str) -> str:
     return cluster_launcher
 
 
-def resolve_target_cluster_config(
-    cluster: Mapping[str, Any] | None, cluster_path: Path | None = None
-) -> dict[str, Any] | None:
-    """The srtslurm.yaml keys that apply to the selected target; ``cluster`` itself when none is selected.
+def resolve_target(cluster: Mapping[str, Any] | None, cluster_path: Path | None = None) -> ResolvedTarget:
+    """The selected target and its settings; ``cluster`` itself when none is selected.
 
-    ``cluster`` holds the keys as written, and so does the result: the target's keys in place of the
-    same ones, without ``targets`` and without any other target's ``ssh``.
+    ``cluster`` holds the srtslurm.yaml keys as written, and so do the settings: the target's keys in place
+    of the same ones, without the keys that choose a target.
 
     - ``localhost`` is this machine: ``launcher: host``, unless srtslurm.yaml sets ``docker``.
     - A name in the inventory selects that entry.
     - Any other ``--target`` is an SSH destination: an alias in ``~/.ssh/config`` or ``user@host``.
     """
-    name = selected_target()
-    if name is None:
-        return None if cluster is None else dict(cluster)
     base = dict(cluster or {})
+    name, selected_by = _selected_name(base, cluster_path)
+    if name is None:
+        return ResolvedTarget(None, None, None if cluster is None else base)
     entry = target_inventory(base, cluster_path).get(name)
     if entry is not None:
         config, written = entry.config, entry.written
     elif name == LOCALHOST:
         config, written = TargetConfig(), {}
     elif _cli_target is None:
-        # A job never runs on an ad hoc SSH target from here: it must not take one for its own machine.
+        # Only a name typed now may be an ad hoc SSH destination. A job must not take one for its own machine,
+        # and SSH machines that commands use without naming them are configured in `targets`.
         raise ClusterConfigError(
-            f"{TARGET_ENV}={name}, but no such target is in srtslurm.yaml or {user_targets_path()}"
+            f"{selected_by} is {name!r}, but no such target is in {cluster_path or 'srtslurm.yaml'} "
+            f"or {user_targets_path()}"
         )
     else:
         written = {"ssh": {"host": name}}
@@ -192,9 +214,7 @@ def resolve_target_cluster_config(
             config = cast(TargetConfig, TargetConfig.Schema().load(written))
         except Exception as e:
             raise ClusterConfigError(f"--target {name!r} is not a target name or an SSH destination: {e}") from e
-    resolved = {key: value for key, value in base.items() if key not in DISPATCH_KEYS}
-    for key, value in written.items():
-        if key != "description":
-            resolved[_CLUSTER_KEYS.get(key, key)] = value
-    resolved["launcher"] = launcher_for(config, name, base.get("launcher") or DEFAULT_LAUNCHER)
-    return resolved
+    settings = {key: value for key, value in base.items() if key not in _SELECTION_KEYS}
+    settings |= {key: value for key, value in written.items() if key not in _TARGET_ONLY_KEYS}
+    settings["launcher"] = launcher_for(config, name, base.get("launcher") or DEFAULT_LAUNCHER)
+    return ResolvedTarget(name, config.ssh, settings)

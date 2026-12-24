@@ -33,7 +33,7 @@ from srtctl.ports import validate_port_bases
 from .lockfile import verify_lock_integrity
 from .roles import ROLE_NAMES
 from .schema import ClusterConfig, SrtConfig
-from .targets import CLUSTER_CONFIG_ENV, read_yaml_mapping, resolve_target_cluster_config
+from .targets import CLUSTER_CONFIG_ENV, ResolvedTarget, read_yaml_mapping, resolve_target
 
 logger = logging.getLogger(__name__)
 
@@ -63,17 +63,26 @@ def find_cluster_config_path() -> Path | None:
     return None
 
 
+def selected_target() -> ResolvedTarget:
+    """Where this command's jobs run: the target ``--target``, ``SRTCTL_TARGET`` or ``default_target`` selects.
+
+    Raises:
+        ClusterConfigError: srtslurm.yaml exists but cannot be read or is not a YAML mapping, or the target is invalid.
+    """
+    path = find_cluster_config_path()
+    raw = None if path is None else read_yaml_mapping(path, "cluster config")
+    return resolve_target(raw, path)
+
+
 def read_cluster_config() -> dict[str, Any] | None:
     """The keys as written, without schema defaults, that srtslurm.yaml sets for the selected target.
 
     None when no target is selected and there is no file or it is empty.
 
     Raises:
-        ClusterConfigError: The file exists but cannot be read or is not a YAML mapping, or the target is invalid.
+        ClusterConfigError: As ``selected_target``.
     """
-    path = find_cluster_config_path()
-    raw = None if path is None else read_yaml_mapping(path, "cluster config")
-    return resolve_target_cluster_config(raw, path)
+    return selected_target().settings
 
 
 def load_cluster_config() -> dict[str, Any] | None:

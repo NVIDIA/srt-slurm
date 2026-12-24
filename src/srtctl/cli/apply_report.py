@@ -82,7 +82,7 @@ class ApplyReport:
 
         ``output_dir`` and ``log_file`` are paths on the target. There is no Slurm job ID, and no
         ``submitted`` record follows: the target's own apply writes its records to ``log_file``.
-        ``target`` is the ``--target`` that ``srtctl remote`` needs to find the job again.
+        ``target`` is the target's name, the ``--target`` that ``srtctl remote`` needs to find the job again.
         """
         job = {"ssh_job_id": ssh_job_id, "ssh_host": ssh_host, "output_dir": output_dir, "log_file": log_file}
         self._accept({**job, **({"target": target} if target is not None else {})}, job_name)

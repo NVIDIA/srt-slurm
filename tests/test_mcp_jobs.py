@@ -428,6 +428,14 @@ def test_submit_job_returns_the_ssh_job_and_how_to_follow_it(tmp_path: Path, mon
     assert job_tools._accepted_ids([accepted]) == [SSH_ID]
 
 
+def test_submit_job_names_the_default_target_the_job_went_to(tmp_path: Path, monkeypatch) -> None:
+    recipe = tmp_path / "r.yaml"
+    recipe.write_text("name: x\n")
+    accepted = {"status": "accepted", "ssh_job_id": SSH_ID, "ssh_host": "gpu-box", "target": "box"}
+    monkeypatch.setattr(job_tools, "_run", _Runner(_done(json.dumps(accepted) + "\n")))
+    assert "<ssh_job_id> --target box`" in job_tools.submit_job(str(recipe))["next"]
+
+
 @pytest.mark.parametrize(
     ("tool", "action"), [(job_tools.job_status, "status"), (job_tools.job_logs, "logs"), (job_tools.cancel_job, "stop")]
 )
@@ -443,7 +451,7 @@ def test_job_tools_point_at_srtctl_remote_for_an_ssh_job(monkeypatch, tool, acti
 
 def test_list_jobs_points_at_srtctl_remote_when_jobs_run_over_ssh(tmp_path: Path, monkeypatch) -> None:
     config = tmp_path / "srtslurm.yaml"
-    config.write_text("launcher: host\nssh: {host: gpu-box, workdir: /repo}\n")
+    config.write_text("default_target: box\ntargets:\n  box:\n    ssh: {host: gpu-box, workdir: /repo}\n")
     monkeypatch.setenv("SRTSLURM_CONFIG", str(config))
     monkeypatch.setattr(job_tools, "_run", _Runner())
 
