@@ -20,10 +20,10 @@ env_to_set:
 srun_options:
     mem: 64G
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     python3 -m sglang.launch_server --model-path /model --served-model-name Qwen/Qwen3-0.6B --host 0.0.0.0 --port 6100 --nccl-port 17500 --enable-metrics --disaggregation-mode prefill --skip-server-warmup --disaggregation-bootstrap-port 7200 --context-length 4096 --disable-piecewise-cuda-graph --mem-fraction-static 0.5 --tensor-parallel-size 1
 
@@ -45,10 +45,10 @@ env_to_set:
 srun_options:
     mem: 32G
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     python3 -m sglang.launch_server --model-path /model --served-model-name Qwen/Qwen3-0.6B --host 0.0.0.0 --port 6132 --nccl-port 17501 --enable-metrics --disaggregation-mode decode --skip-server-warmup --context-length 4096 --disable-piecewise-cuda-graph --mem-fraction-static 0.5 --tensor-parallel-size 1
 

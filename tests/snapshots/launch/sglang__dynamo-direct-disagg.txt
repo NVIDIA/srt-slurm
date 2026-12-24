@@ -31,10 +31,10 @@ env_to_set:
 srun_export_env:
     ENROOT_REMAP_ROOT: yes
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     python3 -m sglang.launch_server --model-path /model --served-model-name Qwen/Qwen3-0.6B --host 0.0.0.0 --port 6100 --enable-metrics --nccl-port 17500 --disaggregation-mode prefill --skip-server-warmup --grpc-port 19000 --incremental-streaming-output --context-length 4096 --mem-fraction-static 0.5 --tensor-parallel-size 1
 
@@ -58,10 +58,10 @@ env_to_set:
 srun_export_env:
     ENROOT_REMAP_ROOT: yes
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     python3 -m sglang.launch_server --model-path /model --served-model-name Qwen/Qwen3-0.6B --host 0.0.0.0 --port 6132 --enable-metrics --nccl-port 17501 --disaggregation-mode decode --skip-server-warmup --grpc-port 19001 --incremental-streaming-output --context-length 4096 --mem-fraction-static 0.5 --tensor-parallel-size 1
 

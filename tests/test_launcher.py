@@ -17,6 +17,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import yaml
 
+from srtctl.cli.do_sweep import SweepOrchestrator
 from srtctl.cli.submit import validate_setup
 from srtctl.contract.failures import FailureCode, SrtFailure
 from srtctl.core import launcher as launcher_mod
@@ -1008,6 +1009,36 @@ def test_mock_sweep_under_host_launcher_places_everything_on_this_host(tmp_path,
     placed = {node for launch in launches for node in launch.get("nodelist") or ()}
     assert placed == {socket.gethostname()}
     stop_leftovers.assert_called_once_with()
+
+
+@pytest.mark.parametrize(("launcher", "probed"), [("host", "127.0.0.1"), ("docker", "127.0.0.1"), ("slurm", "node0")])
+def test_readiness_probes_a_host_that_resolves(tmp_path, cluster, launcher, probed):
+    """A Mac's own hostname has no DNS or /etc/hosts entry: probing it never succeeds, however healthy the server is."""
+    cluster(launcher=launcher)
+    path = tmp_path / "recipe.yaml"
+    path.write_text(yaml.safe_dump({**SINGLE_NODE_DISAGG, "benchmark": {"type": "manual"}}))
+    wait_for_service_ready = SweepOrchestrator._wait_for_service_ready
+    hosts: list[str] = []
+
+    def check_readiness(orchestrator, stop_event, registry=None):
+        with patch(
+            "srtctl.cli.mixins.benchmark_stage.wait_for_model",
+            side_effect=lambda *, host, **_: hosts.append(host) or True,
+        ):
+            return wait_for_service_ready(orchestrator, stop_event, registry)
+
+    with (
+        patch("srtctl.core.local.socket.gethostname", return_value="unresolvable-mac"),
+        patch.object(SweepOrchestrator, "_wait_for_service_ready", check_readiness),
+    ):
+        exit_code = run_mock_sweep(
+            config_path=path,
+            output_dir=tmp_path / "out",
+            job_id=f"{launcher}-mock",
+            options=MockOptions(phase_pause_s=0, nodelist=("node0",), end_manual_hold=True),
+        )
+    assert exit_code == 0
+    assert hosts == [probed]
 
 
 # An image that exists on a Slurm cluster and not on this machine.

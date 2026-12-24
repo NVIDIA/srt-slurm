@@ -25,10 +25,10 @@ env_to_set:
     VLLM_ROCM_USE_AITER_MOE: 1
     VLLM_USE_RUST_FRONTEND: 0
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     vllm serve /model --host 0.0.0.0 --port 6100 --data-parallel-rank 0 --data-parallel-address 127.0.0.1 --data-parallel-rpc-port 8400 --device-ids 0 --block-size 128 --data-parallel-external-lb --data-parallel-size 4 --enable-expert-parallel --enable-prefix-caching --kv-cache-dtype fp8_e4m3 --kv-transfer-config '{"kv_connector": "MultiConnector", "kv_role": "kv_both", "kv_connector_extra_config": {"connectors": [{"kv_connector": "MooncakeConnector", "kv_role": "kv_producer", "kv_connector_extra_config": {"mooncake_protocol": "rdma"}}, {"kv_connector": "SimpleCPUOffloadConnector", "kv_role": "kv_both", "kv_connector_extra_config": {"cpu_bytes_to_use": 214748364800}}]}}' --max-model-len 1048576 --max-num-batched-tokens 16384 --moe-backend aiter --served-model-name deepseek-ai/DeepSeek-V4.1-Flash --speculative-config '{"method":"dspark","num_speculative_tokens":5}' --tensor-parallel-size 1 --tokenizer-mode deepseek_v41
 
@@ -55,10 +55,10 @@ env_to_set:
     VLLM_ROCM_USE_AITER_MOE: 1
     VLLM_USE_RUST_FRONTEND: 0
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     vllm serve /model --host 0.0.0.0 --port 6132 --data-parallel-rank 1 --data-parallel-address 127.0.0.1 --data-parallel-rpc-port 8400 --device-ids 1 --block-size 128 --data-parallel-external-lb --data-parallel-size 4 --enable-expert-parallel --enable-prefix-caching --kv-cache-dtype fp8_e4m3 --kv-transfer-config '{"kv_connector": "MultiConnector", "kv_role": "kv_both", "kv_connector_extra_config": {"connectors": [{"kv_connector": "MooncakeConnector", "kv_role": "kv_producer", "kv_connector_extra_config": {"mooncake_protocol": "rdma"}}, {"kv_connector": "SimpleCPUOffloadConnector", "kv_role": "kv_both", "kv_connector_extra_config": {"cpu_bytes_to_use": 214748364800}}]}}' --max-model-len 1048576 --max-num-batched-tokens 16384 --moe-backend aiter --served-model-name deepseek-ai/DeepSeek-V4.1-Flash --speculative-config '{"method":"dspark","num_speculative_tokens":5}' --tensor-parallel-size 1 --tokenizer-mode deepseek_v41
 
@@ -85,10 +85,10 @@ env_to_set:
     VLLM_ROCM_USE_AITER_MOE: 1
     VLLM_USE_RUST_FRONTEND: 0
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     vllm serve /model --host 0.0.0.0 --port 6164 --data-parallel-rank 2 --data-parallel-address 127.0.0.1 --data-parallel-rpc-port 8400 --device-ids 2 --block-size 128 --data-parallel-external-lb --data-parallel-size 4 --enable-expert-parallel --enable-prefix-caching --kv-cache-dtype fp8_e4m3 --kv-transfer-config '{"kv_connector": "MultiConnector", "kv_role": "kv_both", "kv_connector_extra_config": {"connectors": [{"kv_connector": "MooncakeConnector", "kv_role": "kv_producer", "kv_connector_extra_config": {"mooncake_protocol": "rdma"}}, {"kv_connector": "SimpleCPUOffloadConnector", "kv_role": "kv_both", "kv_connector_extra_config": {"cpu_bytes_to_use": 214748364800}}]}}' --max-model-len 1048576 --max-num-batched-tokens 16384 --moe-backend aiter --served-model-name deepseek-ai/DeepSeek-V4.1-Flash --speculative-config '{"method":"dspark","num_speculative_tokens":5}' --tensor-parallel-size 1 --tokenizer-mode deepseek_v41
 
@@ -115,10 +115,10 @@ env_to_set:
     VLLM_ROCM_USE_AITER_MOE: 1
     VLLM_USE_RUST_FRONTEND: 0
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     vllm serve /model --host 0.0.0.0 --port 6196 --data-parallel-rank 3 --data-parallel-address 127.0.0.1 --data-parallel-rpc-port 8400 --device-ids 3 --block-size 128 --data-parallel-external-lb --data-parallel-size 4 --enable-expert-parallel --enable-prefix-caching --kv-cache-dtype fp8_e4m3 --kv-transfer-config '{"kv_connector": "MultiConnector", "kv_role": "kv_both", "kv_connector_extra_config": {"connectors": [{"kv_connector": "MooncakeConnector", "kv_role": "kv_producer", "kv_connector_extra_config": {"mooncake_protocol": "rdma"}}, {"kv_connector": "SimpleCPUOffloadConnector", "kv_role": "kv_both", "kv_connector_extra_config": {"cpu_bytes_to_use": 214748364800}}]}}' --max-model-len 1048576 --max-num-batched-tokens 16384 --moe-backend aiter --served-model-name deepseek-ai/DeepSeek-V4.1-Flash --speculative-config '{"method":"dspark","num_speculative_tokens":5}' --tensor-parallel-size 1 --tokenizer-mode deepseek_v41
 
@@ -144,10 +144,10 @@ env_to_set:
     VLLM_ROCM_USE_AITER_MOE: 1
     VLLM_USE_RUST_FRONTEND: 0
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     vllm serve /model --host 0.0.0.0 --port 6100 --device-ids 0,1,2,3,4,5,6,7 --api-server-count 4 --block-size 128 --data-parallel-size 8 --enable-expert-parallel --kv-cache-dtype fp8_e4m3 --kv-transfer-config '{"kv_connector": "MooncakeConnector", "kv_role": "kv_consumer", "kv_connector_extra_config": {"mooncake_protocol": "rdma"}}' --max-model-len 1048576 --max-num-seqs 96 --moe-backend aiter --served-model-name deepseek-ai/DeepSeek-V4.1-Flash --speculative-config '{"method":"dspark","num_speculative_tokens":5}' --tensor-parallel-size 1 --tokenizer-mode deepseek_v41
 

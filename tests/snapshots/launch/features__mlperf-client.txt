@@ -88,10 +88,10 @@ mpi: pmix
 oversubscribe: True
 cpu_bind: verbose,none
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     bash -lc 'set -euo pipefail
     ENGINE_PID=

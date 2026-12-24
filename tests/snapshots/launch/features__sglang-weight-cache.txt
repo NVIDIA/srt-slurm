@@ -62,10 +62,10 @@ env_to_set:
     SGLANG_WEIGHT_CACHE_READY_TEMPLATE: /dev/shm/sglang-wc/{device_uuid}.ready
     SGLANG_WEIGHT_CACHE_SOCKET_TEMPLATE: /dev/shm/sglang-wc/{device_uuid}.sock
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     python3 -m sglang.launch_server --model-path /model --served-model-name Qwen/Qwen3-0.6B --host 0.0.0.0 --port 6100 --nccl-port 17500 --enable-metrics --context-length 4096 --mem-fraction-static 0.5 --tensor-parallel-size 2 --weight-cache-mode client
 
@@ -87,10 +87,10 @@ env_to_set:
     SGLANG_WEIGHT_CACHE_READY_TEMPLATE: /dev/shm/sglang-wc/{device_uuid}.ready
     SGLANG_WEIGHT_CACHE_SOCKET_TEMPLATE: /dev/shm/sglang-wc/{device_uuid}.sock
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     python3 -m sglang.launch_server --model-path /model --served-model-name Qwen/Qwen3-0.6B --host 0.0.0.0 --port 6132 --nccl-port 17501 --enable-metrics --context-length 4096 --mem-fraction-static 0.5 --tensor-parallel-size 2 --weight-cache-mode client
 

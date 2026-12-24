@@ -2323,6 +2323,18 @@ class TestRunPostEval:
         assert launch["command"][2] == f"http://localhost:{topology.public_port}"
         assert launch["command"][1] == ("/eval.sh" if custom_command else "/srtctl-benchmarks/lm-eval/bench.sh")
 
+    def test_post_benchmark_eval_probes_a_local_host_by_ip(self):
+        """A single-machine job cannot count on its own hostname resolving (macOS)."""
+        from unittest.mock import patch
+
+        from srtctl.core.docker import DockerLauncher
+
+        orch = self._make_orchestrator()
+        with patch("srtctl.cli.do_sweep.get_launcher", return_value=DockerLauncher()):
+            _, port_ready, launch = self._run_eval_with_endpoint_probes(orch, eval_only=False)
+        port_ready.assert_called_once_with("127.0.0.1", 8000, timeout=30)
+        assert launch["nodelist"] == [orch._public_api_node()]
+
     @pytest.mark.parametrize("image", [None, "/images/eval.sqsh"], ids=["model-container", "post-eval-image"])
     def test_eval_runs_in_the_post_eval_image(self, image):
         """post_eval.container_image replaces model.container for the eval step only."""

@@ -27,10 +27,10 @@ mpi: pmix
 oversubscribe: True
 cpu_bind: verbose,none
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     bash /configs/numa_cpu_bind.sh --bind-memory trtllm-llmapi-launch trtllm-serve /model --host 0.0.0.0 --port 8000 --tensor_parallel_size 1 --config /logs/trtllm_config_agg.yaml --served_model_name Qwen/Qwen3-0.6B
 

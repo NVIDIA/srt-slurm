@@ -745,7 +745,7 @@ class SweepOrchestrator(
         # server already served traffic; eval-only runs waited in _wait_for_eval_ready.
         eval_only = os.environ.get("EVAL_ONLY", "false").lower() == "true"
         if not eval_only:
-            probe_host = bench_runtime.benchmark_target_host or eval_node
+            probe_host = bench_runtime.benchmark_target_host or get_launcher().probe_host(eval_node)
             probe_port = bench_runtime.benchmark_port
             if not wait_for_port(probe_host, probe_port, timeout=30):
                 logger.error("Server health check failed before eval - skipping")

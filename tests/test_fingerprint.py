@@ -14,8 +14,12 @@ Every test runs without network, GPU, or special packages — probes are mocked.
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 from pathlib import Path
 from unittest.mock import patch
+
+import pytest
 
 from srtctl.core.fingerprint import (
     UNAVAILABLE,
@@ -33,6 +37,7 @@ from srtctl.core.fingerprint import (
     generate_capture_script,
     load_fingerprint,
     probe_cpu,
+    probe_gpu,
     write_fingerprint,
 )
 
@@ -48,6 +53,20 @@ CPU revision    : 1
 """
 
 ARM_CPU_MODEL = "ARM CPU implementer 0x41 part 0xd49 (architecture 8, variant 0x1, revision 1)"
+
+
+def _apple_gpu(memory: str) -> dict:
+    gpu = {"name": "Apple M4 Max", "driver": UNAVAILABLE, "memory": memory, "memory_type": "unified"}
+    return {"available": True, "driver": UNAVAILABLE, "gpus": [gpu]}
+
+
+# (machdep.cpu.brand_string, hw.memsize, the GPU recorded); None is a sysctl that failed.
+DARWIN_MACHINES = [
+    pytest.param("Apple M4 Max", "137438953472", _apple_gpu("131072 MiB"), id="apple-silicon"),
+    pytest.param("Apple M4 Max", None, _apple_gpu(UNAVAILABLE), id="no-memsize"),
+    pytest.param("Intel(R) Core(TM) i9-9980HK CPU @ 2.40GHz", "34359738368", None, id="intel-mac"),
+    pytest.param(None, None, None, id="no-sysctl"),
+]
 
 # ============================================================================
 # Fixtures — reusable fingerprint data
@@ -185,6 +204,17 @@ class TestProbes:
         assert result.value["affinity_cpus"] == 3
         assert result.value["affinity_list"] == "0-1,4"
         assert result.value["slurm"]["SLURM_JOB_CPUS_PER_NODE"] == "2"
+
+    @pytest.mark.parametrize(("brand", "memsize", "gpu"), DARWIN_MACHINES)
+    def test_darwin_probes_read_sysctl(self, monkeypatch, brand, memsize, gpu):
+        sysctl = {"sysctl -n machdep.cpu.brand_string": brand, "sysctl -n hw.memsize": memsize}
+        monkeypatch.setattr("srtctl.core.fingerprint.sys.platform", "darwin")
+        monkeypatch.setattr("srtctl.core.fingerprint._run_cmd", lambda cmd, timeout=5: sysctl.get(cmd))
+
+        assert probe_cpu().value["model"] == (brand or UNAVAILABLE)
+        result = probe_gpu()
+        assert result.ok is (gpu is not None)
+        assert result.value == (gpu or UNAVAILABLE)
 
     def test_capture_with_all_probes_mocked(self):
         """capture_fingerprint works when all probes return values."""
@@ -589,9 +619,56 @@ class TestBashGeneration:
     """generate_capture_script produces valid, safe bash."""
 
     def test_script_ends_with_or_true(self):
-        """Script is wrapped in || true so it never blocks the worker."""
+        """python3 is followed by || true so it never blocks the worker."""
         script = generate_capture_script("/logs/fingerprint.json")
-        assert script.rstrip().endswith("|| true")
+        assert script.splitlines()[0].endswith("|| true")
+
+    def test_script_is_valid_bash_without_process_substitution(self):
+        """bash 3.2 (macOS's /bin/bash) brace-expands a heredoc inside <(...) and corrupts Python dict literals."""
+        script = generate_capture_script("/logs/fingerprint.json")
+        assert "<(" not in script.splitlines()[0]
+        # As the worker preamble embeds it (worker_stage.py).
+        command = f"true && ( {script} ) && exec true"
+        subprocess.run(["bash", "-n", "-c", command], check=True, capture_output=True, text=True)
+
+    @pytest.mark.parametrize("python3_works", [True, False])
+    def test_worker_runs_after_the_capture(self, tmp_path, python3_works):
+        """The preamble writes the fingerprint and hands over to the worker, which starts even if python3 fails."""
+        output = tmp_path / "logs" / "fingerprint.json"
+        env = dict(os.environ)
+        if not python3_works:
+            (tmp_path / "python3").write_text("#!/bin/sh\nexit 1\n")
+            (tmp_path / "python3").chmod(0o755)
+            env["PATH"] = f"{tmp_path}{os.pathsep}{env['PATH']}"
+        command = f"true && ( {generate_capture_script(str(output))} ) && exec echo worker"
+        result = subprocess.run(
+            ["bash", "-c", command], env=env, capture_output=True, text=True, timeout=60, check=False
+        )
+        assert (result.returncode, result.stdout) == (0, "worker\n"), result.stderr
+        assert output.exists() is python3_works
+        if python3_works:
+            assert json.loads(output.read_text())["cpu"]["logical_cpus"] == os.cpu_count()
+
+    @pytest.mark.parametrize(("brand", "memsize", "gpu"), DARWIN_MACHINES)
+    def test_script_reads_sysctl_on_darwin(self, tmp_path, brand, memsize, gpu):
+        """On a Mac the worker's fingerprint names the SoC and its unified memory."""
+        cases = "".join(
+            f"  {key}) echo '{value}' ;;\n"
+            for key, value in (("machdep.cpu.brand_string", brand), ("hw.memsize", memsize))
+            if value
+        )
+        stubs = {"sysctl": f'case "$2" in\n{cases}  *) exit 1 ;;\nesac', "nvidia-smi": "exit 127"}
+        for name, body in stubs.items():
+            (tmp_path / name).write_text(f"#!/bin/sh\n{body}\n")
+            (tmp_path / name).chmod(0o755)
+        output = tmp_path / "fingerprint.json"
+        script = generate_capture_script(str(output)).replace("\ndef run(", "\nsys.platform = 'darwin'\ndef run(", 1)
+        env = {**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"}
+        subprocess.run(["bash", "-c", script], env=env, check=True, capture_output=True, timeout=60)
+
+        fingerprint = json.loads(output.read_text())
+        assert fingerprint["cpu"]["model"] == (brand or UNAVAILABLE)
+        assert fingerprint["gpu"] == (gpu or {"available": False})
 
     def test_script_contains_output_path(self):
         """Output path appears in the generated script."""
@@ -632,7 +709,7 @@ class TestBashGeneration:
         script = generate_capture_script("/logs/fingerprint.json")
         # Extract the Python source from between the heredoc markers
         match = re.search(
-            r"<<'__FINGERPRINT_EOF__'\n(.+?)__FINGERPRINT_EOF__",
+            r"<<'__FINGERPRINT_EOF__'[^\n]*\n(.+?)__FINGERPRINT_EOF__",
             script,
             re.DOTALL,
         )
@@ -649,7 +726,7 @@ class TestBashGeneration:
 
         script = generate_capture_script("/tmp/test_fingerprint_output.json")
         match = re.search(
-            r"<<'__FINGERPRINT_EOF__'\n(.+?)__FINGERPRINT_EOF__",
+            r"<<'__FINGERPRINT_EOF__'[^\n]*\n(.+?)__FINGERPRINT_EOF__",
             script,
             re.DOTALL,
         )
@@ -681,7 +758,7 @@ class TestBashGeneration:
 
         script = generate_capture_script("/tmp/test_fingerprint_output.json")
         match = re.search(
-            r"<<'__FINGERPRINT_EOF__'\n(.+?)__FINGERPRINT_EOF__",
+            r"<<'__FINGERPRINT_EOF__'[^\n]*\n(.+?)__FINGERPRINT_EOF__",
             script,
             re.DOTALL,
         )

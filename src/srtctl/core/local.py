@@ -289,6 +289,10 @@ class LocalLauncher(Launcher):
         # Every process (and every --network host container) runs on this one machine.
         return "127.0.0.1"
 
+    def probe_host(self, node: str) -> str:
+        # This machine's own hostname need not resolve: a Mac's often has no DNS or /etc/hosts entry.
+        return self.node_ip(node)
+
     def job_id(self) -> str | None:
         return os.environ.get(JOB_ID_ENV)
 

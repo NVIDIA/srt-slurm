@@ -70,10 +70,10 @@ env_to_set:
     SGLANG_RUST_BUILD_MODE: never
     SGLANG_RUST_SERVER: 1
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     bash -lc 'set -euo pipefail
     ENGINE_PID=
@@ -163,10 +163,10 @@ env_to_set:
     SGLANG_RUST_BUILD_MODE: never
     SGLANG_RUST_SERVER: 1
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     bash -lc 'set -euo pipefail
     ENGINE_PID=
@@ -256,10 +256,10 @@ env_to_set:
     SGLANG_RUST_BUILD_MODE: never
     SGLANG_RUST_SERVER: 1
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     bash -lc 'set -euo pipefail
     ENGINE_PID=
@@ -349,10 +349,10 @@ env_to_set:
     SGLANG_RUST_BUILD_MODE: never
     SGLANG_RUST_SERVER: 1
 bash_preamble: |
-    ( python3 <(cat <<'__FINGERPRINT_EOF__'
+    ( python3 - <<'__FINGERPRINT_EOF__' || true
     <fingerprint script>
     __FINGERPRINT_EOF__
-    ) || true )
+     )
 command: |
     bash -lc 'set -euo pipefail
     ENGINE_PID=

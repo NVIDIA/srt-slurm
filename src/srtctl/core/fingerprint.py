@@ -28,6 +28,7 @@ import logging
 import os
 import platform
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -282,7 +283,9 @@ def probe_cpu() -> ProbeResult:
     try:
         model = UNAVAILABLE
         cpuinfo = Path("/proc/cpuinfo")
-        if cpuinfo.exists():
+        if sys.platform == "darwin":
+            model = _run_cmd("sysctl -n machdep.cpu.brand_string") or UNAVAILABLE
+        elif cpuinfo.exists():
             model = cpu_model_from_cpuinfo(cpuinfo.read_text(errors="replace")) or UNAVAILABLE
 
         affinity_ids: list[int] = []
@@ -329,9 +332,26 @@ def _format_cpu_ids(cpu_ids: list[int]) -> str:
     return ",".join(ranges)
 
 
+def _apple_gpu() -> dict[str, Any] | None:
+    """The GPU of an Apple Silicon Mac: the SoC's name and the memory it shares with the CPU.
+
+    macOS ships the GPU driver, so it has no version of its own. None on an Intel Mac,
+    whose GPU sysctl does not describe.
+    """
+    soc = _run_cmd("sysctl -n machdep.cpu.brand_string") or ""
+    if not soc.startswith("Apple"):
+        return None
+    memsize = _run_cmd("sysctl -n hw.memsize") or ""
+    memory = f"{int(memsize) // 1024**2} MiB" if memsize.isdecimal() else UNAVAILABLE
+    gpu = {"name": soc, "driver": UNAVAILABLE, "memory": memory, "memory_type": "unified"}
+    return {"available": True, "driver": UNAVAILABLE, "gpus": [gpu]}
+
+
 def probe_gpu() -> ProbeResult:
-    """Get GPU info from nvidia-smi (with timeout)."""
+    """Get GPU info from nvidia-smi (with timeout), or from sysctl on an Apple Silicon Mac."""
     out = _run_cmd("nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader")
+    if out is None and sys.platform == "darwin" and (apple := _apple_gpu()):
+        return ProbeResult.success(apple)
     if out is None:
         return ProbeResult.failure("nvidia-smi unavailable or timed out")
 
@@ -865,11 +885,12 @@ def format_identity_verification(results: list[IdentityCheckResult], identity: A
 
 
 def generate_capture_script(output_path: str, model_path: str = "/model") -> str:
-    """Generate a bash one-liner that captures a fingerprint inside a container.
+    """Generate a bash command that captures a fingerprint inside a container.
 
     The generated command:
     - Runs the fingerprint capture as a Python script
-    - Is wrapped in || true so it never blocks the worker
+    - Ignores failures (|| true) so it never blocks the worker
+    - Ends with a newline after the heredoc terminator, which must stay alone on its line
     - Takes ~2 seconds
 
     Args:
@@ -879,7 +900,7 @@ def generate_capture_script(output_path: str, model_path: str = "/model") -> str
     Returns:
         Bash command string safe for inclusion in a preamble chain.
     """
-    # We write a temp Python script and execute it, rather than using
+    # We feed python3 a script on stdin, rather than using
     # python3 -c with inline code. This avoids escaping nightmares when
     # the command passes through bash → srun → bash → python.
     script = f"""\
@@ -917,9 +938,19 @@ def pip_pkgs():
                 result[label] = pkgs
     return result
 
+def apple_gpu():
+    soc = run('sysctl -n machdep.cpu.brand_string') or ''
+    if not soc.startswith('Apple'):
+        return None
+    memsize = run('sysctl -n hw.memsize') or ''
+    memory = f'{{int(memsize) // 1024**2}} MiB' if memsize.isdecimal() else 'unavailable'
+    gpu = {{'name': soc, 'driver': 'unavailable', 'memory': memory, 'memory_type': 'unified'}}
+    return {{'available': True, 'driver': 'unavailable', 'gpus': [gpu]}}
+
 def gpu_info():
     out = run('nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader')
-    if not out: return {{'available': False}}
+    if not out:
+        return (apple_gpu() if sys.platform == 'darwin' else None) or {{'available': False}}
     gpus = []
     for line in out.splitlines():
         parts = [p.strip() for p in line.split(',')]
@@ -968,7 +999,9 @@ def cpu_model_from_cpuinfo(cpuinfo_text):
 def cpu_info():
     model = 'unavailable'
     cpuinfo = Path('/proc/cpuinfo')
-    if cpuinfo.exists():
+    if sys.platform == 'darwin':
+        model = run('sysctl -n machdep.cpu.brand_string') or 'unavailable'
+    elif cpuinfo.exists():
         model = cpu_model_from_cpuinfo(cpuinfo.read_text(errors='replace')) or 'unavailable'
     try:
         affinity_ids = sorted(os.sched_getaffinity(0))
@@ -1083,11 +1116,10 @@ fp = {{
 Path('{output_path}').parent.mkdir(parents=True, exist_ok=True)
 Path('{output_path}').write_text(json.dumps(fp, indent=2) + '\\n')
 """
-    # Use a heredoc via process substitution to pass the script to python3.
-    # This is immune to quoting/escaping issues in the bash → srun chain.
-    # NOTE: <(...) requires bash (not POSIX sh/dash). srun containers use bash.
-    # The || true suffix means non-bash shells silently skip fingerprinting.
-    return f"python3 <(cat <<'__FINGERPRINT_EOF__'\n{script}__FINGERPRINT_EOF__\n) || true"
+    # A quoted heredoc is immune to quoting/escaping issues in the bash → srun chain.
+    # It is python3's stdin rather than a file from <(cat <<...): bash 3.2, macOS's /bin/bash,
+    # brace-expands a heredoc inside <(...), which turns {'a': b, 'c': d} into a syntax error.
+    return f"python3 - <<'__FINGERPRINT_EOF__' || true\n{script}__FINGERPRINT_EOF__\n"
 
 
 # ============================================================================

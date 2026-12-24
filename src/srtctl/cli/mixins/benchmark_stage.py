@@ -25,6 +25,7 @@ from srtctl.contract.failures import Cause, FailureCode, SrtFailure
 from srtctl.core.fingerprint import format_identity_verification, verify_identity
 from srtctl.core.health import wait_for_model
 from srtctl.core.ip_utils import url_host
+from srtctl.core.launcher import get_launcher
 from srtctl.core.lockfile import collect_worker_fingerprints
 from srtctl.core.log_spool import live_path
 from srtctl.core.log_stream import LogOutputStreamer
@@ -347,7 +348,7 @@ class BenchmarkStageMixin:
         deadline = time.monotonic() + timeout
         for node in [self._public_api_node(), *self._additional_public_api_nodes()]:
             if not wait_for_model(
-                host=node,
+                host=get_launcher().probe_host(node),
                 port=FRONTEND_PUBLIC_PORT,
                 n_prefill=n_prefill,
                 n_decode=n_decode,

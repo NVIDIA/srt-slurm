@@ -183,6 +183,13 @@ class Launcher(ABC):
     def node_ip(self, hostname: str, network_interface: str | None = None) -> str:
         """The address other processes in the job use to reach ``hostname``."""
 
+    def probe_host(self, node: str) -> str:
+        """The host the orchestrator's own readiness probes of ``node`` connect to.
+
+        A Slurm node name resolves from every node of the allocation.
+        """
+        return node
+
     @abstractmethod
     def job_id(self) -> str | None:
         """The running job's id, or None outside a job."""
