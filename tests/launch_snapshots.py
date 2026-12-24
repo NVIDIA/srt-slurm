@@ -131,7 +131,7 @@ def _isolated_cluster(
 
     def _load_with_fake_model(path: Path | str):
         cfg = original_load(path)
-        container = cfg.model.container
+        container = cfg.effective_container
         if container.startswith(("/", "./")):
             container = str(container_file)
         # Pinned HF examples must retain the ID and snapshot so the launch plan

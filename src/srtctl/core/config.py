@@ -316,7 +316,7 @@ def resolve_config_with_defaults(user_config: dict[str, Any], cluster_config: di
     ):
         telemetry["nvswitch_exporter"] = copy.deepcopy(cluster_nvswitch_exporter)
 
-    # Resolve every container alias in one pass (model.container,
+    # Resolve every container alias in one pass (runtime.container, model.container,
     # frontend.container_image / nginx_container, benchmark.container_image,
     # exporter images, mooncake_kv_store.container, services, ...).
     containers = cluster_config.get("containers")
@@ -754,7 +754,7 @@ def cluster_host_isolation() -> Literal["inherit", "strict"]:
 
 
 def cluster_host_exclusive() -> bool:
-    """``host_exclusive`` of srtslurm.yaml, unless ``srtctl apply --allow-shared-host`` lifted it for this run.
+    """``host_exclusive`` of srtslurm.yaml, unless ``srtctl apply --shared-host`` lifted it for this run.
 
     A job reads it once, into ``RuntimeContext.host_exclusive``.
     """

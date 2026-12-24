@@ -870,8 +870,13 @@ class SweepOrchestrator(
             gpus=tuple(sorted({gpu for process in self.backend_processes for gpu in process.gpu_indices})),
             required_ports=required,
             optional_ports={port: owner for port, owner in optional.items() if port not in required},
-            provision=self.config.provision,
-            benchmark_provision=self.config.benchmark.provision if self._runs_benchmark else None,
+            runtime=self.config.runtime,
+            benchmark_runtime=self.config.benchmark.runtime if self._runs_benchmark else None,
+            executables=tuple(
+                dict.fromkeys(
+                    backend.executable for _, backend in self.config.active_role_backends() if backend.executable
+                )
+            ),
             host_isolation=self.runtime.host_isolation,
             host_exclusive=self.runtime.host_exclusive,
         )

@@ -276,18 +276,18 @@ def _metrics_suffix(service) -> str:
     return " metrics=" + ",".join(parts)
 
 
-def _show_provision(config: SrtConfig) -> None:
-    """What `provision:` and `benchmark.provision` build, and where from the cache they run."""
-    from srtctl.core.provision import expected_prefix, get_provisioner
+def _show_runtime(config: SrtConfig) -> None:
+    """What `runtime:` and `benchmark.runtime` install for `launcher: host`, and where from the cache it runs."""
+    from srtctl.core.provision import expected_prefix, find_provisioner
 
-    blocks = {"provision": config.provision, "benchmark.provision": config.benchmark.provision}
+    blocks = {"runtime": config.runtime, "benchmark.runtime": config.benchmark.runtime}
     lines = []
     for name, spec in blocks.items():
-        if spec is None:
+        if spec is None or (provisioner := find_provisioner(spec)) is None:
             continue
-        provisioner = get_provisioner(spec.kind)
         prefix, state = expected_prefix(spec)
-        lines.append(f"{name}: {spec.kind} ({spec.policy}): {provisioner.summary(spec)}")
+        lifetime = "cached" if spec.cache else "this job only"
+        lines.append(f"{name}: {provisioner.source} ({lifetime}): {provisioner.summary(spec)}")
         lines.append(f"  {prefix} ({state})" if prefix else f"  {state}")
         if spec.binaries:
             lines.append(f"  must provide: {', '.join(spec.binaries)}")
@@ -296,7 +296,7 @@ def _show_provision(config: SrtConfig) -> None:
         return
     if get_launcher().uses_container_images:
         lines.append(f"Not used: launcher: {get_launcher().name} runs the container image")
-    console.print(Panel(Text("\n".join(lines)), title="Provisioned Environments", border_style="cyan"))
+    console.print(Panel(Text("\n".join(lines)), title="Host Runtime", border_style="cyan"))
 
 
 def show_config_details(config: SrtConfig) -> None:
@@ -615,7 +615,7 @@ def show_config_details(config: SrtConfig) -> None:
                 "outlives this allocation and is inherited by the next job on these nodes."
             )
 
-    _show_provision(config)
+    _show_runtime(config)
 
     # --- Chaos fault injection (runs concurrently alongside the benchmark) ---
     if config.chaos.enabled:
@@ -802,7 +802,7 @@ def show_config_details(config: SrtConfig) -> None:
 
     show_extensions = (
         config.benchmark.type == "custom"
-        or config.benchmark.container_image
+        or config.benchmark.effective_container
         or config.benchmark.target_service is not None
         or config.observability.enabled
         or config.observability.tachometer.enabled
@@ -831,8 +831,8 @@ def show_config_details(config: SrtConfig) -> None:
         # benchmarks like AIME (run via type: custom + the NeMo Skills container)
         # need this visible at submit time so operators can verify the alias
         # resolved to the expected sqsh / URI.
-        if config.benchmark.container_image:
-            details.add_row("benchmark", "container_image", config.benchmark.container_image)
+        if config.benchmark.effective_container:
+            details.add_row("benchmark", "container_image", config.benchmark.effective_container)
 
         profiling = config.profiling
         # Other extensions can enable this section without enabling profiling.
@@ -1186,7 +1186,7 @@ def generate_minimal_sbatch_script(
     timestamp = datetime.now(tz=timezone.utc).strftime("%Y%m%d_%H%M%S")
 
     # Resolve container image path (expand aliases from srtslurm.yaml)
-    container_image = os.path.expandvars(config.model.container) if config.model.container else "none"
+    container_image = os.path.expandvars(config.effective_container or "none")
 
     job_name = get_job_name(config)
     config_environment = config.dynamo.get_wheel_environment()
@@ -1225,7 +1225,7 @@ def _print_running_summary(config: SrtConfig, console: Console, *, serve_only: b
     console.print()
     console.print("[bold]Running:[/]")
     console.print(f"  Model:     {config.model.path}")
-    console.print(f"  Container: {config.model.container or 'none'}")
+    console.print(f"  Container: {config.effective_container or 'none'}")
     worker_counts = {
         "prefill": config.topology.num_prefill,
         "decode": config.topology.num_decode,
@@ -1233,7 +1233,7 @@ def _print_running_summary(config: SrtConfig, console: Console, *, serve_only: b
     }
     for mode, count in worker_counts.items():
         image = config.worker_container_for_role(mode)
-        if count and (image != config.model.container or config.role_backends):
+        if count and (image != config.effective_container or config.role_backends):
             console.print(f"  {mode.capitalize()}: {config.backend_for_role(mode).type} in {image or 'no container'}")
     console.print(f"  Backend:   {config.backend_type}")
     if serve_only:
@@ -1582,7 +1582,7 @@ def submit_with_orchestrator(
             # Model info
             "model": {
                 "path": config.model.path,
-                "container": config.model.container,
+                "container": config.effective_container,
                 "precision": config.model.precision,
             },
             # Resource allocation
@@ -2052,8 +2052,8 @@ def materialize_config_path(config_path: Path, overrides: Sequence[Any] = (), *,
     reader sees it, so they take effect identically for plain, sweep, and
     override-format files and end up in the config.yaml copied into the job
     output directory. With ``pin_sources`` (submit only), every ``source.rev``,
-    and every ``provision.rev`` under a launcher that builds ``provision:``, that
-    is not already a commit is resolved with ``git ls-remote`` and recorded as
+    and every ``runtime.rev`` under a launcher that builds ``runtime:``, that
+    is not already a full commit SHA is resolved with ``git ls-remote`` and recorded as
     ``sha`` beside it in that same document, so the job builds exactly the
     commit the lockfile names. The source file is never modified.
     """
@@ -2087,13 +2087,13 @@ def materialize_config_path(config_path: Path, overrides: Sequence[Any] = (), *,
             for entry in applied:
                 logger.info("Applied override: %s", entry)
             changed = True
-        if pin_sources and ("source" in payload or "provision" in payload):
+        if pin_sources and ("source" in payload or "runtime" in payload):
             from srtctl.core.source import pin_source_revs
 
-            # An image holds the software where the launcher runs one, and `provision:` is not built.
-            pin_provision = "provision" in payload and not get_launcher().uses_container_images
+            # An image holds the software where the launcher runs one, and `runtime.git` is not built.
+            pin_runtime = "runtime" in payload and not get_launcher().uses_container_images
             with reraise_as(FailureCode.RECIPE_INVALID, *_RECIPE_ERRORS):
-                pinned = pin_source_revs(document, pin_provision=pin_provision)
+                pinned = pin_source_revs(document, pin_runtime=pin_runtime)
             for entry in pinned:
                 logger.info("Pinned source: %s", entry)
             _pinned_sources.extend(pinned)
@@ -2435,10 +2435,10 @@ def build_parser() -> argparse.ArgumentParser:
         )
     )
 
-    from srtctl.cli.env import add_commands as add_env_commands
+    from srtctl.cli.runtime import add_commands as add_runtime_commands
 
-    add_env_commands(
-        subparsers.add_parser("env", help="List, inspect and delete the environments that provision: blocks built")
+    add_runtime_commands(
+        subparsers.add_parser("runtime", help="List, inspect and delete what runtime: blocks installed on this machine")
     )
 
     def add_override_args(p):
@@ -2522,7 +2522,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         dest="no_preflight",
         help=(
-            "Skip the pre-submit model.path / model.container / telemetry filesystem "
+            "Skip the pre-submit model.path / container image / telemetry filesystem "
             "checks. Useful when those paths only exist on compute nodes (e.g. node-local "
             "NVMe like /scratch/models/...) and not on the node invoking srtctl. The "
             "framework itself will still fail loudly at runtime if a path is genuinely "
@@ -2531,7 +2531,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     apply_parser.add_argument(
-        "--allow-shared-host",
+        "--shared-host",
         action="store_true",
         help=(
             "launcher: host: start even though another host job is running on this machine "
@@ -2563,7 +2563,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-preflight",
         action="store_true",
         dest="no_preflight",
-        help="Skip the pre-render model.path / model.container / telemetry filesystem checks.",
+        help="Skip the pre-render model.path / container image / telemetry filesystem checks.",
     )
 
     preflight_parser = subparsers.add_parser(
@@ -2838,12 +2838,12 @@ def _run():
 
         raise SystemExit(run_dashboard(args))
 
-    if args.command == "env":
-        from srtctl.cli.env import run as run_env
+    if args.command == "runtime":
+        from srtctl.cli.runtime import run as run_runtime
 
-        raise SystemExit(run_env(args))
+        raise SystemExit(run_runtime(args))
 
-    if getattr(args, "allow_shared_host", False):
+    if getattr(args, "shared_host", False):
         os.environ[ALLOW_SHARED_ENV] = "1"  # the launcher, the job script and the orchestrator read it
 
     json_mode = bool(getattr(args, "json_output", False))
@@ -3100,7 +3100,7 @@ def _run():
                     icon = "[green]✓[/]" if result.ok else "[red]✗[/]"
                     console.print(f"{icon} {result.variant}")
                     console.print(f"  model.path: {result.model.message}")
-                    console.print(f"  model.container: {result.container.message}")
+                    console.print(f"  {result.container.field}: {result.container.message}")
                 if any(not result.ok for result in results):
                     raise ValueError(
                         _format_preflight_error(

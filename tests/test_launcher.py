@@ -21,12 +21,14 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import yaml
+from marshmallow import ValidationError
 
+from srtctl.benchmarks import get_runner
 from srtctl.cli.do_sweep import SweepOrchestrator
 from srtctl.cli.submit import validate_setup
 from srtctl.contract.failures import FailureCode, SrtFailure
 from srtctl.core import launcher as launcher_mod
-from srtctl.core.config import cluster_host_exclusive
+from srtctl.core.config import cluster_host_exclusive, load_config
 from srtctl.core.docker import DockerLauncher
 from srtctl.core.host import (
     HOST_PATH_ENV,
@@ -39,8 +41,9 @@ from srtctl.core.host import (
 )
 from srtctl.core.host_lease import acquire_host_lease, host_lease_holder
 from srtctl.core.launcher import JobClaim, LaunchSpec, SlurmLauncher, get_launcher, launchers
+from srtctl.core.provision import cache_root
 from srtctl.core.runtime import Nodes
-from srtctl.core.schema import ProvisionConfig, SrtConfig
+from srtctl.core.schema import RuntimeConfig, SrtConfig
 from srtctl.core.slurm import get_hostname_ip, start_srun_process
 from srtctl.mock import MockOptions, run_mock_sweep
 from tests.test_provision import _tarball
@@ -534,6 +537,7 @@ class TestHostCommand:
         assert cmd[2] == (
             "mkdir -p /home/me/outputs/7/logs/cache && export CUDA_VISIBLE_DEVICES=0 && export HF_HOME=/data/qwen/.hf"
             " && unset -- NCCL_DEBUG && cd /home/me/outputs/7/logs"
+            ' && export SRTCTL_LOGIN_PATH="$PATH"'
             " && exec vllm serve /data/qwen --log-file /home/me/outputs/7/logs/worker.log"
         )
         # Where the container's process would have started: the job's scratch directory, not the checkout.
@@ -606,7 +610,7 @@ class TestHostCommand:
         assert f"container-workdir: {workdir}" in warning and "extra_mount" in warning
 
     def test_bash_wrapper_matches_slurm_without_mounts(self, cluster):
-        cluster(default_bash_preamble="ulimit -n 4096")
+        cluster(default_bash_preamble="ulimit -n 4096", host_isolation="inherit")
         spec = LaunchSpec(command=["python", "-m", "x"], env_to_set={"A": "a b"}, bash_preamble="echo hi")
         assert HostLauncher().host_command(spec)[0] == SlurmLauncher().build_task_command(spec)
 
@@ -1109,7 +1113,7 @@ IGNORED_IMAGES = {
 
 def _recipe_with_missing_images(tmp_path: Path, case: str = "model", **model) -> Path:
     """The host example with ``model.container`` (and ``case``'s exporter images) on no machine here."""
-    data = yaml.safe_load(HOST_EXAMPLE.read_text())
+    data = _without_container(yaml.safe_load(HOST_EXAMPLE.read_text()))
     data["model"].update(container=MISSING_IMAGE, **model)
     for key, value in IGNORED_IMAGES[case][0].items():
         data[key] = {**data.get(key, {}), **value}
@@ -1214,7 +1218,69 @@ class TestHostIgnoresImages:
 
 
 def _without_container(data: dict) -> dict:
-    return {**data, "model": {key: value for key, value in data["model"].items() if key != "container"}}
+    """``data`` with neither ``runtime.container`` nor its alias ``model.container``."""
+    without = {
+        name: {k: v for k, v in data[name].items() if k != "container"} for name in ("model", "runtime") if name in data
+    }
+    return {**data, **without}
+
+
+class TestRuntimeContainer:
+    """``runtime.container`` and ``model.container`` are two spellings of one setting, wherever an image is read."""
+
+    IMAGE = "vllm/vllm-openai:v0.11.0"
+
+    def _recipe(self, runtime: str | None = None, model: str | None = None) -> dict:
+        data = _without_container(SINGLE_NODE_DISAGG)
+        data["model"] = {**data["model"], **({"container": model} if model is not None else {})}
+        return {**data, **({"runtime": {"container": runtime}} if runtime is not None else {})}
+
+    @pytest.mark.parametrize(
+        ("runtime", "model"), [(IMAGE, None), (None, IMAGE), (IMAGE, IMAGE), (IMAGE, " "), ("", IMAGE)]
+    )
+    def test_either_spelling_is_the_jobs_image(self, runtime, model, tmp_path, cluster):
+        from srtctl.core.config import load_cluster_config
+        from srtctl.core.runtime import RuntimeContext
+        from srtctl.core.validation import preflight_config_variants
+
+        cluster(launcher="docker")
+        data = self._recipe(runtime, model)
+        config = _config(tmp_path, data)
+        assert config.effective_container == self.IMAGE
+        for launcher in (SlurmLauncher(), DockerLauncher(), HostLauncher()):
+            assert launcher.missing_container(config.effective_container) is None
+        context = RuntimeContext.from_config(config, job_id="1", log_dir_base=tmp_path / "out")
+        assert str(context.container_image) == self.IMAGE
+        (result,) = preflight_config_variants(data, cluster_config=load_cluster_config())
+        assert not {issue.code for issue in result.errors} & {"container-missing", "recipe-rejected"}
+
+    def test_two_different_images_are_rejected(self, tmp_path):
+        with pytest.raises(
+            ValidationError, match=r"runtime.container \(a:1\) and model.container \(b:1\) name different"
+        ):
+            _config(tmp_path, self._recipe("a:1", "b:1"))
+
+    def test_an_alias_is_resolved_in_either_spelling(self, tmp_path, cluster):
+        cluster(launcher="docker", containers={"engine": self.IMAGE, "client": "client:2"})
+        data = self._recipe("engine", "engine")
+        data["benchmark"] = {"type": "custom", "command": "true", "runtime": {"container": "client"}}
+        path = tmp_path / "recipe.yaml"
+        path.write_text(yaml.safe_dump(data))
+        config = load_config(path)
+        assert config.effective_container == self.IMAGE and config.benchmark.effective_container == "client:2"
+
+    def test_the_benchmark_client_can_have_its_own_image(self, tmp_path, cluster):
+        cluster(launcher="docker")
+        client = {"type": "custom", "command": "true"}
+        data = self._recipe(self.IMAGE)
+        orchestrator = _orchestrator(tmp_path, {**data, "benchmark": {**client, "runtime": {"container": "client:2"}}})
+        runner = get_runner("custom")
+        assert runner.get_container_image(orchestrator.config, orchestrator.runtime) == "client:2"
+        both = {**client, "container_image": "x:1", "runtime": {"container": "client:2"}}
+        with pytest.raises(ValidationError, match="benchmark.runtime.container .* name different images"):
+            _config(tmp_path, {**data, "benchmark": both})
+        with pytest.raises(ValueError, match="does not use benchmark.runtime.container"):
+            _config(tmp_path, {**data, "benchmark": {"type": "manual", "runtime": {"container": "client:2"}}})
 
 
 # Host-valid recipes that mix application steps (workers, routers, services, exporters, the benchmark) with
@@ -1483,16 +1549,17 @@ def _output(launcher: HostLauncher, tmp_path: Path, script: str, **spec) -> str:
     """What ``script`` prints when launched as a step that would have run in a container."""
     out = tmp_path / "step.out"
     command = spec.pop("command", ["bash", "-c", script])
-    proc = launcher.launch(LaunchSpec(command=command, container_image="ignored:1", output=str(out), **spec))
+    spec.setdefault("container_image", "ignored:1")
+    proc = launcher.launch(LaunchSpec(command=command, output=str(out), **spec))
     assert proc.wait(timeout=20) == 0, out.read_text()
     return out.read_text()
 
 
-def _tool(tmp_path: Path, name: str, says: str, **settings) -> ProvisionConfig:
-    """A ``release`` environment whose command ``name`` prints ``says``, with one shared library."""
+def _tool(tmp_path: Path, name: str, says: str, **settings) -> RuntimeConfig:
+    """An archive whose command ``name`` prints ``says``, with one shared library."""
     files = {name: f"#!/bin/sh\necho {says}\n", f"lib{name}.so": "elf"}
     url, sha256 = _tarball(tmp_path / f"{name}-{says}.tar.gz", files)
-    return ProvisionConfig.Schema().load({"kind": "release", "url": url, "sha256": sha256, **settings})
+    return RuntimeConfig.Schema().load({"archives": {"url": url, "sha256": sha256}, **settings})
 
 
 class TestHostIsolation:
@@ -1564,7 +1631,7 @@ class TestHostIsolation:
         with caplog.at_level("INFO"):
             host.begin_job(JobClaim(recipe_name="r", log_dir=tmp_path))
         assert f"{config} exists" in caplog.text
-        assert "The recipe has no provision: block" in caplog.text
+        assert "The recipe has no runtime: that installs anything" in caplog.text
         assert "SECRET_SETTING" in caplog.text and "do-not-print" not in caplog.text
 
     def test_inherit_keeps_the_shells_environment(self, host, cluster, tmp_path, monkeypatch):
@@ -1597,14 +1664,14 @@ class TestHostIsolation:
             ClusterConfig.Schema().load({"host_isolation": "loose"})
 
 
-class TestHostProvision:
+class TestHostRuntime:
     def test_a_launch_runs_from_the_provisioned_environment(self, host, cluster, tmp_path, monkeypatch):
         cluster(launcher="host")
         monkeypatch.setattr("srtctl.core.host.library_path_variable", lambda: "LD_LIBRARY_PATH")
         spec = _tool(tmp_path, "engine", "provisioned")
-        host.begin_job(JobClaim(recipe_name="r", log_dir=tmp_path, provision=spec))
+        host.begin_job(JobClaim(recipe_name="r", log_dir=tmp_path, runtime=spec))
         assert _output(host, tmp_path, "engine") == "provisioned\n"
-        prefix = Path(json.loads((tmp_path / "provision.json").read_text())["server"]["prefix"])
+        prefix = Path(json.loads((tmp_path / "runtime.json").read_text())["server"]["prefix"])
         path, libraries = _output(
             host, tmp_path, 'echo "$PATH $LD_LIBRARY_PATH"', env_to_set={"LD_LIBRARY_PATH": "/recipe/lib"}
         ).split()
@@ -1617,7 +1684,7 @@ class TestHostProvision:
     def test_a_login_shell_keeps_the_provisioned_path(self, host, cluster, tmp_path):
         """`benchmark.type: custom` runs `bash -lc`, and /etc/profile resets PATH on Debian and macOS."""
         cluster(launcher="host")
-        host.begin_job(JobClaim(recipe_name="r", log_dir=tmp_path, provision=_tool(tmp_path, "engine", "found")))
+        host.begin_job(JobClaim(recipe_name="r", log_dir=tmp_path, runtime=_tool(tmp_path, "engine", "found")))
         assert _output(host, tmp_path, "", command=["bash", "-lc", "engine"]) == "found\n"
         _, env, _ = host.host_command(LaunchSpec(command=["true"], container_image="i"))
         restored = subprocess.run(
@@ -1629,18 +1696,96 @@ class TestHostProvision:
         )
         assert restored.stdout.strip() == env["PATH"]
 
+    @pytest.mark.parametrize("where", ["default_bash_preamble", "bash_preamble"])
+    def test_a_login_shell_keeps_what_a_preamble_puts_on_path(self, host, cluster, tmp_path, where):
+        """The private .bash_profile restores PATH after /etc/profile; it must not restore the one before the preamble."""
+        tools = tmp_path / "tools"
+        tools.mkdir()
+        (tools / "from-preamble").write_text("#!/bin/sh\necho preamble\n")
+        (tools / "from-preamble").chmod(0o755)
+        preamble = f"export PATH={tools}:$PATH"
+        cluster(launcher="host", **({where: preamble} if where == "default_bash_preamble" else {}))
+        host.begin_job(JobClaim(recipe_name="r", log_dir=tmp_path, runtime=_tool(tmp_path, "engine", "found")))
+        spec = {"bash_preamble": preamble} if where == "bash_preamble" else {}
+        script = "from-preamble; engine"
+        worker = _output(host, tmp_path, "", command=["bash", "-c", script], **spec)
+        client = _output(host, tmp_path, "", command=["bash", "-lc", script], **spec)
+        assert worker == client == "preamble\nfound\n"
+
+    def test_a_step_without_an_image_runs_from_it(self, host, cluster, tmp_path):
+        """`model.container` is optional under `host`: `uses_runtime`, not an image, marks an application step."""
+        cluster(launcher="host")
+        host.begin_job(JobClaim(recipe_name="r", log_dir=tmp_path, runtime=_tool(tmp_path, "engine", "found")))
+        assert _output(host, tmp_path, "engine", container_image=None, uses_runtime=True) == "found\n"
+        _, env, _ = host.host_command(LaunchSpec(command=["engine"], uses_runtime=False))
+        assert str(host._envs[0][1].bin) not in env["PATH"]
+
+    def test_a_recipe_without_any_container_runs_its_benchmark_from_runtime(self, host, cluster, tmp_path):
+        """The whole way: recipe, orchestrator, launch specs. No key of the recipe names an image."""
+        cluster(launcher="host")
+        url, sha256 = _tarball(tmp_path / "client.tar.gz", {"client": "#!/bin/sh\necho measured\n"})
+        data = _without_container(SINGLE_NODE_DISAGG)
+        data["runtime"] = {"archives": {"url": url, "sha256": sha256}, "binaries": ["client"]}
+        data["benchmark"] = {"type": "custom", "command": "client"}
+        orchestrator = _orchestrator(tmp_path, data)
+        assert orchestrator.config.effective_container is None and orchestrator.runtime.container_image is None
+        host.begin_job(orchestrator._job_claim())
+        worker = LaunchSpec(
+            command=["client"], container_image=orchestrator._worker_container_image("prefill"), uses_runtime=True
+        )
+        assert host.host_command(worker)[1]["PATH"].startswith(str(cache_root() / "archives"))
+        with patch("srtctl.core.launcher.get_launcher", return_value=host):
+            proc = orchestrator._run_benchmark_script(
+                get_runner("custom"), orchestrator.runtime.log_dir / "b.out", threading.Event()
+            )
+        assert proc == 0
+        assert "measured" in (orchestrator.runtime.log_dir / "b.out").read_text()
+
+    def test_a_block_that_only_names_an_image_installs_nothing(self, host, cluster, tmp_path, caplog):
+        cluster(launcher="host")
+        image_only = RuntimeConfig(container="vllm/vllm-openai:v0.11.0")
+        host.begin_job(JobClaim(recipe_name="r", log_dir=tmp_path, runtime=image_only))
+        assert "The recipe has no runtime: that installs anything" in caplog.text
+        assert _output(host, tmp_path, "echo system") == "system\n" and not (tmp_path / "runtime.json").exists()
+
+    def test_a_client_that_only_names_an_image_runs_from_the_jobs_runtime(self, host, cluster, tmp_path):
+        cluster(launcher="host")
+        host.begin_job(JobClaim(recipe_name="r", log_dir=tmp_path, runtime=_tool(tmp_path, "tool", "server")))
+        assert _output(host, tmp_path, "tool", runtime=RuntimeConfig(container="client:1")) == "server\n"
+
+    @pytest.mark.parametrize(
+        ("executables", "binaries", "missing"),
+        [
+            (("engine",), [], False),
+            (("sh",), [], False),  # on the system's PATH
+            (("vllm-not-there",), [], True),
+            (("vllm-not-there",), ["engine"], False),  # what the recipe declares replaces the check
+        ],
+    )
+    def test_the_engines_command_is_checked_unless_binaries_are_declared(
+        self, host, cluster, tmp_path, executables, binaries, missing
+    ):
+        cluster(launcher="host")
+        spec = _tool(tmp_path, "engine", "x", binaries=binaries)
+        claim = JobClaim(recipe_name="r", log_dir=tmp_path, runtime=spec, executables=executables)
+        if not missing:
+            return host.begin_job(claim)
+        with pytest.raises(SrtFailure, match=r"the engine needs vllm-not-there.*it has: engine") as excinfo:
+            host.begin_job(claim)
+        assert excinfo.value.subcode == "RUNTIME_BUILD_FAILED"
+
     def test_the_benchmark_client_can_have_its_own(self, host, cluster, tmp_path):
         cluster(launcher="host")
         server, client = _tool(tmp_path, "tool", "server"), _tool(tmp_path, "tool", "client")
-        host.begin_job(JobClaim(recipe_name="r", log_dir=tmp_path, provision=server, benchmark_provision=client))
+        host.begin_job(JobClaim(recipe_name="r", log_dir=tmp_path, runtime=server, benchmark_runtime=client))
         assert _output(host, tmp_path, "tool") == "server\n"
-        assert _output(host, tmp_path, "tool", provision=client) == "client\n"
-        assert set(json.loads((tmp_path / "provision.json").read_text())) == {"server", "benchmark"}
+        assert _output(host, tmp_path, "tool", runtime=client) == "client\n"
+        assert set(json.loads((tmp_path / "runtime.json").read_text())) == {"server", "benchmark"}
 
     def test_it_comes_first_under_inherit_too(self, host, cluster, tmp_path):
         cluster(launcher="host", host_isolation="inherit")
         spec = _tool(tmp_path, "bash", "shadowed")
-        host.begin_job(JobClaim(recipe_name="r", log_dir=tmp_path, provision=spec, host_isolation="inherit"))
+        host.begin_job(JobClaim(recipe_name="r", log_dir=tmp_path, runtime=spec, host_isolation="inherit"))
         assert _output(host, tmp_path, "", command=["sh", "-c", "bash"]) == "shadowed\n"
 
     @pytest.mark.parametrize("flags", [["-lc"], ["-l", "-c"], ["--login", "-eo", "pipefail", "-c"]])
@@ -1653,7 +1798,7 @@ class TestHostProvision:
         (home / ".bash_profile").write_text("export PATH=/usr/bin:/bin\nunset LD_LIBRARY_PATH\n")
         monkeypatch.setenv("HOME", str(home))
         spec = _tool(tmp_path, "engine", "found")
-        host.begin_job(JobClaim(recipe_name="r", log_dir=tmp_path, provision=spec, host_isolation="inherit"))
+        host.begin_job(JobClaim(recipe_name="r", log_dir=tmp_path, runtime=spec, host_isolation="inherit"))
         script = 'engine; echo "$PATH|$LD_LIBRARY_PATH"'
         found, variables = _output(host, tmp_path, "", command=["bash", *flags, script]).splitlines()
         path, libraries = variables.split("|")
@@ -1669,8 +1814,8 @@ class TestHostProvision:
         """/bin/bash loses inherited DYLD_* variables, so the script it runs has to set them again."""
         cluster(launcher="host")
         monkeypatch.setattr("srtctl.core.host.library_path_variable", lambda: "DYLD_LIBRARY_PATH")
-        host.begin_job(JobClaim(recipe_name="r", log_dir=tmp_path, provision=_tool(tmp_path, "engine", "x")))
-        prefix = json.loads((tmp_path / "provision.json").read_text())["server"]["prefix"]
+        host.begin_job(JobClaim(recipe_name="r", log_dir=tmp_path, runtime=_tool(tmp_path, "engine", "x")))
+        prefix = json.loads((tmp_path / "runtime.json").read_text())["server"]["prefix"]
         spec = LaunchSpec(
             command=["printenv", "DYLD_LIBRARY_PATH"],
             container_image="i",
@@ -1693,9 +1838,9 @@ class TestHostProvision:
 
     def test_an_ephemeral_environment_ends_with_the_job(self, host, cluster, tmp_path):
         cluster(launcher="host")
-        spec = _tool(tmp_path, "engine", "brief", policy="ephemeral")
-        host.begin_job(JobClaim(recipe_name="r", log_dir=tmp_path, provision=spec))
-        prefix = Path(json.loads((tmp_path / "provision.json").read_text())["server"]["prefix"])
+        spec = _tool(tmp_path, "engine", "brief", cache=False)
+        host.begin_job(JobClaim(recipe_name="r", log_dir=tmp_path, runtime=spec))
+        prefix = Path(json.loads((tmp_path / "runtime.json").read_text())["server"]["prefix"])
         assert prefix.is_relative_to(host.scratch_dir()) and _output(host, tmp_path, "engine") == "brief\n"
         host.end_job()
         assert not prefix.exists()
@@ -1704,9 +1849,9 @@ class TestHostProvision:
     def test_an_ephemeral_environment_with_read_only_directories_ends_too(self, host, cluster, tmp_path, end):
         """A Go module cache, for one, is read-only all the way down."""
         cluster(launcher="host")
-        spec = _tool(tmp_path, "engine", "brief", policy="ephemeral")
-        host.begin_job(JobClaim(recipe_name="r", log_dir=tmp_path, provision=spec))
-        module = host.scratch_dir() / "envs" / "release" / "module"
+        spec = _tool(tmp_path, "engine", "brief", cache=False)
+        host.begin_job(JobClaim(recipe_name="r", log_dir=tmp_path, runtime=spec))
+        module = host.scratch_dir() / "runtimes" / "archives" / "module"
         module.mkdir()
         (module / "source.go").write_text("x")
         (module / "source.go").chmod(0o444)
@@ -1723,7 +1868,7 @@ class TestHostProvision:
         from srtctl.core.provision import collect_garbage
 
         cluster(launcher="host")
-        host.begin_job(JobClaim(recipe_name="r", log_dir=tmp_path, provision=_tool(tmp_path, "engine", "x")))
+        host.begin_job(JobClaim(recipe_name="r", log_dir=tmp_path, runtime=_tool(tmp_path, "engine", "x")))
         assert collect_garbage(unused_before=None).removed == []
         host.end_job()
         assert len(collect_garbage(unused_before=None).removed) == 1
@@ -1792,7 +1937,7 @@ class TestHostClaim:
     def test_sharing_the_machine_is_a_choice(self, host, cluster, tmp_path, monkeypatch, how):
         cluster(launcher="host", host_exclusive=how != "cluster setting")
         if how == "flag":
-            monkeypatch.setenv("SRTCTL_ALLOW_SHARED_HOST", "1")
+            monkeypatch.setenv("SRTCTL_SHARED_HOST", "1")
         lease = acquire_host_lease(job_id="host-running", recipe_name="other", gpus=())
         assert host.submit(tmp_path / "job.sh").startswith("host-")
         host.begin_job(JobClaim(recipe_name="r", log_dir=tmp_path, host_exclusive=cluster_host_exclusive()))
@@ -1811,17 +1956,17 @@ class TestHostClaim:
         host.end_job()
         assert host_lease_holder() is None
 
-    def test_allow_shared_host_reaches_the_job_and_not_the_next_command(self, tmp_path, cluster, monkeypatch, capsys):
+    def test_shared_host_reaches_the_job_and_not_the_next_command(self, tmp_path, cluster, monkeypatch, capsys):
         from srtctl.cli import submit
 
         cluster(launcher="host")
         recipe = tmp_path / "recipe.yaml"
         recipe.write_text(yaml.safe_dump(SINGLE_NODE_DISAGG))
         seen = []
-        monkeypatch.setattr(submit, "submit_single", lambda **_: seen.append(os.environ["SRTCTL_ALLOW_SHARED_HOST"]))
-        monkeypatch.setattr("sys.argv", ["srtctl", "apply", "-f", str(recipe), "--allow-shared-host"])
+        monkeypatch.setattr(submit, "submit_single", lambda **_: seen.append(os.environ["SRTCTL_SHARED_HOST"]))
+        monkeypatch.setattr("sys.argv", ["srtctl", "apply", "-f", str(recipe), "--shared-host"])
         submit.main()
-        assert seen == ["1"] and "SRTCTL_ALLOW_SHARED_HOST" not in os.environ
+        assert seen == ["1"] and "SRTCTL_SHARED_HOST" not in os.environ
 
 
 def _orchestrator(tmp_path: Path, data: dict):
@@ -1845,8 +1990,8 @@ class TestJobClaim:
                 "readiness": {"tcp": {"port": 7002}},
             },
         ]
-        provisioned = {"kind": "uv", "python": "3.12", "packages": ["vllm==0.11.0"]}
-        orchestrator = _orchestrator(tmp_path, {**SINGLE_NODE_DISAGG, "services": services, "provision": provisioned})
+        provisioned = {"python": "3.12", "packages": ["vllm==0.11.0"]}
+        orchestrator = _orchestrator(tmp_path, {**SINGLE_NODE_DISAGG, "services": services, "runtime": provisioned})
         claim = orchestrator._job_claim()
         assert claim.required_ports[8000] == "public endpoint"
         workers = {process.http_port for process in orchestrator.backend_processes}
@@ -1855,7 +2000,8 @@ class TestJobClaim:
         assert claim.optional_ports[7002] == "services[dash]"
         assert not set(claim.required_ports) & set(claim.optional_ports)
         assert claim.gpus == (0, 1)
-        assert claim.provision is not None and claim.benchmark_provision is None
+        assert claim.runtime is not None and claim.benchmark_runtime is None
+        assert claim.executables == ("vllm",)
 
     def test_every_port_of_a_process_is_enumerated(self):
         from dataclasses import fields
@@ -1899,15 +2045,15 @@ class TestJobClaim:
     @pytest.mark.parametrize("how", ["runs", "serve-only", "manual", "eval-only"])
     def test_the_client_environment_is_built_only_for_a_client(self, tmp_path, cluster, host, monkeypatch, how):
         cluster(launcher="host")
-        client = {"kind": "uv", "python": "3.12", "packages": ["client==1"]}
-        benchmark = {"type": "custom", "command": "x", "provision": client}
+        client = {"python": "3.12", "packages": ["client==1"]}
+        benchmark = {"type": "custom", "command": "x", "runtime": client}
         if how == "manual":
-            benchmark = {"type": "manual", "provision": client}
+            benchmark = {"type": "manual", "runtime": client}
         orchestrator = _orchestrator(tmp_path, {**SINGLE_NODE_DISAGG, "benchmark": benchmark})
         orchestrator.serve_only = how == "serve-only"
         if how == "eval-only":
             monkeypatch.setenv("EVAL_ONLY", "true")
-        assert (orchestrator._job_claim().benchmark_provision is not None) is (how == "runs")
+        assert (orchestrator._job_claim().benchmark_runtime is not None) is (how == "runs")
 
     def test_a_service_clone_uses_the_users_git_credentials(self, tmp_path, cluster, host, monkeypatch):
         """`strict` gives everything else a private HOME, where git finds neither ~/.netrc nor ~/.ssh."""

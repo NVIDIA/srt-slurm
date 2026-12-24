@@ -303,27 +303,25 @@ def test_host_isolation_and_lease_are_visible(tmp_path, monkeypatch, capsys, set
     assert isolation in out and f"This machine: {machine}" in out
 
 
-def test_provisioned_environments_are_visible(tmp_path, monkeypatch, capsys):
+def test_what_runtime_installs_is_visible(tmp_path, monkeypatch, capsys):
     config = _make_config(
         {
-            "provision": {
-                "kind": "release",
-                "url": "https://example.com/server.tar.gz",
-                "sha256": "a" * 64,
+            "runtime": {
+                "archives": {"url": "https://example.com/server.tar.gz", "sha256": "a" * 64},
                 "binaries": ["fake-server"],
             },
             "benchmark": {
                 "type": "custom",
                 "command": "client",
-                "provision": {"kind": "uv", "python": "3.12", "packages": ["client"], "policy": "ephemeral"},
+                "runtime": {"python": "3.12", "packages": ["client"], "cache": False},
             },
         }
     )
     show_config_details(config)
     out = " ".join(capsys.readouterr().out.replace("│", " ").split())
-    assert "provision: release (cached): https://example.com/server.tar.gz (sha256 aaaaaaaaaaaa)" in out
+    assert "runtime: archives (cached): https://example.com/server.tar.gz (sha256 aaaaaaaaaaaa)" in out
     assert "not built yet" in out and "must provide: fake-server" in out
-    assert "benchmark.provision: uv (ephemeral): Python 3.12: client" in out
+    assert "benchmark.runtime: packages (this job only): Python 3.12: client" in out
     assert "NOTE: client: no exact version" in out
     assert "Not used: launcher: slurm runs the container image" in out
 
@@ -334,9 +332,10 @@ def test_provisioned_environments_are_visible(tmp_path, monkeypatch, capsys):
     assert "Not used" not in capsys.readouterr().out
 
 
-def test_no_provision_block_prints_no_panel(capsys):
-    show_config_details(_make_config())
-    assert "Provisioned Environments" not in capsys.readouterr().out
+@pytest.mark.parametrize("extra", [{}, {"runtime": {"container": BASE_CONFIG["model"]["container"]}}])
+def test_no_panel_when_nothing_is_installed(capsys, extra):
+    show_config_details(_make_config(extra))
+    assert "Host Runtime" not in capsys.readouterr().out
 
 
 def test_default_launcher_is_slurm(tmp_path, monkeypatch, capsys):

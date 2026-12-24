@@ -393,12 +393,12 @@
         "inherit",
         "strict"
       ],
-      "description": "What a process under `launcher: host` inherits from this machine. `strict`: an allowlist of variables, the recipe's `provision:` environment first on a system-only PATH, and a private HOME, XDG directories and TMPDIR per run. `inherit`: the environment and PATH of the shell that ran `srtctl apply`.",
+      "description": "What a process under `launcher: host` inherits from this machine. `strict`: an allowlist of variables, the recipe's `runtime:` installation first on a system-only PATH, and a private HOME, XDG directories and TMPDIR per run. `inherit`: the environment and PATH of the shell that ran `srtctl apply`.",
       "default": "strict"
     },
     "host_exclusive": {
       "type": "boolean",
-      "description": "Under `launcher: host`, refuse a job while another host job of yours is running on this machine. `false`, or `srtctl apply --allow-shared-host` for one run, starts it anyway; an exclusive job is then refused until it ends.",
+      "description": "Under `launcher: host`, refuse a job while another host job of yours is running on this machine. `false`, or `srtctl apply --shared-host` for one run, starts it anyway; an exclusive job is then refused until it ends.",
       "default": true
     }
   },

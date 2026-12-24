@@ -181,6 +181,10 @@ class Backend(ABC):
         """Resolve a semantic process target (``main``, ``engine``, or ``rank``) to a cmdline substring."""
         return self.fault_process_targets.get(target)
 
+    #: Command the engine's package installs and its workers need, for the check ``launcher: host`` makes
+    #: after installing a ``runtime:``; ``None`` when the engine is only started as a Python module.
+    executable: ClassVar[str | None] = None
+
     @property
     @abstractmethod
     def type(self) -> str:

@@ -66,7 +66,7 @@ class TestLease:
                     acquire_host_lease(job_id="host-2", recipe_name="mine", gpus=())
                 assert excinfo.value.code is FailureCode.PREFLIGHT_FAILED
                 assert excinfo.value.subcode == "HOST_BUSY"
-                assert "--allow-shared-host" in excinfo.value.message
+                assert "--shared-host" in excinfo.value.message
             finally:
                 other.send_signal(signal.SIGKILL)
         # The kernel released it with the process; what it wrote is stale and does not count.
@@ -104,7 +104,7 @@ class TestLease:
 
 
 class TestSharedLease:
-    """Jobs started with ``--allow-shared-host`` run beside each other, and keep an exclusive one out."""
+    """Jobs started with ``--shared-host`` run beside each other, and keep an exclusive one out."""
 
     def test_an_exclusive_job_is_refused_while_a_shared_one_runs(self):
         with subprocess.Popen([sys.executable, "-c", HOLD_LEASE, "shared"], stdout=subprocess.PIPE, text=True) as other:

@@ -36,7 +36,7 @@ from srtctl.core import slurm as _slurm
 
 if TYPE_CHECKING:
     from srtctl.core.runtime import Nodes, RuntimeContext
-    from srtctl.core.schema import ProvisionConfig, SrtConfig
+    from srtctl.core.schema import RuntimeConfig, SrtConfig
 
 logger = logging.getLogger(__name__)
 
@@ -105,9 +105,9 @@ class LaunchSpec:
     cpu_bind: str | None = None
     het_group: int | None = None
     step_name: str | None = None
-    # A software environment of this launch's own, for a launcher that runs without images
-    # (``benchmark.provision``); None means the job's (``provision:``).
-    provision: ProvisionConfig | None = None
+    # An installation of this launch's own, for a launcher that runs without images
+    # (``benchmark.runtime``); None means the job's (``runtime:``).
+    runtime: RuntimeConfig | None = None
 
     def __post_init__(self) -> None:
         if self.container_image:
@@ -127,8 +127,10 @@ class JobClaim:
         optional_ports: Ports a taken one of which costs the job less than a run.
         host_isolation: ``host_isolation`` of srtslurm.yaml, as read when the job started.
         host_exclusive: Whether other host jobs are refused while this one runs.
-        provision: The recipe's ``provision:``.
-        benchmark_provision: The recipe's ``benchmark.provision``; None too when no benchmark client runs.
+        runtime: The recipe's ``runtime:``.
+        benchmark_runtime: The recipe's ``benchmark.runtime``; None too when no benchmark client runs.
+        executables: Commands the engines are known to need (``Backend.executable``), checked when ``runtime``
+            installs something and declares no ``binaries``.
     """
 
     recipe_name: str
@@ -136,8 +138,9 @@ class JobClaim:
     gpus: tuple[int, ...] = ()
     required_ports: Mapping[int, str] = field(default_factory=dict)
     optional_ports: Mapping[int, str] = field(default_factory=dict)
-    provision: ProvisionConfig | None = None
-    benchmark_provision: ProvisionConfig | None = None
+    runtime: RuntimeConfig | None = None
+    benchmark_runtime: RuntimeConfig | None = None
+    executables: tuple[str, ...] = ()
     host_isolation: Literal["inherit", "strict"] = "strict"
     host_exclusive: bool = True
 
@@ -147,7 +150,7 @@ class Launcher(ABC):
 
     name: ClassVar[str]
     # Whether a launch runs inside ``LaunchSpec.container_image``. When False the launcher never
-    # opens an image, so ``model.container`` is optional, preflight does not stat the recipe's
+    # opens an image, so an image is optional in a recipe, preflight does not stat the recipe's
     # images and the runtime does not require the file to exist.
     uses_container_images: ClassVar[bool] = True
     # Whether ``begin_job`` has work to do: nothing else reserves the machine for the job.
@@ -155,13 +158,16 @@ class Launcher(ABC):
 
     @classmethod
     def missing_container(cls, image: str | None) -> str | None:
-        """Why a recipe whose ``model.container`` is ``image`` cannot run here; None when it can.
+        """Why a recipe whose image (``SrtConfig.effective_container``) is ``image`` cannot run here; None when it can.
 
         The one rule preflight, ``validate`` and ``RuntimeContext`` apply.
         """
         if (image and image.strip()) or not cls.uses_container_images:
             return None
-        return f"model.container is required: launcher: {cls.name} runs every step in a container image"
+        return (
+            f"model.container is required: launcher: {cls.name} runs every step in a container image. "
+            "runtime.container names one too"
+        )
 
     def build_task_command(self, spec: LaunchSpec) -> list[str]:
         """The command the task runs: the bash wrapper around ``spec.command``, or the command itself.
@@ -274,7 +280,7 @@ class Launcher(ABC):
 
         ``serve_only``: the job keeps the endpoint up and never starts the recipe's benchmark.
         """
-        missing = self.missing_container(config.model.container)
+        missing = self.missing_container(config.effective_container)
         return [missing] if missing else []
 
     def setup_problems(self, srtctl_source: Path, config: SrtConfig | None) -> list[str]:

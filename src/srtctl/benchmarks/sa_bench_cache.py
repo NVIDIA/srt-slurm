@@ -257,8 +257,9 @@ def plan_cache_inputs(
     if benchmark.isl is None or benchmark.osl is None:
         raise ValueError("benchmark.isl and benchmark.osl are required to build the random dataset")
 
-    if config.model.container is None:
-        raise ValueError("model.container is required: the dataset is built in that image")
+    image = config.effective_container
+    if image is None:
+        raise ValueError("model.container (or runtime.container) is required: the dataset is built in that image")
 
     counts = prompt_counts(
         concurrencies,
@@ -281,7 +282,7 @@ def plan_cache_inputs(
     return CacheInputsPlan(
         recipe_name=config.name,
         cache_dir=Path(benchmark.dataset_cache_dir).expanduser(),
-        container_image=resolve_container_image(config.model.container),
+        container_image=resolve_container_image(image),
         # Creates the host cache dir, exactly as a benchmark job would.
         mounts=runner.get_container_mounts(config, runtime),
         isl=benchmark.isl,

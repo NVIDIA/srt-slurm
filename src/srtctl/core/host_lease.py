@@ -10,7 +10,7 @@ that process ends; the JSON in the locked file only says who holds it. ``port_in
 the lease cannot: a server somebody started outside srtctl.
 
 An exclusive job (the default) locks the host's file ``LOCK_EX``. A job that shares the machine
-(``--allow-shared-host``) locks it ``LOCK_SH`` and also holds a locked file of its own in the
+(``--shared-host``) locks it ``LOCK_SH`` and also holds a locked file of its own in the
 ``.shared`` directory beside it. That file names the job to one that is refused because of it, and makes
 the job visible when it started beside an exclusive one and could not get the shared lock.
 
@@ -39,8 +39,8 @@ from srtctl.contract.failures import FailureCode, SrtFailure
 logger = logging.getLogger(__name__)
 
 LEASE_DIR_ENV = "SRTCTL_LEASE_DIR"
-# Set by `srtctl apply --allow-shared-host`; the job script and the orchestrator inherit it.
-ALLOW_SHARED_ENV = "SRTCTL_ALLOW_SHARED_HOST"
+# Set by `srtctl apply --shared-host`; the job script and the orchestrator inherit it.
+ALLOW_SHARED_ENV = "SRTCTL_SHARED_HOST"
 
 HOST_BUSY = "HOST_BUSY"
 HOST_LEASE_UNAVAILABLE = "HOST_LEASE_UNAVAILABLE"
@@ -120,7 +120,7 @@ def host_busy(holder: Mapping[str, Any]) -> SrtFailure:
         FailureCode.PREFLIGHT_FAILED,
         f"{_describe(holder)} is already running on {holder.get('hostname') or socket.gethostname()}. "
         "Two jobs on one machine share its GPUs and ports, so neither result would be valid. Wait for it or stop it, "
-        "or pass --allow-shared-host (host_exclusive: false in srtslurm.yaml) if they use different GPUs and ports",
+        "or pass --shared-host (host_exclusive: false in srtslurm.yaml) if they use different GPUs and ports",
         subcode=HOST_BUSY,
     )
 

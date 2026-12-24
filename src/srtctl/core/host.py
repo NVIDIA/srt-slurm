@@ -17,7 +17,7 @@ environment and the working directory to the host directories behind them. A hos
 directory whose path a shell would split (a space, a quote) is reached through a
 shell-safe symlink instead, since the rewritten path lands inside ``bash -c`` scripts.
 
-The software comes from the recipe's ``provision:`` block (``core/provision.py``), and under
+The software comes from the recipe's ``runtime:`` block (``core/provision.py``), and under
 ``host_isolation: strict``, the default, a process sees that and the system's own directories,
 not the shell ``srtctl apply`` ran in (``core/isolation.py``). ``host_isolation: inherit``
 hands every process that shell's environment and ``PATH`` instead (``host_environment``).
@@ -72,16 +72,18 @@ from srtctl.core.isolation import (
 from srtctl.core.launcher import JobClaim, LaunchSpec
 from srtctl.core.local import LocalLauncher, _ProcessGroup
 from srtctl.core.provision import (
-    ProvisionedEnv,
+    RUNTIMES_DIR,
+    InstalledRuntime,
     library_path_variable,
     provision,
     remove_tree,
-    write_job_provision,
+    runtime_failed,
+    write_job_runtime,
 )
 
 if TYPE_CHECKING:
     from srtctl.core.runtime import RuntimeContext
-    from srtctl.core.schema import ProvisionConfig, SrtConfig
+    from srtctl.core.schema import RuntimeConfig, SrtConfig
 
 logger = logging.getLogger(__name__)
 
@@ -376,9 +378,9 @@ class ContainerPaths:
 class HostLauncher(LocalLauncher):
     """One job on the current machine: every process runs on the host under ``bash``, without containers.
 
-    A launch that would have run in a container gets the recipe's ``provision:`` environment;
+    An application step (``LaunchSpec.uses_runtime``) gets what the recipe's ``runtime:`` installs;
     ``host_isolation`` decides what else it sees. srtctl's own host commands (``host_setup``,
-    a service's git clone) get no provisioned environment, only the isolation. Each worker's
+    a service's git clone) do not, only the isolation. Each worker's
     ``CUDA_VISIBLE_DEVICES`` (set by the bash wrapper) still selects its GPUs.
     """
 
@@ -397,8 +399,8 @@ class HostLauncher(LocalLauncher):
         # Ports to find free again once the job has stopped its processes.
         self._ports_to_release: Mapping[int, str] = {}
         self._lease: HostLease | None = None
-        # Provisioned environments by spec; a spec is a frozen dataclass of lists, so not hashable.
-        self._envs: list[tuple[ProvisionConfig, ProvisionedEnv]] = []
+        # Installed runtimes by spec; a spec is a frozen dataclass of lists, so not hashable.
+        self._envs: list[tuple[RuntimeConfig, InstalledRuntime]] = []
         self._scope_count = 0
         # In every scope's name: two orchestrators can have the same job ID (a job directory run by hand).
         self._scope_nonce = secrets.token_hex(4)
@@ -418,7 +420,7 @@ class HostLauncher(LocalLauncher):
         from srtctl.core.config import cluster_host_exclusive
 
         isolation = (
-            f"host_isolation: strict (allowlisted variables, private HOME and TMPDIR, PATH of provision: and "
+            f"host_isolation: strict (allowlisted variables, private HOME and TMPDIR, PATH of runtime: and "
             f"{os.pathsep.join(system_path())})"
             if self.isolated
             else "host_isolation: inherit (environment and PATH of this shell)"
@@ -452,14 +454,34 @@ class HostLauncher(LocalLauncher):
         self._claim, self._ports_to_release = claim, {**free, **claim.required_ports}
         if self.isolated:
             self._warn_isolation(claim)
-        environments = {"server": claim.provision, "benchmark": claim.benchmark_provision}
-        manifests = {
-            role: {"prefix": str(env.prefix), **env.manifest}
-            for role, spec in environments.items()
-            if spec is not None and (env := self._provisioned(spec)) is not None
-        }
+        manifests = {}
+        server = self._installed(claim.runtime, expected=claim.executables)
+        if server is not None:
+            manifests["server"] = server
+            if claim.runtime is not None and not claim.runtime.binaries:
+                self._check_executables(claim.executables, server)
+        if (client := self._installed(claim.benchmark_runtime)) is not None:
+            manifests["benchmark"] = client
         if manifests:
-            write_job_provision(claim.log_dir, manifests)
+            write_job_runtime(
+                claim.log_dir, {role: {"prefix": str(env.prefix), **env.manifest} for role, env in manifests.items()}
+            )
+
+    def _check_executables(self, executables: Sequence[str], installed: InstalledRuntime) -> None:
+        """Fail now, not when a worker starts, if an engine's command is neither installed nor on the system."""
+        path = self._system_path() if self.isolated else host_environment(os.environ, _own_venv()).get("PATH", "")
+        for name in executables:
+            if shutil.which(name, path=f"{installed.bin}{os.pathsep}{path}") is None:
+                provided = ", ".join(installed.manifest["binaries"])
+                raise runtime_failed(
+                    f"runtime: the engine needs {name}, which is neither in the bin/ of what runtime: installed (it "
+                    f"has: {provided}) nor on PATH. If the job finds it elsewhere, list what runtime: does provide in "
+                    "runtime.binaries, which replaces this check"
+                )
+
+    @staticmethod
+    def _system_path() -> str:
+        return os.pathsep.join(system_path())
 
     def _warn_isolation(self, claim: JobClaim) -> None:
         for path in SYSTEM_CONFIG_FILES:
@@ -471,11 +493,11 @@ class HostLauncher(LocalLauncher):
                 )
         dropped = sorted(name for name in os.environ if not is_allowed(name))
         logger.info("host_isolation: strict keeps these variables of your shell from the job: %s", ", ".join(dropped))
-        if claim.provision is None:
+        if claim.runtime is None or not claim.runtime.installs:
             logger.warning(
-                "The recipe has no provision: block, so processes find only what is in %s. An engine in a virtualenv "
-                "or elsewhere on your PATH needs provision:, or host_isolation: inherit in srtslurm.yaml",
-                os.pathsep.join(system_path()),
+                "The recipe has no runtime: that installs anything, so processes find only what is in %s. An engine "
+                "in a virtualenv or elsewhere on your PATH needs runtime:, or host_isolation: inherit in srtslurm.yaml",
+                self._system_path(),
             )
 
     def end_job(self) -> None:
@@ -485,8 +507,8 @@ class HostLauncher(LocalLauncher):
         for _, env in envs:
             env.release()
         if self._scratch_dir is not None:
-            # Environments with policy: ephemeral.
-            remove_tree(self._scratch_dir / "envs")
+            # Those with cache: false.
+            remove_tree(self._scratch_dir / RUNTIMES_DIR)
         if lease is not None:
             lease.release()
 
@@ -507,15 +529,17 @@ class HostLauncher(LocalLauncher):
                 port,
             )
 
-    def _provisioned(self, spec: ProvisionConfig | None) -> ProvisionedEnv | None:
-        if spec is None:
+    def _installed(self, spec: RuntimeConfig | None, *, expected: Sequence[str] = ()) -> InstalledRuntime | None:
+        """What ``spec`` installs, once per job; None when it installs nothing (no block, or only an image)."""
+        if spec is None or not spec.installs:
             return None
         with self._lock:
             for known, env in self._envs:
                 if known == spec:
                     return env
             self._hook_exit()
-            env = provision(spec, scratch=self.scratch_dir(), log_dir=self._claim.log_dir if self._claim else None)
+            log_dir = self._claim.log_dir if self._claim else None
+            env = provision(spec, scratch=self.scratch_dir(), log_dir=log_dir, expected=expected)
             self._envs.append((spec, env))
             return env
 
@@ -593,9 +617,9 @@ class HostLauncher(LocalLauncher):
         }
         paths = ContainerPaths(mounts)
         provisioned = None
-        if spec.container_image:
-            job = self._claim.provision if self._claim else None
-            provisioned = self._provisioned(spec.provision or job)
+        if spec.uses_runtime:
+            job = self._claim.runtime if self._claim else None
+            provisioned = self._installed(spec.runtime) or self._installed(job)
         libraries: dict[str, str] = {}
         if provisioned is not None and provisioned.lib is not None:
             name = library_path_variable()
@@ -613,23 +637,23 @@ class HostLauncher(LocalLauncher):
                 restored.append(f"export PATH={path}")
             if restored:
                 spec = replace(spec, command=after_login(spec.command, "; ".join(restored)))
+        if self.isolated:
+            # A login shell gets the PATH its wrapper ends up with, additions of default_bash_preamble included.
+            keep = f'export {LOGIN_PATH_ENV}="$PATH"'
+            spec = replace(spec, bash_preamble=f"{spec.bash_preamble} && {keep}" if spec.bash_preamble else keep)
         cmd = [paths.to_host(part) for part in self.build_task_command(spec)]
         if not spec.use_bash_wrapper:
             # A missing binary then fails the process (exit 127, "not found" in its log), as in a
             # container or an srun step, instead of raising from Popen inside the orchestrator.
             exports = "".join(f"export {name}={shlex.quote(value)}; " for name, value in libraries.items())
             cmd = ["bash", "-c", f'{exports}exec -- "$@"', "bash", *cmd]
-        env = (
-            self._isolated_environment(spec, provisioned, paths)
-            if self.isolated
-            else self._host_environment(provisioned)
-        )
+        env = self._isolated_environment(spec, provisioned) if self.isolated else self._host_environment(provisioned)
         env.update({key: paths.to_host(value) for key, value in (spec.srun_export_env or {}).items()})
         env.update(libraries)
         return cmd, env, self._working_directory(spec, paths)
 
     @staticmethod
-    def _host_environment(provisioned: ProvisionedEnv | None) -> dict[str, str]:
+    def _host_environment(provisioned: InstalledRuntime | None) -> dict[str, str]:
         """``host_isolation: inherit``: the environment of the shell, with ``provisioned`` in front."""
         env = host_environment(os.environ, _own_venv())
         if provisioned is not None:
@@ -639,21 +663,17 @@ class HostLauncher(LocalLauncher):
                 env["VIRTUAL_ENV"] = str(provisioned.prefix)
         return env
 
-    def _isolated_environment(
-        self, spec: LaunchSpec, provisioned: ProvisionedEnv | None, paths: ContainerPaths
-    ) -> dict[str, str]:
+    def _isolated_environment(self, spec: LaunchSpec, provisioned: InstalledRuntime | None) -> dict[str, str]:
         """``host_isolation: strict``: the allowlist, a private home, and ``provisioned`` before the system's PATH."""
         path = [str(provisioned.bin)] if provisioned is not None else []
         path += system_path()
-        if not spec.container_image:
+        if not spec.uses_runtime:
             # srtctl's own probes run `python3`; its interpreter serves where the machine has none.
             path += [str(Path(venv) / "bin") for venv in (_own_venv(),) if venv]
         home, tmp = self._private_directories()
         env = isolated_environment(os.environ, home=home, tmp=tmp, path=path, keep=spec.env_to_pass_through or ())
         if provisioned is not None and provisioned.is_virtualenv:
             env["VIRTUAL_ENV"] = str(provisioned.prefix)
-        if recipe_path := (spec.env_to_set or {}).get("PATH"):
-            env[LOGIN_PATH_ENV] = paths.to_host(recipe_path)
         return env
 
     def _private_directories(self) -> tuple[Path, Path]:
@@ -748,7 +768,7 @@ class HostLauncher(LocalLauncher):
                 "frontend.type: dynamo installs ai-dynamo into the worker's Python before it starts "
                 "(dynamo.install: true) and marks it done there; launcher: host has no container to "
                 "throw away, so that would change your own environment and a later job would skip its "
-                "install. Add ai-dynamo to provision.packages (or install it where your engine runs) and set "
+                "install. Add ai-dynamo to runtime.packages (or install it where your engine runs) and set "
                 "dynamo.install: false"
             )
         reporting = get_srtslurm_setting("reporting") or {}

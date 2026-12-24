@@ -61,7 +61,8 @@ ALLOWED_PREFIXES = ("LC_",)
 GIT_CREDENTIAL_VARIABLES = ("HOME", "XDG_CONFIG_HOME", "SSH_AUTH_SOCK", "GIT_SSH_COMMAND")
 
 # ``bash -l`` (a ``benchmark.type: custom`` command) runs /etc/profile, which on Debian and macOS
-# replaces or reorders PATH. The private home's .bash_profile puts this one back.
+# replaces or reorders PATH. The private home's .bash_profile puts this one back; ``HostLauncher`` updates
+# it after a launch's preambles, whose additions to PATH the login shell would lose otherwise.
 LOGIN_PATH_ENV = "SRTCTL_LOGIN_PATH"
 _BASH_PROFILE = f'[ -z "${{{LOGIN_PATH_ENV}-}}" ] || export PATH="${LOGIN_PATH_ENV}"\n'
 

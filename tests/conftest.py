@@ -8,11 +8,11 @@ import pytest
 
 @pytest.fixture(autouse=True)
 def private_srtctl_caches(monkeypatch, tmp_path_factory):
-    """No test takes this machine's real host lease or builds into the user's environment cache."""
+    """No test takes this machine's real host lease or builds into the user's runtime cache."""
     root = tmp_path_factory.mktemp("srtctl-cache")
     monkeypatch.setenv("SRTCTL_LEASE_DIR", str(root / "leases"))
-    monkeypatch.setenv("SRTCTL_ENV_CACHE_DIR", str(root / "envs"))
-    monkeypatch.delenv("SRTCTL_ALLOW_SHARED_HOST", raising=False)
+    monkeypatch.setenv("SRTCTL_RUNTIME_CACHE_DIR", str(root / "runtimes"))
+    monkeypatch.delenv("SRTCTL_SHARED_HOST", raising=False)
 
 
 @pytest.fixture

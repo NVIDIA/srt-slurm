@@ -30,6 +30,8 @@ from rich.syntax import Syntax
 from rich.table import Table
 from rich.tree import Tree
 
+from srtctl.core.validation import named_container
+
 console = Console()
 
 # Custom questionary style
@@ -67,7 +69,7 @@ def display_config_summary(config: dict[str, Any], title: str = "Configuration")
         model_branch = tree.add("[bold]📦 Model[/]")
         m = config["model"]
         model_branch.add(f"path: [green]{m.get('path', 'N/A')}[/]")
-        model_branch.add(f"container: [dim]{m.get('container', 'N/A')}[/]")
+        model_branch.add(f"container: [dim]{named_container(config)[1] or 'N/A'}[/]")
         model_branch.add(f"precision: [yellow]{m.get('precision', 'N/A')}[/]")
 
     # Resources

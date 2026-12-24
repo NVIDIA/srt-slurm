@@ -70,6 +70,38 @@ def test_resolve_rev_returns_sha_unchanged_without_network() -> None:
     run.assert_not_called()
 
 
+@pytest.fixture
+def tagged_repo(tmp_path) -> tuple[str, str, str]:
+    """A repository whose first commit is tagged ``b12464``, as llama.cpp tags its releases: ``(url, tagged, head)``."""
+    path = tmp_path / "engine"
+    path.mkdir()
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
+
+    def commit(message: str) -> str:
+        subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", message], cwd=path, check=True)
+        return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=path, text=True).strip()
+
+    subprocess.run(["git", "init", "-q"], cwd=path, check=True)
+    tagged = commit("release")
+    subprocess.run([*git, "tag", "b12464"], cwd=path, check=True)
+    return path.as_uri(), tagged, commit("later")
+
+
+def test_a_tag_that_looks_like_a_short_sha_is_resolved(tagged_repo) -> None:
+    url, tagged, head = tagged_repo
+    assert is_commit_sha("b12464")  # the shape alone cannot tell
+    assert resolve_rev(url, "b12464") == tagged
+    assert resolve_rev(url, head[:9]) == head[:9]  # no such tag: an abbreviated SHA, as before
+    document = {"runtime": {"git": url, "rev": "b12464"}, "dynamo": {"source": {"git": url, "rev": head[:9]}}}
+    assert pin_source_revs(document) == [f"runtime: b12464 -> {tagged}"]
+    assert document["runtime"]["sha"] == tagged and "sha" not in document["dynamo"]["source"]
+
+
+def test_a_short_sha_is_not_guessed_when_the_repository_cannot_be_asked(tmp_path) -> None:
+    with pytest.raises(RuntimeError, match="git ls-remote"):
+        resolve_rev((tmp_path / "gone").as_uri(), "b12464")
+
+
 def test_resolve_rev_prefers_peeled_tag_and_handles_pr_refs() -> None:
     tag_obj, commit = "1" * 40, "2" * 40
     with patch(
@@ -165,31 +197,31 @@ def test_pin_source_revs_pins_every_unpinned_source_and_keeps_comments() -> None
     assert "# the PR under test" in text  # ruamel round-trip keeps the recipe's comments
 
 
-def test_pin_source_revs_pins_the_repository_of_a_provision_block() -> None:
+def test_pin_source_revs_pins_the_repository_of_a_runtime_block() -> None:
     document = {
-        "provision": {"kind": "source", "repo": "https://example.com/engine", "rev": "v3"},
-        "benchmark": {"provision": {"kind": "uv", "packages": ["client==1"]}},
+        "runtime": {"container": "img", "git": "https://example.com/engine", "rev": "v3"},
+        "benchmark": {"runtime": {"packages": ["client==1"]}},
     }
     notes = pin_source_revs(document, resolve=lambda git, rev: SHA if git == "https://example.com/engine" else "")
-    assert notes == [f"provision: v3 -> {SHA}"]
-    assert document["provision"]["sha"] == SHA and "sha" not in document["benchmark"]["provision"]
+    assert notes == [f"runtime: v3 -> {SHA}"]
+    assert document["runtime"]["sha"] == SHA and "sha" not in document["benchmark"]["runtime"]
 
 
 TOKEN_URL = "https://user:s3cret@example.com/engine"
 
 
-def test_a_provision_url_with_credentials_is_rejected_before_git_sees_it() -> None:
+def test_a_runtime_url_with_credentials_is_rejected_before_git_sees_it() -> None:
     """The document is raw here: the schema rejects such a URL, but only after the pinning."""
-    document = {"base": {"provision": {"kind": "source", "repo": TOKEN_URL, "rev": "v3"}}}
-    with pytest.raises(ValidationError, match="base.provision.repo must not contain credentials") as excinfo:
+    document = {"base": {"runtime": {"git": TOKEN_URL, "rev": "v3"}}}
+    with pytest.raises(ValidationError, match="base.runtime.git must not contain credentials") as excinfo:
         pin_source_revs(document, resolve=lambda git, rev: pytest.fail("ran git"))
     assert "s3cret" not in str(excinfo.value)
 
 
-def test_provision_blocks_are_skipped_for_a_launcher_that_does_not_build_them() -> None:
-    document = {"provision": {"kind": "source", "repo": TOKEN_URL, "rev": "v3"}}
-    assert pin_source_revs(document, resolve=lambda git, rev: pytest.fail("ran git"), pin_provision=False) == []
-    assert "sha" not in document["provision"]
+def test_runtime_blocks_are_skipped_for_a_launcher_that_does_not_build_them() -> None:
+    document = {"runtime": {"git": TOKEN_URL, "rev": "v3"}}
+    assert pin_source_revs(document, resolve=lambda git, rev: pytest.fail("ran git"), pin_runtime=False) == []
+    assert "sha" not in document["runtime"]
 
 
 @pytest.mark.parametrize("url", [TOKEN_URL, "https://s3cret@example.com/r", "https://u:s3cret@x@example.com/r"])
@@ -215,13 +247,13 @@ def test_an_ssh_user_is_no_credential() -> None:
 
 
 @pytest.mark.parametrize(("launcher", "resolved"), [("slurm", False), ("docker", False), ("host", True)])
-def test_submission_resolves_provision_only_where_it_is_built(tmp_path, monkeypatch, launcher, resolved) -> None:
+def test_submission_resolves_runtime_only_where_it_is_built(tmp_path, monkeypatch, launcher, resolved) -> None:
     from srtctl.cli.submit import materialize_config_path
 
     (tmp_path / "srtslurm.yaml").write_text(f"launcher: {launcher}\n")
     monkeypatch.setenv("SRTSLURM_CONFIG", str(tmp_path / "srtslurm.yaml"))
     recipe = tmp_path / "recipe.yaml"
-    recipe.write_text("provision:\n  kind: source\n  repo: https://example.com/engine\n  rev: v3\n")
+    recipe.write_text("runtime:\n  git: https://example.com/engine\n  rev: v3\n")
     with (
         patch("srtctl.core.source.resolve_rev", return_value=SHA) as resolve,
         materialize_config_path(recipe, pin_sources=True) as path,
@@ -237,7 +269,7 @@ def test_submission_reports_credentials_as_an_invalid_recipe(tmp_path, monkeypat
     (tmp_path / "srtslurm.yaml").write_text("launcher: host\n")
     monkeypatch.setenv("SRTSLURM_CONFIG", str(tmp_path / "srtslurm.yaml"))
     recipe = tmp_path / "recipe.yaml"
-    recipe.write_text(f"provision:\n  kind: source\n  repo: {TOKEN_URL}\n  rev: v3\n")
+    recipe.write_text(f"runtime:\n  git: {TOKEN_URL}\n  rev: v3\n")
     with (
         patch("srtctl.core.source.subprocess.run", side_effect=AssertionError("ran git")),
         pytest.raises(SrtFailure, match="must not contain credentials") as excinfo,
