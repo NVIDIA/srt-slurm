@@ -127,9 +127,10 @@ testpaths = ["tests"]
 pythonpath = ["tests", "."]
 python_files = ["test_*.py"]
 python_functions = ["test_*"]
-addopts = "-v --tb=short -m 'not integration'"
+addopts = "-v --tb=short -m 'not integration and not packaging'"
 markers = [
     "integration: slow tests that run real aiperf against a mock server",
+    "packaging: build and install the project in a fresh virtual environment",
 ]
 
 # =============================================================================

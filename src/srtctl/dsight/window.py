@@ -14,7 +14,7 @@ from .engines import parse_engine_log
 from .identities import log_fields
 from .log_metrics import GENERATORS
 from .log_metrics.reader import timestamp_ns
-from .metrics import batches, capture_files
+from .metrics import arrow_modules, batches, capture_files
 from .sources import otel_files, source_identity
 
 if TYPE_CHECKING:
@@ -36,11 +36,12 @@ def source_window(run: Importer) -> tuple[int, int]:
     root = run.metrics_path or run.logs / "tachometer/local"
     if run.metrics_path and not root.exists():
         raise ValueError(f"Raw metrics path does not exist: {root}")
-    for path in capture_files(root):
+    files = capture_files(root)
+    if files:
+        _, pc = arrow_modules()
+    for path in files:
         run.source(path, "tachometer_raw")
         for batch in batches(path):
-            import pyarrow.compute as pc
-
             if "timestamp_ns" not in batch.schema.names:
                 raise ValueError(f"{path}: raw metrics require timestamp_ns for UTC alignment")
             bounds = pc.call_function("min_max", [batch["timestamp_ns"]]).as_py()

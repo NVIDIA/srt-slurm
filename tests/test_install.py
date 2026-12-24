@@ -32,8 +32,8 @@ def test_missing_cli_dependency(monkeypatch: pytest.MonkeyPatch, package: str, m
     monkeypatch.setitem(sys.modules, package, None)
     with pytest.raises(ImportError) as error:
         importlib.import_module(module)
-    assert f"pip install 'srtctl[{extra}]'" in str(error.value)
-    assert f"uv sync --extra {extra}" in str(error.value)
+    assert f"uv pip install 'srtctl[{extra}]'" in str(error.value)
+    assert f"uv sync --no-dev --extra {extra}" in str(error.value)
 
 
 @pytest.mark.parametrize("suffix", [".parquet", ".arrow"])
@@ -43,8 +43,8 @@ def test_missing_pyarrow(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, suffix
     path.touch()
     with pytest.raises(ImportError) as error:
         list(batches(path))
-    assert "pip install 'srtctl[dsight]'" in str(error.value)
-    assert "uv sync --extra dsight" in str(error.value)
+    assert "uv pip install 'srtctl[dsight]'" in str(error.value)
+    assert "uv sync --no-dev --extra dsight" in str(error.value)
 
 
 def test_toml_reader() -> None:
@@ -52,6 +52,7 @@ def test_toml_reader() -> None:
     assert tomllib.loads('[[endpoints]]\nname = "gpu"') == {"endpoints": [{"name": "gpu"}]}
 
 
+@pytest.mark.packaging
 def test_core_install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Install the wheel in a new environment with no extras or editable imports."""
     monkeypatch.delenv("PYTHONPATH", raising=False)

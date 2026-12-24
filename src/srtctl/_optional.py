@@ -6,7 +6,10 @@
 
 class MissingExtraError(ImportError):
     def __init__(self, feature: str, extra: str) -> None:
-        super().__init__(f"{feature} requires pip install 'srtctl[{extra}]' or uv sync --extra {extra}")
+        super().__init__(
+            f"{feature} requires the {extra} extra. "
+            f"Run uv sync --no-dev --extra {extra} or uv pip install 'srtctl[{extra}]'."
+        )
 
 
 def interactive() -> None:

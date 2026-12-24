@@ -5,8 +5,11 @@ Unit tests for srtctl configuration, allocation, and command generation.
 ## Running Tests
 
 ```bash
-# Run all tests
+# Run the default suite
 uv run pytest tests/ -v
+
+# Install and exercise the core wheel in a fresh environment (may need network access)
+uv run pytest -m packaging tests/test_install.py
 
 # Run specific test file
 uv run pytest tests/test_e2e.py -v

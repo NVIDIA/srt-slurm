@@ -5,8 +5,8 @@
 ## Quick Start
 
 ```bash
-# Interactive mode - browse examples, preview, and submit
-srtctl
+# Browse examples, preview, and submit with the interactive extra
+srtctl-i
 
 # Submit a job directly
 srtctl apply -f examples/sglang/sglang-router-disagg.yaml
@@ -26,12 +26,12 @@ srtctl monitor
 
 ## Interactive Mode
 
-Running `srtctl` with no arguments launches an interactive TUI (Text User Interface) powered by Rich and Questionary:
+Install the [interactive extra](installation.md#optional-features), then use
+either command to open the Rich and Questionary menu.
 
 ```bash
+srtctl-i
 srtctl
-# or explicitly:
-srtctl -i
 ```
 
 Interactive mode is ideal for:

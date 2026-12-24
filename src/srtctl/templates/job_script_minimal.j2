@@ -133,11 +133,18 @@ export PATH="${SRTCTL_SOURCE}/bin:$HOME/.local/bin:$PATH"
 
 # Under Slurm, use a compute-specific venv so we don't pick up the login node's .venv/
 # (which may be built for a different arch, e.g. x86_64 login vs aarch64 compute).
-# A launcher: docker job (SRTCTL_JOB_ID) runs on the machine that ran apply, so it uses .venv.
+# Docker shares the submitter's .venv. Preserve its extras and interpreter:
+# forcing a different Python would recreate the environment even with --inexact.
+SWEEP_PYTHON=3.12
 if [ -n "${SRTCTL_JOB_ID:-}" ]; then
     export UV_PROJECT_ENVIRONMENT="${SRTCTL_SOURCE}/.venv"
+    SYNC_ARGS=(--inexact)
+    if [ -x "${UV_PROJECT_ENVIRONMENT}/bin/python" ]; then
+        SWEEP_PYTHON="${UV_PROJECT_ENVIRONMENT}/bin/python"
+    fi
 else
     export UV_PROJECT_ENVIRONMENT="${SRTCTL_SOURCE}/.venv-compute"
+    SYNC_ARGS=()
 fi
 
 if ! command -v uv &> /dev/null; then
@@ -177,12 +184,12 @@ cd "${SRTCTL_SOURCE}"
 # "Directory not empty" / "Failed to spawn 'python -m'" / missing CACHEDIR.TAG
 # errors. The flock serializes only the venv init; the lock is released
 # before the actual sweep so jobs still run in parallel.
-flock -x "${UV_PROJECT_ENVIRONMENT}.lock" uv sync --python 3.12 --no-dev
+flock -x "${UV_PROJECT_ENVIRONMENT}.lock" uv sync --python "${SWEEP_PYTHON}" --no-dev "${SYNC_ARGS[@]}"
 # scancel signals only this shell: forward SIGTERM so the orchestrator can record it and clean up.
 # Ctrl-C (launcher: docker) already reaches the orchestrator; the INT trap only keeps this shell waiting.
 trap 'kill -TERM "${SWEEP_PID}" 2>/dev/null' TERM
 trap ':' INT
-uv run --python 3.12 --no-dev --no-sync -m srtctl.cli.do_sweep "${OUTPUT_DIR}/{{ runtime_config_filename }}"{% if serve_only %} --serve-only{% endif %} &
+uv run --python "${SWEEP_PYTHON}" --no-dev --no-sync -m srtctl.cli.do_sweep "${OUTPUT_DIR}/{{ runtime_config_filename }}"{% if serve_only %} --serve-only{% endif %} &
 SWEEP_PID=$!
 wait "${SWEEP_PID}"
 EXIT_CODE=$?
