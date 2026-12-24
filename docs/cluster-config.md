@@ -138,7 +138,7 @@ provision:
 
 | `kind` | Builds | Installed as |
 |---|---|---|
-| `uv` | a virtualenv with exactly `python`, and `packages` installed with `uv pip install` | the virtualenv; `VIRTUAL_ENV` names it |
+| `uv` | a virtualenv with exactly `python`, and `packages` installed with `uv pip install`. It runs the `uv` executable `SRTCTL_UV_BIN` names, if that variable is set, else the one on `PATH` or in `~/.local/bin` | the virtualenv; `VIRTUAL_ENV` names it |
 | `release` | the archive at `url`, then each of `companions`, after checking its `sha256`; a mismatch stops the job before anything is extracted, and so does an archive with a path or a symlink that leaves the environment | `bin/` and `lib/`. An archive without either directory, such as a llama.cpp release, goes into `bin/` whole, with its shared libraries linked from `lib/` |
 | `source` | `repo` at `rev`, with `patches` applied, by running `build_command` in the checkout | whatever `build_command` installs into `$SRT_PREFIX` |
 

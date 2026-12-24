@@ -59,6 +59,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 ENV_CACHE_DIR_ENV = "SRTCTL_ENV_CACHE_DIR"
+# The uv executable to run, for a machine whose uv has another name or is not on PATH.
+UV_BIN_ENV = "SRTCTL_UV_BIN"
 MANIFEST_FILENAME = "provision_manifest.json"
 COMPLETE_FILENAME = ".complete"
 # In a job's log directory: the manifests of the environments it ran from, for the lockfile.
@@ -137,7 +139,7 @@ class BuildContext:
         work: A scratch directory, removed after the build.
         env: The isolated environment build commands run with.
         log: The file their output goes to.
-        uv: The uv binary, found on the PATH the orchestrator runs with.
+        uv: The uv binary, as ``find_uv`` found it.
         build_lock: Descriptor of the held build lock. Every command inherits it, so the lock outlives
             this process for as long as one of them still writes into the prefix.
     """
@@ -411,7 +413,9 @@ class UvProvisioner(Provisioner):
 
     def build(self, spec: ProvisionConfig, identity: Mapping[str, Any], context: BuildContext) -> dict[str, Any]:
         if context.uv is None:
-            raise provision_failed("provision.kind: uv needs uv on PATH; see https://docs.astral.sh/uv/")
+            raise provision_failed(
+                f"provision.kind: uv needs uv on PATH, or its path in {UV_BIN_ENV}; see https://docs.astral.sh/uv/"
+            )
         assert spec.python is not None
         # Relocatable: the environment is built beside its final place and renamed, and its
         # scripts must not name the directory they were written in.
@@ -862,7 +866,10 @@ def _build_environment(work: Path) -> dict[str, str]:
 
 
 def find_uv() -> str | None:
-    """uv as the job script finds it: on PATH, or where the standalone installer puts it."""
+    """The uv ``SRTCTL_UV_BIN`` names, else uv on PATH, else where the standalone installer puts it."""
+    named = os.environ.get(UV_BIN_ENV)
+    if named and (uv := shutil.which(named)):
+        return uv
     return shutil.which("uv") or shutil.which("uv", path=str(Path.home() / ".local" / "bin"))
 
 

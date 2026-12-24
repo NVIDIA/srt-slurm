@@ -267,6 +267,38 @@ class TestRelease:
             provision(_spec(**{**server, "binaries": ["llama-server"]}), scratch=scratch)
 
 
+class TestFindUv:
+    @staticmethod
+    def _executable(path: Path) -> str:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/bin/sh\n")
+        path.chmod(0o755)
+        return str(path)
+
+    @pytest.fixture
+    def homes(self, tmp_path, monkeypatch) -> tuple[str, str]:
+        """A uv on PATH and one where the standalone installer puts it."""
+        on_path, installed = (self._executable(tmp_path / name / "uv") for name in ("path", "home/.local/bin"))
+        monkeypatch.setenv("PATH", str(tmp_path / "path"))
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        monkeypatch.delenv("SRTCTL_UV_BIN", raising=False)
+        return on_path, installed
+
+    def test_the_named_executable_comes_first(self, homes, tmp_path, monkeypatch):
+        named = self._executable(tmp_path / "opt" / "uv-0.9")
+        monkeypatch.setenv("SRTCTL_UV_BIN", named)
+        assert provision_module.find_uv() == named
+
+    @pytest.mark.parametrize("value", [None, "", "/nowhere/uv"])
+    def test_without_one_it_is_looked_up_as_before(self, homes, tmp_path, monkeypatch, value):
+        if value is not None:
+            monkeypatch.setenv("SRTCTL_UV_BIN", value)
+        on_path, installed = homes
+        assert provision_module.find_uv() == on_path
+        Path(on_path).unlink()
+        assert provision_module.find_uv() == installed
+
+
 @needs_uv
 class TestUv:
     @staticmethod
@@ -296,6 +328,18 @@ class TestUv:
         assert env.is_virtualenv and env.lib is None
         assert env.manifest["resolved"]["python"].startswith(PYTHON)
         assert any(line.startswith("srtdemo") for line in env.manifest["resolved"]["packages"])
+
+    def test_the_uv_named_by_the_environment_builds_it(self, scratch, tmp_path, monkeypatch):
+        """An executable of any name, which wins over the ``uv`` on PATH."""
+        uv, calls = shutil.which("uv"), tmp_path / "calls"
+        named = tmp_path / "uv-custom"
+        named.write_text(f'#!/bin/sh\necho "$1" >> "{calls}"\nexec "{uv}" "$@"\n')
+        named.chmod(0o755)
+        monkeypatch.setenv("SRTCTL_UV_BIN", str(named))
+        wheel = self._wheel(tmp_path / "w")
+        env = provision(_spec(kind="uv", python=PYTHON, packages=[str(wheel)], binaries=["srtdemo"]), scratch=scratch)
+        assert (env.bin / "srtdemo").is_file()
+        assert calls.read_text().split() == ["venv", "pip", "pip"]
 
     def test_the_key_follows_the_contents_of_a_local_wheel(self, tmp_path):
         first = self._wheel(tmp_path / "a")
