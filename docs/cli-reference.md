@@ -87,6 +87,7 @@ Submit job(s) to SLURM
 | `-y, --yes` |  | Skip confirmation prompts |
 | `--set KEY=VALUE` |  | Override a recipe value by dotted path before validation (repeatable), e.g. --set health_check.max_attempts=720 or --set 'roles.prefill.args.dist-timeout=1800'. Values parse as YAML scalars or lists; mappings stay literal strings. On override files the value is written into base and every variant. |
 | `--unset KEY` |  | Remove a recipe key by dotted path before validation (repeatable), e.g. --unset health_check |
+| `--platform-check MODE` |  | Compare the recipe's `platform:` block with this machine: `skip` it, `warn` about unmet requirements, or `enforce` them by refusing the recipe. Default: `platform_check` in srtslurm.yaml, else `skip`. One of: `skip`, `warn`, `enforce`. |
 | `--setup-script SETUP_SCRIPT` |  | Custom setup script in configs/ |
 | `--tags TAGS` |  | Comma-separated tags |
 | `--serve-only` |  | Deploy the inference endpoint without running a benchmark; keep serving until the job is cancelled. |
@@ -108,6 +109,7 @@ Validate without submitting
 | `-y, --yes` |  | Skip confirmation prompts |
 | `--set KEY=VALUE` |  | Override a recipe value by dotted path before validation (repeatable), e.g. --set health_check.max_attempts=720 or --set 'roles.prefill.args.dist-timeout=1800'. Values parse as YAML scalars or lists; mappings stay literal strings. On override files the value is written into base and every variant. |
 | `--unset KEY` |  | Remove a recipe key by dotted path before validation (repeatable), e.g. --unset health_check |
+| `--platform-check MODE` |  | Compare the recipe's `platform:` block with this machine: `skip` it, `warn` about unmet requirements, or `enforce` them by refusing the recipe. Default: `platform_check` in srtslurm.yaml, else `skip`. One of: `skip`, `warn`, `enforce`. |
 
 ## `srtctl render`
 
@@ -121,6 +123,7 @@ Render the exact sbatch script `srtctl apply` would submit, plus the staged reci
 | `-y, --yes` |  | Skip confirmation prompts |
 | `--set KEY=VALUE` |  | Override a recipe value by dotted path before validation (repeatable), e.g. --set health_check.max_attempts=720 or --set 'roles.prefill.args.dist-timeout=1800'. Values parse as YAML scalars or lists; mappings stay literal strings. On override files the value is written into base and every variant. |
 | `--unset KEY` |  | Remove a recipe key by dotted path before validation (repeatable), e.g. --unset health_check |
+| `--platform-check MODE` |  | Compare the recipe's `platform:` block with this machine: `skip` it, `warn` about unmet requirements, or `enforce` them by refusing the recipe. Default: `platform_check` in srtslurm.yaml, else `skip`. One of: `skip`, `warn`, `enforce`. |
 | `--to RENDER_DIR` | required | Directory to render into |
 | `--setup-script SETUP_SCRIPT` |  | Custom setup script in configs/ |
 | `--serve-only` |  | Render a serve-only job: deploy the endpoint and keep serving until the job is cancelled. |
@@ -135,6 +138,7 @@ Check model and container availability without submitting
 | `-f, --file CONFIG` | required | YAML config file, or file:selector for overrides |
 | `--set KEY=VALUE` |  | Override a recipe value by dotted path before validation (repeatable), e.g. --set health_check.max_attempts=720 or --set 'roles.prefill.args.dist-timeout=1800'. Values parse as YAML scalars or lists; mappings stay literal strings. On override files the value is written into base and every variant. |
 | `--unset KEY` |  | Remove a recipe key by dotted path before validation (repeatable), e.g. --unset health_check |
+| `--platform-check MODE` |  | Compare the recipe's `platform:` block with this machine: `skip` it, `warn` about unmet requirements, or `enforce` them by refusing the recipe. Default: `platform_check` in srtslurm.yaml, else `skip`. One of: `skip`, `warn`, `enforce`. |
 
 ## `srtctl cache-inputs`
 

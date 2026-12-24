@@ -2051,6 +2051,108 @@
       },
       "description": "Where a component (the frontend or the benchmark client) runs."
     },
+    "PlatformConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "os": {
+          "anyOf": [
+            {
+              "enum": [
+                "linux",
+                "macos",
+                "windows",
+                "wsl2"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Operating system. `wsl2` is Linux under Windows Subsystem for Linux; `linux` means native Linux.",
+          "default": null
+        },
+        "arch": {
+          "anyOf": [
+            {
+              "enum": [
+                "x86_64",
+                "arm64"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "CPU architecture.",
+          "default": null
+        },
+        "memory_type": {
+          "anyOf": [
+            {
+              "enum": [
+                "dedicated",
+                "unified"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`dedicated` for GPUs with their own VRAM, `unified` for one memory pool shared by CPU and GPU.",
+          "default": null
+        },
+        "min_vram_gb": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Minimum GPU memory per node in GiB, summed over its GPUs; the shared pool on a `unified` machine. A whole number is a nominal size (`24` accepts a card that reports 23.99); a fraction is compared exactly.",
+          "default": null
+        },
+        "min_ram_gb": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Minimum system RAM per node in GiB, compared like `min_vram_gb`.",
+          "default": null
+        },
+        "min_driver": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Minimum GPU driver version, as a quoted dotted number (e.g. `\"580.0\"`).",
+          "default": null
+        },
+        "min_cuda": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Minimum CUDA version the driver supports, as a quoted dotted number (e.g. `\"12.8\"`).",
+          "default": null
+        }
+      },
+      "description": "The machine a recipe is written for: a declaration, checked only when platform checks are on."
+    },
     "PostEvalConfig": {
       "type": "object",
       "additionalProperties": false,
@@ -2494,6 +2596,18 @@
           "$ref": "#/$defs/IdentityConfig",
           "description": "Virtual identity \u2014 declares what *should* be running (verified against fingerprint)"
         },
+        "platform": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PlatformConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The machine this recipe is written for (OS, architecture, memory, driver). Shown in dry-run and kept in the lockfile; compared with the host only under `--platform-check warn|enforce`.",
+          "default": null
+        },
         "reporting": {
           "anyOf": [
             {
@@ -2722,6 +2836,18 @@
         "identity": {
           "$ref": "#/$defs/IdentityConfig",
           "description": "Virtual identity \u2014 declares what *should* be running (verified against fingerprint)"
+        },
+        "platform": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PlatformConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The machine this recipe is written for (OS, architecture, memory, driver). Shown in dry-run and kept in the lockfile; compared with the host only under `--platform-check warn|enforce`.",
+          "default": null
         },
         "reporting": {
           "anyOf": [

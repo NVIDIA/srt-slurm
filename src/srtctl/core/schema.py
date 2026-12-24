@@ -85,6 +85,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# What `srtctl apply`, `preflight` and `dry-run` do with a recipe's `platform:` block.
+PlatformCheckMode = Literal["skip", "warn", "enforce"]
+
 FRONTEND_URL_ENV_REFERENCES = ("$SRT_FRONTEND_URLS", "${SRT_FRONTEND_URLS}")
 
 
@@ -803,6 +806,9 @@ class ClusterConfig:
     # --no-preflight had been passed. The framework still fails loudly at
     # runtime if a path is genuinely missing on the compute node.
     preflight: bool = True
+    # What to do with a recipe's `platform:` block on submit: `skip` it, `warn` about requirements this
+    # machine does not meet, or `enforce` them by refusing the recipe. `--platform-check` overrides it.
+    platform_check: PlatformCheckMode = "skip"
     # After workers stop, shrink the job to its batch host (`scontrol update NodeList=`) so the
     # other nodes return to the scheduler before the S3 upload and AI analysis, which then run
     # on the batch host. Needs job shrinking enabled (no `disable_job_shrink`); skipped for het jobs.
@@ -1098,6 +1104,50 @@ class IdentityConfig:
     frameworks: dict[str, str] = field(default_factory=dict)
 
     Schema: ClassVar[type[Schema]] = Schema
+
+
+_DOTTED_VERSION = re.compile(r"\d+(\.\d+)*")
+
+
+@dataclass(frozen=True)
+class PlatformConfig:
+    """The machine a recipe is written for: a declaration, checked only when platform checks are on.
+
+    Every field is optional; an unset field makes no claim. ``srtctl.core.platform``
+    compares the block with the host (``--platform-check``).
+    """
+
+    # Operating system. `wsl2` is Linux under Windows Subsystem for Linux; `linux` means native Linux.
+    os: Literal["linux", "macos", "windows", "wsl2"] | None = None
+    # CPU architecture.
+    arch: Literal["x86_64", "arm64"] | None = None
+    # `dedicated` for GPUs with their own VRAM, `unified` for one memory pool shared by CPU and GPU.
+    memory_type: Literal["dedicated", "unified"] | None = None
+    # Minimum GPU memory per node in GiB, summed over its GPUs; the shared pool on a `unified` machine.
+    # A whole number is a nominal size (`24` accepts a card that reports 23.99); a fraction is compared exactly.
+    min_vram_gb: float | None = None
+    # Minimum system RAM per node in GiB, compared like `min_vram_gb`.
+    min_ram_gb: float | None = None
+    # Minimum GPU driver version, as a quoted dotted number (e.g. `"580.0"`).
+    min_driver: str | None = None
+    # Minimum CUDA version the driver supports, as a quoted dotted number (e.g. `"12.8"`).
+    min_cuda: str | None = None
+
+    Schema: ClassVar[type[Schema]] = Schema
+
+    def __post_init__(self) -> None:
+        for name, minimum in (("min_vram_gb", self.min_vram_gb), ("min_ram_gb", self.min_ram_gb)):
+            if minimum is not None and not _is_finite_positive(minimum):
+                raise ValueError(f"platform.{name} must be greater than 0, got {minimum}")
+        for name, version in (("min_driver", self.min_driver), ("min_cuda", self.min_cuda)):
+            if version is not None and not _DOTTED_VERSION.fullmatch(version):
+                raise ValueError(f'platform.{name} must be a dotted number such as "12.8", got {version!r}')
+
+    @property
+    def declared(self) -> dict[str, Any]:
+        """The fields the recipe sets, in schema order."""
+        values = {item.name: getattr(self, item.name) for item in dataclasses.fields(self)}
+        return {name: value for name, value in values.items() if value is not None}
 
 
 @dataclass(frozen=True)
@@ -3429,6 +3479,10 @@ class SrtConfig:
 
     # Virtual identity — declares what *should* be running (verified against fingerprint)
     identity: IdentityConfig = field(default_factory=IdentityConfig)
+
+    # The machine this recipe is written for (OS, architecture, memory, driver). Shown in dry-run and kept in
+    # the lockfile; compared with the host only under `--platform-check warn|enforce`.
+    platform: PlatformConfig | None = None
 
     # Reporting configuration (status API, future: logs to S3, etc.)
     reporting: ReportingConfig | None = None

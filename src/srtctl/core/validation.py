@@ -28,7 +28,8 @@ from srtctl.core.config import (
 )
 
 if TYPE_CHECKING:
-    from srtctl.core.schema import SrtConfig
+    from srtctl.core.platform import PlatformCheck
+    from srtctl.core.schema import PlatformCheckMode, PlatformConfig, SrtConfig
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +69,10 @@ class PreflightResult:
     model: PreflightResolution
     container: PreflightResolution
     errors: list[PreflightIssue]
+    # Findings that do not fail the variant.
+    warnings: tuple[PreflightIssue, ...] = ()
+    # How the recipe's `platform:` block was treated; None when it declares no requirement.
+    platform_check: PlatformCheckMode | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -76,6 +81,7 @@ class PreflightResult:
             "model": self.model.__dict__,
             "container": self.container.__dict__,
             "errors": [issue.__dict__ for issue in self.errors],
+            "warnings": [issue.__dict__ for issue in self.warnings],
         }
 
 
@@ -457,6 +463,26 @@ def validate_topology(roles: Mapping[str, Any] | None, *, service_nodes: int | N
     return issues
 
 
+def preflight_platform(
+    platform_spec: PlatformConfig | None, platform_check: PlatformCheck
+) -> tuple[list[PreflightIssue], list[PreflightIssue]]:
+    """``(errors, warnings)`` for a recipe's ``platform:`` block.
+
+    ``enforce`` turns confirmed mismatches into errors. A requirement that could not
+    be verified is a warning in either mode.
+    """
+    errors: list[PreflightIssue] = []
+    warnings: list[PreflightIssue] = []
+    for problem in platform_check.mismatches(platform_spec):
+        issue = PreflightIssue(
+            code="platform-mismatch" if problem.confirmed else "platform-unverified",
+            field=f"platform.{problem.field}",
+            message=problem.message,
+        )
+        (errors if problem.confirmed and platform_check.mode == "enforce" else warnings).append(issue)
+    return errors, warnings
+
+
 def _declared_service_nodes(services: Any) -> int | None:
     """Nodes the recipe's services own through ``services[].nodes``, summed; None when none do."""
     if not isinstance(services, list):
@@ -474,18 +500,26 @@ def preflight_config_variants(
     *,
     cluster_config: dict[str, Any] | None = None,
     selector: str | None = None,
+    platform_check: PlatformCheckMode | None = None,
 ) -> list[PreflightResult]:
+    """Check every variant of a recipe.
+
+    The aliases, the launcher and the platform check mode all come from ``cluster_config``;
+    ``platform_check`` overrides that mode.
+    """
     active_cluster_config = cluster_config
     variants = (
         generate_override_configs(raw_config, selector=selector) if "base" in raw_config else [("base", raw_config)]
     )
+    from srtctl.core.platform import PlatformCheck
     from srtctl.core.schema import SrtConfig
 
+    check = PlatformCheck(platform_check, lambda: cluster_config)
     results: list[PreflightResult] = []
     for suffix, variant in variants:
         try:
             resolved = resolve_config_with_defaults(variant, active_cluster_config)
-            SrtConfig.Schema().load(resolved)
+            config = SrtConfig.Schema().load(resolved)
         except (TypeError, ValueError, MarshmallowValidationError) as exc:
             # A pre-2.0 layout, a malformed block, or any rule the schema enforces is a
             # finding for this variant, not a crash of the whole preflight.
@@ -508,7 +542,8 @@ def preflight_config_variants(
             resolved.get("roles"), service_nodes=_declared_service_nodes(resolved.get("services"))
         )
         telemetry_issues = _preflight_telemetry(variant, resolved, active_cluster_config)
-        issues = [*model_issues, *container_issues, *topology_issues, *telemetry_issues]
+        platform_errors, platform_warnings = preflight_platform(config.platform, check)
+        issues = [*model_issues, *container_issues, *topology_issues, *telemetry_issues, *platform_errors]
         results.append(
             PreflightResult(
                 variant=suffix,
@@ -516,6 +551,8 @@ def preflight_config_variants(
                 model=model,
                 container=container,
                 errors=issues,
+                warnings=tuple(platform_warnings),
+                platform_check=check.mode if config.platform is not None and config.platform.declared else None,
             )
         )
     return results

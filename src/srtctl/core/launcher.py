@@ -94,6 +94,8 @@ class Launcher(ABC):
     """How and where the orchestrator's processes run."""
 
     name: ClassVar[str]
+    # Whether the job runs on the machine `srtctl apply` was typed on, so probing it describes the job's node.
+    runs_on_submit_host: ClassVar[bool]
 
     def build_task_command(self, spec: LaunchSpec) -> list[str]:
         """The command the task runs: the bash wrapper around ``spec.command``, or the command itself.
@@ -203,6 +205,7 @@ class SlurmLauncher(Launcher):
     """Processes are Slurm steps (``srun``) inside an ``sbatch`` allocation."""
 
     name = "slurm"
+    runs_on_submit_host = False
 
     def launch(self, spec: LaunchSpec) -> subprocess.Popen:
         srun_cmd = ["srun"]
@@ -448,14 +451,19 @@ def _launcher(name: str) -> Launcher:
     return launchers()[name]()
 
 
+def launcher_from_name(name: str | None) -> Launcher:
+    """The launcher with this ``srtslurm.yaml`` name; None is the default, ``slurm``."""
+    name = name or DEFAULT_LAUNCHER
+    if name not in launchers():
+        raise ValueError(f"srtslurm.yaml launcher: {name!r} is not one of {', '.join(sorted(launchers()))}")
+    return _launcher(name)
+
+
 def get_launcher() -> Launcher:
     """The launcher named by ``launcher`` in ``srtslurm.yaml`` (default ``slurm``)."""
     from srtctl.core.config import get_srtslurm_setting
 
-    name = get_srtslurm_setting("launcher") or DEFAULT_LAUNCHER
-    if name not in launchers():
-        raise ValueError(f"srtslurm.yaml launcher: {name!r} is not one of {', '.join(sorted(launchers()))}")
-    return _launcher(name)
+    return launcher_from_name(get_srtslurm_setting("launcher"))
 
 
 # sbatch.c prints `Submitted batch job <id>[ on cluster <name>]`, or `<id>[;<name>]` with --parsable.

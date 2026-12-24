@@ -7,10 +7,13 @@ Every check must be fault-tolerant: network errors, timeouts, missing paths
 all produce ValidationResult, never raise.
 """
 
+from typing import Any, ClassVar
 from unittest.mock import patch
 
 import requests
 
+from srtctl.core import platform as host_platform
+from srtctl.core.platform import HostPlatformInfo
 from srtctl.core.validation import (
     preflight_config_variants,
     run_all_validations,
@@ -676,3 +679,46 @@ class TestPreflightConfigVariants:
 
         assert results[0].ok is True
         assert not any(issue.code == "telemetry-container-not-available" for issue in results[0].errors)
+
+
+class TestPreflightPlatform:
+    RECIPE: ClassVar[dict[str, Any]] = {
+        "schema": 2,
+        "name": "platform",
+        "model": {"path": "hf:org/model", "container": "vllm/vllm-openai:v0.11.0", "precision": "bf16"},
+        "resources": {"gpu_type": "h100", "gpus_per_node": 8},
+        "roles": {"agg": {"nodes": 1, "workers": 1}},
+        "platform": {"os": "linux", "arch": "arm64"},
+    }
+
+    def _run(self, monkeypatch, tmp_path, *, launcher="docker", mode=None, **kwargs):
+        monkeypatch.setenv("SRTSLURM_CONFIG", str(tmp_path / "absent-srtslurm.yaml"))
+        # An x86_64 machine whose OS could not be determined: one mismatch, one unverified requirement.
+        monkeypatch.setattr(host_platform, "probe_host_platform", lambda: HostPlatformInfo(arch="x86_64"))
+        cluster_config = {"launcher": launcher, **({"platform_check": mode} if mode else {})}
+        (result,) = preflight_config_variants(self.RECIPE, cluster_config=cluster_config, **kwargs)
+        return result
+
+    def test_skipped_by_default(self, monkeypatch, tmp_path):
+        result = self._run(monkeypatch, tmp_path)
+        assert result.ok
+        assert result.warnings == ()
+
+    def test_warn_does_not_fail_the_variant(self, monkeypatch, tmp_path):
+        result = self._run(monkeypatch, tmp_path, platform_check="warn")
+        assert result.ok
+        assert [(issue.code, issue.field) for issue in result.warnings] == [
+            ("platform-unverified", "platform.os"),
+            ("platform-mismatch", "platform.arch"),
+        ]
+
+    def test_enforce_fails_on_the_mismatch_only(self, monkeypatch, tmp_path):
+        result = self._run(monkeypatch, tmp_path, mode="enforce")
+        assert not result.ok
+        assert [issue.field for issue in result.errors] == ["platform.arch"]
+        assert [issue["field"] for issue in result.as_dict()["warnings"]] == ["platform.os"]
+
+    def test_slurm_login_node_never_fails_a_recipe(self, monkeypatch, tmp_path):
+        result = self._run(monkeypatch, tmp_path, launcher="slurm", mode="enforce")
+        assert result.ok
+        assert [issue.code for issue in result.warnings] == ["platform-unverified"] * 2

@@ -81,6 +81,36 @@ def test_cluster_gpu_visibility_is_visible(tmp_path, monkeypatch, capsys):
     assert "GPU subset visibility variable: ROCR_VISIBLE_DEVICES" in capsys.readouterr().out
 
 
+def test_platform_block_is_visible(capsys):
+    show_config_details(_make_config({"platform": {"os": "linux", "arch": "arm64"}}))
+    output = capsys.readouterr().out
+    assert "Platform Requirements" in output
+    assert "os: linux" in output
+    assert "arch: arm64" in output
+    assert "memory_type" not in output
+
+
+@pytest.mark.parametrize("overrides", [None, {"platform": {}}])
+def test_no_platform_panel_without_requirements(capsys, overrides):
+    show_config_details(_make_config(overrides))
+    assert "Platform Requirements" not in capsys.readouterr().out
+
+
+def test_sweep_shows_each_distinct_platform_block_once(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    recipe = {
+        **BASE_CONFIG,
+        "platform": {"os": "linux", "arch": "{arch}"},
+        "sweep": {"arch": ["x86_64", "arm64"], "concurrency": [1, 2]},
+    }
+    path = tmp_path / "sweep.yaml"
+    path.write_text(yaml.safe_dump(recipe))
+    submit.submit_sweep(path, dry_run=True)
+    output = capsys.readouterr().out
+    assert output.count("Platform Requirements") == 2
+    assert output.count("arch: x86_64") == output.count("arch: arm64") == 1
+
+
 def test_tilert_dynamo_registration_environment_is_visible(capsys):
     recipe = Path("examples/tilert/dsv41flash-gb300-dynamo.yaml")
     show_config_details(SrtConfig.from_yaml(recipe))

@@ -28,7 +28,7 @@ description: Run srt-slurm (srtctl) inference benchmarks on a Slurm cluster. Use
 | Native sidecar mode, vLLM runtime versions and compatibility | `docs/sidecars.md` |
 | etcd, NATS, exporters, Mooncake, declared sidecars | `docs/services.md` (Implicit Services) |
 | Move a v1 recipe (`backend:`, `infra:`, `resources.*_nodes`) to schema 2 | `docs/cli.md` (srtctl migrate), `docs/legacy-v1.md` for the key mapping |
-| `apply` flags: `--set`, `--serve-only`, `--tags`, `--json`, `--no-preflight` | `docs/cli.md` (srtctl apply) |
+| `apply` flags: `--set`, `--serve-only`, `--tags`, `--json`, `--no-preflight`, `--platform-check` | `docs/cli.md` (srtctl apply) |
 | Sweeps and override files | `docs/sweeps.md`, `docs/overrides.md` |
 | What a job wrote and how to read it | `docs/monitoring.md` (Log Structure, benchmark.out) |
 | Build/query the offline client, worker and hardware timeline | `docs/dsight.md`; `srtctl dsight build` then `srtctl dsight query` or MCP `query_trace` |

@@ -18,7 +18,7 @@ Field-level facts (every key, type, default, and allowed value) are generated fr
 | Chaos fault injection | [Chaos Fault Injection](chaos.md) | `chaos` |
 | Many jobs from one file | [Parameter Sweeps](sweeps.md), [Config Overrides](overrides.md) | `sweep`, `base` / `override_*` |
 
-This page covers the remaining top-level keys (`schema`, `name`, `model`, `output`, `health_check`, `enable_config_dump`) and complete examples.
+This page covers the remaining top-level keys (`schema`, `name`, `model`, `platform`, `output`, `health_check`, `enable_config_dump`) and complete examples.
 
 ## schema
 
@@ -53,6 +53,39 @@ model:
 ```
 
 Fields: [ModelConfig](schema-reference.md#modelconfig).
+
+## platform
+
+Optional. Declares the machine a recipe is written for, so someone who picks it up on other hardware can tell before running it.
+
+```yaml
+# DGX Spark. Close desktop applications first; they share the memory pool.
+platform:
+  os: linux
+  arch: arm64
+  memory_type: unified
+  min_vram_gb: 100
+  min_driver: "580.0"   # quote versions: YAML reads 12.10 as the number 12.1
+```
+
+Fields: [PlatformConfig](schema-reference.md#platformconfig). Set only the ones that matter; an unset field makes no claim. The GPU model is [`resources.gpu_type`](schema-reference.md#resourceconfig), and whether engines run in containers follows from the cluster's `launcher`; put other caveats in a YAML comment.
+
+The block is metadata by default: `srtctl dry-run` shows it, `recipe.lock.yaml` keeps it with the rest of the recipe, and nothing is refused. To compare it with the machine, pass `--platform-check warn` or `--platform-check enforce` to `srtctl apply`, `preflight`, `dry-run` or `render`, or set `platform_check` in `srtslurm.yaml` for every recipe on the cluster (the flag wins over it).
+
+| Mode | Requirement not met | Requirement that could not be verified |
+| --- | --- | --- |
+| `skip` (default) | not checked | not checked |
+| `warn` | warning | warning |
+| `enforce` | the recipe is refused, listing every unmet requirement | warning |
+
+What the check compares:
+
+- **Under `launcher: docker`** the job runs on this machine, so srtctl reads its OS, CPU architecture and RAM, and its GPUs through `nvidia-smi`. Without a working `nvidia-smi` the GPU requirements are unverified. When `nvidia-smi` cannot read the memory of one of the GPUs, `memory_type` and `min_vram_gb` are unverified for the node. NVIDIA chips that share system RAM with their GPU (GB10 in DGX Spark, Tegra, Orin, Thor) are recognized by GPU name and count as `unified`, with system RAM as their memory; any other GPU that reports `[N/A]` is unverified. WSL1 is neither `wsl2` nor `linux`, so `os` is unverified there.
+- **Under `launcher: slurm`** nothing is compared. The job runs on compute nodes, and the login node's architecture, RAM and GPUs say nothing about them, so every requirement is reported as unverified.
+- **Memory** is the node's total, over all its GPUs for `min_vram_gb`. Values are GiB. Drivers reserve a little (a 24 GiB card reports 23.99), so against a whole-number minimum the measured size is rounded to the nearest GiB. A fractional minimum such as `23.84` is compared exactly. System RAM can report several GiB below its nominal size, so take `min_ram_gb` from `MemTotal` in `/proc/meminfo`.
+- **Versions** compare number by number: `580.105` satisfies `580.0`. `min_cuda` is compared with the CUDA version in the `nvidia-smi` banner, the newest one the driver supports, not a toolkit installed in the image.
+
+[`examples/docker/vllm-agg-1gpu.yaml`](https://github.com/NVIDIA/srt-slurm/blob/main/examples/docker/vllm-agg-1gpu.yaml) declares a `platform:` block.
 
 ## output
 

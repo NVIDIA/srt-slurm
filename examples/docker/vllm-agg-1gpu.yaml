@@ -14,6 +14,14 @@ model:
   container: "vllm/vllm-openai:v0.11.0"
   precision: "bf16"
 
+# The machine this recipe is written for. `srtctl dry-run` shows the block; add
+# `--platform-check enforce` to have srtctl refuse a machine that does not match.
+platform:
+  os: linux
+  arch: x86_64
+  memory_type: dedicated
+  min_vram_gb: 22
+
 resources:
   gpu_type: "l4"
   gpus_per_node: 1
