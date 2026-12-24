@@ -3566,6 +3566,8 @@ class SrtConfig:
 
     # Set by _apply_telemetry_default_gate: why a default-filled block lost a leg or was skipped.
     # Not a recipe key (init=False keeps it out of the schema); read by core/power_default.py.
+    # dataclasses.replace() does not copy it: the copy's gate reruns on an already-trimmed block and
+    # records (). Read the reasons from the loaded config or the decision persisted at submit.
     _telemetry_default_reasons: tuple[str, ...] = field(default=(), init=False, repr=False, compare=False)
 
     Schema: ClassVar[type[Schema]] = Schema
