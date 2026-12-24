@@ -70,6 +70,8 @@ class DockerLauncher(Launcher):
     """
 
     name = "docker"
+    execution_mode = "container"
+    runs_on_submit_host = True
 
     def __init__(self) -> None:
         self._steps: dict[str, _DockerStep] = {}

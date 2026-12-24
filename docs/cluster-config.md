@@ -67,6 +67,8 @@ The keys are the port kinds of [Port Allocation Strategy](architecture.md#port-a
 
 **preflight**: `srtctl apply` normally stats `model.path`, `model.container` and the telemetry images on the submitting node before calling sbatch. On clusters where those live only on compute nodes (node-local NVMe such as `/raid/models`), that check can never pass from the login node; set `preflight: false` and every `apply` behaves as if `--no-preflight` had been passed, with an INFO line saying so. Paths are still resolved at runtime and the framework fails loudly on the compute node if one is genuinely missing.
 
+**platform_check**: the default for `--platform-check` on `srtctl apply`, `preflight` and `dry-run`: `skip` (the default) ignores a recipe's `platform:` block, `warn` prints what this machine does not meet, `enforce` refuses the recipe. It also applies to `srtctl render`, which has no flag. See [platform](config-reference.md#platform).
+
 **nginx_raise_ulimit**: When set to `true` or `false`, this value is applied to jobs that omit `frontend.nginx_raise_ulimit` in the recipe. Use `true` on clusters where raising the nginx container's open-file limit is allowed; leave unset if each job should rely on the frontend default (`false`). A recipe that sets `frontend.nginx_raise_ulimit` always wins.
 
 ### Launcher

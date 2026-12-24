@@ -676,3 +676,40 @@ class TestPreflightConfigVariants:
 
         assert results[0].ok is True
         assert not any(issue.code == "telemetry-container-not-available" for issue in results[0].errors)
+
+
+class TestPreflightPlatform:
+    """``execution`` is the one requirement the default (Slurm) launcher can compare."""
+
+    RECIPE = {
+        "schema": 2,
+        "name": "platform",
+        "model": {"path": "hf:org/model", "container": "vllm/vllm-openai:v0.11.0", "precision": "bf16"},
+        "resources": {"gpu_type": "h100", "gpus_per_node": 8},
+        "roles": {"agg": {"nodes": 1, "workers": 1}},
+        "platform": {"execution": "native", "arch": "arm64"},
+    }
+
+    def _run(self, monkeypatch, tmp_path, **kwargs):
+        monkeypatch.setenv("SRTSLURM_CONFIG", str(tmp_path / "absent-srtslurm.yaml"))
+        (result,) = preflight_config_variants(self.RECIPE, **kwargs)
+        return result
+
+    def test_skipped_by_default(self, monkeypatch, tmp_path):
+        result = self._run(monkeypatch, tmp_path)
+        assert result.ok
+        assert result.warnings == ()
+
+    def test_warn_does_not_fail_the_variant(self, monkeypatch, tmp_path):
+        result = self._run(monkeypatch, tmp_path, platform_check="warn")
+        assert result.ok
+        assert [(issue.code, issue.field) for issue in result.warnings] == [
+            ("platform-mismatch", "platform.execution"),
+            ("platform-unverified", "platform.arch"),
+        ]
+
+    def test_enforce_fails_on_the_mismatch_only(self, monkeypatch, tmp_path):
+        result = self._run(monkeypatch, tmp_path, cluster_config={"platform_check": "enforce"})
+        assert not result.ok
+        assert [issue.field for issue in result.errors] == ["platform.execution"]
+        assert [issue["field"] for issue in result.as_dict()["warnings"]] == ["platform.arch"]

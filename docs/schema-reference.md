@@ -38,6 +38,7 @@ Top-level keys of a recipe YAML.
 | `services` | list[[ServiceConfig](#serviceconfig)] | `[]` | Long-running processes launched next to the job: generic sidecars (an experimental router built from a PR) and typed ones (a standalone Mooncake store per worker node). See docs/services.md. |
 | `post_eval` | [PostEvalConfig](#postevalconfig) | `PostEvalConfig()` | Post-benchmark / eval-only evaluation dispatch: extra env forwarded into the eval process and an optional command override. Replaces the downstream source patch that used to extend the passthrough list in do_sweep.py. |
 | `identity` | [IdentityConfig](#identityconfig) | `IdentityConfig()` | Virtual identity — declares what *should* be running (verified against fingerprint) |
+| `platform` | [PlatformConfig](#platformconfig) \| None | `None` | The machine this recipe is written for (OS, architecture, memory, driver). Shown in dry-run and kept in the lockfile; compared with the host only under `--platform-check warn\|enforce`. |
 | `reporting` | [ReportingConfig](#reportingconfig) \| None | `None` | Reporting configuration (status API, future: logs to S3, etc.) |
 
 ## Authoring surface
@@ -399,6 +400,24 @@ Virtual identity for runtime verification and reproduction.
 | `model` | [IdentityModelConfig](#identitymodelconfig) | `IdentityModelConfig()` | Expected HuggingFace repo and revision, checked against the download metadata at runtime. |
 | `container` | [IdentityContainerConfig](#identitycontainerconfig) | `IdentityContainerConfig()` | Container image URI, recorded for reproduction only. |
 | `frameworks` | dict[str, str] | `{}` | Package -> expected version for dynamo and one engine, checked via importlib.metadata at runtime. |
+
+### PlatformConfig
+
+The machine a recipe is written for: a declaration, checked only when platform checks are on.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `os` | one of `'linux'`, `'macos'`, `'windows'`, `'wsl2'` \| None | `None` | Operating system. `wsl2` is Linux under Windows Subsystem for Linux; `linux` means native Linux. |
+| `execution` | one of `'container'`, `'native'` \| None | `None` | Whether the recipe expects a container runtime or runs its processes directly on the host. |
+| `arch` | one of `'x86_64'`, `'arm64'` \| None | `None` | CPU architecture. |
+| `hardware` | str \| None | `None` | Hardware SKU slug (e.g. `dgx-spark`, `mac-studio-m4-max`, `gb200-nvl72`). Recorded, never checked. |
+| `accelerator` | str \| None | `None` | Accelerator or SoC name (e.g. `Apple M4 Max`, `GB10`, `RTX 5090`). Recorded, never checked. |
+| `memory_type` | one of `'dedicated'`, `'unified'` \| None | `None` | `dedicated` for GPUs with their own VRAM, `unified` for one memory pool shared by CPU and GPU. |
+| `min_vidmem_gb` | float \| None | `None` | Minimum GPU memory per node in GiB, summed over its GPUs; the shared pool on a `unified` machine. |
+| `min_host_ram_gb` | float \| None | `None` | Minimum system RAM per node in GiB. |
+| `min_driver_version` | str \| None | `None` | Minimum GPU driver version, as a quoted dotted number (e.g. `"580.0"`). |
+| `min_cuda_version` | str \| None | `None` | Minimum CUDA version the driver supports, as a quoted dotted number (e.g. `"12.8"`). |
+| `notes` | str \| None | `None` | Free-form caveats about the platform. Recorded, never checked. |
 
 ### ReportingConfig
 
@@ -933,6 +952,7 @@ Top-level keys of `srtslurm.yaml`. Recipes inherit these defaults and resolve al
 | `nginx_raise_ulimit` | bool \| None | `None` | When set, applied to job configs that omit ``frontend.nginx_raise_ulimit``. Clusters that disallow raising nofile for nginx containers should use false. |
 | `git_http_version` | str \| None | `None` | Works around intermittent git smart-HTTP/HTTP2 failures cloning github.com (stalls, or truncated responses git misreports as "could not read Username" auth-prompt failures). See git_clone_command_prefix() in core/config.py -- applied to every git clone/fetch srtctl performs. |
 | `preflight` | bool | `True` | Run the pre-submit model.path / model.container / telemetry filesystem checks on ``srtctl apply``. Set false on clusters whose model or image paths exist only on compute nodes (node-local NVMe such as /raid), where the login node cannot stat them; every apply then behaves as if --no-preflight had been passed. The framework still fails loudly at runtime if a path is genuinely missing on the compute node. |
+| `platform_check` | one of `'skip'`, `'warn'`, `'enforce'` | `'skip'` | What to do with a recipe's `platform:` block on submit: `skip` it, `warn` about requirements this machine does not meet, or `enforce` them by refusing the recipe. `--platform-check` overrides it. |
 | `release_nodes_before_postprocess` | bool | `False` | After workers stop, shrink the job to its batch host (`scontrol update NodeList=`) so the other nodes return to the scheduler before the S3 upload and AI analysis, which then run on the batch host. Needs job shrinking enabled (no `disable_job_shrink`); skipped for het jobs. |
 | `launcher` | one of `'slurm'`, `'docker'` | `'slurm'` | Where processes run: `slurm` (srun steps inside an sbatch allocation) or `local` (one job on this machine, containers under `docker run`). See docs/cluster-config.md#launcher. |
 | `docker_args` | list[str] \| None | `None` | Extra `docker run` arguments for every container under `launcher: docker`, e.g. `["--user", "1000:1000"]`. |

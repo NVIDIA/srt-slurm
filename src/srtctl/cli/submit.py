@@ -27,7 +27,7 @@ import tempfile
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, NoReturn, cast
+from typing import Any, NoReturn, cast, get_args
 
 import yaml
 from marshmallow import ValidationError
@@ -80,10 +80,11 @@ from srtctl.core.image_bake import (
 from srtctl.core.launcher import get_launcher
 from srtctl.core.lockfile import load_lockfile_fingerprints
 from srtctl.core.log_spool import SYNC_INTERVAL_SECONDS as SPOOL_SYNC_INTERVAL_SECONDS
+from srtctl.core.platform import resolve_platform_check
 from srtctl.core.runtime import Nodes, resolve_local_model_mount, resolve_model_path
-from srtctl.core.schema import SrtConfig, installs_dynamo
+from srtctl.core.schema import PlatformCheckMode, PlatformConfig, SrtConfig, installs_dynamo
 from srtctl.core.status import create_job_record
-from srtctl.core.validation import preflight_config_variants
+from srtctl.core.validation import PreflightIssue, preflight_config_variants, preflight_platform
 from srtctl.frontends.dynamo import router_policy_config_path
 from srtctl.launch_plan import LAUNCH_PLAN_FILENAME, write_launch_plan
 from srtctl.ports import FRONTEND_PUBLIC_PORT, MOONCAKE_MASTER_PORT
@@ -114,30 +115,39 @@ def _record_submission(data: dict) -> None:
     _report.submitted(data)
 
 
-def _format_preflight_error(label: str, results: list[Any]) -> str:
-    lines = [f"Preflight failed for {label}:"]
-    for result in results:
-        for issue in result.errors:
-            lines.append(f"- {issue.field}: {issue.message}")
-    return "\n".join(lines)
+def _preflight_failure(label: str, issues: Sequence[PreflightIssue]) -> SrtFailure:
+    lines = [f"Preflight failed for {label}:", *(f"- {issue.field}: {issue.message}" for issue in issues)]
+    return SrtFailure(
+        FailureCode.PREFLIGHT_FAILED,
+        "\n".join(lines),
+        issues=[{"code": issue.code, "field": issue.field, "message": issue.message} for issue in issues],
+    )
 
 
 def _assert_preflight_passed(raw_config: dict[str, Any], *, label: str) -> None:
     results = preflight_config_variants(
         raw_config,
         cluster_config=load_cluster_config(),
+        platform_check="skip",  # _assert_platform_supported runs even when these path checks are off
     )
-    failed = [result for result in results if not result.ok]
-    if failed:
-        raise SrtFailure(
-            FailureCode.PREFLIGHT_FAILED,
-            _format_preflight_error(label, failed),
-            issues=[
-                {"code": issue.code, "field": issue.field, "message": issue.message}
-                for result in failed
-                for issue in result.errors
-            ],
-        )
+    issues = [issue for result in results if not result.ok for issue in result.errors]
+    if issues:
+        raise _preflight_failure(label, issues)
+
+
+def _print_preflight_warnings(warnings: Sequence[PreflightIssue]) -> None:
+    for issue in warnings:
+        console.print(Text(f"⚠ {issue.field}: {issue.message}", style="yellow"), soft_wrap=True)
+
+
+def _assert_platform_supported(
+    platform_spec: PlatformConfig | None, platform_check: PlatformCheckMode | None, *, label: str
+) -> None:
+    """Apply the platform check to a recipe's ``platform:`` block: print warnings, raise on enforced mismatches."""
+    errors, warnings = preflight_platform(platform_spec, resolve_platform_check(platform_check, load_cluster_config()))
+    _print_preflight_warnings(warnings)
+    if errors:
+        raise _preflight_failure(label, errors)
 
 
 def _install_mock_submit_patches() -> list:
@@ -283,6 +293,9 @@ def show_config_details(config: SrtConfig) -> None:
     config is correct before submitting.
     """
     console.print(f"Launcher: {get_launcher().name}")
+    if config.platform is not None and config.platform.declared:
+        lines = [f"{name}: {value}" for name, value in config.platform.declared.items()]
+        console.print(Panel(Text("\n".join(lines)), title="Platform Requirements", border_style="cyan"))
     if config.output.spool_dir is None:
         console.print("Step logs: written into the log directory directly", crop=False)
     else:
@@ -1662,6 +1675,7 @@ def submit_single(
     source_config_path: Path | None = None,
     runtime_config_text: str | None = None,
     enforce_preflight: bool = True,
+    platform_check: PlatformCheckMode | None = None,
     serve_only: bool = False,
     render_dir: Path | None = None,
 ) -> str | None:
@@ -1681,6 +1695,7 @@ def submit_single(
                             resolved variant config.
         runtime_config_text: Resolved runtime YAML written under OUTPUT_DIR for
                              override submissions.
+        platform_check: What to do with the recipe's ``platform:`` block; None takes the cluster setting.
         serve_only: Keep the inference endpoint running without launching a benchmark.
 
     Returns:
@@ -1701,8 +1716,10 @@ def submit_single(
     else:
         raw_config = SrtConfig.Schema().dump(config)
 
+    label = str(config_path or "<inline-config>")
+    _assert_platform_supported(config.platform, platform_check, label=label)
     if enforce_preflight:
-        _assert_preflight_passed(raw_config, label=str(config_path or "<inline-config>"))
+        _assert_preflight_passed(raw_config, label=label)
 
     # Always use orchestrator mode
     return submit_with_orchestrator(
@@ -1737,6 +1754,7 @@ def submit_sweep(
     tags: list[str] | None = None,
     output_dir: Path | None = None,
     enforce_preflight: bool = True,
+    platform_check: PlatformCheckMode | None = None,
 ):
     """Submit parameter sweep.
 
@@ -1748,6 +1766,7 @@ def submit_sweep(
         output_dir: Custom output directory (CLI flag, highest priority)
         enforce_preflight: When False, skip the pre-submit model/container/telemetry
             FS checks for every variant (propagated to submit_single).
+        platform_check: See submit_single.
     """
     from srtctl.core.sweep import SweepPointError, generate_sweep_configs
 
@@ -1776,6 +1795,13 @@ def submit_sweep(
     console.print()
 
     if dry_run:
+        # Points are not submitted here, so check their platform blocks (usually one shared block) directly.
+        with reraise_as(FailureCode.RECIPE_INVALID, *_RECIPE_ERRORS):
+            blocks = [config_dict.get("platform") for config_dict, _params in configs]
+            platform_specs = [PlatformConfig.Schema().load(block) for block in blocks if block is not None]
+        for platform_spec in dict.fromkeys(platform_specs):
+            _assert_platform_supported(platform_spec, platform_check, label=str(config_path))
+
         console.print(
             Panel(
                 "[bold yellow]🔍 DRY-RUN MODE[/]",
@@ -1833,6 +1859,7 @@ def submit_sweep(
                         tags=tags,
                         output_dir=output_dir,
                         enforce_preflight=enforce_preflight,
+                        platform_check=platform_check,
                     )
             finally:
                 with contextlib.suppress(OSError):
@@ -1864,6 +1891,7 @@ def submit_directory(
     force_sweep: bool = False,
     output_dir: Path | None = None,
     enforce_preflight: bool = True,
+    platform_check: PlatformCheckMode | None = None,
 ) -> None:
     """Submit all YAML configs in a directory recursively.
 
@@ -1877,6 +1905,7 @@ def submit_directory(
         enforce_preflight: When False, skip the pre-submit model/container/telemetry
             FS checks for every config (propagated to submit_single / submit_sweep /
             submit_override).
+        platform_check: See submit_single.
     """
     yaml_files = find_yaml_files(directory)
 
@@ -1924,6 +1953,7 @@ def submit_directory(
                         tags=tags,
                         output_dir=output_dir,
                         enforce_preflight=enforce_preflight,
+                        platform_check=platform_check,
                     )
                 elif force_sweep or is_sweep_config(yaml_file):
                     submit_sweep(
@@ -1933,6 +1963,7 @@ def submit_directory(
                         tags=tags,
                         output_dir=output_dir,
                         enforce_preflight=enforce_preflight,
+                        platform_check=platform_check,
                     )
                 else:
                     submit_single(
@@ -1942,6 +1973,7 @@ def submit_directory(
                         tags=tags,
                         output_dir=output_dir,
                         enforce_preflight=enforce_preflight,
+                        platform_check=platform_check,
                     )
             success_count += 1
         except Exception as e:
@@ -2096,6 +2128,7 @@ def submit_override(
     tags: list[str] | None = None,
     output_dir: Path | None = None,
     enforce_preflight: bool = True,
+    platform_check: PlatformCheckMode | None = None,
     serve_only: bool = False,
     render_dir: Path | None = None,
 ) -> None:
@@ -2114,6 +2147,7 @@ def submit_override(
         enforce_preflight: When False, skip the pre-submit model/container/telemetry
             FS checks for every expanded variant (propagated to submit_single /
             submit_sweep).
+        platform_check: See submit_single.
         serve_only: Keep the inference endpoint running without launching a benchmark.
     """
     with reraise_as(FailureCode.RECIPE_INVALID, *_RECIPE_ERRORS):
@@ -2182,6 +2216,7 @@ def submit_override(
                         tags=tags,
                         output_dir=output_dir,
                         enforce_preflight=enforce_preflight,
+                        platform_check=platform_check,
                     )
                 finally:
                     with contextlib.suppress(OSError):
@@ -2198,6 +2233,7 @@ def submit_override(
                     source_config_path=config_path,
                     runtime_config_text=runtime_config_text,
                     enforce_preflight=enforce_preflight,
+                    platform_check=platform_check,
                     serve_only=serve_only,
                     render_dir=render_dir,
                 )
@@ -2427,6 +2463,28 @@ def build_parser() -> argparse.ArgumentParser:
             help="Remove a recipe key by dotted path before validation (repeatable), e.g. --unset health_check",
         )
 
+    def add_platform_check_args(p):
+        group = p.add_mutually_exclusive_group()
+        group.add_argument(
+            "--platform-check",
+            choices=get_args(PlatformCheckMode),
+            metavar="MODE",
+            default=None,
+            dest="platform_check",
+            help=(
+                "Compare the recipe's `platform:` block with this machine: `skip` it, `warn` about unmet "
+                "requirements, or `enforce` them by refusing the recipe. Default: `platform_check` in "
+                "srtslurm.yaml, else `skip`."
+            ),
+        )
+        group.add_argument(
+            "--enforce-platform",
+            action="store_const",
+            const="enforce",
+            dest="platform_check",
+            help="Shorthand for `--platform-check enforce`.",
+        )
+
     def add_common_args(p):
         p.add_argument(
             "-f",
@@ -2443,6 +2501,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     apply_parser = subparsers.add_parser("apply", help="Submit job(s) to SLURM")
     add_common_args(apply_parser)
+    add_platform_check_args(apply_parser)
     apply_parser.add_argument("--setup-script", type=str, help="Custom setup script in configs/")
     apply_parser.add_argument("--tags", type=str, help="Comma-separated tags")
     apply_parser.add_argument(
@@ -2495,6 +2554,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     dry_run_parser = subparsers.add_parser("dry-run", help="Validate without submitting")
     add_common_args(dry_run_parser)
+    add_platform_check_args(dry_run_parser)
     render_parser = subparsers.add_parser(
         "render",
         help="Write a self-contained sbatch script instead of submitting it",
@@ -2532,6 +2592,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="YAML config file, or file:selector for overrides",
     )
     add_override_args(preflight_parser)
+    add_platform_check_args(preflight_parser)
 
     cache_inputs_parser = subparsers.add_parser(
         "cache-inputs",
@@ -3035,19 +3096,17 @@ def _run():
                     raw_config,
                     cluster_config=load_cluster_config(),
                     selector=selector,
+                    platform_check=args.platform_check,
                 )
                 for result in results:
                     icon = "[green]✓[/]" if result.ok else "[red]✗[/]"
                     console.print(f"{icon} {result.variant}")
                     console.print(f"  model.path: {result.model.message}")
                     console.print(f"  model.container: {result.container.message}")
-                if any(not result.ok for result in results):
-                    raise ValueError(
-                        _format_preflight_error(
-                            str(config_path),
-                            [result for result in results if not result.ok],
-                        )
-                    )
+                    _print_preflight_warnings(result.warnings)
+                issues = [issue for result in results if not result.ok for issue in result.errors]
+                if issues:
+                    raise _preflight_failure(str(config_path), issues)
                 restore_console()
                 return
 
@@ -3085,6 +3144,9 @@ def _run():
                 logger.info("preflight skipped: srtslurm.yaml sets preflight: false")
             enforce_preflight = not (mock_mode or is_dry_run or no_preflight or cluster_preflight is False)
 
+            # None (including on `render`, which has no flag) falls back to srtslurm.yaml `platform_check`.
+            platform_check: PlatformCheckMode | None = getattr(args, "platform_check", None)
+
             # Handle directory input
             if effective_config_path.is_dir():
                 if serve_only:
@@ -3101,6 +3163,7 @@ def _run():
                     force_sweep=args.sweep,
                     output_dir=output_dir,
                     enforce_preflight=enforce_preflight,
+                    platform_check=platform_check,
                 )
             elif is_override_config(effective_config_path):
                 submit_override(
@@ -3111,6 +3174,7 @@ def _run():
                     tags=tags,
                     output_dir=output_dir,
                     enforce_preflight=enforce_preflight,
+                    platform_check=platform_check,
                     serve_only=serve_only,
                     render_dir=render_dir,
                 )
@@ -3130,6 +3194,7 @@ def _run():
                         tags=tags,
                         output_dir=output_dir,
                         enforce_preflight=enforce_preflight,
+                        platform_check=platform_check,
                     )
                 else:
                     submit_single(
@@ -3139,6 +3204,7 @@ def _run():
                         tags=tags,
                         output_dir=output_dir,
                         enforce_preflight=enforce_preflight,
+                        platform_check=platform_check,
                         serve_only=serve_only,
                         render_dir=render_dir,
                     )

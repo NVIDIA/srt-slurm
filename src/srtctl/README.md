@@ -155,6 +155,7 @@ resources:
 | -------------------- | ---------------------------------------- |
 | `core/config.py`     | YAML loading, srtslurm.yaml resolution   |
 | `core/runtime.py`    | Computed paths/values (RuntimeContext)   |
+| `core/platform.py`   | Host probe, recipe `platform:` checks    |
 | `core/topology.py`   | Worker topology and GPU allocation       |
 | `core/processes.py`  | Process lifecycle management             |
 | `core/slurm.py`      | SLURM srun launching, node IP resolution |
