@@ -1042,10 +1042,12 @@ class ModelConfig:
 
     # Model weights directory, model_paths alias, or hf:<repo-id>. Local paths are mounted at /model.
     path: str
-    # Container image (`.sqsh` path or registry URI), or a `containers` alias from srtslurm.yaml.
-    container: str
     # Weight precision (`fp4`, `fp8`, `fp16`, `bf16`). Recorded with results; engine flags set the actual dtype.
     precision: str
+    # Container image (`.sqsh` path or registry URI), or a `containers` alias from srtslurm.yaml. Required under
+    # `launcher: slurm` and `launcher: docker`, which run every step in it; optional under `launcher: host`, which
+    # runs no containers and ignores it. A blank value is the same as leaving it out.
+    container: str | None = None
     # Optional: stage the model from shared storage to this node-local dir
     # before workers start (e.g. "/raid/scratch/models"). None = use path directly.
     stage_dir: str | None = None
@@ -1053,6 +1055,10 @@ class ModelConfig:
     hf_snapshot_path: str | None = None
 
     Schema: ClassVar[type[Schema]] = Schema
+
+    def __post_init__(self) -> None:
+        if self.container is not None and not self.container.strip():
+            object.__setattr__(self, "container", None)
 
 
 @dataclass(frozen=True)
@@ -3521,11 +3527,14 @@ class SrtConfig:
 
         return self.role_backends.get(role_name(mode), self.backend)
 
-    def worker_container_for_role(self, mode: str) -> str:
-        """Role-specific worker image, or the shared model image."""
+    def worker_container_for_role(self, mode: str) -> str | None:
+        """Role-specific worker image, or the shared model image; None when the recipe names neither."""
         from srtctl.core.worker_backends import role_name
 
-        image = os.path.expandvars(self.role_containers.get(role_name(mode), self.model.container))
+        named = self.role_containers.get(role_name(mode), self.model.container)
+        if named is None:
+            return None
+        image = os.path.expandvars(named)
         return str(Path(image).resolve()) if image.startswith(("/", "./")) else image
 
     def active_role_backends(self) -> list[tuple[str, BackendConfig]]:

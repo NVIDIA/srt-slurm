@@ -621,6 +621,7 @@ def start_srun_process(
     nodelist: Sequence[str] | None = None,
     output: str | None = None,
     container_image: str | Path | None = None,
+    uses_runtime: bool = False,
     container_mounts: dict[Path, Path] | None = None,
     reuse_container: bool = False,
     container_prepare_nodes: Sequence[str] | None = None,
@@ -653,6 +654,9 @@ def start_srun_process(
         output: Output file path (optional). With ``output.spool_dir`` set, a literal path in the
             log directory is written to its counterpart there instead (``core/log_spool.py``).
         container_image: Container image path (optional)
+        uses_runtime: This is an application step (worker, frontend, benchmark, service), not one of
+            srtctl's own on the bare host. Implied by container_image; pass it where the image may be
+            None because the recipe names none (``launcher: host``).
         container_mounts: Dict of host_path -> container_path mounts
         reuse_container: Reuse one named Pyxis rootfs per job/image/remap mode (default: False).
         container_prepare_nodes: Prepare this image on these nodes together before its first launch.
@@ -701,6 +705,7 @@ def start_srun_process(
             nodelist=nodelist,
             output=redirect_output(output),
             container_image=container_image,
+            uses_runtime=uses_runtime,
             container_mounts=container_mounts,
             reuse_container=reuse_container,
             container_prepare_nodes=container_prepare_nodes,

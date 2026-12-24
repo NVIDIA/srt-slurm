@@ -203,11 +203,11 @@ def _preflight_container(
     aliases = (cluster_config or {}).get("containers") or {}
     source = "srtslurm.yaml:containers" if raw in aliases else "literal"
 
-    if not raw or not resolved:
+    if missing := launcher.missing_container(resolved):
         issue = PreflightIssue(
             code="container-missing",
             field="model.container",
-            message="model.container is required",
+            message=missing,
         )
         return (
             PreflightResolution(
@@ -222,7 +222,7 @@ def _preflight_container(
         )
 
     if not launcher.uses_container_images:
-        # The recipe still names one (it runs unchanged under slurm and docker); this launcher never opens it.
+        # The recipe may name one (it then also runs under slurm and docker); this launcher never opens it.
         return (
             PreflightResolution(
                 field="model.container",
@@ -661,7 +661,10 @@ def run_all_validations(config: SrtConfig) -> list[ValidationResult]:
 
     # Local container path
     try:
-        results.append(validate_local_path("container_path", config.model.container))
+        if config.model.container is None:
+            results.append(ValidationResult("container_path", True, "skipped (no model.container)"))
+        else:
+            results.append(validate_local_path("container_path", config.model.container))
     except Exception as e:  # noqa: BLE001
         results.append(ValidationResult("container_path", False, f"check failed: {e}"))
 

@@ -316,7 +316,9 @@ def show_config_details(config: SrtConfig) -> None:
             )
     if config.role_backends or config.role_containers:
         for role, backend in config.active_role_backends():
-            console.print(f"{role}: engine={backend.type}, container={config.worker_container_for_role(role)}")
+            console.print(
+                f"{role}: engine={backend.type}, container={config.worker_container_for_role(role) or 'none'}"
+            )
 
     if config.frontend.type == "dynamo" and not config.dynamo.sidecar:
         from srtctl.backends.trtllm import TRTLLMBackend
@@ -1155,7 +1157,7 @@ def generate_minimal_sbatch_script(
     timestamp = datetime.now(tz=timezone.utc).strftime("%Y%m%d_%H%M%S")
 
     # Resolve container image path (expand aliases from srtslurm.yaml)
-    container_image = os.path.expandvars(config.model.container)
+    container_image = os.path.expandvars(config.model.container) if config.model.container else "none"
 
     job_name = get_job_name(config)
     config_environment = config.dynamo.get_wheel_environment()
@@ -1194,7 +1196,7 @@ def _print_running_summary(config: SrtConfig, console: Console, *, serve_only: b
     console.print()
     console.print("[bold]Running:[/]")
     console.print(f"  Model:     {config.model.path}")
-    console.print(f"  Container: {config.model.container}")
+    console.print(f"  Container: {config.model.container or 'none'}")
     worker_counts = {
         "prefill": config.topology.num_prefill,
         "decode": config.topology.num_decode,
@@ -1203,7 +1205,7 @@ def _print_running_summary(config: SrtConfig, console: Console, *, serve_only: b
     for mode, count in worker_counts.items():
         image = config.worker_container_for_role(mode)
         if count and (image != config.model.container or config.role_backends):
-            console.print(f"  {mode.capitalize()}: {config.backend_for_role(mode).type} in {image}")
+            console.print(f"  {mode.capitalize()}: {config.backend_for_role(mode).type} in {image or 'no container'}")
     console.print(f"  Backend:   {config.backend_type}")
     if serve_only:
         console.print("  Mode:      Serve only (no benchmark)")

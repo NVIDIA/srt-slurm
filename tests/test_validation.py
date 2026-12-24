@@ -755,12 +755,15 @@ class TestPreflightFollowsTheLauncher:
         assert result.ok is False
         assert [issue.code for issue in result.errors] == ["container-not-available"]
 
-    @pytest.mark.parametrize("launcher", ["host", "slurm"])
-    def test_an_empty_container_is_rejected_under_every_launcher(self, tmp_path, launcher):
-        """Host ignores the image, but the recipe must still name one to run under slurm and docker."""
+    @pytest.mark.parametrize("container", ["", "  ", None])
+    def test_only_host_accepts_a_recipe_without_a_container(self, tmp_path, container):
         recipe = self._recipe(tmp_path)
-        recipe["model"]["container"] = ""
+        recipe["model"]["container"] = container
 
-        (result,) = preflight_config_variants(recipe, cluster_config={"launcher": launcher})
+        for launcher in ("slurm", "docker"):
+            (result,) = preflight_config_variants(recipe, cluster_config={"launcher": launcher})
+            assert [issue.code for issue in result.errors] == ["container-missing"]
 
-        assert [issue.code for issue in result.errors] == ["container-missing"]
+        (result,) = preflight_config_variants(recipe, cluster_config={"launcher": "host"})
+        assert result.ok is True
+        assert result.container.ok is True

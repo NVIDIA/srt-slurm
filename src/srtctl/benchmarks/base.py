@@ -123,7 +123,7 @@ class BenchmarkRunner(ABC):
         """
         ...
 
-    def get_container_image(self, config: SrtConfig, runtime: RuntimeContext) -> str | Path:
+    def get_container_image(self, config: SrtConfig, runtime: RuntimeContext) -> str | Path | None:
         """Get the container image used for the benchmark process."""
         return runtime.container_image
 

@@ -6,8 +6,8 @@
 For a machine with no container runtime and no Slurm (a Mac, a workstation, a VM
 without the NVIDIA Container Toolkit): each launch runs the same bash-wrapped command
 an ``srun`` step or ``docker run`` container would, as a process group on this host,
-with the binaries on this machine's ``PATH``. Container images are not used, so neither preflight
-nor the job requires the recipe's image files to exist.
+with the binaries on this machine's ``PATH``. Container images are not used, so a recipe may leave
+out ``model.container``, and neither preflight nor the job requires image files it names to exist.
 
 The orchestrator still describes every launch with the container mounts it would
 hand ``srun`` or ``docker run`` (the run's logs at ``/logs``, the model at ``/model``,
@@ -253,7 +253,7 @@ class HostLauncher(LocalLauncher):
     def _working_directory(self, spec: LaunchSpec, paths: ContainerPaths) -> str | None:
         """The recipe's ``container-workdir`` on this host, or where ``spec`` starts without one.
 
-        Without one, a launch that would have run in a container starts in the job's scratch
+        Without one, an application step (``LaunchSpec.uses_runtime``) starts in the job's scratch
         directory, and srtctl's own host commands (None) where an srun step on the bare node
         would. A ``container-workdir`` that names a directory only the image has
         (``/workspace``) falls back to the same place: like the image itself it does not
@@ -264,7 +264,7 @@ class HostLauncher(LocalLauncher):
             host_workdir = paths.to_host(workdir)
             if os.path.isdir(host_workdir) and os.access(host_workdir, os.X_OK):
                 return host_workdir
-        default = str(self.scratch_dir()) if spec.container_image else None
+        default = str(self.scratch_dir()) if spec.uses_runtime else None
         if workdir:
             with self._lock:
                 first = workdir not in self._missing_workdirs

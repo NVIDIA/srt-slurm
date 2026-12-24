@@ -32,7 +32,7 @@ container_mounts:
 | `{head_node_ip}`    | string | IP address of head node              | "10.0.0.1"                     |
 | `{log_dir}`         | string | Resolved log directory path          | "/home/user/outputs/12345/logs"|
 | `{model_path}`      | string | Resolved model path                  | "/models/deepseek-r1"          |
-| `{container_image}` | string | Resolved container image path        | "/containers/sglang.sqsh"      |
+| `{container_image}` | string | Resolved container image path; not defined for a recipe without `model.container` (`launcher: host`) | "/containers/sglang.sqsh"      |
 | `{gpus_per_node}`   | int    | GPUs per node                        | 8                              |
 
 ### Environment Variable Expansion

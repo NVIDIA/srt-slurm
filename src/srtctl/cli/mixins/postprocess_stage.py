@@ -482,8 +482,9 @@ class PostProcessStageMixin:
                 container_image=(
                     self.config.worker_container_for_role(role)
                     if role in self.config.role_containers
-                    else str(self.runtime.container_image)
+                    else self.runtime.container_image
                 ),
+                uses_runtime=True,
                 container_mounts=self.runtime.container_mounts,
                 bash_preamble=setup_script_preamble(self.config),
                 srun_export_env=container_creation_env(self.config),

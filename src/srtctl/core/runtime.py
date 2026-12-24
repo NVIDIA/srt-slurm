@@ -419,7 +419,7 @@ class RuntimeContext:
     # Computed paths (all absolute)
     log_dir: Path
     model_path: Path  # For HF models (hf:prefix), this is the HF model ID as a Path
-    container_image: Path
+    container_image: Path | None  # None only under a launcher that runs no images (launcher: host)
 
     # Resource configuration
     gpus_per_node: int
@@ -550,7 +550,13 @@ class RuntimeContext:
         log_dir.mkdir(parents=True, exist_ok=True)
 
         model_path, is_hf_model = resolve_model_path(config.model.path)
-        container_image = resolve_container_image(config.model.container, must_exist=launcher.uses_container_images)
+        if missing := launcher.missing_container(config.model.container):
+            raise ValueError(missing)
+        container_image = (
+            resolve_container_image(config.model.container, must_exist=launcher.uses_container_images)
+            if config.model.container
+            else None
+        )
 
         # Build container mounts
         container_mounts: dict[Path, Path] = {
@@ -737,6 +743,7 @@ class RuntimeContext:
         Available placeholders:
             {job_id}, {run_name}, {head_node_ip}, {log_dir},
             {model_path}, {container_image}, plus any extra_kwargs.
+            {container_image} does not exist for a recipe without ``model.container``.
         """
         format_dict = {
             "job_id": self.job_id,
@@ -744,9 +751,10 @@ class RuntimeContext:
             "head_node_ip": self.head_node_ip,
             "log_dir": str(self.log_dir),
             "model_path": str(self.model_path),
-            "container_image": str(self.container_image),
             "gpus_per_node": self.gpus_per_node,
         }
+        if self.container_image is not None:
+            format_dict["container_image"] = str(self.container_image)
         format_dict.update(extra_kwargs)
 
         try:

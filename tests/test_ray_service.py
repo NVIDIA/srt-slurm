@@ -277,7 +277,7 @@ def test_stage_launches_head_then_workers_with_per_instance_probes(tmp_path: Pat
         assert call.kwargs["command"][:2] == ["bash", "-c"]
         assert "--address=10.0.0.11:6379" in call.kwargs["command"][2]
     for call in calls:
-        assert call.kwargs["container_image"] == "/miles.sqsh"
+        assert str(call.kwargs["container_image"]) == "/miles.sqsh"
         assert call.kwargs["container_mounts"] == {Path("/data"): Path("/data")}
         assert call.kwargs["env_to_set"]["CUDA_VISIBLE_DEVICES"] == "0,1,2,3,4,5,6,7"
         assert call.kwargs["step_name"].startswith("service_train")

@@ -531,6 +531,14 @@ class TestHostCommand:
         cluster(launcher="host")
         assert host.host_command(LaunchSpec(command=["tachometer-scraper"]))[2] is None
 
+    def test_an_application_step_without_an_image_starts_in_the_scratch_directory(self, host, cluster):
+        cluster(launcher="host")
+        assert host.host_command(LaunchSpec(command=["vllm"], uses_runtime=True))[2] == str(host.scratch_dir())
+
+    def test_an_image_makes_a_step_an_application_step(self):
+        assert LaunchSpec(command=["true"], container_image="img:1").uses_runtime
+        assert not LaunchSpec(command=["true"]).uses_runtime
+
     def test_unwrapped_command_is_rewritten_argument_by_argument(self, host, cluster):
         cluster(launcher="host")
         spec = LaunchSpec(
@@ -1184,6 +1192,150 @@ class TestHostIgnoresImages:
         config = SrtConfig.from_yaml(_recipe_with_missing_images(tmp_path))
         with pytest.raises(FileNotFoundError, match="vllm.sqsh"):
             RuntimeContext.from_config(config, job_id="1", log_dir_base=tmp_path / "out")
+
+
+def _without_container(data: dict) -> dict:
+    return {**data, "model": {key: value for key, value in data["model"].items() if key != "container"}}
+
+
+# Host-valid recipes that mix application steps (workers, routers, services, exporters, the benchmark) with
+# srtctl's own steps on the bare host (host_setup, the source clone, the scraper).
+APPLICATION_STEP_RECIPES = {
+    "disagg-router": SINGLE_NODE_DISAGG,
+    "nginx": {
+        **SINGLE_NODE_DISAGG,
+        "frontend": {"type": "vllm-router", "enable_multiple_frontends": True},
+    },
+    "dynamo": {**SINGLE_NODE_DISAGG, "frontend": {"type": "dynamo"}, "dynamo": {"install": False}},
+    "services-and-host-setup": {
+        **SINGLE_NODE_DISAGG,
+        "host_setup": {"commands": ["echo tuned"]},
+        "services": [
+            {
+                "name": "built",
+                "type": "generic",
+                "command": ["./serve"],
+                "source": {"git": "https://example.com/x.git", "rev": "v1.0"},
+                "build_command": ["make"],
+            }
+        ],
+        "observability": {
+            "tachometer": {
+                "enabled": True,
+                "dcgm_exporter": {"container_image": "dcgm:1", "port": 9401},
+                "node_exporter": {"container_image": "node:1", "port": 9101},
+            }
+        },
+    },
+}
+
+
+class TestWithoutModelContainer:
+    """``model.container`` is optional where no launch opens an image, and required everywhere else."""
+
+    @pytest.mark.parametrize("blank", [{}, {"container": None}, {"container": ""}, {"container": "  "}])
+    def test_only_host_accepts_a_recipe_without_one(self, blank, tmp_path, cluster):
+        from srtctl.core.runtime import RuntimeContext
+
+        data = _without_container(SINGLE_NODE_DISAGG)
+        config = _config(tmp_path, {**data, "model": {**data["model"], **blank}})
+        assert config.model.container is None
+        cluster(launcher="host")
+        assert HostLauncher().validate(config) == []
+        runtime = RuntimeContext.from_config(config, job_id="1", log_dir_base=tmp_path / "out")
+        assert runtime.container_image is None
+        with pytest.raises(KeyError, match="container_image"):
+            runtime.format_string("{container_image}")
+
+        for launcher in (SlurmLauncher(), DockerLauncher()):
+            (problem,) = launcher.validate(config)
+            assert problem.startswith(f"model.container is required: launcher: {launcher.name}")
+        cluster(launcher="docker")
+        with pytest.raises(ValueError, match="model.container is required: launcher: docker"):
+            RuntimeContext.from_config(config, job_id="1", log_dir_base=tmp_path / "out")
+        cluster(launcher="slurm")
+        with (
+            patch("srtctl.core.launcher.SlurmLauncher.nodes", return_value=HostLauncher().nodes()),
+            pytest.raises(ValueError, match="model.container is required: launcher: slurm"),
+        ):
+            RuntimeContext.from_config(config, job_id="1", log_dir_base=tmp_path / "out")
+
+    @pytest.mark.parametrize(("launcher", "accepted"), [("slurm", False), ("docker", False), ("host", True)])
+    def test_every_command_agrees(self, launcher, accepted, tmp_path, cluster, monkeypatch, capsys):
+        """preflight, apply, dry-run and apply --no-preflight, on the host example without its image."""
+        from srtctl.cli.submit import submit_with_orchestrator
+
+        recipe = tmp_path / "recipe.yaml"
+        recipe.write_text(yaml.safe_dump(_without_container(yaml.safe_load(HOST_EXAMPLE.read_text()))))
+        cluster(launcher=launcher)
+        for command in (("preflight",), ("apply", "-y")):
+            code, handed_off = _srtctl(monkeypatch, recipe, *command)
+            out = " ".join(capsys.readouterr().out.split())
+            assert (code == 0) is accepted, out
+            assert bool(handed_off) is (accepted and command[0] == "apply")
+            assert ("model.container is required" in out) is not accepted, out
+
+        # What --no-preflight and dry-run still go through.
+        config = SrtConfig.from_yaml(recipe)
+        if accepted:
+            submit_with_orchestrator(recipe, config=config, dry_run=True)
+            assert "Container: none" in capsys.readouterr().out
+        else:
+            with pytest.raises(SrtFailure, match="model.container is required") as failed:
+                submit_with_orchestrator(recipe, config=config, dry_run=True)
+            assert failed.value.code is FailureCode.RECIPE_INVALID
+
+    @pytest.mark.parametrize("recipe", sorted(APPLICATION_STEP_RECIPES))
+    def test_the_same_steps_are_application_steps_with_and_without_an_image(self, recipe, tmp_path, cluster, host):
+        """The orchestrator runs end to end, and each step starts where it does when the recipe names an image."""
+        cluster(launcher="host")
+        data = APPLICATION_STEP_RECIPES[recipe]
+        path = tmp_path / "recipe.yaml"
+
+        def specs(data: dict) -> list[LaunchSpec]:
+            path.write_text(yaml.safe_dump(data))
+            assert HostLauncher().validate(SrtConfig.from_yaml(path)) == []
+            launches: list[dict] = []
+            with patch.object(HostLauncher, "stop_leftovers"):
+                exit_code = run_mock_sweep(
+                    config_path=path,
+                    output_dir=tmp_path / "out",
+                    job_id="host-mock",
+                    options=MockOptions(phase_pause_s=0, on_srun=launches.append),
+                )
+            assert exit_code == 0
+            return [
+                LaunchSpec(**{key: value for key, value in launch.items() if key != "launched_from"})
+                for launch in launches
+            ]
+
+        def outcome(specs: list[LaunchSpec]) -> list[tuple]:
+            return sorted(
+                (shlex.join(spec.command), spec.step_name or "", spec.uses_runtime, host.host_command(spec)[2] or "")
+                for spec in specs
+            )
+
+        named, unnamed = specs(data), specs(_without_container(data))
+        assert outcome(unnamed) == outcome(named)
+        # With an image on every containerized step, the image is what says which steps those are.
+        assert all(spec.uses_runtime == bool(spec.container_image) for spec in named)
+        assert any(spec.uses_runtime and spec.container_image is None for spec in unnamed)
+        assert not any("None" in str(spec.container_image) for spec in unnamed if spec.container_image)
+
+    def test_the_launch_plan_is_the_same_but_for_the_image(self, tmp_path, cluster):
+        from srtctl.launch_plan import generate_launch_plan
+
+        cluster(launcher="host")
+        path = tmp_path / "recipe.yaml"
+        plans = []
+        for data in (SINGLE_NODE_DISAGG, _without_container(SINGLE_NODE_DISAGG)):
+            path.write_text(yaml.safe_dump(data))
+            plans.append(generate_launch_plan(path, srtctl_source=tmp_path))
+        named, unnamed = plans
+        images = {entry["paths"].pop("image") for entry in named["processes"].values()}
+        assert images == {"vllm/vllm-openai:latest"}
+        assert {entry["paths"].pop("image") for entry in unnamed["processes"].values()} == {None}
+        assert unnamed["processes"] == named["processes"]
 
 
 def _alive(pid: int) -> bool:

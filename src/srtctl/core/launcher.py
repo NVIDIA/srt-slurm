@@ -80,6 +80,12 @@ class LaunchSpec:
     nodelist: Sequence[str] | None = None
     output: str | None = None
     container_image: str | Path | None = None
+    # An application step: a worker, frontend, benchmark client or service, which runs in the job's
+    # runtime (its container image, or this machine's own software under a launcher without
+    # containers). False for srtctl's own steps on the bare host: host_setup, source clones,
+    # host-native collectors. A step with an image is always an application step; one whose image
+    # the recipe may leave out says so itself.
+    uses_runtime: bool = False
     container_mounts: dict[Path, Path] | None = None
     # Slurm/pyxis: share one named rootfs per job/image/remap mode across launches, and
     # prepare it on these nodes before the first launch (see ``start_srun_process``).
@@ -100,15 +106,29 @@ class LaunchSpec:
     het_group: int | None = None
     step_name: str | None = None
 
+    def __post_init__(self) -> None:
+        if self.container_image:
+            object.__setattr__(self, "uses_runtime", True)
+
 
 class Launcher(ABC):
     """How and where the orchestrator's processes run."""
 
     name: ClassVar[str]
     # Whether a launch runs inside ``LaunchSpec.container_image``. When False the launcher never
-    # opens an image, so preflight does not stat the recipe's images and the runtime does not
-    # require the file to exist.
+    # opens an image, so ``model.container`` is optional, preflight does not stat the recipe's
+    # images and the runtime does not require the file to exist.
     uses_container_images: ClassVar[bool] = True
+
+    @classmethod
+    def missing_container(cls, image: str | None) -> str | None:
+        """Why a recipe whose ``model.container`` is ``image`` cannot run here; None when it can.
+
+        The one rule preflight, ``validate`` and ``RuntimeContext`` apply.
+        """
+        if (image and image.strip()) or not cls.uses_container_images:
+            return None
+        return f"model.container is required: launcher: {cls.name} runs every step in a container image"
 
     def build_task_command(self, spec: LaunchSpec) -> list[str]:
         """The command the task runs: the bash wrapper around ``spec.command``, or the command itself.
@@ -221,7 +241,8 @@ class Launcher(ABC):
 
         ``serve_only``: the job keeps the endpoint up and never starts the recipe's benchmark.
         """
-        return []
+        missing = self.missing_container(config.model.container)
+        return [missing] if missing else []
 
     def setup_problems(self, srtctl_source: Path, config: SrtConfig | None) -> list[str]:
         """What a job under this launcher needs installed and is missing; empty when ready.

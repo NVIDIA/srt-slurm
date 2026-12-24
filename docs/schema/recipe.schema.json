@@ -1893,13 +1893,21 @@
           "type": "string",
           "description": "Model weights directory, model_paths alias, or hf:<repo-id>. Local paths are mounted at /model."
         },
-        "container": {
-          "type": "string",
-          "description": "Container image (`.sqsh` path or registry URI), or a `containers` alias from srtslurm.yaml."
-        },
         "precision": {
           "type": "string",
           "description": "Weight precision (`fp4`, `fp8`, `fp16`, `bf16`). Recorded with results; engine flags set the actual dtype."
+        },
+        "container": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Container image (`.sqsh` path or registry URI), or a `containers` alias from srtslurm.yaml. Required under `launcher: slurm` and `launcher: docker`, which run every step in it; optional under `launcher: host`, which runs no containers and ignores it. A blank value is the same as leaving it out.",
+          "default": null
         },
         "stage_dir": {
           "anyOf": [
@@ -1929,7 +1937,6 @@
       "description": "Model configuration.",
       "required": [
         "path",
-        "container",
         "precision"
       ]
     },

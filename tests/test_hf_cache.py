@@ -492,7 +492,7 @@ resources:
             assert str(tmp_path / "cache") in cmd_str
 
             # Should use the container image
-            assert kwargs["container_image"] == "test-image:latest"
+            assert str(kwargs["container_image"]) == "test-image:latest"
 
             # Should pass HF env vars to srun
             assert "HF_HOME" in kwargs["env_to_set"]

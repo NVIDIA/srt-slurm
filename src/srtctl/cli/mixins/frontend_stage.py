@@ -171,6 +171,7 @@ class FrontendStageMixin:
             nodelist=[topology.nginx_node],
             output=str(nginx_log),
             container_image=self.config.frontend.nginx_container,
+            uses_runtime=True,
             reuse_container=self.runtime.reuse_container,
             container_prepare_timeout_seconds=self.runtime.container_prepare_timeout_seconds,
             container_mounts=self.runtime.container_mounts,

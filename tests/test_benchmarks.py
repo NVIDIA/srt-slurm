@@ -2347,7 +2347,7 @@ class TestRunPostEval:
 
         _, _, launch = self._run_eval_with_endpoint_probes(orch, eval_only=True)
 
-        assert launch["container_image"] == (image or str(orch.runtime.container_image))
+        assert str(launch["container_image"]) == (image or str(orch.runtime.container_image))
 
     def test_eval_uses_the_frontend_heterogeneous_component(self):
         """A frontend on the decode side launches eval in the decode Slurm component."""

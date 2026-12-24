@@ -341,7 +341,7 @@ class LocalLauncher(Launcher):
         """What keeps a recipe off one machine: more nodes, Slurm-only layouts, multi-task MPI steps."""
         from srtctl.core.config import get_srtslurm_setting
 
-        errors = []
+        errors = super().validate(config, serve_only=serve_only)
         topology = config.topology
         if config.total_nodes > 1:
             errors.append(f"needs {config.total_nodes} nodes; launcher: {self.name} runs on one machine")

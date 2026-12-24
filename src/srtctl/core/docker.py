@@ -270,7 +270,7 @@ class DockerLauncher(LocalLauncher):
 
     def validate(self, config: SrtConfig, *, serve_only: bool = False) -> list[str]:
         errors = super().validate(config, serve_only=serve_only)
-        images = {"model.container": str(config.model.container)}
+        images = {"model.container": config.model.container} if config.model.container else {}
         images.update({f"roles.{role}.container": image for role, image in config.role_containers.items()})
         for key, image in images.items():
             if os.path.expandvars(image).startswith(("/", "./")):

@@ -257,6 +257,9 @@ def plan_cache_inputs(
     if benchmark.isl is None or benchmark.osl is None:
         raise ValueError("benchmark.isl and benchmark.osl are required to build the random dataset")
 
+    if config.model.container is None:
+        raise ValueError("model.container is required: the dataset is built in that image")
+
     counts = prompt_counts(
         concurrencies,
         benchmark.num_prompts_mult if benchmark.num_prompts_mult is not None else DEFAULT_NUM_PROMPTS_MULT,

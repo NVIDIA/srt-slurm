@@ -3,8 +3,9 @@
 #
 # Install vLLM so `vllm` is on the PATH of the shell you run srtctl from (a virtualenv
 # is fine), set `launcher: host` in srtslurm.yaml, then `srtctl apply -f` this file; see
-# docs/cluster-config.md#launcher-host. `model.container` is ignored under `host` and
-# kept so the same recipe also runs under `launcher: docker` and Slurm.
+# docs/cluster-config.md#launcher-host. `host` ignores `model.container` and does not
+# need it: it is here so the same recipe also runs under `launcher: docker` and Slurm,
+# which do. Leave it out of a recipe meant only for `host`.
 #
 # Most bundled benchmark scripts write their results to a fixed /logs directory, which
 # `launcher: host` cannot mount, so it refuses those benchmark types. This recipe

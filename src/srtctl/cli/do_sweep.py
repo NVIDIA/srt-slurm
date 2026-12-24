@@ -224,9 +224,10 @@ class SweepOrchestrator(
 
         targets: list[tuple[str, WorkerMode | None]] = [(self.runtime.nodes.head, None)]
         targets.extend((process.node, process.endpoint_mode) for process in self.backend_processes)
-        seen: set[tuple[str, str, str | None]] = set()
+        seen: set[tuple[str, str | None, str | None]] = set()
         for node, mode in targets:
-            image = self._worker_container_image(mode) if mode else str(self.runtime.container_image)
+            named = self._worker_container_image(mode) if mode else self.runtime.container_image
+            image = str(named) if named else None
             options = self._worker_srun_options(mode) if mode else self.runtime.srun_options
             resolved = resolve_container_name(
                 image,
@@ -581,7 +582,8 @@ class SweepOrchestrator(
                 command=["bash", "/srtctl-runtime/stage_model.sh", src, dest],
                 nodelist=[node],
                 output=str(log),
-                container_image=str(self.runtime.container_image),
+                container_image=self.runtime.container_image,
+                uses_runtime=True,
                 container_mounts=self.runtime.container_mounts,
                 reuse_container=self.runtime.reuse_container,
                 container_prepare_timeout_seconds=self.runtime.container_prepare_timeout_seconds,
@@ -689,7 +691,8 @@ class SweepOrchestrator(
                 command=download_cmd,
                 nodelist=[download_node],
                 output=str(download_log),
-                container_image=str(self.runtime.container_image),
+                container_image=self.runtime.container_image,
+                uses_runtime=True,
                 container_mounts=self.runtime.container_mounts,
                 reuse_container=self.runtime.reuse_container,
                 container_prepare_timeout_seconds=self.runtime.container_prepare_timeout_seconds,
@@ -809,7 +812,8 @@ class SweepOrchestrator(
             step_name="eval",
             nodelist=[eval_node],
             output=str(eval_log),
-            container_image=str(self.config.post_eval.container_image or self.runtime.container_image),
+            container_image=self.config.post_eval.container_image or self.runtime.container_image,
+            uses_runtime=True,
             container_mounts=self.runtime.container_mounts,
             reuse_container=self.runtime.reuse_container,
             container_prepare_timeout_seconds=self.runtime.container_prepare_timeout_seconds,

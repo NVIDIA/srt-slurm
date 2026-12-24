@@ -225,9 +225,9 @@ class ServiceStageMixin:
             cause = Cause(producer=step.name, return_code=returncode)
             raise SrtFailure(FailureCode.INFRA_SERVICE_FAILED, message, cause=cause)
 
-    def _service_container(self, service: ServiceConfig) -> str:
+    def _service_container(self, service: ServiceConfig) -> str | Path | None:
         kind = get_service_kind(service.type)
-        return service.container or kind.container_fallback(self.config) or str(self.runtime.container_image)
+        return service.container or kind.container_fallback(self.config) or self.runtime.container_image
 
     def _container_path(self, host_path: Path) -> str:
         """Host path under ``log_dir`` as seen inside a container (``log_dir`` is mounted at ``/logs``)."""
@@ -294,6 +294,7 @@ class ServiceStageMixin:
             nodelist=[ctx.node],
             output=str(build_log),
             container_image=None if host_native else self._service_container(service),
+            uses_runtime=not host_native,
             reuse_container=self.runtime.reuse_container,
             container_prepare_timeout_seconds=self.runtime.container_prepare_timeout_seconds,
             container_mounts=None if host_native else self.runtime.container_mounts,
@@ -388,6 +389,7 @@ class ServiceStageMixin:
             nodelist=[ctx.node],
             output=str(log_file),
             container_image=None if host_native else self._service_container(service),
+            uses_runtime=not host_native,
             reuse_container=self.runtime.reuse_container,
             container_prepare_timeout_seconds=self.runtime.container_prepare_timeout_seconds,
             container_mounts=None if host_native else self.runtime.container_mounts,

@@ -780,7 +780,7 @@ def _launch(call: Mapping[str, Any], origin_of: Mapping[str, str]) -> Launch:
     image = call.get("container_image")
     mounts = (
         tuple(f"{host}:{str(target).split(':', 1)[0]}" for host, target in (call.get("container_mounts") or {}).items())
-        if image
+        if image or call.get("uses_runtime")
         else ()
     )
     return Launch(

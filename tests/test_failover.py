@@ -397,7 +397,7 @@ def test_gms_service_launches_one_pinned_instance_per_worker(tmp_path: Path) -> 
     assert first["env_to_set"]["GMS_SOCKET_DIR"] == "/dev/shm/srtctl-15600/agg_0"
     assert first["command"][:2] == ["bash", "-c"] and "gpu_memory_service --device" in first["command"][2]
     assert "seq 0 0" in first["command"][2]  # one GPU
-    assert first["container_image"] == "/vllm-runtime.sqsh"
+    assert str(first["container_image"]) == "/vllm-runtime.sqsh"
     assert first["output"] == str(tmp_path / "service_gms_agg_0_node1.out")
     second = calls["service_gms_agg_1_node1"]
     assert second["env_to_set"]["CUDA_VISIBLE_DEVICES"] == "1"
