@@ -28,32 +28,32 @@ Usage:
     srtctl apply -f config.yaml
 """
 
-from srtctl.version import package_version as _package_version
+from importlib import import_module
+from typing import TYPE_CHECKING, Any
 
-__version__ = _package_version()
+if TYPE_CHECKING:
+    from .backends import (
+        Backend,
+        BackendConfig,
+        BackendType,
+        SGLangBackend,
+    )
+    from .core.config import get_srtslurm_setting, load_config
+    from .core.formatting import FormattablePath, FormattableString
+    from .core.processes import (
+        ManagedProcess,
+        NamedProcesses,
+        ProcessRegistry,
+    )
+    from .core.runtime import Nodes, RuntimeContext
+    from .core.schema import SrtConfig
+    from .core.slurm import get_hostname_ip, get_slurm_job_id
+    from .core.topology import Endpoint, Process, allocate_endpoints, endpoints_to_processes
+    from .logging_utils import setup_logging
 
-# Logging utilities (should be first)
-# Backend configs
-from .backends import (
-    Backend,
-    BackendConfig,
-    BackendType,
-    SGLangBackend,
-)
+    __version__: str
 
-# Core modules
-from .core.config import get_srtslurm_setting, load_config
-from .core.formatting import FormattablePath, FormattableString
-from .core.processes import (
-    ManagedProcess,
-    NamedProcesses,
-    ProcessRegistry,
-)
-from .core.runtime import Nodes, RuntimeContext
-from .core.schema import SrtConfig
-from .core.slurm import get_hostname_ip, get_slurm_job_id
-from .core.topology import Endpoint, Process, allocate_endpoints, endpoints_to_processes
-from .logging_utils import setup_logging
+_SUBMODULES = {"core", "backends", "logging_utils", "version"}
 
 __all__ = [
     # Backends
@@ -87,3 +87,27 @@ __all__ = [
     # Logging
     "setup_logging",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    """Resolve public names on demand, sharing the core package's export table."""
+    if name in _SUBMODULES:
+        value = import_module(f"{__name__}.{name}")
+    elif name == "__version__":
+        from srtctl.version import package_version
+
+        value = package_version()
+    elif name == "setup_logging":
+        from srtctl.logging_utils import setup_logging
+
+        value = setup_logging
+    elif name in __all__:
+        value = getattr(import_module("srtctl.core"), name)
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__) | _SUBMODULES)

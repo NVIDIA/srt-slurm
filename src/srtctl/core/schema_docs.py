@@ -43,15 +43,6 @@ from typing import Annotated, Any, Literal, cast, get_args, get_origin, get_type
 
 from marshmallow import validate
 
-from srtctl.backends import (
-    AtomBackend,
-    MockerBackend,
-    SGLangBackend,
-    TileRTBackend,
-    TokenSpeedBackend,
-    TRTLLMBackend,
-    VLLMBackend,
-)
 from srtctl.backends.sglang import MooncakeKVStoreConfig
 from srtctl.backends.trtllm import TRTLLMMooncakeKVStoreConfig
 from srtctl.backends.vllm import VLLMMooncakeKVStoreConfig
@@ -60,6 +51,7 @@ from srtctl.core.config import LEGACY_TOP_LEVEL_KEYS
 from srtctl.core.formatting import FormattablePath
 from srtctl.core.roles import ROLE_NAMES
 from srtctl.core.schema import (
+    BACKEND_TYPES,
     BenchmarkConfig,
     ClusterConfig,
     RoleConfig,
@@ -74,16 +66,6 @@ GENERATED_NOTICE = (
     "CI fails when this file is stale. -->"
 )
 
-# backend.type value -> dataclass. Order is the documentation order.
-BACKEND_TYPES: tuple[tuple[str, type], ...] = (
-    ("atom", AtomBackend),
-    ("sglang", SGLangBackend),
-    ("tilert", TileRTBackend),
-    ("tokenspeed", TokenSpeedBackend),
-    ("trtllm", TRTLLMBackend),
-    ("vllm", VLLMBackend),
-    ("mocker", MockerBackend),
-)
 _BACKEND_CLASSES: set[type] = {cls for _, cls in BACKEND_TYPES}
 
 

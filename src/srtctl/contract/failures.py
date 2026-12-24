@@ -10,7 +10,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict
 
-RECORD_SCHEMA_VERSION = 1
+from srtctl.version import RECORD_SCHEMA_VERSION
 
 
 class FailureCode(str, Enum):
