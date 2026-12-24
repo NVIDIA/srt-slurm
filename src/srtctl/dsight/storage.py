@@ -165,7 +165,8 @@ class TraceStore:
             # Within this bound a sum of integers is exact and no partial sum can
             # overflow. Beyond it SQL could round or return infinity or NULL, also
             # because the index adds equal timestamps in value order, not ordinal.
-            if not inexact and max(abs(low), abs(high)) * samples <= EXACT_INTEGER:
+            # Dividing keeps the bound exact; the product of two floats could round.
+            if not inexact and max(abs(low), abs(high)) <= EXACT_INTEGER // samples:
                 # Resolve the ordinal inside the index first: selecting payload
                 # beside a value filter would visit the table for every row.
                 def recorded(ordinal: str, *key: float) -> float:
@@ -209,11 +210,12 @@ class TraceStore:
         if not total:
             return {"points": [], "points_total": 0, "points_truncated": False}
         # Unary plus keeps the time filter off point_window, so rows arrive in
-        # primary-key order and the scan stops at the limit without a sort.
+        # primary-key order and the scan stops at the limit without a sort. The
+        # limit is never above total, or it would read on to the end of the series.
         rows = conn.execute(
             "SELECT payload FROM points WHERE series=? AND ordinal>=? AND +time>=? AND +time<=? "
             "ORDER BY ordinal LIMIT ?",
-            (series, first, lo, hi, MAX_POINTS),
+            (series, first, lo, hi, min(total, MAX_POINTS)),
         )
         return {
             "points": [json.loads(payload) for (payload,) in rows],

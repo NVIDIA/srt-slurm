@@ -260,6 +260,8 @@ def test_exact_integer_mean_is_not_rounded_through_doubles(dataset, tmp_path):
     [
         ([2**53, 1, 0], (2**53 + 1) / 3),
         ([2**52, 2**52, 1], (2**53 + 1) / 3),
+        # The bound itself must not round: 3 * 3002399751580331 is 2**53 + 1.
+        ([3002399751580331] * 3, 3002399751580331),
         # Added in value order, as the index stores them, these overflow.
         ([1e308, -1e308, -9e307, 9e307], 0.0),
         ([None, 2**53, None, 1, 0], (2**53 + 1) / 3),
@@ -279,6 +281,27 @@ def test_sums_beyond_double_precision_follow_source_order(dataset, tmp_path, ver
     assert indexed["items"][0]["mean"] == mean
     # The strict encoder rejects NaN and infinity, and tells 2 from 2.0.
     assert storage.dumps(indexed["items"]) == storage.dumps(TraceDataset(data).query("metrics", points=True)["items"])
+
+
+def test_narrow_point_window_does_not_scan_the_rest_of_the_series(dataset, tmp_path, monkeypatch):
+    data, _ = dataset
+    points = [[i / 10_000, i, 0, i] for i in range(50_000)]
+    data["metrics"] = [{**data["metrics"][0], "id": 0, "temporal": None, "points": points}]
+    path = tmp_path / "narrow.sqlite"
+    write_store(data, path)
+    indexed = TraceDataset.from_path(path)
+    connect = indexed.store.connect
+    ticks = []
+
+    def counted():
+        conn = connect()
+        conn.set_progress_handler(lambda: ticks.append(1), 1000)  # called every 1,000 VM instructions
+        return conn
+
+    monkeypatch.setattr(indexed.store, "connect", counted)
+    item = indexed.query("metrics", start=0, end=0.0001, points=True)["items"][0]
+    assert item["points"] == points[:2]
+    assert len(ticks) < 10
 
 
 def test_null_heavy_series_is_aggregated_without_decoding_the_nulls(dataset, tmp_path, monkeypatch):
