@@ -490,6 +490,17 @@ def test_mooncake_requires_the_vllm_router(frontend_type: str) -> None:
             },
             "prefill data-parallel-size: 1",
         ),
+        (
+            {
+                "roles": {
+                    mode: RoleConfig(
+                        nodes=1, workers=1, gpus=2, args={"data-parallel-size": 2, "data-parallel-external-lb": True}
+                    )
+                    for mode in ("prefill", "decode")
+                }
+            },
+            "decode internal load balancing",
+        ),
     ],
 )
 def test_mooncake_rejects_unsupported_lifecycle_and_topology(overrides: dict, message: str) -> None:
@@ -967,3 +978,80 @@ def test_backend_readiness_requires_all_advertised_urls_in_one_pass() -> None:
         "http://p/health",
         "http://d/health",
     ]
+
+
+@pytest.mark.parametrize(("workers", "prefill_dp"), [(1, 4), (2, 2), (3, 2)])
+def test_mooncake_rank_servers_expand_only_decode(tmp_path: Path, monkeypatch, workers: int, prefill_dp: int) -> None:
+    """Each P API sees local rank zero. The single D API still serves eight ranks."""
+    from srtctl.mock import MockOptions, run_mock_sweep
+
+    monkeypatch.setenv("SRTSLURM_CONFIG", str(tmp_path / "absent-srtslurm.yaml"))
+    recipe = yaml.safe_load(Path("examples/vllm/atomesh-mooncake-dsv41flash-pdep4-ddep8.yaml").read_text())
+    recipe["frontend"] = {"type": "vllm-router", "container_image": "router-image", "enable_multiple_frontends": False}
+    recipe["model"] = {"path": "hf:fake/mock-model", "container": "nvcr.io/fake:latest", "precision": "fp4"}
+    recipe["roles"]["prefill"].update(workers=workers, gpus=prefill_dp)
+    recipe["roles"]["prefill"]["args"]["data-parallel-size"] = prefill_dp
+    recipe["observability"] = {"enabled": False, "tachometer": {"enabled": False}}
+    recipe["benchmark"] = {"type": "custom", "command": "echo mooncake-smoke"}
+    path = tmp_path / "recipe.yaml"
+    path.write_text(yaml.safe_dump(recipe))
+    calls = []
+    assert (
+        run_mock_sweep(
+            config_path=path,
+            output_dir=tmp_path / "output",
+            job_id="42042",
+            options=MockOptions(child_duration_s=0, phase_pause_s=0, on_srun=calls.append, nodelist=("n0", "n1", "n2")),
+        )
+        == 0
+    )
+    prefills = [call for call in calls if str(call.get("step_name", "")).startswith("prefill_")]
+    assert len(prefills) == workers * prefill_dp
+    command = next(call["command"] for call in calls if call.get("step_name") == "vllm_router_0")
+    assert command[command.index("--intra-node-data-parallel-size") + 1] == "8"
+    assert command.count("--decode") == 1
+    assert command.count("--prefill") == workers * prefill_dp
+    assert command[command.index("--kv-connector") + 1] == "mooncake"
+    ranks = []
+    bootstraps = set()
+    for call in prefills:
+        args = call["command"]
+        ranks.append(int(args[args.index("--data-parallel-rank") + 1]))
+        port = args[args.index("--port") + 1]
+        url = next(i for i, value in enumerate(command) if value.endswith(f":{port}@0"))
+        bootstrap = call["env_to_set"]["VLLM_MOONCAKE_BOOTSTRAP_PORT"]
+        assert command[url + 1] == bootstrap
+        bootstraps.add(bootstrap)
+    assert len(bootstraps) == workers * prefill_dp
+    assert sorted(ranks) == sorted(list(range(prefill_dp)) * workers)
+
+
+def test_rank_server_readiness_counts_each_prefill_api_once() -> None:
+    config = SrtConfig(
+        name="rank-servers",
+        model={"path": "model", "container": "image", "precision": "bf16"},
+        resources=ResourceConfig(gpu_type="h100", gpus_per_node=8),
+        roles={
+            "prefill": RoleConfig(
+                nodes=1, workers=1, gpus=2, args={"data-parallel-size": 2, "data-parallel-external-lb": True}
+            ),
+            "decode": RoleConfig(nodes=1, workers=1, gpus=4, args={"data-parallel-size": 4}),
+        },
+        frontend=FrontendConfig(type="vllm-router"),
+        engine=VLLMBackend(connector="mooncake"),
+    )
+    backend = config.backend
+    processes = backend.endpoints_to_processes(
+        [
+            Endpoint("prefill", 0, ("p",), frozenset(range(2)), gpus_per_node=8),
+            Endpoint("decode", 0, ("d",), frozenset(range(4)), gpus_per_node=8),
+        ],
+        port_allocator=NodePortAllocator(),
+        frontend_type="vllm-router",
+    )
+    frontend = VLLMRouterFrontend()
+    assert frontend.health_expectations(config, processes)[:2] == (2, 4)
+    with patch("srtctl.core.slurm.get_hostname_ip", side_effect=lambda name, *_: name):
+        assert frontend.get_backend_health_urls(backend, processes) == [
+            f"http://{process.node}:{process.http_port}/health" for process in processes
+        ]
