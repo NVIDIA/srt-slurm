@@ -719,6 +719,107 @@ class ChaosConfig:
         return bool(self.events or self.schedule is not None)
 
 
+# The names `launchers()` (core/launcher.py) registers.
+LauncherName = Literal["slurm", "docker", "host"]
+
+
+@dataclass(frozen=True)
+class SSHConfig:
+    """Run a complete single-machine job (``launcher: host`` or ``docker``) on one passwordless SSH target.
+
+    All paths except the recipe passed to ``-f`` belong to the remote machine.
+    SSH authentication, ports and jump hosts use the user's OpenSSH config.
+    """
+
+    # SSH destination, such as an alias in ~/.ssh/config or user@hostname.
+    host: str
+    # Remote directory, absolute or ~/relative, that holds the job records (`outputs/ssh/`). When it is an srt-slurm
+    # checkout, jobs run from it. Required with `bootstrap: checkout`; default `~/.local/share/srtctl`.
+    workdir: str | None = None
+    # Where the target's srtctl comes from. `auto` runs from `workdir` when that is a checkout, else from this
+    # machine's srtctl, uploaded once per version to `~/.cache/srtctl/runtime/<hash>/`. `checkout` never uploads:
+    # `workdir` must be an srt-slurm checkout.
+    bootstrap: Literal["checkout", "auto"] = "auto"
+    # Remote Python 3.9+ used for the dependency-free job supervisor: a name on the SSH session's PATH or an absolute
+    # path. `~` and variables are not expanded, unlike in `workdir` and `uv`. The default `python3` runs
+    # /opt/homebrew/bin/python3 or /usr/local/bin/python3 when one is there, else `python3` on the PATH; any other
+    # value runs as written.
+    python: str = "python3"
+    # Remote uv executable used to run srtctl and its orchestrator, under any file name. When it is not on the SSH
+    # session's PATH, the checkout's bin/, ~/.local/bin and Homebrew's /opt/homebrew/bin are searched too.
+    uv: str = "uv"
+    # Seconds `srtctl remote stop` gives the job to shut down on its own (engines, telemetry flush,
+    # host_setup.teardown) before the supervisor terminates every process the job started.
+    stop_timeout_seconds: float = 900.0
+
+    Schema: ClassVar[type[Schema]] = Schema
+
+    def __post_init__(self) -> None:
+        if not self.host or self.host.startswith("-") or any(c.isspace() or c == "\0" for c in self.host):
+            raise ValueError("ssh.host must be a non-empty SSH destination, without whitespace or a leading '-'")
+        user, at, hostname = self.host.rpartition("@")
+        if at and not (user and hostname):
+            raise ValueError(f"ssh.host must be a host or user@host, got {self.host!r}")
+        if self.workdir is None:
+            if self.bootstrap == "checkout":
+                raise ValueError("ssh.workdir is required with bootstrap: checkout: the srt-slurm checkout to run from")
+        elif not self.workdir.startswith(("/", "~/")):
+            raise ValueError("ssh.workdir must be an absolute remote path or start with ~/")
+        for name, value in (("python", self.python), ("uv", self.uv)):
+            if not value or "\0" in value or "\n" in value:
+                raise ValueError(f"ssh.{name} must name one executable, not an empty value")
+        if not _is_finite_positive(self.stop_timeout_seconds):
+            raise ValueError(f"ssh.stop_timeout_seconds must be finite and > 0, got {self.stop_timeout_seconds!r}")
+
+
+@dataclass(frozen=True)
+class TargetConfig:
+    """One named place to run jobs, selected with ``srtctl --target <name>`` or ``default_target``.
+
+    Every field but ``description`` and ``ssh`` is the ClusterConfig field of the same name. The keys written here
+    replace those settings of srtslurm.yaml as a whole (an explicit null clears one); every other srtslurm.yaml
+    setting still applies. A target without ``ssh`` is this machine or its Slurm cluster.
+    """
+
+    # What `srtctl target list` prints next to the name.
+    description: str | None = None
+    # Launcher on the target. Default: `host` when `ssh` is set, else the one srtslurm.yaml sets.
+    launcher: LauncherName | None = None
+    # Run the entire job on this SSH machine.
+    ssh: SSHConfig | None = None
+    # GPUs per node for recipes that omit `resources.gpus_per_node`.
+    gpus_per_node: int | None = None
+    # GPU type for recipes that omit `resources.gpu_type`.
+    default_gpu_type: str | None = None
+    # Directory on the target for job outputs.
+    output_dir: str | None = None
+    # Alias -> path on the target, for a recipe's `model.path`.
+    model_paths: dict[str, str] | None = None
+    # Alias -> image on the target, for every container key in a recipe.
+    containers: dict[str, str] | None = None
+    # Mounts applied to every job on this target (host_path -> container_path).
+    default_mounts: dict[str, str] | None = None
+    # Shell snippet run before every process, e.g. to put an engine's virtualenv on PATH.
+    default_bash_preamble: str | None = None
+    # Defaults for the recipe's `environment`, which wins per variable. For the workers and the benchmark; a service
+    # has its own `services[].env`.
+    default_environment: dict[str, str] | None = None
+    # Extra `docker run` arguments for every container under `launcher: docker`.
+    docker_args: list[str] | None = None
+    # The `--gpus` value for every container under `launcher: docker`, e.g. `"device=2,3"`.
+    docker_gpus: str | None = None
+
+    Schema: ClassVar[type[Schema]] = Schema
+
+    def __post_init__(self) -> None:
+        from srtctl.core.launcher import launchers
+
+        table = launchers()
+        if self.ssh is not None and self.launcher is not None and not table[self.launcher].supports_ssh:
+            capable = " or ".join(name for name, cls in table.items() if cls.supports_ssh)
+            raise ValueError(f"ssh requires launcher: {capable}; the entire job runs on that SSH target")
+
+
 @dataclass
 class ClusterConfig:
     """Cluster configuration from srtslurm.yaml."""
@@ -782,6 +883,9 @@ class ClusterConfig:
     # ``"ulimit -n 1048576 -s unlimited -u 1048576"``. Silently dropped for
     # sruns that bypass the bash wrapper (distroless containers).
     default_bash_preamble: str | None = None
+    # Defaults for the recipe's `environment`, which wins per variable. Like it, for the workers and the benchmark; a
+    # service has its own `services[].env`.
+    default_environment: dict[str, str] | None = None
     # Commands run on every allocated node's bare host, outside the container,
     # before workers start. Recipes override with their own `host_setup:` block.
     default_host_setup: HostSetupConfig | None = None
@@ -810,7 +914,12 @@ class ClusterConfig:
     # Where processes run: `slurm` (srun steps inside an sbatch allocation), `docker` (one job on this
     # machine, containers under `docker run`) or `host` (one job on this machine, every process on the
     # host without containers). See docs/cluster-config.md#launcher.
-    launcher: Literal["slurm", "docker", "host"] = "slurm"
+    launcher: LauncherName = "slurm"
+    # Named places to run jobs, by the name `--target` takes. ~/.config/srtctl/targets.yaml can hold more; an entry
+    # here replaces one of the same name there. See docs/cluster-config.md#targets.
+    targets: dict[str, TargetConfig] = field(default_factory=dict)
+    # The target of commands without `--target` (or `SRTCTL_TARGET`): a name in `targets`, or `localhost`.
+    default_target: str | None = None
     # Extra `docker run` arguments for every container under `launcher: docker`, e.g. `["--user", "1000:1000"]`.
     docker_args: list[str] | None = None
     # The `--gpus` value for every container under `launcher: docker` (default `all`), e.g. `"device=2,3,4,5"`

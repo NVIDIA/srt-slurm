@@ -129,3 +129,10 @@ class UnsupportedRecipeSchemaError(SrtFailure, ValueError):
 
     def __init__(self, message: str) -> None:
         super().__init__(FailureCode.RECIPE_SCHEMA_UNSUPPORTED, message)
+
+
+class ClusterConfigError(SrtFailure, ValueError):
+    """The srtslurm.yaml srtctl found cannot be loaded."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(FailureCode.SETUP_INCOMPLETE, message)

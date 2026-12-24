@@ -1,5 +1,13 @@
 # Monitoring
 
+For jobs on another machine over SSH (`--target`, or `default_target` in `srtslurm.yaml`), use
+`srtctl remote list`, `srtctl remote status <ssh-id>`, `srtctl remote logs <ssh-id> --follow`
+and `srtctl remote stop <ssh-id>`, with the `--target` they were submitted with unless that is `default_target`. These jobs
+survive disconnects; their state and logs stay on the target until
+`srtctl remote pull <ssh-id>` copies them here. See
+[Jobs over SSH](cluster-config.md#jobs-over-ssh).
+The dashboard below uses Slurm and does not list SSH submissions.
+
 ## Table of Contents
 
 - [Live Dashboard (srtctl monitor)](#live-dashboard-srtctl-monitor)

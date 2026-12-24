@@ -175,6 +175,22 @@ model_paths:
 #     file: true     # write <output_dir>/logs/events.jsonl (default true)
 #     stdout: false  # also print each event as an SRT_EVENT line in the sweep log (default false)
 
+# Machines to run whole jobs on with `--target <name>`, for example over passwordless SSH (they need uv, but no
+# srt-slurm checkout). Your own can go in ~/.config/srtctl/targets.yaml. See docs/cluster-config.md#targets.
+# targets:
+#   spark:
+#     launcher: docker
+#     ssh:
+#       host: spark          # an alias in ~/.ssh/config
+#   workstation:
+#     launcher: host
+#     ssh:
+#       host: user@workstation
+#     default_bash_preamble: 'export PATH=/path/to/venv/bin:$PATH'  # where the engine is on that machine
+#     model_paths:           # like every other key here, replaces the one at the top level
+#       qwen3-0.6b: /data/models/Qwen3-0.6B
+# default_target: spark      # what commands without --target use
+
 # Usage:
 # In your job config, you can now use:
 #   model:

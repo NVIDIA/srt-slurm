@@ -123,12 +123,15 @@ def submit_job(
     tags: list[str] | None = None,
     serve_only: bool = False,
     output_dir: str | None = None,
+    target: str | None = None,
 ) -> dict[str, Any]:
     """Submit a recipe with `srtctl apply -y --json`; returns slurm_job_id and output_dir per submission.
 
     On failure, `errors` holds the failure records and `accepted` the IDs of jobs Slurm accepted anyway;
     check them before retrying. After a timeout `accepted` lists only the IDs printed before it, so an empty
-    list there does not mean no job was accepted.
+    list there does not mean no job was accepted. `target` is `localhost`, a name `srtctl target list` prints, or an
+    SSH destination. A job on an SSH machine (that, or default_target in srtslurm.yaml) has an ssh_job_id instead of a
+    slurm_job_id: use `srtctl remote status|logs|stop|pull <ssh_job_id>` for it, as `next` says.
     """
     return job_tools.submit_job(
         config_path,
@@ -137,6 +140,7 @@ def submit_job(
         tags=tags,
         serve_only=serve_only,
         output_dir=output_dir,
+        target=target,
     )
 
 
@@ -145,9 +149,13 @@ def dry_run(
     config_path: str,
     set_overrides: list[str] | None = None,
     unset: list[str] | None = None,
+    target: str | None = None,
 ) -> dict[str, Any]:
-    """Render a recipe with `srtctl dry-run` (sbatch script, services, mounts, env) without submitting."""
-    return job_tools.dry_run(config_path, set_overrides=set_overrides, unset=unset)
+    """Render a recipe with `srtctl dry-run` (sbatch script, services, mounts, env) without submitting.
+
+    `target` is as for submit_job; a dry-run never connects to it.
+    """
+    return job_tools.dry_run(config_path, set_overrides=set_overrides, unset=unset, target=target)
 
 
 @mcp.tool()

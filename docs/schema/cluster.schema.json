@@ -282,6 +282,21 @@
       "description": "Shell snippet prepended to every container srun (after env exports, before the main command). Useful for cluster-wide ulimits, e.g. ``\"ulimit -n 1048576 -s unlimited -u 1048576\"``. Silently dropped for sruns that bypass the bash wrapper (distroless containers).",
       "default": null
     },
+    "default_environment": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Defaults for the recipe's `environment`, which wins per variable. Like it, for the workers and the benchmark; a service has its own `services[].env`.",
+      "default": null
+    },
     "default_host_setup": {
       "anyOf": [
         {
@@ -360,6 +375,26 @@
       ],
       "description": "Where processes run: `slurm` (srun steps inside an sbatch allocation), `docker` (one job on this machine, containers under `docker run`) or `host` (one job on this machine, every process on the host without containers). See docs/cluster-config.md#launcher.",
       "default": "slurm"
+    },
+    "targets": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/TargetConfig"
+      },
+      "description": "Named places to run jobs, by the name `--target` takes. ~/.config/srtctl/targets.yaml can hold more; an entry here replaces one of the same name there. See docs/cluster-config.md#targets.",
+      "default": {}
+    },
+    "default_target": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The target of commands without `--target` (or `SRTCTL_TARGET`): a name in `targets`, or `localhost`.",
+      "default": null
     },
     "docker_args": {
       "anyOf": [
@@ -864,6 +899,237 @@
       "required": [
         "bucket"
       ]
+    },
+    "SSHConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "host": {
+          "type": "string",
+          "description": "SSH destination, such as an alias in ~/.ssh/config or user@hostname."
+        },
+        "workdir": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Remote directory, absolute or ~/relative, that holds the job records (`outputs/ssh/`). When it is an srt-slurm checkout, jobs run from it. Required with `bootstrap: checkout`; default `~/.local/share/srtctl`.",
+          "default": null
+        },
+        "bootstrap": {
+          "enum": [
+            "checkout",
+            "auto"
+          ],
+          "description": "Where the target's srtctl comes from. `auto` runs from `workdir` when that is a checkout, else from this machine's srtctl, uploaded once per version to `~/.cache/srtctl/runtime/<hash>/`. `checkout` never uploads: `workdir` must be an srt-slurm checkout.",
+          "default": "auto"
+        },
+        "python": {
+          "type": "string",
+          "description": "Remote Python 3.9+ used for the dependency-free job supervisor: a name on the SSH session's PATH or an absolute path. `~` and variables are not expanded, unlike in `workdir` and `uv`. The default `python3` runs /opt/homebrew/bin/python3 or /usr/local/bin/python3 when one is there, else `python3` on the PATH; any other value runs as written.",
+          "default": "python3"
+        },
+        "uv": {
+          "type": "string",
+          "description": "Remote uv executable used to run srtctl and its orchestrator, under any file name. When it is not on the SSH session's PATH, the checkout's bin/, ~/.local/bin and Homebrew's /opt/homebrew/bin are searched too.",
+          "default": "uv"
+        },
+        "stop_timeout_seconds": {
+          "type": "number",
+          "description": "Seconds `srtctl remote stop` gives the job to shut down on its own (engines, telemetry flush, host_setup.teardown) before the supervisor terminates every process the job started.",
+          "default": 900.0
+        }
+      },
+      "description": "Run a complete single-machine job (``launcher: host`` or ``docker``) on one passwordless SSH target.",
+      "required": [
+        "host"
+      ]
+    },
+    "TargetConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What `srtctl target list` prints next to the name.",
+          "default": null
+        },
+        "launcher": {
+          "anyOf": [
+            {
+              "enum": [
+                "slurm",
+                "docker",
+                "host"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Launcher on the target. Default: `host` when `ssh` is set, else the one srtslurm.yaml sets.",
+          "default": null
+        },
+        "ssh": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SSHConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Run the entire job on this SSH machine.",
+          "default": null
+        },
+        "gpus_per_node": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "GPUs per node for recipes that omit `resources.gpus_per_node`.",
+          "default": null
+        },
+        "default_gpu_type": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "GPU type for recipes that omit `resources.gpu_type`.",
+          "default": null
+        },
+        "output_dir": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Directory on the target for job outputs.",
+          "default": null
+        },
+        "model_paths": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Alias -> path on the target, for a recipe's `model.path`.",
+          "default": null
+        },
+        "containers": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Alias -> image on the target, for every container key in a recipe.",
+          "default": null
+        },
+        "default_mounts": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Mounts applied to every job on this target (host_path -> container_path).",
+          "default": null
+        },
+        "default_bash_preamble": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Shell snippet run before every process, e.g. to put an engine's virtualenv on PATH.",
+          "default": null
+        },
+        "default_environment": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Defaults for the recipe's `environment`, which wins per variable. For the workers and the benchmark; a service has its own `services[].env`.",
+          "default": null
+        },
+        "docker_args": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Extra `docker run` arguments for every container under `launcher: docker`.",
+          "default": null
+        },
+        "docker_gpus": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The `--gpus` value for every container under `launcher: docker`, e.g. `\"device=2,3\"`.",
+          "default": null
+        }
+      },
+      "description": "One named place to run jobs, selected with ``srtctl --target <name>`` or ``default_target``."
     },
     "TelemetryExporterConfig": {
       "type": "object",

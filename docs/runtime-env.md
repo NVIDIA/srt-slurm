@@ -139,6 +139,8 @@ environment:
   NCCL_DEBUG: "INFO"
 ```
 
+srtctl sets them for every worker and the benchmark. A [service](services.md#environment) has its own `services[].env`: put a variable it needs there. The job script exports `environment` too, so whatever inherits the orchestrator's environment sees it as well (`host_setup` commands, and services under Slurm and `launcher: host`), but a service's container under `launcher: docker` does not. [`default_environment`](cluster-config.md#cluster-config-fields) in `srtslurm.yaml` sets defaults for this block.
+
 ### Per-Worker Template Variables
 
 Environment variable values support per-worker templating with these placeholders:

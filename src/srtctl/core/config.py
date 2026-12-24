@@ -22,12 +22,18 @@ from typing import Any
 import yaml
 from ruamel.yaml.comments import CommentedMap
 
-from srtctl.contract.failures import InvocationError, RecipeInvalidError, UnsupportedRecipeSchemaError
+from srtctl.contract.failures import (
+    ClusterConfigError,
+    InvocationError,
+    RecipeInvalidError,
+    UnsupportedRecipeSchemaError,
+)
 from srtctl.ports import validate_port_bases
 
 from .lockfile import verify_lock_integrity
 from .roles import ROLE_NAMES
 from .schema import ClusterConfig, SrtConfig
+from .targets import CLUSTER_CONFIG_ENV, ResolvedTarget, read_yaml_mapping, resolve_target
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +41,7 @@ logger = logging.getLogger(__name__)
 def find_cluster_config_path() -> Path | None:
     """Locate srtslurm.yaml using the standard search order."""
     # Check env var first (highest priority)
-    env_config = os.environ.get("SRTSLURM_CONFIG")
+    env_config = os.environ.get(CLUSTER_CONFIG_ENV)
     if env_config:
         env_path = Path(env_config)
         if env_path.exists():
@@ -57,30 +63,49 @@ def find_cluster_config_path() -> Path | None:
     return None
 
 
+def selected_target() -> ResolvedTarget:
+    """Where this command's jobs run: the target ``--target``, ``SRTCTL_TARGET`` or ``default_target`` selects.
+
+    Raises:
+        ClusterConfigError: srtslurm.yaml exists but cannot be read or is not a YAML mapping, or the target is invalid.
+    """
+    path = find_cluster_config_path()
+    raw = None if path is None else read_yaml_mapping(path, "cluster config")
+    return resolve_target(raw, path)
+
+
+def read_cluster_config() -> dict[str, Any] | None:
+    """The keys as written, without schema defaults, that srtslurm.yaml sets for the selected target.
+
+    None when no target is selected and there is no file or it is empty.
+
+    Raises:
+        ClusterConfigError: As ``selected_target``.
+    """
+    return selected_target().settings
+
+
 def load_cluster_config() -> dict[str, Any] | None:
     """
     Load cluster configuration from srtslurm.yaml if it exists.
 
-    Returns None if file doesn't exist (graceful degradation).
+    Returns None if the file doesn't exist or sets nothing. A file that cannot be
+    loaded raises: running without it would fall back to the default launcher, and so
+    start on Slurm, or on this machine, a job meant for another one.
+
+    Raises:
+        ClusterConfigError: The file exists but is not valid YAML or fails validation.
     """
-    cluster_config_path = find_cluster_config_path()
-    if not cluster_config_path:
+    raw_config = read_cluster_config()
+    if raw_config is None:
         return None
-
+    schema = ClusterConfig.Schema()
     try:
-        with open(cluster_config_path) as f:
-            raw_config = yaml.safe_load(f)
-
-        # Validate with marshmallow schema
-        schema = ClusterConfig.Schema()
         validated = schema.load(raw_config)
-        logger.debug(f"Loaded cluster config from {cluster_config_path}")
-
-        # Dump back to dict for compatibility
-        return schema.dump(validated)
-    except Exception as e:  # noqa: BLE001
-        logger.warning(f"Failed to load or validate srtslurm.yaml: {e}")
-        return None
+    except Exception as e:
+        raise ClusterConfigError(f"Invalid cluster config {find_cluster_config_path()}: {e}") from e
+    # Dump back to dict for compatibility
+    return schema.dump(validated)
 
 
 # Keys whose string values name a container image. Any such leaf anywhere in a
@@ -322,6 +347,12 @@ def resolve_config_with_defaults(user_config: dict[str, Any], cluster_config: di
     if containers:
         for note in resolve_container_aliases(config, containers):
             logger.debug(note)
+
+    # Per-variable default, like default_sbatch_directives: the recipe's own `environment` wins.
+    default_environment = cluster_config.get("default_environment")
+    if default_environment:
+        config["environment"] = {**default_environment, **(config.get("environment") or {})}
+        logger.debug("Applied default_environment: %s", ", ".join(default_environment))
 
     # Apply reporting defaults (if not specified in user config)
     if "reporting" not in config and cluster_config.get("reporting"):

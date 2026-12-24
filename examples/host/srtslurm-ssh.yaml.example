@@ -1,0 +1,72 @@
+# Copy to srtslurm.yaml on the machine that submits jobs, or put `targets:` in ~/.config/srtctl/targets.yaml
+# to use it from any directory, then edit the hosts and paths.
+#
+# Each target needs passwordless SSH (authentication and ports come from ~/.ssh/config), a POSIX shell (Linux, macOS,
+# or Windows through WSL2 running sshd; not native Windows), Python 3.9+ and uv.
+# It needs no srt-slurm checkout: the first submission uploads this machine's srtctl to ~/.cache/srtctl/runtime/.
+
+# The target of commands without --target; --target and SRTCTL_TARGET take precedence. In srtslurm.yaml only.
+# default_target: workstation
+
+targets:
+  # Engine and benchmark client installed on the machine, no containers.
+  workstation:
+    description: vLLM in a virtualenv
+    launcher: host
+    ssh:
+      host: workstation
+      # Use absolute executable paths when the remote SSH session cannot find them (`~` works for uv only).
+      # uv is also looked up in ~/.local/bin.
+      # The default python3 is Homebrew's or /usr/local/bin's when there is one.
+      # python: /usr/bin/python3
+      # uv: /opt/uv/bin/uv
+      # Seconds `srtctl remote stop` allows for a graceful shutdown before it is forced.
+      # stop_timeout_seconds: 900
+    # A non-interactive SSH session has a minimal PATH, so name the virtualenv the engine (vllm,
+    # sglang, ...) and benchmark client are installed in on the target. Runs before every process.
+    default_bash_preamble: 'export PATH=/path/to/venv/bin:$PATH'
+    # Every setting here has the name it has at the top level of srtslurm.yaml, and replaces it on this machine.
+    # A recipe's `model.path: qwen3-0.6b` then finds the model wherever each machine keeps it.
+    model_paths:
+      qwen3-0.6b: /data/models/Qwen3-0.6B
+
+  # Every process in a container; needs Docker with the NVIDIA Container Toolkit.
+  spark:
+    description: Docker, one GPU
+    launcher: docker
+    ssh:
+      host: user@spark
+      bootstrap: auto            # the default
+    gpus_per_node: 1
+    default_gpu_type: gb10
+    default_environment:
+      HF_HUB_ENABLE_HF_TRANSFER: "0"
+    model_paths:
+      qwen3-0.6b: /home/user/models/Qwen3-0.6B
+    containers:
+      vllm: vllm/vllm-openai:v0.11.0
+    # docker_gpus: "device=0"
+    # docker_args: ["--user", "1000:1000"]
+
+  # Run from a checkout there instead, for example for the etcd that `make setup` installs.
+  # lab:
+  #   launcher: docker
+  #   ssh:
+  #     host: lab
+  #     workdir: /home/user/srt-slurm
+  #     bootstrap: checkout
+
+# Run from the submitting machine:
+#   srtctl target list
+#   srtctl target probe spark
+#   srtctl dry-run -f examples/docker/vllm-agg-1gpu.yaml --target spark
+#   srtctl apply -f examples/docker/vllm-agg-1gpu.yaml --target spark --json
+#   srtctl apply -f examples/host/vllm-agg-1gpu.yaml --target workstation --json
+# The entire job runs remotely and survives disconnects. Use the returned ssh-<id>:
+#   srtctl remote list --target spark
+#   srtctl remote status ssh-<id> --target spark
+#   srtctl remote logs ssh-<id> --follow --target spark
+#   srtctl remote stop ssh-<id> --target spark
+#   srtctl remote pull ssh-<id> --target spark -o outputs/ssh
+#
+# See docs/cluster-config.md#jobs-over-ssh for path and lifecycle semantics.

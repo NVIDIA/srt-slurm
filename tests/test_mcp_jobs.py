@@ -407,3 +407,64 @@ def test_job_status_reports_the_final_record_of_a_shrunk_job(tmp_path: Path, mon
     assert status["slurm"]["nodelist"] == "ptyche0242"
     assert status["slurm"]["end"] == "2026-10-26T11:16:18"
     assert status["slurm"]["elapsed"] == "00:05:52"
+
+
+SSH_ID = "ssh-" + "a" * 32
+
+
+@pytest.mark.parametrize(("target", "option"), [(None, ""), ("spark", " --target spark")])
+def test_submit_job_returns_the_ssh_job_and_how_to_follow_it(tmp_path: Path, monkeypatch, target, option) -> None:
+    recipe = tmp_path / "r.yaml"
+    recipe.write_text("name: x\n")
+    accepted = {"schema_version": 1, "status": "accepted", "ssh_job_id": SSH_ID, "ssh_host": "gpu-box"}
+    monkeypatch.setattr(job_tools, "_run", _Runner(_done(json.dumps(accepted) + "\n")))
+
+    result = job_tools.submit_job(str(recipe), target=target)
+
+    assert result["ok"] is True
+    assert result["submissions"] == [accepted]
+    assert f"`srtctl remote status|logs|stop|pull <ssh_job_id>{option}`" in result["next"]
+    assert ("--target" in result["command"]) == bool(target)
+    assert job_tools._accepted_ids([accepted]) == [SSH_ID]
+
+
+def test_submit_job_names_the_default_target_the_job_went_to(tmp_path: Path, monkeypatch) -> None:
+    recipe = tmp_path / "r.yaml"
+    recipe.write_text("name: x\n")
+    accepted = {"status": "accepted", "ssh_job_id": SSH_ID, "ssh_host": "gpu-box", "target": "box"}
+    monkeypatch.setattr(job_tools, "_run", _Runner(_done(json.dumps(accepted) + "\n")))
+    assert "<ssh_job_id> --target box`" in job_tools.submit_job(str(recipe))["next"]
+
+
+@pytest.mark.parametrize(
+    ("tool", "action"), [(job_tools.job_status, "status"), (job_tools.job_logs, "logs"), (job_tools.cancel_job, "stop")]
+)
+def test_job_tools_point_at_srtctl_remote_for_an_ssh_job(monkeypatch, tool, action) -> None:
+    monkeypatch.setattr(job_tools, "_run", _Runner())  # no Slurm command may run
+
+    result = tool(SSH_ID)
+
+    assert result["ok"] is False
+    assert result["command"] == ["srtctl", "remote", action, SSH_ID]
+    assert f"srtctl remote {action} {SSH_ID}" in result["error"]
+
+
+def test_list_jobs_points_at_srtctl_remote_when_jobs_run_over_ssh(tmp_path: Path, monkeypatch) -> None:
+    config = tmp_path / "srtslurm.yaml"
+    config.write_text("default_target: box\ntargets:\n  box:\n    ssh: {host: gpu-box, workdir: /repo}\n")
+    monkeypatch.setenv("SRTSLURM_CONFIG", str(config))
+    monkeypatch.setattr(job_tools, "_run", _Runner())
+
+    assert job_tools.list_jobs()["command"] == ["srtctl", "remote", "list"]
+
+
+@pytest.mark.parametrize("target", [None, "spark"])
+def test_dry_run_takes_the_target_submit_job_takes(tmp_path: Path, monkeypatch, target) -> None:
+    recipe = tmp_path / "r.yaml"
+    recipe.write_text("name: x\n")
+    runner = _Runner(_done("SSH job plan"))
+    monkeypatch.setattr(job_tools, "_run", runner)
+    monkeypatch.setattr(job_tools, "_srtctl_command", lambda: ["srtctl"])
+    assert job_tools.dry_run(str(recipe), target=target)["ok"] is True
+    option = ["--target", target] if target else []
+    assert runner.commands == [["srtctl", "dry-run", "-f", str(recipe), *option]]

@@ -15,18 +15,21 @@ import atexit
 import logging
 import os
 import shlex
+import shutil
 import signal
 import socket
 import subprocess
 import sys
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from srtctl.core.launcher import Launcher, LaunchSpec
+from srtctl.runtime_scripts.ssh_job import SSH_RUNS_ENV, UV_BIN_ENV
 
 if TYPE_CHECKING:
     from srtctl.core.runtime import Nodes
@@ -93,6 +96,27 @@ class _ProcessGroup(subprocess.Popen):
             return
         self._group_ended = True
         _killpg(self.pid, signal.SIGKILL)
+
+
+@contextmanager
+def _interrupts_left_to_the_job() -> Generator[None]:
+    """Ctrl+C while a foreground job runs: the job, in the same process group, gets it too and shuts down.
+
+    This process only keeps streaming the job's output meanwhile. A handler that returns does
+    that: the interrupted read is retried (PEP 475). A ``KeyboardInterrupt`` caught around the
+    loop does not, since one raised while the text layer decodes a chunk it has already read
+    from the pipe discards that chunk. Not ``SIG_IGN``, which the job would inherit; one
+    this process inherited (``srtctl apply &`` in a script) stays.
+    """
+    in_main_thread = threading.current_thread() is threading.main_thread()
+    if not in_main_thread or signal.getsignal(signal.SIGINT) == signal.SIG_IGN:
+        yield
+        return
+    previous = signal.signal(signal.SIGINT, lambda _signum, _frame: None)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
 
 
 @dataclass
@@ -165,6 +189,10 @@ class LocalLauncher(Launcher):
 
         A host process (no ``container``) is a ``_ProcessGroup``: its group ends with it.
         """
+        if container is None and not spec.use_bash_wrapper:
+            # A missing binary then fails the process (exit 127, "not found" in its log), as in a
+            # container or an srun step, instead of raising from Popen inside the orchestrator.
+            cmd = ["bash", "-c", 'exec -- "$@"', "bash", *cmd]
         logger.info("%s launcher command: %s", self.name, shlex.join(cmd))
         popen_class = subprocess.Popen if container is not None else _ProcessGroup
         if spec.output:
@@ -314,28 +342,62 @@ class LocalLauncher(Launcher):
         script = job_output_dir / "sbatch_script.sh"
         log_path = job_output_dir / "logs" / f"sweep_{job_id}.log"
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        env = {k: v for k, v in os.environ.items() if not k.startswith("SLURM_")}
+        # Only this process records the runs of an SSH job; what it starts does not learn where.
+        env = {k: v for k, v in os.environ.items() if not k.startswith("SLURM_") and k != SSH_RUNS_ENV}
         env.update(self._job_environment())
         env[JOB_ID_ENV] = job_id
-        with open(log_path, "a") as log:
+        with _interrupts_left_to_the_job(), open(log_path, "a") as log:
             proc = subprocess.Popen(
                 ["bash", str(script)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, text=True
             )
             assert proc.stdout is not None
-            while True:
-                try:
-                    for line in proc.stdout:
-                        log.write(line)
-                        log.flush()
-                        sys.stderr.write(line)
-                    break
-                except KeyboardInterrupt:
-                    # Ctrl+C also reached the orchestrator (same process group); keep
-                    # streaming while it cleans up.
-                    continue
+            for line in proc.stdout:
+                log.write(line)
+                log.flush()
+                sys.stderr.write(line)
             return proc.wait()
 
     # -- validation ----------------------------------------------------------
+
+    def setup_problems(self, srtctl_source: Path, config: SrtConfig | None) -> list[str]:
+        """uv to run the orchestrator, and the checkout files the recipe's services run.
+
+        Those are etcd and NATS for the discovery plane and the OTel collector for a Dynamo
+        frontend, unless the recipe points at external ones or switches them off; a missing
+        one fails the job even when the service is not critical (the collector checks for
+        its binary before launch). Not the rest of what ``make setup`` installs: those are
+        Linux binaries an SSH target's uploaded srtctl does not have, and without the Tachometer
+        scraper or the exporters, which list no checkout files, only their telemetry is lost.
+        """
+        from srtctl.services.implicit import effective_services
+        from srtctl.services.registry import get_service_kind
+
+        problems = []
+        # The job script runs UV_BIN_ENV when it is set (an SSH job's ssh.uv). Else it looks uv up on PATH after
+        # putting the checkout's bin/ and ~/.local/bin (where the standalone installer puts it) first.
+        uv_homes = (srtctl_source / "bin" / "uv", Path.home() / ".local" / "bin" / "uv")
+        if uv := os.environ.get(UV_BIN_ENV):
+            if shutil.which(uv) is None:
+                problems.append(f"uv, which runs the orchestrator: {UV_BIN_ENV}={uv} is not an executable")
+        elif shutil.which("uv") is None and not any(path.exists() for path in uv_homes):
+            problems.append("uv, which runs the orchestrator: not on PATH, bin/ or ~/.local/bin")
+        for entry in effective_services(config) if config is not None else ():
+            service = entry.service
+            if service.external:
+                continue
+            problems.extend(
+                f"{path}, which services[{service.name}] runs, built for this machine"
+                for path in get_service_kind(service.type).checkout_files(service)
+                if not (srtctl_source / path).exists()
+            )
+        return problems
+
+    def setup_hint(self, srtctl_source: Path) -> list[str]:
+        return [
+            "Install them on this machine (uv from Homebrew or https://docs.astral.sh/uv/).",
+            "On Linux, make setup ARCH=<x86_64 or aarch64> in an srt-slurm checkout installs all of them.",
+            "See docs/cluster-config.md#launcher.",
+        ]
 
     def validate(self, config: SrtConfig, *, serve_only: bool = False) -> list[str]:
         """What keeps a recipe off one machine: more nodes, Slurm-only layouts, multi-task MPI steps."""

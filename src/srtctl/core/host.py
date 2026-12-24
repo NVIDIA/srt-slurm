@@ -178,6 +178,7 @@ class HostLauncher(LocalLauncher):
 
     name = "host"
     uses_container_images = False
+    supports_ssh = True
 
     def __init__(self) -> None:
         super().__init__()
@@ -242,10 +243,6 @@ class HostLauncher(LocalLauncher):
         }
         paths = ContainerPaths(mounts)
         cmd = [paths.to_host(part) for part in self.build_task_command(spec)]
-        if not spec.use_bash_wrapper:
-            # A missing binary then fails the process (exit 127, "not found" in its log), as in a
-            # container or an srun step, instead of raising from Popen inside the orchestrator.
-            cmd = ["bash", "-c", 'exec -- "$@"', "bash", *cmd]
         env = host_environment(os.environ, _own_venv())
         env.update({key: paths.to_host(value) for key, value in (spec.srun_export_env or {}).items()})
         return cmd, env, self._working_directory(spec, paths)
@@ -344,39 +341,3 @@ class HostLauncher(LocalLauncher):
                 "upload outputs/<job_id>/logs yourself"
             )
         return errors
-
-    def setup_problems(self, srtctl_source: Path, config: SrtConfig | None) -> list[str]:
-        """uv to run the orchestrator, and the checkout files the recipe's services run.
-
-        Those are etcd and NATS for the discovery plane and the OTel collector for a Dynamo
-        frontend, unless the recipe points at external ones or switches them off; a missing
-        one fails the job even when the service is not critical (the collector checks for
-        its binary before launch). Not the rest of what ``make setup`` installs: those are
-        Linux binaries, and without the Tachometer scraper or the exporters, which list no
-        checkout files, only their telemetry is lost.
-        """
-        from srtctl.services.implicit import effective_services
-        from srtctl.services.registry import get_service_kind
-
-        problems = []
-        # The job script looks uv up on PATH after putting the checkout's bin/ and ~/.local/bin
-        # (where the standalone installer puts it) first.
-        uv_homes = (srtctl_source / "bin" / "uv", Path.home() / ".local" / "bin" / "uv")
-        if shutil.which("uv") is None and not any(path.exists() for path in uv_homes):
-            problems.append("uv, which runs the orchestrator: not on PATH, bin/ or ~/.local/bin")
-        for entry in effective_services(config) if config is not None else ():
-            service = entry.service
-            if service.external:
-                continue
-            problems.extend(
-                f"{path}, which services[{service.name}] runs, built for this machine"
-                for path in get_service_kind(service.type).checkout_files(service)
-                if not (srtctl_source / path).exists()
-            )
-        return problems
-
-    def setup_hint(self, srtctl_source: Path) -> list[str]:
-        return [
-            "Install them on this machine (uv from Homebrew or https://docs.astral.sh/uv/).",
-            "See docs/cluster-config.md#launcher-host.",
-        ]

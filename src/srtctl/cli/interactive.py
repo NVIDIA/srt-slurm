@@ -173,7 +173,7 @@ def select_example() -> Path | None:
     return selection
 
 
-def confirm_submission(config_path: Path, config: dict, is_sweep: bool) -> bool:
+def confirm_submission(config_path: Path, config: dict, is_sweep: bool, destination: str = "SLURM") -> bool:
     """Show summary and confirm before submission."""
     console.print()
     console.print(
@@ -196,7 +196,7 @@ def confirm_submission(config_path: Path, config: dict, is_sweep: bool) -> bool:
 
     console.print()
     return questionary.confirm(
-        "Submit to SLURM?",
+        f"Submit to {destination}?",
         default=False,
         style=STYLE,
     ).ask()
@@ -272,6 +272,16 @@ def run_interactive() -> int:
     )
     console.print()
 
+    from srtctl.cli import remote
+    from srtctl.contract.failures import SrtFailure
+
+    try:
+        # Set when default_target is an SSH machine: jobs then run there, never on this machine.
+        ssh = remote.ssh_client()
+    except SrtFailure as e:
+        console.print(e.human_line(), style="bold red", markup=False)
+        return 1
+
     # Select config
     selected_config_path = select_example()
     if not selected_config_path:
@@ -342,20 +352,25 @@ def run_interactive() -> int:
             from srtctl.cli.submit import submit_single, submit_sweep
 
             console.print()
+            if ssh is not None:
+                remote.print_plan(remote.Submission(ssh, config_path), console)
             if is_sweep:
                 submit_sweep(config_path, dry_run=True)
             else:
                 submit_single(config_path=config_path, dry_run=True)
 
         elif action == "submit":
-            if not confirm_submission(config_path, config, is_sweep):
+            destination = "SLURM" if ssh is None else f"{ssh.config.host} over SSH"
+            if not confirm_submission(config_path, config, is_sweep, destination):
                 console.print("[yellow]Submission cancelled.[/]")
                 continue
 
-            from srtctl.cli.submit import submit_single, submit_sweep
+            from srtctl.cli.submit import submit_over_ssh, submit_single, submit_sweep
 
             try:
-                if is_sweep:
+                if ssh is not None:
+                    submit_over_ssh(remote.Submission(ssh, config_path), config_path)
+                elif is_sweep:
                     submit_sweep(config_path, dry_run=False)
                 else:
                     submit_single(config_path=config_path, dry_run=False)

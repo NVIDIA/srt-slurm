@@ -301,8 +301,14 @@ def test_job_script_picks_the_venv_for_the_launcher(recipe: Path, env: dict[str,
         ({"SLURM_JOB_ID": "123"}, "sync --python 3.12 --no-dev", "run --python 3.12 --no-dev --no-sync"),
         # .venv is the one `uv run srtctl` uses: the job must not switch its Python or drop its dev group.
         ({"SRTCTL_JOB_ID": "host-1"}, "sync --no-dev --inexact", "run --no-dev --no-sync"),
+        # The same under SSH, with the uv that ssh.uv names.
+        (
+            {"SRTCTL_JOB_ID": "host-1", "SRTCTL_UV_BIN": "uv-custom"},
+            "sync --no-dev --inexact",
+            "run --no-dev --no-sync",
+        ),
     ],
-    ids=["slurm", "local"],
+    ids=["slurm", "local", "ssh"],
 )
 @pytest.mark.parametrize("has_flock", [True, False])
 def test_job_script_only_rebuilds_a_venv_of_its_own(
@@ -310,9 +316,11 @@ def test_job_script_only_rebuilds_a_venv_of_its_own(
 ) -> None:
     body = submit.generate_minimal_sbatch_script(config=SrtConfig.from_yaml(recipe), config_path=recipe)
     venv = body.index('if [ -n "${SRTCTL_JOB_ID:-}" ]')
+    uv_bin = body.index("UV_BIN=")
     start = body.index("if command -v flock")
-    script = body[venv : body.index("\nfi\n", venv) + 4] + body[start : body.index(" &\nSWEEP_PID", start)]
-    prelude = 'uv() { echo "$*"; }\n'
+    script = body[venv : body.index("\nfi\n", venv) + 4] + body[uv_bin : body.index("\n", uv_bin) + 1]
+    script += body[start : body.index(" &\nSWEEP_PID", start)]
+    prelude = env.get("SRTCTL_UV_BIN", "uv") + '() { echo "$*"; }\n'
     if has_flock:
         prelude += 'flock() { shift 2; "$@"; }\n'
     else:

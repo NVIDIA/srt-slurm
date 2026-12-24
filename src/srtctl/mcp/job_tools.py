@@ -12,19 +12,25 @@ CLI and the log directory say.
 
 Output directories follow ``srtctl apply``: an explicit ``output_dir`` argument,
 else ``output_dir`` from ``srtslurm.yaml``, else ``<srtctl_root>/outputs``.
+
+When ``target`` or ``default_target`` in ``srtslurm.yaml`` names an SSH machine, ``submit_job`` starts the job
+there and returns its ``ssh-<id>``. Slurm does not know that job and its files are not here, so the
+other tools answer with the ``srtctl remote`` command to run instead.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
-from srtctl.core.config import get_srtslurm_setting
+from srtctl.core.config import get_srtslurm_setting, selected_target
+from srtctl.runtime_scripts.ssh_job import is_job_id as is_ssh_job_id
 
 SLURM_TIMEOUT_SECONDS = 30
 SUBMIT_TIMEOUT_SECONDS = 600
@@ -59,6 +65,18 @@ def outputs_dir(output_dir: str | None = None) -> Path:
     return (base / "outputs").resolve()
 
 
+def _use_srtctl_remote(action: str, job_id: str = "") -> dict[str, Any]:
+    """The answer for a job on an SSH target: the ``srtctl remote`` command that does what was asked."""
+    command = ["srtctl", "remote", action, *([job_id] if job_id else [])]
+    subject = f"{job_id} is a job" if job_id else "the default target is an SSH machine, so jobs run"
+    return {
+        "ok": False,
+        "error": f"{subject} on the SSH target, not in Slurm; run `{' '.join(command)}`, with the `--target` it was "
+        "submitted with, if any",
+        "command": command,
+    }
+
+
 def _job_dir(job_id: str, output_dir: str | None) -> Path:
     if not str(job_id).isdigit():
         raise ValueError(f"job_id must be a Slurm job id, got {job_id!r}")
@@ -79,7 +97,8 @@ def _apply_records(stdout: str) -> list[dict[str, Any]]:
 
 
 def _accepted_ids(records: list[dict[str, Any]]) -> list[str]:
-    return [r["slurm_job_id"] for r in records if r.get("status") == "accepted"]
+    """IDs of the accepted jobs: Slurm's, or ``ssh-<id>`` for one started on an SSH target."""
+    return [r.get("slurm_job_id") or r["ssh_job_id"] for r in records if r.get("status") == "accepted"]
 
 
 def submit_job(
@@ -90,12 +109,15 @@ def submit_job(
     tags: list[str] | None = None,
     serve_only: bool = False,
     output_dir: str | None = None,
+    target: str | None = None,
 ) -> dict[str, Any]:
     """Submit a recipe with ``srtctl apply -y --json`` and return the submitted records.
 
     ``set_overrides`` are ``KEY=VALUE`` entries (the CLI's ``--set``), ``unset``
     the keys to drop (``--unset``). The record carries ``slurm_job_id``,
-    ``output_dir``, ``metadata_path``, and ``applied_overrides``.
+    ``output_dir``, ``metadata_path``, and ``applied_overrides``. ``target`` is the CLI's
+    ``--target``. On an SSH target the record carries ``ssh_job_id``, ``ssh_host``, ``output_dir``
+    and ``log_file`` (paths on that machine) instead, and the result has a ``next`` hint.
     """
     path = Path(config_path).expanduser()
     if not path.exists():
@@ -109,6 +131,8 @@ def submit_job(
         command += ["--tags", ",".join(tags)]
     if serve_only:
         command.append("--serve-only")
+    if target:
+        command += ["--target", target]
     if output_dir:
         command += ["-o", output_dir]
     try:
@@ -139,6 +163,17 @@ def submit_job(
             "stderr": result.stderr[-4000:],
             "command": command,
         }
+    over_ssh = [r for r in records if r.get("status") == "accepted" and "ssh_job_id" in r]
+    if over_ssh:
+        name = over_ssh[0].get("target") or target
+        option = f" --target {shlex.quote(name)}" if name else ""
+        return {
+            "ok": True,
+            "submissions": over_ssh,
+            "next": "These jobs run on the SSH target; follow them with "
+            f"`srtctl remote status|logs|stop|pull <ssh_job_id>{option}`",
+            "command": command,
+        }
     return {
         "ok": True,
         "submissions": [r for r in records if r.get("status") == "submitted"],
@@ -151,8 +186,12 @@ def dry_run(
     *,
     set_overrides: list[str] | None = None,
     unset: list[str] | None = None,
+    target: str | None = None,
 ) -> dict[str, Any]:
-    """Render a recipe with ``srtctl dry-run`` (sbatch script, services, mounts, env) without submitting."""
+    """Render a recipe with ``srtctl dry-run`` (sbatch script, services, mounts, env) without submitting.
+
+    ``target`` is the CLI's ``--target``, as for ``submit_job``; nothing connects to it.
+    """
     path = Path(config_path).expanduser()
     if not path.exists():
         return {"ok": False, "error": f"recipe not found: {path}"}
@@ -161,6 +200,8 @@ def dry_run(
         command += ["--set", item]
     for key in unset or []:
         command += ["--unset", key]
+    if target:
+        command += ["--target", target]
     try:
         result = _run(command, timeout=SUBMIT_TIMEOUT_SECONDS)
     except subprocess.TimeoutExpired:
@@ -209,6 +250,8 @@ def job_status(job_id: str, *, output_dir: str | None = None, tail: int = 20) ->
     the orchestrator is in (infra services, workers, frontend, benchmark, cleanup).
     """
     job_id = str(job_id)
+    if is_ssh_job_id(job_id):
+        return _use_srtctl_remote("status", job_id)
     job_dir = _job_dir(job_id, output_dir)
     status: dict[str, Any] = {"job_id": job_id, "output_dir": str(job_dir), "slurm": _sacct(job_id)}
     metadata_path = job_dir / f"{job_id}.json"
@@ -243,6 +286,8 @@ def job_logs(job_id: str, *, name: str | None = None, tail: int = 200, output_di
     ``tachometer.out``, ``benchmark.out``.
     """
     job_id = str(job_id)
+    if is_ssh_job_id(job_id):
+        return _use_srtctl_remote("logs", job_id)
     logs_dir = _job_dir(job_id, output_dir) / "logs"
     if not logs_dir.is_dir():
         return {"ok": False, "error": f"no log directory at {logs_dir}"}
@@ -264,6 +309,8 @@ def job_logs(job_id: str, *, name: str | None = None, tail: int = 200, output_di
 def cancel_job(job_id: str) -> dict[str, Any]:
     """``scancel`` a job; srtctl's orchestrator handles the SIGTERM and stops every step it launched."""
     job_id = str(job_id)
+    if is_ssh_job_id(job_id):
+        return _use_srtctl_remote("stop", job_id)
     if not job_id.isdigit():
         return {"ok": False, "error": f"job_id must be a Slurm job id, got {job_id!r}"}
     if shutil.which("scancel") is None:
@@ -274,6 +321,8 @@ def cancel_job(job_id: str) -> dict[str, Any]:
 
 def list_jobs(user: str | None = None) -> dict[str, Any]:
     """Pending and running Slurm jobs of ``user`` (default: the current user) with state, elapsed, nodes."""
+    if selected_target().ssh is not None:
+        return _use_srtctl_remote("list")
     if shutil.which("squeue") is None:
         return {"ok": False, "error": "squeue is not on PATH; run the MCP server on a Slurm login node"}
     command = ["squeue", "-h", "-o", SQUEUE_FORMAT]

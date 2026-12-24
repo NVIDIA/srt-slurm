@@ -61,7 +61,33 @@ class ApplyReport:
 
     def accepted(self, slurm_job_id: str, job_name: str, output_dir: Path) -> None:
         """Record and emit that Slurm accepted a job for the current scope."""
-        job = {"slurm_job_id": slurm_job_id, "output_dir": str(output_dir)}
+        self._accept({"slurm_job_id": slurm_job_id, "output_dir": str(output_dir)}, job_name)
+
+    def attempting_over_ssh(self, ssh_job_id: str, ssh_host: str) -> None:
+        """Name the SSH job in a failure of the current scope: it may have started before the failure."""
+        if self._scopes:
+            self._scopes[-1].job = {"ssh_job_id": ssh_job_id, "ssh_host": ssh_host}
+
+    def accepted_over_ssh(
+        self,
+        ssh_job_id: str,
+        ssh_host: str,
+        job_name: str,
+        output_dir: str,
+        log_file: str,
+        *,
+        target: str | None = None,
+    ) -> None:
+        """Record and emit that the SSH target's supervisor runs the current scope's recipe.
+
+        ``output_dir`` and ``log_file`` are paths on the target. There is no Slurm job ID, and no
+        ``submitted`` record follows: the target's own apply writes its records to ``log_file``.
+        ``target`` is the target's name, the ``--target`` that ``srtctl remote`` needs to find the job again.
+        """
+        job = {"ssh_job_id": ssh_job_id, "ssh_host": ssh_host, "output_dir": output_dir, "log_file": log_file}
+        self._accept({**job, **({"target": target} if target is not None else {})}, job_name)
+
+    def _accept(self, job: dict[str, Any], job_name: str) -> None:
         if self._scopes:
             self._scopes[-1].job = job
         self._accepted += 1

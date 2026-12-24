@@ -305,6 +305,9 @@ The service process environment is built in layers, later ones winning:
 4. Values srtctl owns for the type (`mooncake-store`: `MOONCAKE_MASTER`, `MOONCAKE_TE_META_DATA_SERVER`,
    which is `P2PHANDSHAKE` with `options.egm`). A recipe value for these is ignored.
 
+The recipe's top-level [`environment`](runtime-env.md#environment) and the cluster's `default_environment` are for
+workers and the benchmark and are not a layer here. Set what a service needs in its `env`.
+
 ## Building From Source
 
 `source` plus `build_command` clone and build once before launch. The clone runs on the bare host of

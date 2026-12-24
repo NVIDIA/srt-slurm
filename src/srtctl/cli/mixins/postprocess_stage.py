@@ -597,6 +597,8 @@ class PostProcessStageMixin:
                 text=True,
                 timeout=30,
                 check=False,
+                # Another Ctrl+C while the job stops (an SSH stop repeats it) must not end the rollup.
+                start_new_session=True,
             )
             if result.returncode != 0:
                 logger.warning("Rollup failed: %s", result.stderr)
