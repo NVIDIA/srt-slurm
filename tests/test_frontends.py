@@ -75,6 +75,7 @@ class TestFrontendRegistry:
             "dynamo",
             "dynamo-direct",
             "infera",
+            "llamacpp",
             "llm-d",
             "none",
             "sgl-router",
@@ -99,6 +100,7 @@ class TestFrontendRegistry:
         [
             ("dynamo", "dynamo", "allocated", "allocated", False),
             ("infera", "direct", "allocated", "allocated", False),
+            ("llamacpp", "direct", "public", "public", False),
             ("sglang", "direct", "public", "public", False),
             ("sglang-router", "direct", "allocated", "allocated", False),
             ("trtllm_serve", "direct", "public", "allocated", False),
@@ -233,7 +235,7 @@ class TestFrontendRegistry:
 
         with pytest.raises(
             ValidationError,
-            match="Unknown frontend.type 'toy-router'.*Available: atomesh, dynamo, dynamo-direct, infera, llm-d, none",
+            match="Unknown frontend.type 'toy-router'.*Available: atomesh, dynamo, dynamo-direct, infera, llamacpp, llm-d, none",
         ):
             SrtConfig(
                 name="toy",

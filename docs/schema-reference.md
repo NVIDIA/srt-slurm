@@ -15,7 +15,7 @@ Top-level keys of a recipe YAML.
 | `resources` | [ResourceConfig](#resourceconfig) | required | GPU type, GPUs per node, and allocation knobs. The worker topology is `roles`. |
 | `schema` | one of `2` | required | Recipe schema version. Every recipe declares `schema: 2`; a recipe without it is the pre-2.0 layout and does not load (see [legacy-v1.md](legacy-v1.md) and `srtctl migrate`). |
 | `slurm` | [SlurmConfig](#slurmconfig) | `SlurmConfig()` | Slurm account, partition, and time limit; unset values come from srtslurm.yaml. |
-| `engine` | str \| mapping | optional when every role sets `engine` | The engine type (`atom`, `sglang`, `tilert`, `tokenspeed`, `trtllm`, `vllm`, `mocker`) as a string, or a mapping with `type` plus the engine-wide knobs listed under [Engine types](#engine-types). |
+| `engine` | str \| mapping | optional when every role sets `engine` | The engine type (`atom`, `llamacpp`, `sglang`, `tilert`, `tokenspeed`, `trtllm`, `vllm`, `mocker`) as a string, or a mapping with `type` plus the engine-wide knobs listed under [Engine types](#engine-types). |
 | `roles` | dict[str, [RoleConfig](#roleconfig)] | `{}` | One block per worker role (`prefill`, `decode`, `agg`): nodes, workers, GPUs, env, engine args. |
 | `frontend` | [FrontendConfig](#frontendconfig) | `FrontendConfig()` | The HTTP entry point in front of the workers (Dynamo frontend, router, nginx) and where it runs. |
 | `dynamo` | [DynamoConfig](#dynamoconfig) | `DynamoConfig()` | Which Dynamo to install, its request/event planes, and native sidecar mode. |
@@ -46,7 +46,7 @@ Three vocabularies carry the engine, the topology, and the placement. `engine` a
 
 ### engine
 
-`engine: <type>` or `engine: {type: <type>, ...}`. `type` is one of `atom`, `sglang`, `tilert`, `tokenspeed`, `trtllm`, `vllm`, `mocker`; the remaining keys are that engine's knobs, listed under [Engine types](#engine-types).
+`engine: <type>` or `engine: {type: <type>, ...}`. `type` is one of `atom`, `llamacpp`, `sglang`, `tilert`, `tokenspeed`, `trtllm`, `vllm`, `mocker`; the remaining keys are that engine's knobs, listed under [Engine types](#engine-types).
 Use either one top-level engine or an explicit engine on every role, never both. Role engines do not inherit options from each other.
 
 ### roles
@@ -126,7 +126,7 @@ Frontend/router configuration.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `type` | str | `'dynamo'` | Frontend type - "dynamo" (default), "dynamo-direct" (the Dynamo frontend dialing native SGLang gRPC engines itself, no etcd) and "infera" (Infera router, SGLang workers register in etcd); "sglang-router" (SGLang Model Gateway), "sgl-router" (SGLang's Rust router), "vllm-router", "smg" (Shepherd Model Gateway, any backend), "llm-d" (llm-d Endpoint Picker behind Envoy, vLLM), "atomesh", and "tilert-router" (static routers); "sglang", "vllm", and "trtllm_serve" (direct: the single aggregate worker binds the public port, no router process); "none" (services-only job: no router, no OpenAI endpoint, no worker-count health gate; requires no engine roles). Pre-2.0 recipes spelled the router "sglang"; ``srtctl migrate`` rewrites that to "sglang-router". |
+| `type` | str | `'dynamo'` | Frontend type - "dynamo" (default), "dynamo-direct" (the Dynamo frontend dialing native SGLang gRPC engines itself, no etcd) and "infera" (Infera router, SGLang workers register in etcd); "sglang-router" (SGLang Model Gateway), "sgl-router" (SGLang's Rust router), "vllm-router", "smg" (Shepherd Model Gateway, any backend), "llm-d" (llm-d Endpoint Picker behind Envoy, vLLM), "atomesh", and "tilert-router" (static routers); "sglang", "vllm", "trtllm_serve", and "llamacpp" (direct: the single aggregate worker binds the public port, no router process); "none" (services-only job: no router, no OpenAI endpoint, no worker-count health gate; requires no engine roles). Pre-2.0 recipes spelled the router "sglang"; ``srtctl migrate`` rewrites that to "sglang-router". |
 | `enable_multiple_frontends` | bool | `True` | Launch router replicas across worker nodes when the job has multiple worker nodes. With ``placement.node: dedicated``, nginx and every Dynamo frontend replica run on the dedicated node instead, each replica on its own port, also when the job has one worker node. Set to ``False`` for one router. |
 | `num_additional_frontends` | int \| None | `None` | Router replicas beyond the first. Across worker nodes it is a maximum, also capped by the number of worker nodes other than the head (unset: 9). On a dedicated frontend node it is the number of replicas beyond the first (unset: 1, with a warning to set it). |
 | `nginx_container` | str | `'nginx:1.27.4'` | Custom nginx container image (default: nginx:1.27.4) |
@@ -785,6 +785,18 @@ Launch ``atom.entrypoints.openai_server`` on ROCm workers.
 | `type` | one of `'atom'` | `'atom'` | Engine type discriminator. |
 | `connector` | one of `'mooncake'` | `'mooncake'` | KV-transfer connector between prefill and decode workers. |
 | `mooncake_protocol` | one of `'rdma'`, `'tcp'` \| None | `None` | Mooncake transport; unset lets ATOM choose. |
+
+### LlamaCppBackend
+
+`engine.type: llamacpp`
+
+Run one ``llama-server`` against a GGUF file inside ``model.path``.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `model_file` | str | required | GGUF filename relative to the model.path directory (may include subdirectories). |
+| `type` | one of `'llamacpp'` | `'llamacpp'` | Engine type discriminator. |
+| `binary` | str \| None | `None` | Server executable for a custom build; unset runs `llama-server` from PATH, then from the official images' `/app`. |
 
 ### SGLangBackend
 

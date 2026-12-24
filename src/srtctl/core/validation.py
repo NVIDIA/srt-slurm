@@ -191,6 +191,26 @@ def _preflight_model(
     )
 
 
+def _preflight_model_files(config: SrtConfig, model: PreflightResolution) -> list[PreflightIssue]:
+    """Check the files each role's engine opens by name inside an available local model directory."""
+    if not model.ok or model.source == "huggingface" or model.resolved is None:
+        return []  # A missing directory is already reported; a remote model has no local files.
+    issues: list[PreflightIssue] = []
+    for role, backend in config.active_role_backends():
+        engine = f"roles.{role}.engine" if config.has_role_backends else "engine"
+        for name, relative in backend.required_model_files().items():
+            ok, detail = _check_path(str(Path(model.resolved) / relative), expect="file")
+            if not ok:
+                issues.append(
+                    PreflightIssue(
+                        code="model-file-not-available",
+                        field=f"{engine}.{name}",
+                        message=f"{engine}.{name} '{relative}' is not available in model.path: {detail}",
+                    )
+                )
+    return issues
+
+
 def _preflight_container(
     raw_config: dict[str, Any],
     resolved_config: dict[str, Any],
@@ -485,7 +505,7 @@ def preflight_config_variants(
     for suffix, variant in variants:
         try:
             resolved = resolve_config_with_defaults(variant, active_cluster_config)
-            SrtConfig.Schema().load(resolved)
+            config = SrtConfig.Schema().load(resolved)
         except (TypeError, ValueError, MarshmallowValidationError) as exc:
             # A pre-2.0 layout, a malformed block, or any rule the schema enforces is a
             # finding for this variant, not a crash of the whole preflight.
@@ -503,12 +523,13 @@ def preflight_config_variants(
             )
             continue
         model, model_issues = _preflight_model(variant, resolved, active_cluster_config)
+        model_file_issues = _preflight_model_files(config, model)
         container, container_issues = _preflight_container(variant, resolved, active_cluster_config)
         topology_issues = validate_topology(
             resolved.get("roles"), service_nodes=_declared_service_nodes(resolved.get("services"))
         )
         telemetry_issues = _preflight_telemetry(variant, resolved, active_cluster_config)
-        issues = [*model_issues, *container_issues, *topology_issues, *telemetry_issues]
+        issues = [*model_issues, *model_file_issues, *container_issues, *topology_issues, *telemetry_issues]
         results.append(
             PreflightResult(
                 variant=suffix,

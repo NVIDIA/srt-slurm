@@ -160,12 +160,13 @@ class WorkerStageMixin:
         """Endpoint allocation topology."""
         raise NotImplementedError
 
-    def _build_worker_preamble(self) -> str | None:
+    def _build_worker_preamble(self, mode: WorkerMode) -> str | None:
         """Build bash preamble for worker processes.
 
         Runs (in order):
         1. Custom setup script from /configs/ (if config.setup_script set)
         2. Dynamo installation (if frontend type is dynamo)
+        3. The engine's own preamble (Backend.get_worker_preamble)
         """
         parts = []
         if setup := setup_script_preamble(self.config):
@@ -175,6 +176,9 @@ class WorkerStageMixin:
         # Skip if dynamo.install is False (container already has dynamo installed)
         if installs_dynamo(self.config) and get_frontend(self.config.frontend.type).worker_launch == "dynamo":
             parts.append(self.config.dynamo.get_install_commands())
+
+        if engine_preamble := self.config.backend_for_role(mode).get_worker_preamble(mode):
+            parts.append(engine_preamble)
 
         if not parts:
             return None
@@ -500,7 +504,7 @@ class WorkerStageMixin:
             logger.info("Profiling: %s mode", profiling.type)
 
         # Build bash preamble (setup script + dynamo install + fingerprint)
-        bash_preamble = self._build_worker_preamble()
+        bash_preamble = self._build_worker_preamble(mode)
         if profiling_selects_process and profiling.is_nsys:
             bash_preamble = _append_preamble(
                 bash_preamble,
@@ -731,7 +735,7 @@ class WorkerStageMixin:
             logger.info("Profiling: %s mode", profiling.type)
 
         # Build bash preamble (setup script + dynamo install + fingerprint)
-        bash_preamble = self._build_worker_preamble()
+        bash_preamble = self._build_worker_preamble(mode)
         if profiling_selects_process and profiling.is_nsys:
             bash_preamble = _append_preamble(
                 bash_preamble,

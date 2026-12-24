@@ -516,6 +516,7 @@ def test_wrapped_nonfatal_hook_does_not_mask_prior_preamble_failure() -> None:
 def test_worker_stage_wraps_nonfatal_fingerprint_hook(tmp_path: Path) -> None:
     backend = MagicMock()
     backend.build_worker_command.return_value = ["python3", "-m", "worker"]
+    backend.get_worker_preamble.return_value = None
     backend.get_environment_for_mode.return_value = {}
     backend.get_process_environment.return_value = {}
     backend.type = "vllm"
@@ -589,6 +590,7 @@ def _remap_worker_mixin(tmp_path: Path, *, frontend_type: str, dynamo_install: b
     backend = MagicMock()
     backend.type = "sglang"
     backend.build_worker_command.return_value = ["python3", "-m", "worker"]
+    backend.get_worker_preamble.return_value = None
     backend.get_environment_for_mode.return_value = {}
     backend.get_process_environment.return_value = {}
     backend.failover = None
@@ -1187,6 +1189,7 @@ def test_worker_stage_unsets_vllm_port_for_multinode_endpoint(tmp_path: Path) ->
     backend = MagicMock()
     backend.type = "vllm"
     backend.build_worker_command.return_value = ["python3", "-m", "worker"]
+    backend.get_worker_preamble.return_value = None
     backend.get_environment_for_mode.return_value = {}
     backend.get_process_environment.return_value = {}
     backend.failover = None

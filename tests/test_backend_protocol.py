@@ -9,6 +9,7 @@ without the feature says so with None or an empty dict, so consumers never
 probe with getattr or hasattr.
 """
 
+import inspect
 import re
 from dataclasses import replace
 from pathlib import Path
@@ -17,6 +18,8 @@ import pytest
 
 from srtctl.backends import (
     AtomBackend,
+    Backend,
+    LlamaCppBackend,
     MockerBackend,
     MooncakeKVStoreConfig,
     SGLangBackend,
@@ -29,7 +32,15 @@ from srtctl.backends import (
 from srtctl.core.topology import Process
 from srtctl.ports import MOONCAKE_MASTER_PORT
 
-BACKENDS = [SGLangBackend, TRTLLMBackend, VLLMBackend, MockerBackend, TileRTBackend, TokenSpeedBackend]
+BACKENDS = [
+    SGLangBackend(),
+    TRTLLMBackend(),
+    VLLMBackend(),
+    MockerBackend(),
+    TileRTBackend(),
+    TokenSpeedBackend(),
+    LlamaCppBackend(model_file="model.gguf"),
+]
 SRC = Path(__file__).resolve().parents[1] / "src" / "srtctl"
 DUCK_TYPED_BACKEND = re.compile(r"\b(getattr|hasattr)\((self\.|config\.|self\.config\.)?backend\b")
 
@@ -46,9 +57,8 @@ def _process() -> Process:
     )
 
 
-@pytest.mark.parametrize("backend_cls", BACKENDS, ids=lambda cls: cls.__name__)
-def test_optional_features_read_as_absent_by_default(backend_cls):
-    backend = backend_cls()
+@pytest.mark.parametrize("backend", BACKENDS, ids=lambda backend: backend.type)
+def test_optional_features_read_as_absent_by_default(backend):
     assert backend.mooncake_kv_store is None
     assert backend.failover is None
     assert backend.get_mooncake_worker_env("10.0.0.1", "10.0.0.2") == {}
@@ -100,7 +110,32 @@ def test_no_module_probes_a_backend_with_getattr_or_hasattr():
     assert offenders == [], "read the member on Backend instead:\n" + "\n".join(offenders)
 
 
-ALL_BACKENDS = [*BACKENDS, AtomBackend]
+ALL_BACKENDS = [*BACKENDS, AtomBackend()]
+
+
+@pytest.mark.parametrize("backend", ALL_BACKENDS, ids=lambda backend: backend.type)
+@pytest.mark.parametrize("hook", ["allocate_endpoints", "endpoints_to_processes", "build_worker_command"])
+def test_launch_hooks_accept_every_protocol_argument(backend, hook):
+    """Stages pass every argument the base hook declares, so an override that lags behind fails at launch."""
+    declared = inspect.signature(getattr(Backend, hook)).parameters
+    accepted = inspect.signature(getattr(type(backend), hook)).parameters
+    assert set(declared) <= set(accepted)
+
+
+@pytest.mark.parametrize("backend", ALL_BACKENDS, ids=lambda backend: backend.type)
+def test_only_llamacpp_pins_a_frontend_and_reports_launch_inputs(backend):
+    if isinstance(backend, LlamaCppBackend):
+        assert backend.required_frontend == "llamacpp"
+        assert backend.required_model_files() == {"model_file": "model.gguf"}
+        assert backend.launch_settings()["model_file"] == "model.gguf"
+        assert backend.get_worker_preamble("agg") == 'export PATH="$PATH:/app"'
+    else:
+        assert backend.required_frontend is None
+        assert backend.required_model_files() == {}
+        assert backend.launch_settings() == {}
+        assert backend.get_worker_preamble("agg") is None
+    assert backend.get_metrics_path("agg") == backend.prometheus_metrics_path
+
 
 LAUNCHER_LINES_THAT_MEAN_THE_ENGINE_IS_GONE = [
     "Rank0 Task exit code: 1",
@@ -120,23 +155,23 @@ LINES_A_HEALTHY_RUN_PRINTS = [
 ]
 
 
-@pytest.mark.parametrize("backend_cls", ALL_BACKENDS, ids=lambda cls: cls.__name__)
+@pytest.mark.parametrize("backend", ALL_BACKENDS, ids=lambda backend: backend.type)
 @pytest.mark.parametrize("mode", ["prefill", "decode", "agg"])
-def test_every_backend_names_its_fatal_log_patterns(backend_cls, mode):
-    patterns = backend_cls().fatal_log_patterns(mode)
+def test_every_backend_names_its_fatal_log_patterns(backend, mode):
+    patterns = backend.fatal_log_patterns(mode)
     assert isinstance(patterns, tuple)
     for pattern in patterns:
         re.compile(pattern)
 
 
 @pytest.mark.parametrize(
-    "backend_cls",
-    [SGLangBackend, VLLMBackend, MockerBackend, AtomBackend, TileRTBackend, TokenSpeedBackend],
-    ids=lambda c: c.__name__,
+    "backend",
+    [backend for backend in ALL_BACKENDS if not isinstance(backend, TRTLLMBackend)],
+    ids=lambda backend: backend.type,
 )
-def test_engines_whose_step_exits_with_the_engine_watch_nothing(backend_cls):
-    assert backend_cls().fatal_log_patterns("decode") == ()
-    assert backend_cls().get_srun_config().kill_on_bad_exit is False
+def test_engines_whose_step_exits_with_the_engine_watch_nothing(backend):
+    assert backend.fatal_log_patterns("decode") == ()
+    assert backend.get_srun_config().kill_on_bad_exit is False
 
 
 @pytest.mark.parametrize("mode", ["prefill", "decode", "agg"])

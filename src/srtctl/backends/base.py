@@ -43,6 +43,7 @@ class BackendType(str, Enum):
     ATOM = "atom"
     TILERT = "tilert"
     TOKENSPEED = "tokenspeed"
+    LLAMACPP = "llamacpp"
 
 
 @dataclass
@@ -162,6 +163,9 @@ class Backend(ABC):
     3. Building commands to start those processes
     """
 
+    #: A required frontend for engines that implement only one serving topology; None allows any frontend.
+    required_frontend: ClassVar[str | None] = None
+
     #: Path where the engine's own HTTP server serves Prometheus text. Frontends
     #: whose workers are the engine's own server (``direct``) scrape it; see
     #: ``Frontend.worker_metrics_path``.
@@ -225,6 +229,18 @@ class Backend(ABC):
         """
         return SrunConfig()
 
+    def launch_settings(self) -> dict[str, str]:
+        """Engine-specific launch inputs displayed by dry-run, beyond role args and environment."""
+        return {}
+
+    def required_model_files(self) -> dict[str, str]:
+        """Files the engine opens by name under ``model.path``, keyed by the engine field that names each.
+
+        Preflight checks that they exist next to its check of the model directory.
+        Empty for an engine that is given only the directory.
+        """
+        return {}
+
     def fatal_log_patterns(self, mode: WorkerMode) -> tuple[str, ...]:
         """Regular expressions that, printed in a worker's log, mean the engine is gone.
 
@@ -243,6 +259,14 @@ class Backend(ABC):
     def get_environment_for_mode(self, mode: WorkerMode) -> dict[str, str]:
         """The role's environment (``roles.<role>.env``) for a worker mode, before engine defaults."""
         return role_env(self.roles, mode)
+
+    def get_worker_preamble(self, mode: WorkerMode) -> str | None:
+        """Shell run in the worker's step before its command, or None.
+
+        For setup that must expand on the worker, such as extending the image's PATH:
+        environment values are exported quoted, so ``$PATH`` in one stays literal.
+        """
+        return None
 
     @abstractmethod
     def allocate_endpoints(
@@ -372,6 +396,10 @@ class Backend(ABC):
     def get_served_model_name(self, default: str) -> str:
         """Get served model name from backend config, or return default."""
         return default
+
+    def get_metrics_path(self, mode: WorkerMode) -> str | None:
+        """Effective native worker metrics path for a mode; None when it publishes no metrics."""
+        return self.grpc_metrics_path if self.is_grpc_mode(mode) else self.prometheus_metrics_path
 
     def is_grpc_mode(self, mode: WorkerMode) -> bool:
         """Whether the mode's workers serve gRPC instead of HTTP.
