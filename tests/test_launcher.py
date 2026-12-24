@@ -1202,10 +1202,6 @@ def _without_container(data: dict) -> dict:
 # srtctl's own steps on the bare host (host_setup, the source clone, the scraper).
 APPLICATION_STEP_RECIPES = {
     "disagg-router": SINGLE_NODE_DISAGG,
-    "nginx": {
-        **SINGLE_NODE_DISAGG,
-        "frontend": {"type": "vllm-router", "enable_multiple_frontends": True},
-    },
     "dynamo": {**SINGLE_NODE_DISAGG, "frontend": {"type": "dynamo"}, "dynamo": {"install": False}},
     "services-and-host-setup": {
         **SINGLE_NODE_DISAGG,
