@@ -148,8 +148,10 @@ names or prefixes and metric definitions; neither has a worker-log decoder here.
 NVTX vocabulary, metric definitions and periodic batch snapshots. Its
 `DynamoTokenSpeedLogMetrics` generator also supplies active decode requests,
 configured batch limits, active KV pages and usable page pool sizes to **Metrics**.
-A dialect can
-omit sources it cannot interpret.
+The [llama.cpp](llamacpp.md#metrics) dialect supplies metric definitions only.
+Its aggregate worker serves `/metrics` directly. DSight shows processing and
+deferred requests as **Running requests** and **Waiting requests**, and keeps
+accepted draft tokens separate by `position`.
 
 ## Worker metrics with Dynamo sidecars
 

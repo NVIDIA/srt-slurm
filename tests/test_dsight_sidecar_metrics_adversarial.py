@@ -4,7 +4,7 @@
 """Edge cases of DSight's sidecar-mode worker metrics (docs/dsight-data-flow.md).
 
 ``tests/test_dsight_sidecar_metrics.py`` covers one capture per engine. These
-tests probe the catalog rows for every native vLLM and SGLang family, the
+tests probe the catalog rows for every native engine family, the
 precedence of the rank keys, the worker-only scope of the data-parallel keys,
 and series identity across a worker's sidecar and engine endpoints.
 """
@@ -81,6 +81,12 @@ UPSTREAM_KIND = {
     "sglang:inter_token_latency_seconds": "histogram",
     "sglang:e2e_request_latency_seconds": "histogram",
     "sglang:request_time_per_output_token_seconds": "histogram",
+    # Preserve the exact TYPE declarations from the pinned llama-server scrape.
+    **dict(
+        line.removeprefix("# TYPE ").split()
+        for line in (Path(__file__).parent / "fixtures/llamacpp-b12464.prom").read_text().splitlines()
+        if line.startswith("# TYPE ")
+    ),
 }
 
 
@@ -163,12 +169,13 @@ def test_every_engine_family_is_a_described_worker_engine_metric(name: str) -> N
     assert group in GROUP_ORDER["Workers"] and described["group_order"] < 100
     assert described["title"] == title and title.strip()
     assert described["unit"] == unit and unit not in ("", "stored value")
-    engine = "vLLM" if name.startswith("vllm:") else "SGLang"
+    engine = {"vllm": "vLLM", "sglang": "SGLang", "llamacpp": "llama.cpp"}[name.partition(":")[0]]
     assert described["description"].startswith(f"{engine} engine measurements")
     # Placement does not depend on which endpoint served the family.
     assert describe_metric(name, [SIDECAR, "frontend0"])["group"] == group
     if UPSTREAM_KIND[name] == "counter":
-        assert name.endswith("_total") and is_counter(name)
+        assert name.endswith("_total") or name == "llamacpp:n_tokens_max"
+        assert is_counter(name)
     elif UPSTREAM_KIND[name] == "gauge":
         assert not is_counter(name)
         if group in {"Engine scheduling", "Engine iterations", "Engine KV cache"}:

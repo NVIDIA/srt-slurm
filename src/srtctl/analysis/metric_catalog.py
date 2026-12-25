@@ -84,7 +84,7 @@ GROUP_ORDER = {
     ),
 }
 
-# These exporters expose counters whose historical filtered names omit _total.
+# These counters omit _total in the captured sample name.
 _COUNTERS = frozenset(
     {
         "dynamo_frontend_disconnected_clients",
@@ -92,6 +92,7 @@ _COUNTERS = frozenset(
         "dynamo_frontend_detokenize_total_us",
         "dynamo_component_kv_cache_events_applied",
         "dynamo_component_kv_cache_event_warnings",
+        "llamacpp:n_tokens_max",  # llama-server exports the sequence high-water mark as a counter.
         "FI_DEV_TOTAL_ENERGY_CONSUMPTION",
         "FI_DEV_PCIE_REPLAY_COUNTER",
         "go_gc_duration_seconds_count",
@@ -325,12 +326,12 @@ _ENGINE_REQUEST_METRICS = frozenset(
 
 # Engine metric-name prefixes and display names. A prefixed family is an engine
 # measurement at a worker, whatever its scrape endpoint is called.
-_ENGINE_PREFIXES = {"trtllm_": "TRT-LLM", "vllm:": "vLLM", "sglang:": "SGLang"}
+_ENGINE_PREFIXES = {"trtllm_": "TRT-LLM", "vllm:": "vLLM", "sglang:": "SGLang", "llamacpp:": "llama.cpp"}
 
-# Native vLLM and SGLang families: (group, unit, title). The same concept shares a
+# Native engine families: (group, unit, title). The same concept shares a
 # group, unit and title with the TRT-LLM rows, so running/queued requests, KV usage
-# and request latencies line up across engines. Counter keys are the rendered
-# ``_total`` sample names. Sources: vLLM b272cff368 rust/src/metrics/src/{scheduler,
+# and request latencies line up across engines. Keys are the rendered sample
+# names. Sources: vLLM b272cff368 rust/src/metrics/src/{scheduler,
 # request}.rs; SGLang 7591118794 python/sglang/srt/observability/metrics_collector.py.
 _ENGINE_FAMILIES: dict[str, tuple[str, str, str]] = {
     "vllm:num_requests_running": ("Engine scheduling", "requests", "Engine active requests"),
@@ -388,6 +389,31 @@ _ENGINE_FAMILIES: dict[str, tuple[str, str, str]] = {
         "Engine requests and latency",
         "s",
         "Per-request average time per output token",
+    ),
+    # llama.cpp b12464, tools/server/server-task.cpp, server_task_result_metrics::to_metrics().
+    "llamacpp:requests_processing": ("Engine scheduling", "requests", "Engine active requests"),
+    "llamacpp:requests_deferred": ("Engine scheduling", "requests", "Engine queued requests"),
+    "llamacpp:n_busy_slots_per_decode": ("Engine iterations", "slots/call", "Average busy slots per decode call"),
+    "llamacpp:n_decode_total": ("Engine iterations", "calls", "Decode calls"),
+    "llamacpp:prompt_tokens_seconds": ("Engine iterations", "tokens/s", "Engine prompt throughput"),
+    "llamacpp:predicted_tokens_seconds": ("Engine iterations", "tokens/s", "Engine generation throughput"),
+    "llamacpp:prompt_tokens_cached_total": ("Engine KV cache", "tokens", "Reused prompt tokens"),
+    "llamacpp:prompt_tokens_total": ("Engine requests and latency", "tokens", "Uncached prompt tokens processed"),
+    "llamacpp:prompt_seconds_total": ("Engine requests and latency", "s", "Total prompt processing time"),
+    "llamacpp:tokens_predicted_total": ("Engine requests and latency", "tokens", "Output tokens generated"),
+    "llamacpp:tokens_predicted_seconds_total": ("Engine requests and latency", "s", "Total generation time"),
+    "llamacpp:n_tokens_max": ("Engine requests and latency", "tokens", "Longest observed sequence"),
+    "llamacpp:spec_decode_num_drafts_total": ("Engine speculative decoding", "steps", "Draft verification steps"),
+    "llamacpp:spec_decode_num_draft_tokens_total": ("Engine speculative decoding", "tokens", "Draft tokens"),
+    "llamacpp:spec_decode_num_accepted_tokens_total": (
+        "Engine speculative decoding",
+        "tokens",
+        "Accepted draft tokens",
+    ),
+    "llamacpp:spec_decode_num_accepted_tokens_per_pos_total": (
+        "Engine speculative decoding",
+        "tokens",
+        "Accepted draft tokens by position",
     ),
 }
 

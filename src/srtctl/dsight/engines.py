@@ -303,6 +303,16 @@ DIALECTS = (
             ("vllm:kv_cache_usage_perc", MetricDefinition("KV cache utilization", "ratio")),
         ),
     ),
+    EngineDialect(
+        "llamacpp",
+        metrics=(
+            ("llamacpp:requests_processing", MetricDefinition("Running requests", "requests")),
+            ("llamacpp:requests_deferred", MetricDefinition("Waiting requests", "requests")),
+            ("llamacpp:prompt_tokens_cached_total", MetricDefinition("Reused prompt tokens", "tokens")),
+            ("llamacpp:prompt_tokens_seconds", MetricDefinition("Prompt throughput", "tokens/s")),
+            ("llamacpp:predicted_tokens_seconds", MetricDefinition("Generation throughput", "tokens/s")),
+        ),
+    ),
 )
 
 _COMMON_NVTX = ("preprocess.", "route.", "router.", "tokenize", "detokenize", "kv_router.", "transport.", "compute_")

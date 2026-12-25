@@ -168,6 +168,14 @@ can have a sidecar endpoint and a native engine endpoint; both belong to the sam
 worker. See [worker metrics with Dynamo sidecars](dsight-data-flow.md#worker-metrics-with-dynamo-sidecars)
 for per-engine coverage, including TRT-LLM's missing engine endpoint.
 
+For [llama.cpp](llamacpp.md#metrics), DSight groups captured `llamacpp:` families
+under **Workers**. The `llamacpp:prompt_tokens_seconds` and
+`llamacpp:predicted_tokens_seconds` gauges report tokens per second.
+`llamacpp:prompt_tokens_total` counts processed tokens and excludes the reused
+tokens counted by `llamacpp:prompt_tokens_cached_total`. KV occupancy and pool
+capacity remain unknown. The pinned server logs a per-slot context limit with
+no absolute timestamp, so DSight leaves it off the timeline.
+
 Worker logs can also supply metrics without Tachometer. The shared
 `LogMetricGenerator` interface normalizes these into the same series/catalog used
 by the metric UI. The Dynamo–TokenSpeed implementation supplies active decode
@@ -426,7 +434,7 @@ The implementation separates these responsibilities:
   `identities.py` decodes common Dynamo identities from text and JSON logs.
   Both are independent of the backend engine.
 - `engines.py` contains frozen `EngineDialect` descriptors for TRT-LLM, TokenSpeed,
-  SGLang and vLLM. Each can provide any subset of NVTX names/prefixes, a single-line
+  SGLang, vLLM and llama.cpp. Each can provide any subset of NVTX names/prefixes, a single-line
   log decoder and exact metric definitions. Log decoders return typed identity, iteration and snapshot observations.
   Decoding has no clocks, joins, filesystem access or UI state.
 - `log_metrics/base.py` defines the `LogMetricGenerator` abstract base class and immutable
