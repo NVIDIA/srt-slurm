@@ -1,0 +1,35 @@
+# TYPE llamacpp:prompt_tokens_total counter
+llamacpp:prompt_tokens_total 60
+# TYPE llamacpp:prompt_tokens_cached_total counter
+llamacpp:prompt_tokens_cached_total 52
+# TYPE llamacpp:prompt_seconds_total counter
+llamacpp:prompt_seconds_total 0.912037
+# TYPE llamacpp:tokens_predicted_total counter
+llamacpp:tokens_predicted_total 32
+# TYPE llamacpp:tokens_predicted_seconds_total counter
+llamacpp:tokens_predicted_seconds_total 2.86373
+# TYPE llamacpp:n_decode_total counter
+llamacpp:n_decode_total 29
+# TYPE llamacpp:n_tokens_max counter
+llamacpp:n_tokens_max 71
+# TYPE llamacpp:spec_decode_num_draft_tokens_total counter
+llamacpp:spec_decode_num_draft_tokens_total 4
+# TYPE llamacpp:spec_decode_num_accepted_tokens_total counter
+llamacpp:spec_decode_num_accepted_tokens_total 4
+# TYPE llamacpp:spec_decode_num_drafts_total counter
+llamacpp:spec_decode_num_drafts_total 2
+# TYPE llamacpp:prompt_tokens_seconds gauge
+llamacpp:prompt_tokens_seconds 30.8806
+# TYPE llamacpp:predicted_tokens_seconds gauge
+llamacpp:predicted_tokens_seconds 10.4823
+# TYPE llamacpp:requests_processing gauge
+llamacpp:requests_processing 0
+# TYPE llamacpp:requests_deferred gauge
+llamacpp:requests_deferred 0
+# TYPE llamacpp:n_busy_slots_per_decode gauge
+llamacpp:n_busy_slots_per_decode 1
+# TYPE llamacpp:spec_decode_num_accepted_tokens_per_pos_total counter
+llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position="0"} 2
+llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position="1"} 2
+llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position="2"} 0
+llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position="3"} 0
