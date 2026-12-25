@@ -129,6 +129,15 @@ class BenchmarkRunner(ABC):
         """Get benchmark-specific environment variables."""
         return {}
 
+    def requested_concurrencies(self, config: SrtConfig) -> list[int]:
+        """Concurrency points the run must produce, for the completeness metadata.
+
+        A runner that returns points ships a ``rollup.py`` that takes ``--concurrencies`` and
+        ``--exit-code`` and writes the completeness fields. Empty means the benchmark has no
+        per-point rollup and only its exit code says whether the run is complete.
+        """
+        return []
+
     def plan_prewarm(
         self,
         config: SrtConfig,

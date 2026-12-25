@@ -1580,6 +1580,7 @@ def submit_with_orchestrator(
                 "type": config.benchmark.type,
                 "isl": config.benchmark.isl,
                 "osl": config.benchmark.osl,
+                "concurrencies": config.benchmark.concurrencies,
             },
         }
         if serve_only:

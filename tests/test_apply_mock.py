@@ -97,6 +97,8 @@ def test_apply_mock_emits_submission_json_and_spawns_worker(monkeypatch, tmp_pat
     assert metadata["job_id"] == slurm_job_id
     assert metadata["orchestrator"] is True
     assert metadata["model"]["path"] == "hf:fake/mock-model"
+    # rollup.py reads the requested sweep from here when it is rerun by hand.
+    assert "concurrencies" in metadata["benchmark"]
 
     # Detached worker produces result.json. Use a longer timeout since the
     # orchestrator walks through every phase for real.
