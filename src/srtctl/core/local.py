@@ -21,11 +21,12 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
+from srtctl.core.host_processes import killpg
 from srtctl.core.launcher import Launcher, LaunchSpec
 
 if TYPE_CHECKING:
@@ -53,16 +54,6 @@ _IGNORED_SRUN_OPTIONS = frozenset(
 )
 
 
-def _killpg(pgid: int, sig: signal.Signals) -> None:
-    """Signal a process group; one that is already gone is not an error."""
-    try:
-        os.killpg(pgid, sig)
-    except ProcessLookupError:
-        pass
-    except PermissionError as exc:
-        logger.warning("killpg %s %d failed: %s", sig.name, pgid, exc)
-
-
 class _ProcessGroup(subprocess.Popen):
     """A host process started as a process group of its own (``start_new_session``); the group ends with it.
 
@@ -75,7 +66,11 @@ class _ProcessGroup(subprocess.Popen):
     reaped it, and any member still running keeps the group.
     """
 
+    # The systemd scope the process was started in; None for a plain process group.
+    systemd_unit: str | None = None
     _group_ended = False
+    _group_killed = False
+    _when_ended: Callable[[], None] | None = None
     # Two threads can see the exit at once. Reentrant for a signal handler that polls on the same thread.
     _ending: ClassVar[threading.RLock] = threading.RLock()
 
@@ -96,10 +91,23 @@ class _ProcessGroup(subprocess.Popen):
                 return
             self._group_ended = True
         self._kill_group()
+        with self._ending:
+            self._group_killed = True
+            when_ended = self._when_ended
+        if when_ended is not None:
+            when_ended()
+
+    def call_when_ended(self, callback: Callable[[], None]) -> None:
+        """Have ``callback`` run once the group has been ended; at once if it already was."""
+        with self._ending:
+            self._when_ended = callback
+            ended = self._group_killed
+        if ended:
+            callback()
 
     def _kill_group(self) -> None:
         """End what the exited process left behind. Called once."""
-        _killpg(self.pid, signal.SIGKILL)
+        killpg(self.pid, signal.SIGKILL)
 
 
 @dataclass
@@ -237,13 +245,13 @@ class LocalLauncher(Launcher):
             ", ".join(str(popen.pid) for popen in running),
         )
         for popen in running:
-            _killpg(popen.pid, signal.SIGTERM)
+            killpg(popen.pid, signal.SIGTERM)
         deadline = time.monotonic() + grace
         for popen in running:
             try:
                 popen.wait(timeout=max(0.0, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
-                _killpg(popen.pid, signal.SIGKILL)
+                killpg(popen.pid, signal.SIGKILL)
                 try:
                     popen.wait(timeout=5)
                 except subprocess.TimeoutExpired:

@@ -104,6 +104,28 @@ Delete unused runtimes and unfinished builds; one a job holds is kept
 | `--unused-days N` | `30` | Delete runtimes no job has used for N days (default: 30); 0 deletes every one |
 | `--dry-run` |  | Print what would be deleted and delete nothing |
 
+## `srtctl host`
+
+Show launcher: host jobs on this machine and stop what killed ones left
+
+### `srtctl host status`
+
+Show who holds this machine and the process groups of its host jobs
+
+| Argument | Default | Description |
+| --- | --- | --- |
+| `--json` |  | Print a JSON object |
+
+### `srtctl host cleanup`
+
+Stop the processes killed host jobs left; a running job and unverifiable processes are kept
+
+| Argument | Default | Description |
+| --- | --- | --- |
+| `--job-id ID` |  | Clean up after this job only (default: every killed job) |
+| `--force-timeout SECONDS` | `10.0` | Seconds between SIGTERM and SIGKILL (default: 10) |
+| `--dry-run` |  | Print what would be stopped and signal nothing |
+
 ## `srtctl apply`
 
 Submit job(s) to SLURM

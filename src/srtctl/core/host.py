@@ -31,7 +31,9 @@ the container: those that install into it, and bundled benchmark scripts that wr
 ``/logs`` themselves.
 
 Nothing reserves the machine either, so ``HostLauncher.begin_job`` takes a lease on it and
-refuses to start while something else listens on the job's ports (``core/host_lease.py``).
+refuses to start while something else listens on the job's ports (``core/host_lease.py``). Every
+process group is noted in that lease, so what an orchestrator that was SIGKILLed left running is
+found by the next job and stopped by ``srtctl host cleanup`` (``core/host_processes.py``).
 """
 
 from __future__ import annotations
@@ -60,7 +62,9 @@ from srtctl.core.host_lease import (
     host_lease_holder,
     ports_in_use,
     require_free_ports,
+    require_no_orphans,
 )
+from srtctl.core.host_processes import ProcessRecord, stop_scope
 from srtctl.core.isolation import (
     LOGIN_PATH_ENV,
     SYSTEM_CONFIG_FILES,
@@ -177,7 +181,6 @@ def _own_venv() -> str | None:
 
 # How to reach the user's systemd manager. The scope's process does not get them unless its own environment has them.
 _BUS_VARIABLES = ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
-_SYSTEMCTL_TIMEOUT_SECONDS = 15
 
 
 # systemd-run before version 254 leaves `$x` in a command alone and does not know the option.
@@ -226,46 +229,6 @@ def scope_command(
     return [shutil.which("systemd-run") or "systemd-run", *options, f"--unit={unit}", "--", *announce, *wrapped]
 
 
-def _systemctl(*args: str) -> subprocess.CompletedProcess[str] | None:
-    """``systemctl --user``; None, with a warning, when it cannot be asked."""
-    try:
-        return subprocess.run(
-            ["systemctl", "--user", *args],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=_SYSTEMCTL_TIMEOUT_SECONDS,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        logger.warning("systemctl --user %s failed: %s", " ".join(args), exc)
-        return None
-
-
-def _scope_is_gone(unit: str) -> bool:
-    """Whether ``unit`` has ended; systemd reports one it already collected as inactive too."""
-    shown = _systemctl("show", "--property=ActiveState", "--value", unit)
-    return shown is not None and shown.returncode == 0 and shown.stdout.strip() in ("inactive", "failed")
-
-
-def stop_scope(unit: str) -> None:
-    """End every process of ``unit``, sessions of their own included. One that is already gone is not an error."""
-    # SIGKILL first: `stop` alone would send SIGTERM and wait up to 90 s. The step's own process had its SIGTERM.
-    for action in (["kill", "--signal=KILL"], ["stop"]):
-        result = _systemctl(*action, unit)
-        if result is None or result.returncode == 0:
-            continue
-        if _scope_is_gone(unit):
-            return
-        logger.warning(
-            "systemctl --user %s %s exited %d, so processes of that step may still be running: %s",
-            action[0],
-            unit,
-            result.returncode,
-            result.stderr.strip(),
-        )
-
-
 class _ScopedProcessGroup(_ProcessGroup):
     """A ``_ProcessGroup`` inside a systemd scope, which a descendant cannot leave with ``setsid``.
 
@@ -276,7 +239,7 @@ class _ScopedProcessGroup(_ProcessGroup):
     def __init__(
         self, cmd: list[str], *, scope: tuple[str, ...], unit: str, env: Mapping[str, str], **options: Any
     ) -> None:
-        self._unit = unit
+        self.systemd_unit = unit
         bus = {name: os.environ[name] for name in _BUS_VARIABLES if name in os.environ}
         self._entered, entered = os.pipe()
         try:
@@ -301,10 +264,11 @@ class _ScopedProcessGroup(_ProcessGroup):
 
     def _kill_group(self) -> None:
         super()._kill_group()
+        unit = self.systemd_unit or ""
         if self._entered_scope():
-            stop_scope(self._unit)
+            stop_scope(unit)
         else:
-            logger.warning("systemd did not create the scope %s, so its step did not run", self._unit)
+            logger.warning("systemd did not create the scope %s, so its step did not run", unit)
 
 
 _SHELLS = frozenset({"bash", "sh", "dash", "zsh"})
@@ -429,11 +393,16 @@ class HostLauncher(LocalLauncher):
         return [isolation, f"This machine: {exclusive}"]
 
     def submit(self, script_path: Path) -> str:
-        """Refuse before anything is staged when a job is running here; the job itself takes the lease."""
+        """Refuse before anything is staged when a job, or what a killed one left, is running here.
+
+        The job itself takes the lease.
+        """
         from srtctl.core.config import cluster_host_exclusive
 
-        if cluster_host_exclusive() and (holder := host_lease_holder()) is not None:
-            raise host_busy(holder)
+        if cluster_host_exclusive():
+            if (holder := host_lease_holder()) is not None:
+                raise host_busy(holder)
+            require_no_orphans()
         return super().submit(script_path)
 
     def begin_job(self, claim: JobClaim) -> None:
@@ -729,7 +698,26 @@ class HostLauncher(LocalLauncher):
             if first:
                 logger.info("launcher: host ignores container image %s; commands run on this machine", image)
         cmd, env, cwd = self.host_command(spec)
-        return self._start(cmd, spec, env=env, cwd=cwd)
+        popen = self._start(cmd, spec, env=env, cwd=cwd)
+        self._record(popen, spec)
+        return popen
+
+    def _record(self, popen: subprocess.Popen, spec: LaunchSpec) -> None:
+        """Note the group in the lease until it has ended, so it can be found if this process is killed.
+
+        After the launch, and by its start time as ``ps`` tells it: ``preexec_fn`` is unsafe with threads.
+        """
+        lease = self._lease
+        if lease is None or not isinstance(popen, _ProcessGroup):
+            return
+        record = ProcessRecord.from_process(
+            popen.pid,
+            job_id=self.job_id() or "",
+            step_name=spec.step_name or os.path.basename(spec.command[0]),
+            systemd_unit=popen.systemd_unit,
+        )
+        lease.add_process(record)
+        popen.call_when_ended(lambda: lease.remove_process(record))
 
     def _job_environment(self) -> dict[str, str]:
         # The job script and `uv run` put their own directories in front of PATH and replace

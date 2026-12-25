@@ -541,6 +541,34 @@ srtctl runtime gc --unused-days 7    # delete those no job has used for 7 days (
 
 Every argument: [CLI Reference](cli-reference.md#srtctl-runtime).
 
+### `srtctl host`
+
+The [`launcher: host`](cluster-config.md#launcher-host) jobs on this machine, and what killed ones left running. An orchestrator that is SIGKILLed, by the kernel's out-of-memory killer for one, cannot stop its processes, so an inference server can go on holding GPU or unified memory. The next job is then refused with the killed job's ID and its process groups.
+
+```bash
+srtctl host status                       # who holds the machine, and every tracked process group
+srtctl host status --json                # the same as one JSON object
+srtctl host cleanup --dry-run            # what cleanup would stop; signals nothing
+srtctl host cleanup --job-id host-20261224-101500-123   # after one killed job
+srtctl host cleanup --force-timeout 30   # after every killed job, with 30 s between SIGTERM and SIGKILL (default: 10)
+```
+
+`status` lists each job as `running` or `killed`, and each of its process groups with the step, the group ID, the systemd scope if it has one, and one of these:
+
+| Status | Meaning | `cleanup` of a killed job |
+| --- | --- | --- |
+| `alive` | It runs and is the job's: its systemd scope is active, or the leader of the group started when the job recorded it | SIGTERM, then SIGKILL after `--force-timeout` seconds |
+| `dead` | Nothing of it runs | forgets it |
+| `unverifiable` | A group with that ID runs, but its leader started at another time (the ID was reused), has exited, or its start time is unknown | prints why and does not signal it |
+
+`cleanup` never touches a running job, so it is safe beside jobs started with `--shared-host`. The record of a killed job is deleted once all of its groups are dead. While one is unverifiable the record stays, and `cleanup` prints its path: stop the process yourself if it is the job's, or delete the file if it is not.
+
+The exit code is 1 when something was left: a group that is unverifiable or survived SIGKILL, or a `--job-id` that names a running job. It is 0 otherwise, also when there is nothing to clean up, and for `--dry-run` of a killed job.
+
+`status --json` prints `hostname`, `lease` (`active` or `idle`), `holder` (the job that holds the machine, or null) and `jobs`. Each job has its metadata, `state`, the path of its `record`, and `processes` with `step_name`, `pgid`, `pid`, `start_time_utc`, `systemd_unit`, `created_at`, `state` and `detail`.
+
+Every argument: [CLI Reference](cli-reference.md#srtctl-host).
+
 ### `srtctl status-server`
 
 Run the native status collector. Point `reporting.status.endpoint` in `srtslurm.yaml` or a recipe at it and every `srtctl apply` shows up as a job row with an ordered event feed (`submitted`, `starting`, `workers`, `frontend`, `benchmark`, then `completed` or `failed`, each with its stage and message). Jobs and events persist in one SQLite file and the process prints one line per transition. The endpoints are in [Status API](status-api-spec.md).
@@ -622,7 +650,7 @@ In failure records, values that were not observed are omitted, never `null`.
 | `recipe_invalid` | The recipe is not valid YAML or fails validation, or cannot run under the selected launcher. |
 | `recipe_schema_unsupported` | The recipe declares a schema this srtctl does not load. |
 | `setup_incomplete` | The srtctl installation is missing required binaries. |
-| `preflight_failed` | Pre-submit checks of model, container or telemetry paths failed; or, with `subcode` `HOST_BUSY`, another `launcher: host` job is running on this machine. |
+| `preflight_failed` | Pre-submit checks of model, container or telemetry paths failed; or, with `subcode` `HOST_BUSY`, another `launcher: host` job is running on this machine, or, with `HOST_ORPHANS`, one that was killed left processes running (see [`srtctl host`](#srtctl-host)). |
 | `sbatch_rejected` | `sbatch` refused the job; `subcode` names the Slurm error when recognised. |
 | `submission_failed` | Submission failed for another reason, including `sbatch` exiting 0 without printing a job ID. Slurm may still have queued that job; `cause.message` holds what `sbatch` printed. |
 | `job_preparation_failed` | The job was accepted but preparing its output directory failed. |
