@@ -2441,6 +2441,12 @@ def build_parser() -> argparse.ArgumentParser:
         subparsers.add_parser("runtime", help="List, inspect and delete what runtime: blocks installed on this machine")
     )
 
+    from srtctl.cli.host import add_commands as add_host_commands
+
+    add_host_commands(
+        subparsers.add_parser("host", help="Show launcher: host jobs on this machine and stop what killed ones left")
+    )
+
     def add_override_args(p):
         p.add_argument(
             "--set",
@@ -2842,6 +2848,11 @@ def _run():
         from srtctl.cli.runtime import run as run_runtime
 
         raise SystemExit(run_runtime(args))
+
+    if args.command == "host":
+        from srtctl.cli.host import run as run_host
+
+        raise SystemExit(run_host(args))
 
     if getattr(args, "shared_host", False):
         os.environ[ALLOW_SHARED_ENV] = "1"  # the launcher, the job script and the orchestrator read it

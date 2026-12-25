@@ -193,7 +193,7 @@ runtime:
 
 Cloning a service's [`source`](services.md) is the exception: git gets your real `HOME`, `SSH_AUTH_SOCK` and `GIT_SSH_COMMAND`, so a private repository works as it does in your shell.
 
-The job's scratch directory (`srtctl-<job_id>-*` in the temporary directory, with these private directories and any runtime with `cache: false`) is deleted when the orchestrator exits. An orchestrator that is SIGKILLed, by the kernel's out-of-memory killer for one, cannot delete it, and nothing does later: remove it yourself once no process of that job is left (`rm -rf /tmp/srtctl-<job_id>-*`, after `chmod -R u+w` if a build left read-only directories).
+The job's scratch directory (`srtctl-<job_id>-*` in the temporary directory, with these private directories and any runtime with `cache: false`) is deleted when the orchestrator exits. An orchestrator that is SIGKILLed, by the kernel's out-of-memory killer for one, cannot delete it, and nothing does later: remove it yourself once no process of that job is left ([`srtctl host status`](cli.md#srtctl-host); `rm -rf /tmp/srtctl-<job_id>-*`, after `chmod -R u+w` if a build left read-only directories).
 
 An engine you installed yourself, in a virtualenv or elsewhere outside the system directories, is not found under `strict`. Describe it with `runtime:`, or set `host_isolation: inherit` in `srtslurm.yaml` to give every process the environment and `PATH` of your shell. What `runtime:` installs still comes first on `PATH` then, also in a login shell (`benchmark.type: custom` runs `bash -lc`) whose profile sets `PATH`. A job reads both host settings once, when it starts, so an edit of `srtslurm.yaml` applies to the next one.
 
@@ -204,6 +204,20 @@ This is an environment, not a sandbox: a process can still read any file you can
 A job holds a lock on the machine while it runs (`~/.cache/srtctl/leases/<hostname>.lock`, or under `SRTCTL_LEASE_DIR`), and `srtctl apply` refuses a second `host` job, naming the ID and PID of the running one. The kernel releases the lock when the orchestrator exits, however it exits. Set `host_exclusive: false`, or pass `srtctl apply --shared-host` for one run, when two jobs use different GPUs and ports. Such a job starts beside any other and holds a shared lease: more of them can join it, and a job without the setting is refused until the last one has ended. The lock covers your own `launcher: host` jobs, not other users' and not `launcher: docker` ones.
 
 Before anything starts, the job checks that nothing listens on its public port, its workers' API ports, the port of `benchmark.target_service` and the ports its critical services are probed on. A server left on port 8000 would otherwise answer the health check and be benchmarked in the new one's place. A taken port stops the job with the port and an `lsof` command that finds its owner; this check also applies with `--shared-host`. A taken port among the job's others is logged as a warning. After teardown all of them are checked again, except those that were taken before, and one still in use is reported as a surviving process.
+
+##### After a crash
+
+An orchestrator that ends normally, fails or gets SIGTERM or Ctrl+C stops its processes. One that is SIGKILLed, by you or by the kernel's out-of-memory killer, cannot. The kernel still releases its lock, but its inference servers go on running and can hold tens of GB of GPU or unified memory.
+
+A job therefore notes every process group it starts in a file of its own next to the lock (`<hostname>.jobs/`), with the group's ID, its start time and its systemd scope. It strikes out a group that ended, and deletes the file when it ends. If processes of a killed job are still running, `srtctl apply` and the job itself refuse to start, name the job and the process groups, and print the command that stops them:
+
+```bash
+srtctl host cleanup --job-id host-20261224-101500-123
+```
+
+A job started with `--shared-host` only logs a warning. `srtctl host status` shows what is running, and `srtctl host cleanup --dry-run` what would be stopped; see [`srtctl host`](cli.md#srtctl-host).
+
+The system reuses process IDs, so a process group is stopped only if it can be shown to be the job's: its scope is active, or its leader still runs and started at the recorded time (within 5 seconds). One that cannot is reported and left alone, and does not keep the next job from starting. This happens on a machine without a systemd user manager when a group's leader died before its children, when the system clock was changed since, or when `ps` has no `lstart` column, as BusyBox's. Two things are not recorded and so not found: a process that left its group with `setsid` on such a machine (see [below](#stopping-processes)), and the build commands of `runtime:`.
 
 ##### Stopping processes
 

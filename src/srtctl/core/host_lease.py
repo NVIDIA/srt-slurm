@@ -9,12 +9,19 @@ holds an ``flock`` for the life of the orchestrator process, so the kernel relea
 that process ends; the JSON in the locked file only says who holds it. ``port_in_use`` finds what
 the lease cannot: a server somebody started outside srtctl.
 
-An exclusive job (the default) locks the host's file ``LOCK_EX``. A job that shares the machine
-(``--shared-host``) locks it ``LOCK_SH`` and also holds a locked file of its own in the
-``.shared`` directory beside it. That file names the job to one that is refused because of it, and makes
-the job visible when it started beside an exclusive one and could not get the shared lock.
+An exclusive job (the default) locks the host's file ``LOCK_EX``, and one that shares the machine
+(``--shared-host``) locks it ``LOCK_SH``. Every job also holds a locked file of its own in the
+``.jobs`` directory beside it: a line that describes the job, then one per process group it started
+(``core/host_processes.py``) and one for each that ended. The file of a shared job names it to one that is
+refused because of it, and makes the job visible when it started beside an exclusive one and could not
+get the shared lock.
 
-The lease file lives in the user's cache directory, so it covers one user's jobs.
+A job deletes its file when it releases the lease. One that is unlocked is therefore what a job left that
+was killed, and an exclusive job is refused while process groups in it still run (``require_no_orphans``);
+``srtctl host cleanup`` stops them. A file is only ever locked by the job that created it, so an unlocked one
+stays unlocked.
+
+The lease lives in the user's cache directory, so it covers one user's jobs.
 """
 
 from __future__ import annotations
@@ -25,16 +32,26 @@ import json
 import logging
 import os
 import re
+import shlex
 import socket
 import tempfile
+import threading
 import time
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
-from datetime import datetime, timezone
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from srtctl.contract.failures import FailureCode, SrtFailure
+from srtctl.core.host_processes import (
+    ProcessRecord,
+    ProcessState,
+    ProcessStatus,
+    check_processes,
+    stop_processes,
+    utc_now,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +61,7 @@ ALLOW_SHARED_ENV = "SRTCTL_SHARED_HOST"
 
 HOST_BUSY = "HOST_BUSY"
 HOST_LEASE_UNAVAILABLE = "HOST_LEASE_UNAVAILABLE"
+HOST_ORPHANS = "HOST_ORPHANS"
 PORT_IN_USE = "PORT_IN_USE"
 
 # A probe (``host_lease_holder``) holds the lock for an instant; a job starting then must not be refused.
@@ -62,45 +80,87 @@ def lease_path() -> Path:
     return lease_dir() / f"{name}.lock"
 
 
-def _shared_dir() -> Path:
-    """The files of the jobs that share this host, one locked file per job."""
-    return lease_path().with_suffix(".shared")
+def _jobs_dir() -> Path:
+    """The files of this host's jobs, one locked file per job."""
+    return lease_path().with_suffix(".jobs")
 
 
 class HostLease:
     """The held locks. ``release`` is idempotent; the kernel releases them if the process dies first.
 
-    ``record`` is the descriptor of the file that describes this job, ``record_path`` the file itself when it
-    is this job's own (a shared lease), and ``shared_lock`` the host file's descriptor of such a lease.
+    ``job_file`` is the descriptor of this job's own file and ``path`` that file, ``host_lock`` the descriptor
+    of the host's file. A shared job may have neither.
     """
 
-    def __init__(self, record: int | None, *, record_path: Path | None = None, shared_lock: int | None = None) -> None:
-        self._record = record
-        self._record_path = record_path
-        self._shared_lock = shared_lock
+    def __init__(
+        self,
+        job_file: int | None = None,
+        path: Path | None = None,
+        host_lock: int | None = None,
+        *,
+        exclusive: bool = False,
+    ) -> None:
+        self._job_file = job_file
+        self._path = path
+        self._host_lock = host_lock
+        self._exclusive = exclusive
+        # Reentrant for a signal handler that stops the job's processes on the same thread.
+        self._writing = threading.RLock()
+
+    def add_process(self, record: ProcessRecord) -> None:
+        """Note a process group the job started, for ``srtctl host`` to find if the job is killed."""
+        self._append(record.to_json())
+
+    def remove_process(self, record: ProcessRecord) -> None:
+        """Note that the group has ended. Its ID means nothing from now on."""
+        self._append({_ENDED: record.pgid})
+
+    def _append(self, line: Mapping[str, Any]) -> None:
+        with self._writing:
+            if self._job_file is None:
+                return
+            try:
+                os.write(self._job_file, json.dumps(line).encode() + b"\n")
+            except OSError as exc:
+                logger.warning("Cannot note a process in %s, so a crash would leave it unnoticed: %s", self._path, exc)
 
     def release(self) -> None:
-        record, self._record = self._record, None
-        shared_lock, self._shared_lock = self._shared_lock, None
-        if record is not None:
-            # The host's file is never unlinked: a second job could then lock a new file of the same
-            # name while a third still waits on this one.
-            with suppress(OSError):
-                if self._record_path is not None:
-                    self._record_path.unlink(missing_ok=True)
-                else:
-                    os.ftruncate(record, 0)
-            os.close(record)
-        if shared_lock is not None:
-            os.close(shared_lock)
+        with self._writing:
+            job_file, self._job_file = self._job_file, None
+            host_lock, self._host_lock = self._host_lock, None
+            if job_file is not None:
+                with suppress(OSError):
+                    if self._path is not None:
+                        self._path.unlink(missing_ok=True)
+                os.close(job_file)
+            if host_lock is not None:
+                # The host's file is never unlinked: a second job could then lock a new file of the same
+                # name while a third still waits on this one.
+                if self._exclusive:
+                    with suppress(OSError):
+                        os.ftruncate(host_lock, 0)
+                os.close(host_lock)
+
+
+# The key of the line that says a process group has ended.
+_ENDED = "ended"
+
+
+def _read_lines(fd: int) -> list[dict[str, Any]]:
+    """The JSON objects in an open file, one per line; a line that is damaged is left out."""
+    with open(fd, "rb", closefd=False) as file:
+        file.seek(0)
+        content = file.read()
+    lines = []
+    for line in content.splitlines():
+        with suppress(ValueError):
+            if isinstance(data := json.loads(line), dict):
+                lines.append(data)
+    return lines
 
 
 def _read_holder(fd: int) -> dict[str, Any]:
-    try:
-        holder = json.loads(os.pread(fd, 65536, 0) or b"{}")
-    except ValueError:
-        return {}
-    return holder if isinstance(holder, dict) else {}
+    return next(iter(_read_lines(fd)), {})
 
 
 def _describe(holder: Mapping[str, Any]) -> str:
@@ -122,6 +182,25 @@ def host_busy(holder: Mapping[str, Any]) -> SrtFailure:
         "Two jobs on one machine share its GPUs and ports, so neither result would be valid. Wait for it or stop it, "
         "or pass --shared-host (host_exclusive: false in srtslurm.yaml) if they use different GPUs and ports",
         subcode=HOST_BUSY,
+    )
+
+
+def _cleanup_command(job: HostJob) -> str:
+    return f"srtctl host cleanup --job-id {shlex.quote(job.job_id)}" if job.job_id else "srtctl host cleanup"
+
+
+def _orphaned(jobs: Sequence[tuple[HostJob, Sequence[ProcessStatus]]]) -> SrtFailure:
+    """The failure for a job refused because of what killed jobs left running."""
+    left = "; ".join(
+        f"job {job.job_id} was killed and left {', '.join(status.record.describe() for status in statuses)}"
+        for job, statuses in jobs
+    )
+    commands = " and ".join(dict.fromkeys(f"`{_cleanup_command(job)}`" for job, _ in jobs))
+    return SrtFailure(
+        FailureCode.PREFLIGHT_FAILED,
+        f"processes of an earlier job still run on {socket.gethostname()}: {left}. They can hold GPU memory and ports. "
+        f"Stop them with {commands}; `srtctl host cleanup --dry-run` lists what that would stop",
+        subcode=HOST_ORPHANS,
     )
 
 
@@ -155,23 +234,41 @@ def _try_flock(fd: int, operation: int) -> bool:
 def acquire_host_lease(*, job_id: str, recipe_name: str, gpus: Sequence[int], exclusive: bool = True) -> HostLease:
     """Take this host's lease for a job.
 
-    An ``exclusive`` one raises ``SrtFailure`` naming the job when any other holds a lease. A shared one is
-    never refused, sharing being what the user asked for, but keeps exclusive jobs from starting beside it.
+    An ``exclusive`` one raises ``SrtFailure`` naming the job when any other holds a lease, or was killed and left
+    processes running. A shared one is never refused, sharing being what the user asked for, but keeps exclusive
+    jobs from starting beside it.
     """
     metadata = {
         "job_id": job_id,
         "pid": os.getpid(),
         "hostname": socket.gethostname(),
-        "started_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "started_at": utc_now(),
         "recipe_name": recipe_name,
         "gpus": list(gpus),
     }
-    record = json.dumps(metadata, indent=2).encode()
-    return _acquire_exclusive(record) if exclusive else _acquire_shared(record)
+    return _acquire_exclusive(metadata) if exclusive else _acquire_shared(metadata)
 
 
-def _acquire_exclusive(record: bytes) -> HostLease:
-    """What an earlier holder left in the file means nothing once the lock is free, and is overwritten."""
+def _create_job_file(metadata: Mapping[str, Any], *, exclusive: bool) -> tuple[int, Path]:
+    """This job's own file, locked; it stays locked until the descriptor is closed."""
+    directory = _jobs_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    # Locked and written before it gets the name that a scan looks at.
+    fd, staged = tempfile.mkstemp(dir=directory, prefix=".")
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        os.write(fd, json.dumps({**metadata, "exclusive": exclusive}).encode() + b"\n")
+        path = directory / f"{Path(staged).name.lstrip('.')}.jsonl"
+        os.rename(staged, path)
+    except BaseException:
+        Path(staged).unlink(missing_ok=True)
+        os.close(fd)
+        raise
+    return fd, path
+
+
+def _acquire_exclusive(metadata: Mapping[str, Any]) -> HostLease:
+    """What an earlier holder left in the host's file means nothing once the lock is free, and is overwritten."""
     path = lease_path()
     try:
         fd = _open_host_file()
@@ -184,8 +281,10 @@ def _acquire_exclusive(record: bytes) -> HostLease:
         # start together at least one sees the other.
         if (holder := _first_shared_holder()) is not None:
             raise host_busy(holder)
+        require_no_orphans()
         os.ftruncate(fd, 0)
-        os.pwrite(fd, record, 0)
+        os.pwrite(fd, json.dumps(metadata).encode() + b"\n", 0)
+        job_file, job_path = _create_job_file(metadata, exclusive=True)
     except OSError as exc:  # a filesystem without locks, or a full one
         os.close(fd)
         raise _unavailable(path, exc) from exc
@@ -193,21 +292,14 @@ def _acquire_exclusive(record: bytes) -> HostLease:
         os.close(fd)
         raise
     logger.info("Holding the lease on this host: %s", path)
-    return HostLease(fd)
+    return HostLease(job_file, job_path, fd, exclusive=True)
 
 
-def _acquire_shared(record: bytes) -> HostLease:
-    directory = _shared_dir()
+def _acquire_shared(metadata: Mapping[str, Any]) -> HostLease:
     own: int | None = None
     lock: int | None = None
     try:
-        directory.mkdir(parents=True, exist_ok=True)
-        # Locked and written before it gets the name that a scan looks at.
-        own, staged = tempfile.mkstemp(dir=directory, prefix=".")
-        fcntl.flock(own, fcntl.LOCK_EX)
-        os.pwrite(own, record, 0)
-        path = directory / f"{Path(staged).name.lstrip('.')}.json"
-        os.rename(staged, path)
+        own, path = _create_job_file(metadata, exclusive=False)
         lock = _open_host_file()
         if not _try_flock(lock, fcntl.LOCK_SH):
             logger.warning("Sharing this machine with %s, which was started to have it alone", _holder_of(lock))
@@ -215,13 +307,22 @@ def _acquire_shared(record: bytes) -> HostLease:
             lock = None
     except OSError as exc:
         # The user asked for no exclusivity, so a missing lease is no reason not to run.
-        logger.warning("Cannot record this job in %s, so exclusive jobs will not see it: %s", directory, exc)
+        logger.warning(
+            "Cannot record this job in %s, so exclusive jobs will not see it and `srtctl host cleanup` cannot find "
+            "what it leaves if it is killed: %s",
+            _jobs_dir(),
+            exc,
+        )
         for fd in (own, lock):
             if fd is not None:
                 os.close(fd)
-        return HostLease(None)
+        return HostLease()
     logger.info("Holding a shared lease on this host: %s", path)
-    return HostLease(own, record_path=path, shared_lock=lock)
+    try:
+        require_no_orphans()
+    except SrtFailure as failure:
+        logger.warning("Sharing this machine: %s", failure.message)
+    return HostLease(own, path, lock)
 
 
 def _holder_of(fd: int) -> str:
@@ -237,19 +338,95 @@ def _is_held(fd: int) -> bool:
     return False
 
 
-def _first_shared_holder() -> dict[str, Any] | None:
-    """A running job that shares this host; the files of jobs that were killed are removed on the way."""
-    for path in sorted(_shared_dir().glob("*.json")):
+@dataclass(frozen=True)
+class HostJob:
+    """A job's file. A job that is not ``active`` was killed before it could delete it."""
+
+    path: Path
+    active: bool
+    metadata: Mapping[str, Any]
+    # The process groups it started that it did not see end.
+    processes: tuple[ProcessRecord, ...]
+
+    @property
+    def job_id(self) -> str:
+        return str(self.metadata.get("job_id") or "")
+
+
+def _tracked_processes(lines: Sequence[Mapping[str, Any]]) -> tuple[ProcessRecord, ...]:
+    tracked: dict[int, ProcessRecord] = {}
+    for line in lines:
+        if _ENDED in line:
+            tracked = {pgid: record for pgid, record in tracked.items() if pgid != line[_ENDED]}
+        elif (record := ProcessRecord.from_json(line)) is not None:
+            tracked[record.pgid] = record
+    return tuple(tracked.values())
+
+
+def host_jobs() -> list[HostJob]:
+    """The jobs of this host that run or were killed, oldest first."""
+    jobs = []
+    for path in _jobs_dir().glob("*.jsonl"):
         try:
             fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
         except FileNotFoundError:
             continue  # released since the listing
         try:
-            if _is_held(fd):
-                return _read_holder(fd)
-            path.unlink(missing_ok=True)
+            active = _is_held(fd)
+            if os.fstat(fd).st_nlink == 0:
+                continue  # released since it was opened
+            metadata, *lines = _read_lines(fd) or [{}]
         finally:
             os.close(fd)
+        jobs.append(HostJob(path, active, metadata, _tracked_processes(lines)))
+    return sorted(jobs, key=lambda job: (str(job.metadata.get("started_at") or ""), job.job_id, job.path.name))
+
+
+def require_no_orphans() -> None:
+    """Raise ``SrtFailure`` naming the process groups that killed jobs left running on this host.
+
+    Files of killed jobs that left nothing are removed on the way. A group that cannot be told from an unrelated
+    one is only warned about: it may have nothing to do with srtctl.
+    """
+    orphaned = []
+    for job in host_jobs():
+        if job.active:
+            continue
+        statuses = check_processes(job.processes)
+        if all(status.state is ProcessState.DEAD for status in statuses):
+            job.path.unlink(missing_ok=True)
+        if alive := [status for status in statuses if status.state is ProcessState.ALIVE]:
+            orphaned.append((job, alive))
+        for status in statuses:
+            if status.state is ProcessState.UNVERIFIABLE:
+                logger.warning(
+                    "Job %s was killed, and %s may still be running: %s. See `srtctl host status`",
+                    job.job_id,
+                    status.record.describe(),
+                    status.detail,
+                )
+    if orphaned:
+        raise _orphaned(orphaned)
+
+
+def clean_up_job(job: HostJob, *, grace: float) -> list[ProcessStatus]:
+    """Stop what a killed job left running, and delete its file once nothing in it runs any more.
+
+    Returns what became of each of its process groups. The file stays while a group survived or cannot be verified.
+    """
+    if job.active:
+        raise ValueError(f"job {job.job_id} is running")
+    statuses = stop_processes(job.processes, grace=grace)
+    if all(status.state is ProcessState.DEAD for status in statuses):
+        job.path.unlink(missing_ok=True)
+    return statuses
+
+
+def _first_shared_holder() -> dict[str, Any] | None:
+    """A running job that shares this host. An exclusive one is found by its lock on the host's file."""
+    for job in host_jobs():
+        if job.active and not job.metadata.get("exclusive"):
+            return dict(job.metadata)
     return None
 
 
