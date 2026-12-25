@@ -1074,7 +1074,13 @@ class SweepOrchestrator(
                 # Post-process first: generate rollup, upload logs to S3, eagerly
                 # push logs_url to the status API. Runs before report_completed so
                 # the final PUT can reassert the artifact pointer.
-                self.run_postprocess(exit_code, reporter=reporter, received_signal=registry.received_signal)
+                eval_only = os.environ.get("EVAL_ONLY", "false").lower() == "true"
+                self.run_postprocess(
+                    exit_code,
+                    reporter=reporter,
+                    received_signal=registry.received_signal,
+                    benchmark_requested=not (self.serve_only or eval_only),
+                )
                 cleanup.exit_code = 1 if registry.received_signal else exit_code
             if log_streamer is not None:
                 log_streamer.stop()
