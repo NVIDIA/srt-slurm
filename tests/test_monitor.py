@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
@@ -31,6 +32,17 @@ def test_gather_all_never_calls_subprocess(tmp_path: Path):
     with patch("srtctl.cli.monitor._squeue_jobs", return_value={}), patch("subprocess.run") as mock_run:
         _gather_all(tmp_path, include_all=True, seen_job_ids={"99"})
     mock_run.assert_not_called()
+
+
+def test_gather_all_accepts_array_and_het_job_ids(tmp_path: Path):
+    """squeue lists every job of the user, so one job array must not break the dashboard."""
+    squeue = "\n".join(
+        f"{job_id}|job|PENDING|0:00||batch" for job_id in ("100", "101_3", "102_[4-9%2]", "103+1", "104")
+    )
+    with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, stdout=squeue)):
+        jobs = _gather_all(tmp_path, include_all=False, seen_job_ids=set())
+
+    assert [job["job_id"] for job in jobs] == ["104", "103+1", "102_[4-9%2]", "101_3", "100"]
 
 
 def test_gather_job_info_shows_effective_cpu_allocation_warning(tmp_path: Path):
