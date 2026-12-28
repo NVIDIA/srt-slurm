@@ -134,7 +134,8 @@ def summarize_performance(summary: dict[str, Any]) -> dict[str, Any]:
         # windows are not comparable, so keep the discriminator beside them.
         "qps_window": ("legacy_loadgen" if summary.get("legacy_loadgen_window_duration_ns") else "native"),
     }
-    if "duration_ns" in summary:
+    # The client writes null when it stopped before tracking any sample.
+    if summary.get("duration_ns") is not None:
         result["duration_s"] = summary["duration_ns"] / 1_000_000_000
     if summary.get("finish_reason_counts"):
         # Distinguishes a clean run from one that mostly hit the length cap.

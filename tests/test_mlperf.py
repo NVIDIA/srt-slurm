@@ -309,6 +309,15 @@ class TestParseReportDegradesGracefully:
         assert perf["qps"] == 9.0
         assert "ttft" not in perf
 
+    def test_null_duration_is_not_an_error(self, tmp_path):
+        """The client writes null when it stopped before tracking any sample."""
+        (tmp_path / "result_summary.json").write_text(
+            json.dumps({"duration_ns": None, "state": "interrupted", "complete": False})
+        )
+        perf = parse_report(tmp_path)["metrics"]["performance"]
+        assert perf["state"] == "interrupted"
+        assert "duration_s" not in perf
+
     def test_native_window_is_labelled(self, tmp_path):
         """tps/qps from the native window must not be read as LoadGen's."""
         (tmp_path / "result_summary.json").write_text(
