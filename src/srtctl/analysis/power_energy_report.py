@@ -34,7 +34,8 @@ import re
 import sys
 from abc import ABC, abstractmethod
 from array import array
-from collections.abc import Sequence
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -87,6 +88,10 @@ BENCHMARK_TYPE_SA_BENCH = "sa-bench"
 
 class PowerReportError(RuntimeError):
     """Raised for any condition that would otherwise silently corrupt the report."""
+
+
+class InvalidPowerSampleError(PowerReportError):
+    """A recorded sample row is unusable, so waiting for more samples cannot help."""
 
 
 # ---------------------------------------------------------------------------
@@ -505,6 +510,10 @@ class _Column:
         return _time_sorted(np.array(self.times), np.array(self.values))
 
 
+def _columns() -> defaultdict[str, _Column]:
+    return defaultdict(_Column)
+
+
 def _time_sorted(times: np.ndarray, values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Order a series by time, keeping file order among equal timestamps."""
     if np.any(times[1:] < times[:-1]):
@@ -528,17 +537,17 @@ UtilizationSeries = dict[str, tuple[np.ndarray, np.ndarray]]
 
 
 def _collect_utilization(
-    row: dict[str, str], columns: tuple[str, ...], timestamp: float, store: dict[str, _Column]
+    row: dict[str, str], columns: tuple[str, ...], timestamp: float, store: defaultdict[str, _Column]
 ) -> None:
     """Append populated utilization cells by column name; absent columns and blanks are skipped."""
     for column in columns:
         raw = row.get(column)
         if raw is None or raw == "":
             continue
-        store.setdefault(column, _Column()).append(timestamp, float(raw))
+        store[column].append(timestamp, float(raw))
 
 
-def _utilization_series(raw: dict[K, dict[str, _Column]]) -> dict[K, UtilizationSeries]:
+def _utilization_series(raw: Mapping[K, Mapping[str, _Column]]) -> dict[K, UtilizationSeries]:
     return {key: {name: c.series() for name, c in columns.items()} for key, columns in raw.items() if columns}
 
 
@@ -546,7 +555,7 @@ def _sample_timestamp(row: dict[str, str]) -> float:
     """The row's epoch seconds. NaN has no place in a time-sorted series, so it is refused here."""
     timestamp = float(row["timestamp_unix"])
     if not math.isfinite(timestamp):
-        raise PowerReportError(f"power sample for {row['hostname']} has non-finite timestamp_unix {timestamp}")
+        raise InvalidPowerSampleError(f"power sample for {row['hostname']} has non-finite timestamp_unix {timestamp}")
     return timestamp
 
 
@@ -621,7 +630,7 @@ class CpuSampleAccumulator(SampleAccumulator[CpuSamples]):
         # double-counting. In the wide layout each socket has exactly one sensor.
         self._by_sensor: dict[tuple[str, int], dict[str, dict[float, float]]] = {}
         self._node_totals: dict[str, dict[float, float]] = {}
-        self._utilization: dict[tuple[str, int], dict[str, _Column]] = {}
+        self._utilization: defaultdict[tuple[str, int], defaultdict[str, _Column]] = defaultdict(_columns)
         self._sources: set[str] = set()
 
     def add(self, reader: csv.DictReader) -> None:
@@ -637,7 +646,7 @@ class CpuSampleAccumulator(SampleAccumulator[CpuSamples]):
                 # The wide layout's single sensor needs no selection: ranking one name returns it.
                 sensor = "power_w" if wide else row["sensor"]
                 self._by_sensor.setdefault(key, {}).setdefault(sensor, {})[timestamp] = float(row["power_w"])
-                _collect_utilization(row, CPU_UTILIZATION_COLUMNS, timestamp, self._utilization.setdefault(key, {}))
+                _collect_utilization(row, CPU_UTILIZATION_COLUMNS, timestamp, self._utilization[key])
             # total_power_w is blank whenever an ACPI scrape has no `grace` channel
             # (see contract.CPU_SAMPLES_HEADER); skip rather than crash on float("").
             if row["total_power_w"] != "":
@@ -687,10 +696,10 @@ class GpuSampleAccumulator(SampleAccumulator[GpuSamples]):
 
     def __init__(self, roles: dict[tuple[str, int], set[str]] | None) -> None:
         self._roles = roles
-        self._per_device: dict[tuple[str, int], _Column] = {}
+        self._per_device: defaultdict[tuple[str, int], _Column] = defaultdict(_Column)
         self._node_totals: dict[str, dict[float, float]] = {}
         self._role_totals: dict[str, dict[str, dict[float, float]]] = {}
-        self._utilization: dict[tuple[str, int], dict[str, _Column]] = {}
+        self._utilization: defaultdict[tuple[str, int], defaultdict[str, _Column]] = defaultdict(_columns)
 
     def add(self, reader: csv.DictReader) -> None:
         roles = self._roles
@@ -699,8 +708,8 @@ class GpuSampleAccumulator(SampleAccumulator[GpuSamples]):
             hostname = row["hostname"]
             key = (hostname, int(row["gpu_index"]))
             watts = float(row["power_w"])
-            self._per_device.setdefault(key, _Column()).append(timestamp, watts)
-            _collect_utilization(row, GPU_UTILIZATION_COLUMNS, timestamp, self._utilization.setdefault(key, {}))
+            self._per_device[key].append(timestamp, watts)
+            _collect_utilization(row, GPU_UTILIZATION_COLUMNS, timestamp, self._utilization[key])
             # With a manifest, node and role totals count only the GPUs workers occupy; an idle
             # GPU on an exclusive worker node keeps its per-device series so it stays visible.
             if roles is not None and key not in roles:

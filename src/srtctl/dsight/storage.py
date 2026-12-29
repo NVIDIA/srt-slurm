@@ -154,12 +154,14 @@ class TraceStore:
                 args,
             ).fetchone()
             # A NULL beside a non-null payload is an integer a double could round.
-            inexact = (
-                total > samples
-                and conn.execute(
-                    f"SELECT 1 {window} AND value IS NULL AND json_extract(payload,'$[1]') IS NOT NULL LIMIT 1", args
-                ).fetchone()
-            )
+            inexact = False
+            if total > samples:
+                try:
+                    hidden = f"SELECT 1 {window} AND value IS NULL AND json_extract(payload,'$[1]') IS NOT NULL LIMIT 1"
+                    inexact = conn.execute(hidden, args).fetchone() is not None
+                except sqlite3.OperationalError:
+                    # SQLite before 3.38 may be built without JSON functions.
+                    inexact = True
             if not samples and not inexact:
                 return {"samples": 0, "min": None, "max": None, "mean": None, "last": None}
             # Within this bound a sum of integers is exact and no partial sum can
@@ -167,21 +169,26 @@ class TraceStore:
             # because the index adds equal timestamps in value order, not ordinal.
             # Dividing keeps the bound exact; the product of two floats could round.
             if not inexact and max(abs(low), abs(high)) <= EXACT_INTEGER // samples:
-                # Resolve the ordinal inside the index first: selecting payload
-                # beside a value filter would visit the table for every row.
-                def recorded(ordinal: str, *key: float) -> float:
-                    query = f"SELECT payload FROM points WHERE series=? AND ordinal={ordinal}"
-                    return json.loads(conn.execute(query, (series, *key)).fetchone()[0])[1]
+                # Equal values can be recorded differently (3 and 3.0, 0.0 and -0.0).
+                # Report the first in source order, which timestamps need not follow.
+                # The covering index holds ordinals, so this reads no payloads.
+                first_low, first_high = conn.execute(
+                    f"SELECT min(CASE WHEN value=? THEN ordinal END),min(CASE WHEN value=? THEN ordinal END) {window}",
+                    (low, high, *args),
+                ).fetchone()
 
-                first_equal = f"(SELECT ordinal {window} AND value=? LIMIT 1)"
+                def recorded(ordinal: int) -> float:
+                    query = "SELECT payload FROM points WHERE series=? AND ordinal=?"
+                    return json.loads(conn.execute(query, (series, ordinal)).fetchone()[0])[1]
+
                 return {
                     "samples": samples,
-                    "min": recorded(first_equal, *args, low),
-                    "max": recorded(first_equal, *args, high),
+                    "min": recorded(first_low),
+                    "max": recorded(first_high),
                     "mean": summed / samples,
-                    "last": recorded("?", last),
+                    "last": recorded(last),
                 }
-        # A version 1 store, or values SQL cannot sum exactly. Starting from an
+        # A version 1 store, or values SQL cannot check or sum exactly. Starting from an
         # integer keeps an all-integer sum exact.
         samples = summed = 0
         low = high = last = None

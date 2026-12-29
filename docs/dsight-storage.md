@@ -15,8 +15,11 @@ and timing definitions. `--single-file` retains the embedded HTML and
 `PRAGMA user_version` is **2**. This physical schema version is independent of
 the normalized JSON contract, `srtctl-trace/1`. Version 2 adds `points.value` and
 includes it in `point_window`. Version 1 stores hold the same evidence and remain
-queryable with identical results; metric statistics decode every selected payload,
-so rebuild a large report to get the faster path. DSight releases that predate
+queryable. Both versions return the same counts, `min`, `max` and `last`, and the
+same results for integer series. Floating-point means can differ slightly by
+rounding, because SQL may add values in a different order and compensate for
+rounding error. Version 1 metric statistics decode every selected payload, so
+rebuild a large report to get the faster path. DSight releases that predate
 version 2 reject the new stores. Other versions are rejected; rebuild from
 preserved inputs instead of modifying the cache in place.
 

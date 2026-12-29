@@ -270,6 +270,48 @@ def test_a_merely_not_yet_covered_case_is_not_marked_dead(tmp_path, caplog):
     assert emitter.poll() == (4,)
 
 
+def test_invalid_sample_timestamp_warns_once_and_recovers_when_fixed(tmp_path, caplog):
+    log_dir = _make_sa_bench_log_dir(tmp_path)
+    samples = log_dir / "power" / "samples.csv"
+    valid = samples.read_text()
+    invalid = valid + _gpu_rows(("nan",))
+    samples.write_text(invalid)
+    emitter = IncrementalPowerEmitter(log_dir)
+
+    def poll_warnings():
+        caplog.clear()
+        emitted = emitter.poll()
+        return emitted, [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+
+    with caplog.at_level("WARNING", logger="srtctl.analysis.incremental_power"):
+        emitted, warnings = poll_warnings()
+        assert emitted == ()  # the whole file is refused, as in the final report
+        assert len(warnings) == 1
+        assert "node-a has non-finite timestamp_unix nan" in warnings[0]
+        assert poll_warnings() == ((), [])
+        assert poll_warnings() == ((), [])
+
+        samples.write_text(valid)
+        assert poll_warnings() == ((4,), [])
+        _assert_matches_terminal_report(log_dir)
+
+        # A successful load re-arms the warning for the next pending case.
+        result = log_dir / "sa-bench_isl_128_osl_128" / "results_concurrency_4_gpus_8.json"
+        result.with_name("results_concurrency_8_gpus_8.json").write_text(result.read_text())
+        samples.write_text(invalid)
+        emitted, warnings = poll_warnings()
+        assert emitted == ()
+        assert len(warnings) == 1
+
+
+def test_missing_samples_are_not_reported_as_invalid(tmp_path, caplog):
+    log_dir = _make_sa_bench_log_dir(tmp_path, sample_times=())
+    emitter = IncrementalPowerEmitter(log_dir)
+    with caplog.at_level("WARNING", logger="srtctl.analysis.incremental_power"):
+        assert emitter.poll() == ()
+    assert not caplog.records
+
+
 def test_matches_the_terminal_report_for_the_same_case(tmp_path):
     """The incremental row and the terminal report must agree exactly."""
     from srtctl.analysis.power_energy_report import build_reports, report_to_dict

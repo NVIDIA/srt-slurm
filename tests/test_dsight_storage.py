@@ -7,6 +7,7 @@ import copy
 import gzip
 import hashlib
 import json
+import math
 import sqlite3
 
 import pytest
@@ -281,6 +282,60 @@ def test_sums_beyond_double_precision_follow_source_order(dataset, tmp_path, ver
     assert indexed["items"][0]["mean"] == mean
     # The strict encoder rejects NaN and infinity, and tells 2 from 2.0.
     assert storage.dumps(indexed["items"]) == storage.dumps(TraceDataset(data).query("metrics", points=True)["items"])
+
+
+@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize(
+    ("points", "kind", "sign"),
+    [
+        ([(5.0, 3), (1.0, 3.0)], int, 1.0),
+        ([(5.0, 3.0), (1.0, 3)], float, 1.0),
+        ([(5.0, 0.0), (1.0, -0.0)], float, 1.0),
+        ([(5.0, -0.0), (1.0, 0.0)], float, -1.0),
+    ],
+)
+def test_equal_extremes_report_the_first_recorded_point(dataset, tmp_path, version, points, kind, sign):
+    """Source order decides a tie, even when the later point has the earlier timestamp."""
+    data, _ = dataset
+    points = [[time, value, 0, i] for i, (time, value) in enumerate(points)]
+    data["metrics"] = [{**data["metrics"][0], "id": 0, "temporal": None, "points": points}]
+    path = tmp_path / "ties.sqlite"
+    write_store(data, path)
+    if version == 1:
+        _as_version_1(path)
+    stats = TraceDataset.from_path(path).query("metrics")["items"][0]
+    for key in ("min", "max"):
+        assert type(stats[key]) is kind
+        assert math.copysign(1.0, stats[key]) == sign
+    assert json.dumps(stats) == json.dumps(TraceDataset(data).query("metrics")["items"][0])
+
+
+@pytest.mark.parametrize("values", [[None, 2**64 - 1, 3, None, 2**53 + 1], [None, 5, 2, None], [None, None]])
+def test_metric_statistics_without_sqlite_json_functions(dataset, tmp_path, monkeypatch, values):
+    data, _ = dataset
+    points = [[float(i), value, 0, i] for i, value in enumerate(values)]
+    data["metrics"] = [{**data["metrics"][0], "id": 0, "temporal": None, "points": points}]
+    path = tmp_path / "no-json.sqlite"
+    write_store(data, path)
+    indexed = TraceDataset.from_path(path)
+    connect = indexed.store.connect
+    denied = []
+
+    def deny_json(action, _, function, *__):
+        if action == sqlite3.SQLITE_FUNCTION and function == "json_extract":
+            denied.append(function)
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    def without_json():
+        conn = connect()
+        conn.set_authorizer(deny_json)
+        return conn
+
+    monkeypatch.setattr(indexed.store, "connect", without_json)
+    actual = indexed.query("metrics", points=True)["items"]
+    assert denied
+    assert json.dumps(actual) == json.dumps(TraceDataset(data).query("metrics", points=True)["items"])
 
 
 def test_narrow_point_window_does_not_scan_the_rest_of_the_series(dataset, tmp_path, monkeypatch):

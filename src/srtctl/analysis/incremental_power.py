@@ -43,6 +43,7 @@ from srtctl.analysis.power_energy_report import (
     CpuSamples,
     GpuSampleAccumulator,
     GpuSamples,
+    InvalidPowerSampleError,
     PowerReportError,
     RunPaths,
     SampleAccumulator,
@@ -201,6 +202,9 @@ class IncrementalPowerEmitter:
         self._cpu_tail: SampleTail[CpuSamples] | None = None
         self._gpu_tail: SampleTail[GpuSamples] | None = None
         self._gpu_roles: dict[tuple[str, int], set[str]] | None = None
+        # Last invalid-sample error warned about, so a persistent bad row is
+        # reported once rather than every tick. Cleared when samples load again.
+        self._warned_invalid_sample: str | None = None
 
     @property
     def index_path(self) -> Path:
@@ -227,9 +231,21 @@ class IncrementalPowerEmitter:
 
         try:
             cpu_samples, gpu_samples = self._load_samples(paths)
+        except InvalidPowerSampleError as exc:
+            # The final report refuses the same row, so skipping it here would
+            # publish live results that the final report then contradicts.
+            if str(exc) != self._warned_invalid_sample:
+                self._warned_invalid_sample = str(exc)
+                logger.warning(
+                    "Incremental power: invalid sample data blocks live power reports, "
+                    "and will block the final report unless it is fixed: %s",
+                    exc,
+                )
+            return ()
         except _NOT_READY as exc:
             logger.debug("Incremental power: samples not readable yet: %s", exc)
             return ()
+        self._warned_invalid_sample = None
         newest_sample_unix = _newest_sample_timestamp(cpu_samples, gpu_samples)
 
         emitted: list[int] = []
