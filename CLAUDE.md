@@ -5,27 +5,12 @@ Development guide for working on this codebase.
 ## Quick Reference
 
 ```bash
-# Run lint + tests (recommended)
-make check
-
-# Launch-plan snapshots for every example recipe (regenerate after an intended change)
-make snapshots
-
-# Just lint
-make lint
-
-# Just tests
-make test
-
-# Run single test file
-uv run pytest tests/test_e2e.py -v
-
-# Run single test
+make check          # lint (ruff + ty), schema-docs check, and tests
+make snapshots      # regenerate launch-plan snapshots for example recipes
+make lint           # ruff + ty only
+make test           # pytest only (parallel via -n auto)
 uv run pytest tests/test_e2e.py::TestH100Cluster::test_endpoint_allocation -v
-
-# Auto-fix lint issues
-uv run ruff check --fix src/srtctl/
-uv run ruff format src/srtctl/
+uv run ruff check --fix src/srtctl/ && uv run ruff format src/srtctl/
 ```
 
 ## Per-run Performance Analysis
@@ -73,27 +58,21 @@ chat, agent session, or corporate environment.
 
 ## Code Style
 
-- **Python 3.10+** - use modern syntax (`|` unions, `match` statements)
-- **Ruff** for linting and formatting (config in `pyproject.toml`)
-- **Type hints** everywhere - use `ty` for type checking
-- **Frozen dataclasses** for configs (`@dataclass(frozen=True)`)
-- **Line length**: 120 characters
+- **Python 3.10+** (`|` unions, `match`), **Ruff** (120 chars, `pyproject.toml`), **type hints** everywhere (`ty check`).
 
 ## Python Patterns
 
-Follow these patterns when extending the codebase:
-
-- **Frozen dataclasses for config** - Use `@dataclass(frozen=True)` for all configuration objects. Immutability prevents accidental mutation and makes code easier to reason about.
-- **Abstract base classes with inheritance** - Define shared interfaces with `abc.ABC` (see `Backend` and `Frontend`). Implementations inherit their base, implement required `@abstractmethod` hooks, and reuse optional defaults. Keep configuration fields on concrete frozen dataclasses.
-- **marshmallow_dataclass for validation** - Combine dataclasses with marshmallow schemas for type-safe config loading with validation. Custom fields (e.g., `BackendConfigField`) handle polymorphic deserialization.
-- **Factory classmethods** - Use `@classmethod` named `from_*` for construction (e.g., `RuntimeContext.from_config()`, `SrtConfig.from_yaml()`). Keep `__init__` simple.
-- **TYPE_CHECKING guard** - Import type-only dependencies under `if TYPE_CHECKING:` to avoid circular imports. Use string annotations for forward refs.
-- **Computed properties** - Use `@property` for derived values instead of storing computed state. See `Topology.gpus_per_prefill`, `RuntimeContext.container_log_dir`.
-- **Registry pattern** - Use decorators for extensible registration (`@register_benchmark("sa-bench")`). New implementations just decorate and import.
-- **TypedDict for external data** - Use `TypedDict` for typing dicts from JSON/external sources where you can't control the structure.
-- **Single source of truth** - Create context objects (like `RuntimeContext`) that compute all derived paths/values once at startup rather than recomputing.
-- **testing** - when we make a new significant feature change, we should always add a new test
-- **Unused parameters stay untouched** - A hook that ignores an argument just ignores it. Ruff's unused-argument rules are off, so `del name` lines add nothing but noise.
+- **Frozen dataclasses for config** (`@dataclass(frozen=True)`) for all configuration objects.
+- **Abstract base classes with inheritance** (`abc.ABC`, see `Backend`, `Frontend`): implement required `@abstractmethod` hooks, reuse defaults, keep config fields on frozen dataclasses.
+- **marshmallow_dataclass for validation**: type-safe config loading with custom fields (e.g., `BackendConfigField`) for polymorphic deserialization.
+- **Factory classmethods** named `from_*` (`RuntimeContext.from_config()`, `SrtConfig.from_yaml()`); keep `__init__` simple.
+- **TYPE_CHECKING guard**: import type-only dependencies under `if TYPE_CHECKING:` with string annotations for forward refs.
+- **Computed properties**: use `@property` for derived values (`Topology.gpus_per_prefill`, `RuntimeContext.container_log_dir`).
+- **Registry pattern**: extensible decorator registration (`@register_benchmark("sa-bench")`).
+- **TypedDict for external data**: type JSON/external dicts whose structure you don't control.
+- **Single source of truth**: compute derived paths/values once on context objects (`RuntimeContext`).
+- **Testing**: every significant feature change ships with a test.
+- **Unused parameters stay untouched**: Ruff's unused-argument rules are off, so skip `del name` noise.
 
 ## Design Rules
 
@@ -108,6 +87,8 @@ Read these before adding a feature. Each rule names the existing pattern to reus
 - **Modes are not types.** A new `frontend.type`, `services[].type`, or `engine.type` is for a different process with its own launch, health API, and registration model. A different CLI shape, transport, or discovery mode of the same binary is an override inside the existing class: `trtllm_serve` handles aggregate and disaggregated in one type, `sglang-router` picks http or grpc per mode. A new frontend type is one registered module; the only remaining name checks are for Dynamo- and sglang-router-specific features (request tracing, the gateway's own metrics listener, `slow_down`).
 - **Check upstream before working around it.** When a change encodes an upstream behavior (what a health endpoint returns, which keys a connector reads, what a flag does), read the upstream source at the version the container ships and cite the commit in the PR. Do not add a probe, shim, or port-scan workaround for something upstream already handles.
 - **Reuse the machinery before adding a mechanism.** Services plus `placement` before a bespoke launcher, `roles.<role>.restart` before a wrapper loop, `host_setup` before a setup script that needs the host. The smallest diff that rides existing machinery beats a self-contained new module.
+- **Keep startup, core installs, and wait loops lean.** Heavy or single-feature packages belong in `[project.optional-dependencies]` behind a lazy import (`MissingExtraError`), and `src/srtctl/__init__.py` / `cli/submit.py` stay lazy so `--help`/`--version` never load backends or schemas. Block on `proc.wait(timeout=...)` or a wakeable `threading.Event` instead of polling with `time.sleep()`.
+- **Avoid repeated O(N) work and keep non-critical work off the GPU clock.** Reuse incremental or indexed paths (`yaml_load`/`yaml_dump`, `cached_schema`, `np.searchsorted`, SQL aggregates, `SampleTail`) instead of re-parsing on every call or tick. On the cluster path, batch per-node `srun`/`scancel` calls and keep non-blocking work (fingerprinting, status reporting, CPU-only post-processing) from holding GPU nodes idle.
 - **A user-visible feature ships complete.** A `tests/` case (dry-run for visible config, mock orchestrator for behavior), a `docs/` page or section, an example recipe under `examples/`, and regenerated `docs/schema-reference.md`. In a stacked PR, a test lives in the layer that introduces the behavior it asserts.
 
 ## Where to look
@@ -138,30 +119,8 @@ Several Design Rules are enforced by `tests/test_design_rules.py`. Its baselines
 
 ## Key Concepts
 
-### RuntimeContext
-
-Single source of truth for computed paths. Created once at job start:
-
-```python
-runtime = RuntimeContext.from_config(config, job_id)
-runtime.log_dir          # /path/to/logs/12345_1P_4D_...
-runtime.head_node_ip     # 10.0.0.1
-runtime.container_mounts # List of mount strings
-```
-
-### Endpoint Allocation
-
-Maps logical workers to physical nodes/GPUs:
-
-```python
-endpoints = allocate_endpoints(
-    num_prefill=2, num_decode=4, num_agg=0,
-    gpus_per_prefill=8, gpus_per_decode=4, gpus_per_agg=0,
-    gpus_per_node=8,
-    available_nodes=("node0", "node1", "node2"),
-)
-# Returns List[Endpoint] with node assignments and GPU indices
-```
+- **`RuntimeContext`** (`RuntimeContext.from_config(config, job_id)`): single source of truth for computed paths (`log_dir`, `head_node_ip`, `container_mounts`), built once at job start.
+- **Endpoint allocation** (`allocate_endpoints`): maps logical prefill/decode/agg workers to physical nodes and GPU indices (`list[Endpoint]`); see `docs/architecture.md`.
 
 ## Validating Without a Cluster
 
@@ -201,20 +160,4 @@ Tests are in `tests/`; `make check` runs lint (Ruff and a blocking `ty check`), 
 
 ## Debugging
 
-### Check Generated Commands
-
-`srtctl dry-run` shows the sbatch script, all container mounts (with source labels), environment variables (global and per-mode), and srun options:
-
-```bash
-srtctl dry-run -f config.yaml
-```
-
-### Find Full srun Commands at Runtime
-
-The full srun command (with all mounts, env vars, and flags) is logged at INFO level in the sweep log:
-
-```bash
-tail -f outputs/<job_id>/logs/sweep_<job_id>.log | grep "srun command"
-```
-
-Per-worker env vars and commands are also logged individually (search for `Env:` and `Command:` lines).
+Check generated commands, mounts, env vars, and srun options with `srtctl dry-run -f config.yaml`. At runtime, full srun commands, env vars, and worker commands are logged at INFO level in `outputs/<job_id>/logs/sweep_<job_id>.log` (search for `srun command`, `Env:`, and `Command:`).

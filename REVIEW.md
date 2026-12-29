@@ -12,6 +12,7 @@ Criteria for reviewing a PR to srt-slurm, by a person or an agent. The Design Ru
 - **A dependency fails only on the cluster.** A recipe that names a connector, store, or engine feature without the process it needs (a connector whose server is not running on that role's nodes) must be caught before submit. Prefer implying the service from the setting that needs it (`services/implicit.py`, as the Mooncake master and `gms` are) over a validator that asks the author to declare it.
 - **An example runs something other than what it says.** Users copy examples. Read the example's launch snapshot: a duplicated flag, a role override that bypasses the resolver, or an env var that never reaches the process its comment names is a finding even when the job would still run. Services do not inherit the recipe's top-level `environment:`; a variable a service needs goes in its `env:`.
 - **A generated file was edited by hand**, or `srtctl schema-docs --check`, Ruff, `ty`, or the tests fail.
+- **Avoidable startup, dependency, or polling bloat.** A new eager import in `src/srtctl/__init__.py` or `cli/submit.py`, a feature-only package added to core `[project].dependencies`, a `time.sleep()` poll loop where `proc.wait(timeout=...)` or an `Event` works, or a test that fails under `pytest -n auto` or a different checkout path.
 - **Secrets or internal references.** No literal tokens in config fields (they land in lockfiles and logs), and no internal hostnames, private links, or session references in code, docs, or the PR description.
 
 ## Non-blocking
