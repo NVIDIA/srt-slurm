@@ -8,6 +8,14 @@
 - A frontend: `test_<type>_frontend.py` with `start_process` as the seam.
 - Design Rules: `test_design_rules.py`. Its baselines may only shrink; fix a violation instead of listing it.
 
+## Parallel execution and speed
+
+`make test` and CI run `pytest -n auto` (`pytest-xdist`). Keep tests parallel-safe and fast:
+
+- No fixed ports or shared writable paths outside `tmp_path`, and no assertions sensitive to `tmp_path` length (e.g., Rich console wrapping) or checkout root ordering.
+- Avoid real `time.sleep()` waits where a fake clock, `threading.Event`, or `proc.wait(timeout=...)` exercises the same transition.
+- Structural tests that scan `src/srtctl/` (`test_port_bases.py`, `test_design_rules.py`) parse each source file once per process and cache compact results rather than keeping ASTs in memory.
+
 ## Launch snapshots
 
 `test_launch_snapshots.py` runs every single-job recipe under `examples/` through `run_mock_sweep` and compares each srun call (nodes, env, mounts, preamble, command) to `snapshots/launch/<dir>__<recipe>.txt`. `launch_snapshots.py` normalizes paths and random values so the files are stable. After an intended launch change, run `make snapshots` and commit the diff; reviewers read it as "what now runs on the cluster". A new example gets a snapshot the same way. A recipe that fails under the mock (`# exit_code:` other than 0) usually means a module imports a SLURM or network helper that `src/srtctl/mock.py` does not patch yet.
