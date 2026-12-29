@@ -19,7 +19,7 @@ from typing import Any
 from .importer import Importer
 from .point_buffer import PointBuffers
 from .query import TraceDataset
-from .storage import FILENAME, dumps, write_store
+from .storage import FILENAME, dumps, pack, write_store
 
 
 def _browser_payload(compressed: bytes, data: dict[str, Any] | None = None) -> tuple[bytes, str]:
@@ -43,12 +43,10 @@ def _browser_payload(compressed: bytes, data: dict[str, Any] | None = None) -> t
     for index, (name, samples) in enumerate(sorted(families.items())):
         identifier = f"metricPayload{index}"
         payload_ids[name] = identifier
-        payload = json.dumps(samples, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
-        encoded = base64.b64encode(gzip.compress(payload, compresslevel=6, mtime=0)).decode()
+        encoded = base64.b64encode(pack(dumps(samples).encode())).decode()
         elements.append(f'<script type="application/octet-stream" id="{identifier}">{encoded}</script>')
     core = {**data, "metrics": metadata, "metric_payloads": payload_ids}
-    payload = json.dumps(core, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
-    return gzip.compress(payload, compresslevel=6, mtime=0), "\n".join(elements)
+    return pack(dumps(core).encode()), "\n".join(elements)
 
 
 def render_html(compressed: bytes, *, data: dict[str, Any] | None = None) -> str:
@@ -130,8 +128,8 @@ def write_dashboard(data: dict[str, Any], output: Path, *, single_file: bool = F
             core = data
         else:
             write_store(data, staged / filename)
-            core = write_details(data, staged / "detail")
-        compressed = gzip.compress(dumps(core).encode(), compresslevel=6, mtime=0)
+            core = write_details(data, staged / "detail", staged / filename)
+        compressed = pack(dumps(core).encode())
         if single_file:
             (staged / filename).write_bytes(compressed)
         html = render_html(compressed, data=core)
