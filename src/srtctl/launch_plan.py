@@ -598,6 +598,7 @@ def build_launch_plan(recording: Recording, *, srtctl_version: str) -> dict[str,
 # ---------------------------------------------------------------------------
 
 
+# libyaml escapes supplementary Unicode in literal blocks, changing the plan on disk.
 class _PlanDumper(yaml.SafeDumper):
     """Safe YAML with multi-line strings (scripts) as literal blocks and no anchors (each entry stands alone)."""
 
@@ -605,7 +606,7 @@ class _PlanDumper(yaml.SafeDumper):
         return True
 
 
-def _represent_str(dumper: yaml.SafeDumper, data: str) -> yaml.ScalarNode:
+def _represent_str(dumper: _PlanDumper, data: str) -> yaml.ScalarNode:
     style = "|" if "\n" in data else None
     return dumper.represent_scalar("tag:yaml.org,2002:str", data, style=style)
 

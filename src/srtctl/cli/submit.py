@@ -13,6 +13,8 @@ Usage:
     srtctl dry-run -f sweep.yaml --sweep            # Dry run sweep
 """
 
+from __future__ import annotations
+
 import argparse
 import contextlib
 import json
@@ -24,79 +26,157 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, NoReturn, cast
+from typing import TYPE_CHECKING, Any, NoReturn, cast
 
-import yaml
-from marshmallow import ValidationError
-from rich.console import Console
-from rich.panel import Panel
-from rich.progress import Progress, SpinnerColumn, TextColumn
-from rich.syntax import Syntax
-from rich.table import Table
-from rich.text import Text
-from ruamel.yaml.error import YAMLError as RuamelYAMLError
+from srtctl.cli.arguments import BAKE_DEFAULT_TIME_LIMIT, add_status_server_arguments
 
-from srtctl.backends import SGLangBackend, TileRTBackend, VLLMBackend, VLLMMooncakeKVStoreConfig
-from srtctl.backends.base import WorkerMode
-from srtctl.cli.apply_report import ApplyReport
-from srtctl.contract.failures import FailureCode, InvocationError, SrtFailure, reraise_as
-from srtctl.core.config import (
-    cluster_port_bases,
-    expand_engine_config_defaults,
-    generate_override_configs,
-    get_srtslurm_setting,
-    load_cluster_config,
-    load_config,
-    resolve_config_with_defaults,
-)
-from srtctl.core.fingerprint import (
-    capture_fingerprint,
-    check_against_fingerprint,
-    diff_fingerprints,
-    format_check_results,
-    format_diff,
-)
-from srtctl.core.git_state import (
-    GIT_STATE_FILENAME,
-    git_snapshot_sources_from_extra_mounts,
-    write_git_state_snapshot,
-)
-from srtctl.core.image_bake import (
-    DEFAULT_TIME_LIMIT as BAKE_DEFAULT_TIME_LIMIT,
-)
-from srtctl.core.image_bake import (
-    BakePlan,
-    bake_image,
-    build_vllm_patches,
-    default_configs_dir,
-    default_output_image,
-    read_sa_bench_deps,
-    resolve_setup_script,
-    resolve_vllm_patch,
-)
-from srtctl.core.launcher import get_launcher
-from srtctl.core.lockfile import load_lockfile_fingerprints
-from srtctl.core.log_spool import SYNC_INTERVAL_SECONDS as SPOOL_SYNC_INTERVAL_SECONDS
-from srtctl.core.runtime import Nodes, resolve_local_model_mount, resolve_model_path
-from srtctl.core.schema import SrtConfig, installs_dynamo
-from srtctl.core.status import create_job_record
-from srtctl.core.validation import preflight_config_variants
-from srtctl.frontends.dynamo import router_policy_config_path
-from srtctl.launch_plan import LAUNCH_PLAN_FILENAME, write_launch_plan
-from srtctl.ports import FRONTEND_PUBLIC_PORT, MOONCAKE_MASTER_PORT
-from srtctl.runtime_scripts.dynamo_wheels import arch_from_binary, detect_target_arch
-from srtctl.status_server.server import add_arguments as add_status_server_arguments
-from srtctl.status_server.server import serve as serve_status_server
+if TYPE_CHECKING:
+    from rich.console import Console
 
-console = Console()
+    from srtctl.cli.apply_report import ApplyReport
+    from srtctl.core.git_state import GitSnapshotSource
+    from srtctl.core.launcher import Launcher
+    from srtctl.core.schema import SrtConfig
+    from srtctl.core.validation import PreflightResult
+
 logger = logging.getLogger(__name__)
+console: Console
+_report: ApplyReport | None = None
 
-# Rebound by main() for `apply`; collects accepted submissions and failures.
-_report: ApplyReport = ApplyReport()
-_RECIPE_ERRORS = (ValueError, yaml.YAMLError, RuamelYAMLError, ValidationError)
+
+def __getattr__(name: str) -> Any:
+    if name == "console":
+        return _get_console()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _get_console() -> Console:
+    global console
+    if "console" not in globals():
+        from rich.console import Console
+
+        console = Console()
+    return console
+
+
+def _get_report() -> ApplyReport:
+    global _report
+    if _report is None:
+        from srtctl.cli.apply_report import ApplyReport
+
+        _report = ApplyReport()
+    return _report
+
+
+def _recipe_errors() -> tuple[type[Exception], ...]:
+    from marshmallow import ValidationError
+    from ruamel.yaml.error import YAMLError as RuamelYAMLError
+    from yaml import YAMLError
+
+    return ValueError, YAMLError, RuamelYAMLError, ValidationError
+
+
+# Keep the submission hooks replaceable for mock submissions and library callers.
+def get_srtslurm_setting(key: str, default: Any = None) -> Any:
+    from srtctl.core.config import get_srtslurm_setting as setting
+
+    return setting(key, default)
+
+
+def load_config(path: Path | str) -> SrtConfig:
+    from srtctl.core.config import load_config as load
+
+    return load(path)
+
+
+def load_cluster_config() -> dict[str, Any] | None:
+    from srtctl.core.config import load_cluster_config as load
+
+    return load()
+
+
+def cluster_port_bases() -> dict[str, int]:
+    from srtctl.core.config import cluster_port_bases as bases
+
+    return bases()
+
+
+def generate_override_configs(
+    raw_config: dict[str, Any], selector: str | None = None
+) -> list[tuple[str, dict[str, Any]]]:
+    from srtctl.core.config import generate_override_configs as generate
+
+    return generate(raw_config, selector=selector)
+
+
+def resolve_config_with_defaults(user_config: dict[str, Any], cluster_config: dict[str, Any] | None) -> dict[str, Any]:
+    from srtctl.core.config import resolve_config_with_defaults as resolve
+
+    return resolve(user_config, cluster_config)
+
+
+def write_git_state_snapshot(output_path: Path, sources: Iterable[GitSnapshotSource]) -> bool:
+    from srtctl.core.git_state import write_git_state_snapshot as write
+
+    return write(output_path, sources)
+
+
+def capture_fingerprint(extra_probes: dict[str, Any] | None = None) -> dict[str, Any]:
+    from srtctl.core.fingerprint import capture_fingerprint as capture
+
+    return capture(extra_probes)
+
+
+def load_lockfile_fingerprints(path: Path) -> dict[str, Any] | None:
+    from srtctl.core.lockfile import load_lockfile_fingerprints as load
+
+    return load(path)
+
+
+def get_launcher() -> Launcher:
+    from srtctl.core.launcher import get_launcher as launcher
+
+    return launcher()
+
+
+def preflight_config_variants(raw_config: dict[str, Any], **kwargs: Any) -> list[PreflightResult]:
+    from srtctl.core.validation import preflight_config_variants as preflight
+
+    return preflight(raw_config, **kwargs)
+
+
+def create_job_record(*args: Any, **kwargs: Any) -> bool:
+    from srtctl.core.status import create_job_record as create
+
+    return create(*args, **kwargs)
+
+
+def write_launch_plan(*args: Any, **kwargs: Any) -> Path:
+    from srtctl.launch_plan import write_launch_plan as write
+
+    return write(*args, **kwargs)
+
+
+def default_configs_dir() -> Path:
+    from srtctl.core.image_bake import default_configs_dir as configs_dir
+
+    return configs_dir()
+
+
+def bake_image(*args: Any, **kwargs: Any) -> int:
+    from srtctl.core.image_bake import bake_image as bake
+
+    return bake(*args, **kwargs)
+
+
+def serve_status_server(**kwargs: Any) -> None:
+    from srtctl.status_server.server import serve
+
+    serve(**kwargs)
+
 
 # Rendered --set/--unset overrides for the current invocation; echoed into every
 # submission record so a caller can see exactly what was applied.
@@ -111,7 +191,7 @@ def _record_submission(data: dict) -> None:
         data["applied_overrides"] = list(_active_overrides)
     if _pinned_sources:
         data["pinned_sources"] = list(_pinned_sources)
-    _report.submitted(data)
+    _get_report().submitted(data)
 
 
 def _format_preflight_error(label: str, results: list[Any]) -> str:
@@ -123,6 +203,8 @@ def _format_preflight_error(label: str, results: list[Any]) -> str:
 
 
 def _assert_preflight_passed(raw_config: dict[str, Any], *, label: str) -> None:
+    from srtctl.contract.failures import FailureCode, SrtFailure
+
     results = preflight_config_variants(
         raw_config,
         cluster_config=load_cluster_config(),
@@ -282,6 +364,21 @@ def show_config_details(config: SrtConfig) -> None:
     environment variables (global and backend per-mode) so users can verify their
     config is correct before submitting.
     """
+    from rich.panel import Panel
+    from rich.table import Table
+    from rich.text import Text
+
+    from srtctl.backends import SGLangBackend, TileRTBackend, VLLMBackend, VLLMMooncakeKVStoreConfig
+    from srtctl.backends.base import WorkerMode
+    from srtctl.core.log_spool import SYNC_INTERVAL_SECONDS as SPOOL_SYNC_INTERVAL_SECONDS
+    from srtctl.core.runtime import resolve_local_model_mount, resolve_model_path
+    from srtctl.core.schema import installs_dynamo
+    from srtctl.core.yaml_io import yaml_dump
+    from srtctl.frontends.dynamo import router_policy_config_path
+    from srtctl.ports import MOONCAKE_MASTER_PORT
+
+    console = _get_console()
+
     console.print(f"Launcher: {get_launcher().name}")
     if config.output.spool_dir is None:
         console.print("Step logs: written into the log directory directly", crop=False)
@@ -938,7 +1035,7 @@ def show_config_details(config: SrtConfig) -> None:
         policy_config = config.frontend.router_policy_config
         if isinstance(policy_config, dict):
             details.add_row("frontend", "router_policy_config", f"{router_policy_config_path(policy_config)} (auto)")
-            details.add_row("frontend", "policy (inline)", yaml.safe_dump(policy_config, sort_keys=False).rstrip())
+            details.add_row("frontend", "policy (inline)", yaml_dump(policy_config, sort_keys=False).rstrip())
         elif policy_config is not None:
             details.add_row("frontend", "router_policy_config", router_policy_config_path(policy_config))
 
@@ -1020,6 +1117,8 @@ def _cpu_power_exporter_problem(srtctl_source: Path) -> str | None:
     make setup ARCH= installed, not this submit host, which is routinely a
     different machine; when neither can be read, nothing is claimed.
     """
+    from srtctl.runtime_scripts.dynamo_wheels import arch_from_binary, detect_target_arch
+
     label = "bin/cpu-power-exporter (compute-arch ACPI CPU power exporter)"
     exporter = srtctl_source / "bin" / "cpu-power-exporter"
     if not exporter.is_file():
@@ -1042,6 +1141,10 @@ def validate_setup(srtctl_source: Path, config: SrtConfig | None = None) -> None
     cpu-power-exporter is only required by recipes that configure
     telemetry.cpu_power_exporter; every other recipe submits without it.
     """
+    from srtctl.contract.failures import FailureCode, SrtFailure
+
+    console = _get_console()
+
     missing = []
 
     configs_dir = srtctl_source / "configs"
@@ -1283,6 +1386,9 @@ def render_placement(config: SrtConfig) -> dict[str, Any]:
     same rules the orchestrator applies at job start; they are ``None`` for
     heterogeneous jobs, whose components are addressed differently.
     """
+    from srtctl.core.runtime import Nodes
+    from srtctl.ports import FRONTEND_PUBLIC_PORT
+
     het = config.topology.het_components(
         infra_dedicated=config.infra_dedicated_node,
         cluster_default=get_srtslurm_setting("use_het_jobs", False),
@@ -1322,6 +1428,10 @@ def _write_launch_plan(
     so no failure while recording it (the mock orchestrator may even call sys.exit)
     stops the render; it prints a warning instead.
     """
+    from srtctl.launch_plan import LAUNCH_PLAN_FILENAME
+
+    console = _get_console()
+
     plan_path = render_dir / LAUNCH_PLAN_FILENAME
     # A plan left by an earlier render of this directory would describe another job.
     plan_path.unlink(missing_ok=True)
@@ -1356,6 +1466,13 @@ def _render_to_dir(
     the git-state snapshot of any mounted checkouts. The script path is the last line
     on stdout so a caller can do ``sbatch --parsable "$(srtctl render ...)"``.
     """
+    from srtctl.core.git_state import (
+        GIT_STATE_FILENAME,
+        git_snapshot_sources_from_extra_mounts,
+    )
+
+    console = _get_console()
+
     render_dir.mkdir(parents=True, exist_ok=True)
     staged_recipe = render_dir / "config.yaml"
     if not (staged_recipe.exists() and staged_recipe.samefile(source_config_path)):
@@ -1422,6 +1539,13 @@ def submit_with_orchestrator(
         job_id string on success, the rendered script path when render_dir is set,
         None for dry_run.
     """
+    from srtctl.contract.failures import FailureCode, SrtFailure, reraise_as
+    from srtctl.core.git_state import (
+        GIT_STATE_FILENAME,
+        git_snapshot_sources_from_extra_mounts,
+    )
+
+    console = _get_console()
 
     if config is None:
         config = load_config(config_path)
@@ -1467,6 +1591,9 @@ def submit_with_orchestrator(
         )
 
     if dry_run:
+        from rich.panel import Panel
+        from rich.syntax import Syntax
+
         console.print()
         console.print(
             Panel(
@@ -1528,7 +1655,7 @@ def submit_with_orchestrator(
             keep_script = True
             raise
         job_output_dir = output_base / job_id
-        _report.accepted(job_id, job_name, job_output_dir)
+        _get_report().accepted(job_id, job_name, job_output_dir)
 
         with reraise_as(FailureCode.JOB_PREPARATION_FAILED, OSError):
             job_output_dir.mkdir(parents=True, exist_ok=True)
@@ -1686,22 +1813,25 @@ def submit_single(
     Returns:
         job_id string on success, None for dry_run.
     """
+    from srtctl.contract.failures import FailureCode, reraise_as
+    from srtctl.core.schema import SrtConfig, cached_schema
+    from srtctl.core.yaml_io import yaml_load
+
     if config is None and config_path:
-        with reraise_as(FailureCode.RECIPE_INVALID, *_RECIPE_ERRORS):
+        with reraise_as(FailureCode.RECIPE_INVALID, *_recipe_errors()):
             config = load_config(config_path)
 
     if config is None:
         raise ValueError("Either config_path or config must be provided")
 
-    if runtime_config_text is not None:
-        raw_config = yaml.safe_load(runtime_config_text)
-    elif config_path is not None:
-        with open(config_path) as f:
-            raw_config = yaml.safe_load(f)
-    else:
-        raw_config = SrtConfig.Schema().dump(config)
-
     if enforce_preflight:
+        if runtime_config_text is not None:
+            raw_config = yaml_load(runtime_config_text)
+        elif config_path is not None:
+            with open(config_path) as f:
+                raw_config = yaml_load(f)
+        else:
+            raw_config = cached_schema(SrtConfig).dump(config)
         _assert_preflight_passed(raw_config, label=str(config_path or "<inline-config>"))
 
     # Always use orchestrator mode
@@ -1722,9 +1852,11 @@ def submit_single(
 
 def is_sweep_config(config_path: Path) -> bool:
     """Check if config file is a sweep config by looking for 'sweep' section."""
+    from srtctl.core.yaml_io import yaml_load
+
     try:
         with open(config_path) as f:
-            config = yaml.safe_load(f)
+            config = yaml_load(f)
         return "sweep" in config if config else False
     except Exception:  # noqa: BLE001
         return False
@@ -1749,15 +1881,23 @@ def submit_sweep(
         enforce_preflight: When False, skip the pre-submit model/container/telemetry
             FS checks for every variant (propagated to submit_single).
     """
-    from srtctl.core.sweep import SweepPointError, generate_sweep_configs
+    from rich.panel import Panel
+    from rich.progress import Progress, SpinnerColumn, TextColumn
+    from rich.table import Table
 
-    with reraise_as(FailureCode.RECIPE_INVALID, *_RECIPE_ERRORS):
+    from srtctl.contract.failures import FailureCode, SrtFailure, reraise_as
+    from srtctl.core.sweep import SweepPointError, generate_sweep_configs
+    from srtctl.core.yaml_io import yaml_dump, yaml_load
+
+    console = _get_console()
+
+    with reraise_as(FailureCode.RECIPE_INVALID, *_recipe_errors()):
         with open(config_path) as f:
-            sweep_config = yaml.safe_load(f)
+            sweep_config = yaml_load(f)
         try:
             configs = generate_sweep_configs(sweep_config)
         except SweepPointError as e:
-            with _report.item(parameters=e.params):
+            with _get_report().item(parameters=e.params):
                 raise SrtFailure(FailureCode.RECIPE_INVALID, str(e)) from e
 
     # Display sweep table
@@ -1792,14 +1932,14 @@ def submit_sweep(
         sweep_dir.mkdir(parents=True, exist_ok=True)
 
         with open(sweep_dir / "sweep_config.yaml", "w") as f:
-            yaml.dump(sweep_config, f, default_flow_style=False)
+            f.write(yaml_dump(sweep_config))
 
         for i, (config_dict, _params) in enumerate(configs, 1):
             job_name = config_dict.get("name", f"job_{i}")
             job_dir = sweep_dir / f"job_{i:03d}_{job_name}"
             job_dir.mkdir(exist_ok=True)
             with open(job_dir / "config.yaml", "w") as f:
-                yaml.dump(config_dict, f, default_flow_style=False)
+                f.write(yaml_dump(config_dict))
 
         console.print(f"[dim]📁 Output:[/] {sweep_dir}")
         return
@@ -1820,10 +1960,10 @@ def submit_sweep(
             fd, temp_config_path = tempfile.mkstemp(suffix=".yaml", prefix="srtctl_sweep_", text=True)
             try:
                 with os.fdopen(fd, "w") as f:
-                    yaml.dump(config_dict, f)
+                    f.write(yaml_dump(config_dict))
 
-                with _report.item(parameters=params):
-                    with reraise_as(FailureCode.RECIPE_INVALID, *_RECIPE_ERRORS):
+                with _get_report().item(parameters=params):
+                    with reraise_as(FailureCode.RECIPE_INVALID, *_recipe_errors()):
                         config = load_config(Path(temp_config_path))
                     submit_single(
                         config_path=Path(temp_config_path),
@@ -1878,6 +2018,13 @@ def submit_directory(
             FS checks for every config (propagated to submit_single / submit_sweep /
             submit_override).
     """
+    from rich.table import Table
+    from rich.text import Text
+
+    from srtctl.contract.failures import FailureCode, SrtFailure
+
+    console = _get_console()
+
     yaml_files = find_yaml_files(directory)
 
     if not yaml_files:
@@ -1915,7 +2062,7 @@ def submit_directory(
         console.print(f"[bold]({i}/{len(yaml_files)})[/] Processing: {relative_path}")
 
         try:
-            with _report.item(recipe_path=str(yaml_file)):
+            with _get_report().item(recipe_path=str(yaml_file)):
                 if is_override_config(yaml_file):
                     submit_override(
                         yaml_file,
@@ -1983,6 +2130,8 @@ def parse_config_arg(arg: str) -> tuple[Path, str | None]:
     Returns:
         (config_path, selector) — selector is None when submitting all variants
     """
+    from srtctl.contract.failures import InvocationError
+
     if ":" in arg:
         path_str, selector = arg.rsplit(":", 1)
         if not path_str.strip():
@@ -2006,9 +2155,11 @@ def parse_config_arg(arg: str) -> tuple[Path, str | None]:
 
 def is_override_config(config_path: Path) -> bool:
     """Check if a YAML file uses override format (has a 'base' top-level key)."""
+    from srtctl.core.yaml_io import yaml_load
+
     try:
         with open(config_path) as f:
-            config = yaml.safe_load(f)
+            config = yaml_load(f)
     except Exception:
         logger.debug(f"Failed to parse YAML while checking override format: {config_path}", exc_info=True)
         return False
@@ -2029,6 +2180,8 @@ def materialize_config_path(config_path: Path, overrides: Sequence[Any] = (), *,
     as ``source.sha`` in that same document, so the job builds exactly the
     commit the lockfile names. The source file is never modified.
     """
+    from srtctl.contract.failures import FailureCode, InvocationError, SrtFailure, reraise_as
+
     from_stdin = str(config_path) in {"-", "/dev/stdin"}
     if not from_stdin and not overrides and not pin_sources:
         yield config_path
@@ -2049,7 +2202,7 @@ def materialize_config_path(config_path: Path, overrides: Sequence[Any] = (), *,
     if overrides or pin_sources:
         from srtctl.core.yaml_utils import dump_yaml_with_comments, load_yaml_text_with_comments
 
-        with reraise_as(FailureCode.RECIPE_INVALID, *_RECIPE_ERRORS):
+        with reraise_as(FailureCode.RECIPE_INVALID, *_recipe_errors()):
             document = load_yaml_text_with_comments(payload)
         if overrides:
             from srtctl.core.overrides import apply_overrides_to_recipe
@@ -2116,9 +2269,20 @@ def submit_override(
             submit_sweep).
         serve_only: Keep the inference endpoint running without launching a benchmark.
     """
-    with reraise_as(FailureCode.RECIPE_INVALID, *_RECIPE_ERRORS):
+    from rich.panel import Panel
+
+    from srtctl.contract.failures import FailureCode, InvocationError, reraise_as
+    from srtctl.core.config import (
+        expand_engine_config_defaults,
+    )
+    from srtctl.core.schema import SrtConfig, cached_schema
+    from srtctl.core.yaml_io import yaml_load
+
+    console = _get_console()
+
+    with reraise_as(FailureCode.RECIPE_INVALID, *_recipe_errors()):
         with open(config_path) as f:
-            raw_config = yaml.safe_load(f)
+            raw_config = yaml_load(f)
         override_configs = generate_override_configs(raw_config, selector=selector)
     if render_dir is not None and len(override_configs) != 1:
         raise InvocationError(
@@ -2141,14 +2305,14 @@ def submit_override(
     from srtctl.core.config import resolve_override_yaml
     from srtctl.core.yaml_utils import dump_yaml_with_comments
 
-    with reraise_as(FailureCode.RECIPE_INVALID, *_RECIPE_ERRORS):
+    with reraise_as(FailureCode.RECIPE_INVALID, *_recipe_errors()):
         resolved_variants = resolve_override_yaml(config_path, selector=selector)
     if serve_only and len(resolved_variants) != 1:
         raise InvocationError("--serve-only requires an override selector that resolves to exactly one job")
 
     for i, (suffix, config_cm) in enumerate(resolved_variants, 1):
         variant_label = "base" if suffix == "base" else f"override_{suffix}"
-        with _report.item(variant=variant_label):
+        with _get_report().item(variant=variant_label):
             job_name = config_cm.get("name", "unnamed")
             runtime_config_text = dump_yaml_with_comments(config_cm)
             if runtime_config_text is None:
@@ -2159,14 +2323,12 @@ def submit_override(
 
             logger.info(f"Override variant: {variant_label} -> {job_name}")
 
-            with reraise_as(FailureCode.RECIPE_INVALID, *_RECIPE_ERRORS):
-                resolved_config = resolve_config_with_defaults(
-                    yaml.safe_load(runtime_config_text), load_cluster_config()
-                )
+            with reraise_as(FailureCode.RECIPE_INVALID, *_recipe_errors()):
+                resolved_config = resolve_config_with_defaults(yaml_load(runtime_config_text), load_cluster_config())
                 # Same expansions load_config applies, so the dry-run details and the
                 # sbatch-time config match what the in-job loader will run with.
                 expand_engine_config_defaults(resolved_config)
-                config = SrtConfig.Schema().load(resolved_config)
+                config = cached_schema(SrtConfig).load(resolved_config)
 
             if "sweep" in config_cm:
                 if serve_only:
@@ -2220,8 +2382,11 @@ def resolve_override_cmd(
         selector: Optional variant selector (same syntax as apply -f file:selector).
         stdout: When True, print the resolved YAML to stdout instead of writing files.
     """
+
     from srtctl.core.config import resolve_override_yaml
     from srtctl.core.yaml_utils import dump_yaml_with_comments
+
+    console = _get_console()
 
     variants = resolve_override_yaml(config_path, selector=selector)
 
@@ -2253,6 +2418,17 @@ def _resolve_container_alias(name: str) -> Path:
 
 
 def _run_bake_image(args) -> int:
+    from srtctl.core.image_bake import (
+        BakePlan,
+        build_vllm_patches,
+        default_output_image,
+        read_sa_bench_deps,
+        resolve_setup_script,
+        resolve_vllm_patch,
+    )
+
+    console = _get_console()
+
     source = _resolve_container_alias(args.source_image)
     setup_script: Path | None = None
     configs_dir: Path | None = None
@@ -2316,7 +2492,13 @@ def cache_inputs_cmd(
 
     Returns the exit code of the prewarm step (0 for --dry-run).
     """
+    from rich.panel import Panel
+    from rich.syntax import Syntax
+    from rich.table import Table
+
     from srtctl.benchmarks import get_runner
+
+    console = _get_console()
 
     config = load_config(config_path)
     plan = get_runner(config.benchmark.type).plan_prewarm(
@@ -2351,9 +2533,25 @@ def cache_inputs_cmd(
     return exit_code
 
 
+class _VersionAction(argparse.Action):
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> NoReturn:
+        from srtctl.version import version_info
+
+        print(version_info())
+        parser.exit()
+
+
 class _ArgumentParser(argparse.ArgumentParser):
     def error(self, message: str) -> NoReturn:
-        if _report.active:
+        if _report is not None and _report.active:
+            from srtctl.contract.failures import InvocationError
+
             _report.fail(InvocationError(message))
         super().error(message)
 
@@ -2389,9 +2587,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     # `srtctl --version`: package version (from the git tag), commit, and the protocol versions.
-    from srtctl.version import version_info
-
-    parser.add_argument("--version", action="version", version=str(version_info()))
+    parser.add_argument(
+        "--version",
+        action=_VersionAction,
+        nargs=0,
+        default=argparse.SUPPRESS,
+        help="show program's version number and exit",
+    )
 
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -2758,18 +2960,8 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main():
+def main() -> None:
     """Run the CLI; on every exit path restore the console and reset the report to an inactive one."""
-    global console, _report
-    original_console = console
-    try:
-        _run()
-    finally:
-        console = original_console
-        _report = ApplyReport()
-
-
-def _run():
     # If no args at all, launch interactive mode
     if len(sys.argv) == 1:
         from srtctl.cli.interactive import run_interactive
@@ -2786,48 +2978,47 @@ def _run():
 
         raise SystemExit(run_dashboard(args))
 
+    if args.command == "monitor":
+        from srtctl.cli.monitor import main as _monitor_main
+
+        sys.argv = [sys.argv[0]] + (args.args or [])
+        _monitor_main()
+        return
+
+    if args.command == "status-server":
+        serve_status_server(
+            host=args.host,
+            port=args.port,
+            db_path=args.db,
+            token_env=args.token_env,
+            read_token_env=args.read_token_env,
+            allow_unauthenticated=args.allow_unauthenticated,
+            cors_origins=args.cors_origin,
+        )
+        return
+
+    global console, _report
+    original_console = _get_console()
+    try:
+        _run(parser, args)
+    finally:
+        console = original_console
+        _report = None
+
+
+def _run(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    from rich.console import Console
+
     json_mode = bool(getattr(args, "json_output", False))
     render_dir: Path | None = getattr(args, "render_dir", None)
     mock_mode = bool(getattr(args, "mock_mode", False))
     serve_only = bool(getattr(args, "serve_only", False))
 
-    # Always rebind the module console on each invocation so json-mode prose
-    # goes to stderr and non-json prose returns to stdout. Save the original
-    # so we can restore it on exit — direct library callers of submit_single /
-    # submit_override (tests, etc.) must not see a leaked stderr binding.
     global console
-    _original_console = console
+    original_console = console
     # stdout is the machine-readable channel for --json and for render (whose last
     # line is the script path a caller feeds to sbatch); prose goes to stderr there.
     console = Console(file=sys.stderr) if (json_mode or render_dir is not None) else Console()
-
-    def restore_console() -> None:
-        global console
-        console = _original_console
-
-    global _report
-    _report = ApplyReport(
-        active=args.command == "apply",
-        json_out=sys.stdout if json_mode else None,
-        failures_file=getattr(args, "failures_file", None),
-    )
-
-    from srtctl.core.overrides import parse_overrides
-
-    if serve_only and mock_mode:
-        parser.error("--serve-only cannot be combined with --mock")
-    if serve_only and getattr(args, "sweep", False):
-        parser.error("--serve-only does not support sweeps")
-    try:
-        overrides = parse_overrides(getattr(args, "set_overrides", None), getattr(args, "unset_overrides", None))
-    except ValueError as exc:
-        parser.error(str(exc))
-    global _active_overrides
-    _active_overrides = [override.render() for override in overrides]
-
-    _mock_patch_teardowns: list = []
-    if mock_mode:
-        _mock_patch_teardowns = _install_mock_submit_patches()
 
     if args.command == "bake-image":
         try:
@@ -2835,11 +3026,12 @@ def _run():
         except (ValueError, RuntimeError, FileNotFoundError) as e:
             console.print(f"[bold red]bake-image failed:[/] {e}")
             exit_code = 1
-        restore_console()
         sys.exit(exit_code)
 
     # Handle diff and check commands first (they don't use -f/config)
     if args.command == "diff":
+        from srtctl.core.fingerprint import diff_fingerprints, format_diff
+
         fps_a = load_lockfile_fingerprints(args.path_a)
         fps_b = load_lockfile_fingerprints(args.path_b)
         if fps_a is None or fps_b is None:
@@ -2863,11 +3055,10 @@ def _run():
             diff = diff_fingerprints(fps_a[worker], fps_b[worker])
             console.print(f"\n[bold]{worker}:[/]")
             console.print(format_diff(diff, verbose=args.verbose))
-        restore_console()
         return
 
     if args.command == "check":
-        import json as json_mod
+        from srtctl.core.fingerprint import check_against_fingerprint, format_check_results
 
         fps = load_lockfile_fingerprints(args.path)
         if fps is None:
@@ -2884,7 +3075,7 @@ def _run():
                 console.print(f"\n[bold]{worker}:[/]")
                 if args.json_output:
                     console.print(
-                        json_mod.dumps(
+                        json.dumps(
                             [{"field": r.field, "status": r.status.value, "message": r.message} for r in results],
                             indent=2,
                         )
@@ -2893,7 +3084,6 @@ def _run():
                     console.print(format_check_results(results))
         if not all_results:
             console.print(format_check_results([]))
-        restore_console()
         sys.exit(1 if all_results else 0)
 
     if args.command == "schema-docs":
@@ -2904,15 +3094,12 @@ def _run():
             stale = stale_generated(docs_dir)
             if not stale:
                 console.print(f"[green]✓[/] Generated docs in {docs_dir} are up to date")
-                restore_console()
                 return
             for path in stale:
                 console.print(f"[bold red]✗[/] {path} is stale; run `srtctl schema-docs` and commit the result")
-            restore_console()
             sys.exit(1)
         for path in write_generated(docs_dir):
             console.print(f"[green]✓[/] Wrote {path}")
-        restore_console()
         return
 
     if args.command == "schema":
@@ -2926,7 +3113,6 @@ def _run():
             args.output.parent.mkdir(parents=True, exist_ok=True)
             args.output.write_text(text, encoding="utf-8")
             console.print(f"[green]✓[/] Wrote {args.output}")
-        restore_console()
         return
 
     if args.command == "skill":
@@ -2934,11 +3120,9 @@ def _run():
 
         if args.print_only:
             print(render_skill(args.target))
-            restore_console()
             return
         written = install_skill(args.target, args.root or Path.cwd())
         console.print(f"[green]✓[/] Wrote {written}")
-        restore_console()
         return
 
     if args.command == "migrate":
@@ -2974,29 +3158,34 @@ def _run():
                 console.print(f"[green]✓[/] {target}: schema {result.from_version} -> {result.to_version} ({detail})")
         if failed:
             console.print(f"\n{len(files) - failed} migrated, {failed} not migrated")
-            restore_console()
             sys.exit(1)
-        restore_console()
         return
 
-    if args.command == "monitor":
-        from srtctl.cli.monitor import main as _monitor_main
+    from srtctl.cli.apply_report import ApplyReport
+    from srtctl.contract.failures import InvocationError, SrtFailure
+    from srtctl.core.overrides import parse_overrides
 
-        sys.argv = [sys.argv[0]] + (args.args or [])
-        _monitor_main()
-        return
+    global _report
+    _report = ApplyReport(
+        active=args.command == "apply",
+        json_out=sys.stdout if json_mode else None,
+        failures_file=getattr(args, "failures_file", None),
+    )
 
-    if args.command == "status-server":
-        serve_status_server(
-            host=args.host,
-            port=args.port,
-            db_path=args.db,
-            token_env=args.token_env,
-            read_token_env=args.read_token_env,
-            allow_unauthenticated=args.allow_unauthenticated,
-            cors_origins=args.cors_origin,
-        )
-        return
+    if serve_only and mock_mode:
+        parser.error("--serve-only cannot be combined with --mock")
+    if serve_only and getattr(args, "sweep", False):
+        parser.error("--serve-only does not support sweeps")
+    try:
+        overrides = parse_overrides(getattr(args, "set_overrides", None), getattr(args, "unset_overrides", None))
+    except ValueError as exc:
+        parser.error(str(exc))
+    global _active_overrides
+    _active_overrides = [override.render() for override in overrides]
+
+    _mock_patch_teardowns: list = []
+    if mock_mode:
+        _mock_patch_teardowns = _install_mock_submit_patches()
 
     is_dry_run = args.command == "dry-run"
     tags = [t.strip() for t in (getattr(args, "tags", "") or "").split(",") if t.strip()] or None
@@ -3023,14 +3212,15 @@ def _run():
                     selector=selector,
                     stdout=getattr(args, "stdout", False),
                 )
-                restore_console()
                 return
 
             if args.command == "preflight":
+                from srtctl.core.yaml_io import yaml_load
+
                 if effective_config_path.is_dir():
                     raise ValueError("preflight currently expects a file, not a directory")
                 with open(effective_config_path) as f:
-                    raw_config = yaml.safe_load(f)
+                    raw_config = yaml_load(f)
                 results = preflight_config_variants(
                     raw_config,
                     cluster_config=load_cluster_config(),
@@ -3048,7 +3238,6 @@ def _run():
                             [result for result in results if not result.ok],
                         )
                     )
-                restore_console()
                 return
 
             if args.command == "cache-inputs":
@@ -3067,7 +3256,6 @@ def _run():
                     time_limit=args.time_limit,
                     num_workers=args.num_workers,
                 )
-                restore_console()
                 sys.exit(exit_code)
 
             setup_script = getattr(args, "setup_script", None)
@@ -3153,7 +3341,7 @@ def _run():
         if _report.active:
             console.print(_report.fail(e).human_line(), markup=False, highlight=False, soft_wrap=True)
             sys.exit(_report.exit_code)
-        restore_console()
+        console = original_console
         if isinstance(e, SrtFailure):
             console.print(e.human_line(), markup=False, highlight=False, soft_wrap=True)
         else:
@@ -3167,9 +3355,6 @@ def _run():
 
     _report.finish()
 
-    # Restore the pre-main console binding so direct library callers aren't
-    # affected by this invocation's json-mode rebinding.
-    restore_console()
     if _report.exit_code:
         sys.exit(_report.exit_code)
 

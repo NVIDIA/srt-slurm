@@ -577,6 +577,13 @@ def test_launch_env_and_mounts() -> None:
     assert (bare.origin, dict(bare.env), bare.mounts, bare.image) == ("other", {"A": "1", "GONE": "x"}, (), None)
 
 
+def test_dump_preserves_supplementary_unicode_in_multiline_scripts() -> None:
+    plan = {"script": "echo 🚀\necho done\n"}
+    text = dump_launch_plan(plan)
+    assert text == "script: |\n  echo 🚀\n  echo done\n"
+    assert yaml.safe_load(text) == plan
+
+
 def test_dump_keeps_order_and_writes_scripts_as_blocks() -> None:
     gpus = [0, 1]
     plan = {

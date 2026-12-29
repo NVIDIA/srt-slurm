@@ -32,16 +32,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from srtctl.benchmarks.base import SCRIPTS_DIR
+from srtctl.cli.arguments import BAKE_DEFAULT_TIME_LIMIT as DEFAULT_TIME_LIMIT
 from srtctl.core.config import get_srtslurm_setting
 from srtctl.core.schema import DynamoConfig
 from srtctl.core.slurm import CONTAINER_REMAP_ROOT_EXPORT, get_slurm_job_id, start_srun_process
 from srtctl.core.source import DynamoSourceConfig
 
 MANIFEST_VERSION = 1
-
-# Installing a couple of pip packages and writing a ~7 GB squashfs; the cluster
-# default (hours) would hold a node far longer than this needs.
-DEFAULT_TIME_LIMIT = "0:30:00"
 
 SA_BENCH_DEPS_SCRIPT = SCRIPTS_DIR / "sa-bench" / "deps.sh"
 
