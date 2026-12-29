@@ -63,6 +63,7 @@ version-file = "src/srtctl/_version.py"
 dev = [
     "pytest>=8.0.0",
     "pytest-cov>=4.0",
+    "pytest-xdist>=3.5.0",
     "ruff>=0.8.0",
     # Pinned: ty is pre-1.0 and adds rules in patch releases; bump deliberately.
     "ty==0.0.87",  # Astral's fast type checker (replaces mypy)

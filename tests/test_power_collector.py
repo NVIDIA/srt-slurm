@@ -1413,15 +1413,14 @@ class TestBenchmarkChildReaping:
         return harness, runner
 
     def test_sigterm_unwind_still_reaps_the_child(self, tmp_path):
-        """The signal handler raises SystemExit, so only `finally` can reap."""
+        """The signal handler raises SystemExit while the loop waits on the child, so only `finally` can reap."""
         proc = MagicMock(spec=subprocess.Popen)
         proc.poll.return_value = None
-        proc.wait.return_value = -15
+        proc.wait.side_effect = [SystemExit(1), -15]
         harness, runner = self._benchmark_harness(tmp_path)
 
         with (
             patch("srtctl.cli.mixins.benchmark_stage.start_srun_process", return_value=proc),
-            patch("srtctl.cli.mixins.benchmark_stage.time.sleep", side_effect=SystemExit(1)),
             pytest.raises(SystemExit),
         ):
             harness._run_benchmark_script(runner, tmp_path / "benchmark.out", threading.Event())
@@ -1451,12 +1450,12 @@ class TestBenchmarkChildReaping:
     def test_unreapable_child_on_unwind_stays_false(self, tmp_path):
         proc = MagicMock(spec=subprocess.Popen)
         proc.poll.return_value = None
-        proc.wait.side_effect = subprocess.TimeoutExpired(cmd="bench", timeout=1)
+        expired = subprocess.TimeoutExpired(cmd="bench", timeout=1)
+        proc.wait.side_effect = [SystemExit(1), expired, expired]
         harness, runner = self._benchmark_harness(tmp_path)
 
         with (
             patch("srtctl.cli.mixins.benchmark_stage.start_srun_process", return_value=proc),
-            patch("srtctl.cli.mixins.benchmark_stage.time.sleep", side_effect=SystemExit(1)),
             pytest.raises(SystemExit),
         ):
             harness._run_benchmark_script(runner, tmp_path / "benchmark.out", threading.Event())
@@ -1466,12 +1465,11 @@ class TestBenchmarkChildReaping:
     def test_force_killed_child_on_unwind_does_not_allow_window_mutation(self, tmp_path):
         proc = MagicMock(spec=subprocess.Popen)
         proc.poll.return_value = None
-        proc.wait.side_effect = [subprocess.TimeoutExpired(cmd="bench", timeout=1), -9]
+        proc.wait.side_effect = [SystemExit(1), subprocess.TimeoutExpired(cmd="bench", timeout=1), -9]
         harness, runner = self._benchmark_harness(tmp_path)
 
         with (
             patch("srtctl.cli.mixins.benchmark_stage.start_srun_process", return_value=proc),
-            patch("srtctl.cli.mixins.benchmark_stage.time.sleep", side_effect=SystemExit(1)),
             pytest.raises(SystemExit),
         ):
             harness._run_benchmark_script(runner, tmp_path / "benchmark.out", threading.Event())

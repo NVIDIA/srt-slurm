@@ -17,7 +17,15 @@ from pathlib import Path
 
 import pytest
 
-from tests.launch_snapshots import REPO_ROOT, SNAPSHOT_DIR, example_recipes, render_launch_plan, snapshot_path
+from tests.launch_snapshots import (
+    REPO_ROOT,
+    SNAPSHOT_DIR,
+    _normalize,
+    _render_value,
+    example_recipes,
+    render_launch_plan,
+    snapshot_path,
+)
 
 RECIPES = example_recipes()
 
@@ -99,3 +107,11 @@ def test_no_orphan_snapshots():
     expected = {snapshot_path(r) for r in RECIPES}
     orphans = sorted(p.name for p in SNAPSHOT_DIR.glob("*.txt") if p not in expected)
     assert not orphans, f"Snapshots without a recipe: {orphans}; run `make snapshots`"
+
+
+@pytest.mark.parametrize("root", ["/aaa", "/zzz"])
+def test_mount_order_does_not_depend_on_where_the_checkout_is(root: str) -> None:
+    replacements = {f"{root}/repo": "<repo>", f"{root}/tmp": "<tmp>", f"{root}/tmp/output": "<output>"}
+    mounts = {f"{root}/tmp/output/logs": "/logs", "/path/to/data": "/data", f"{root}/repo/src": "/src"}
+    rendered = _normalize(_render_value(mounts, replacements), replacements)
+    assert rendered == "\n    <repo>/src: /src\n    /path/to/data: /data\n    <output>/logs: /logs"
