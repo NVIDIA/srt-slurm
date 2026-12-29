@@ -7,11 +7,13 @@ Benchmark stage mixin for SweepOrchestrator.
 Handles benchmark execution and profiling.
 """
 
+import contextlib
 import functools
 import json
 import logging
 import re
 import shlex
+import subprocess
 import threading
 import time
 from dataclasses import replace
@@ -697,7 +699,9 @@ class BenchmarkStageMixin:
                     return 1
                 if output_stream is not None:
                     output_stream.poll()
-                time.sleep(1)
+                # Returns once the child exits; the timeout only paces the two checks above.
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=1)
             self.benchmark_child_reaped = True
             self.benchmark_child_allows_window_mutation = True
             if output_stream is not None:

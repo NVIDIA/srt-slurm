@@ -5,8 +5,11 @@ Unit tests for srtctl configuration, allocation, and command generation.
 ## Running Tests
 
 ```bash
-# Run the default suite
-uv run pytest tests/ -v
+# Run the default suite, one worker per CPU (what `make test` and CI do)
+uv run pytest tests/ -n auto
+
+# Run the default suite in one process (for a debugger, or to rule out an ordering problem)
+uv run pytest tests/
 
 # Install and exercise the core wheel in a fresh environment (may need network access)
 uv run pytest -m packaging tests/test_install.py
@@ -18,7 +21,7 @@ uv run pytest tests/test_e2e.py -v
 uv run pytest tests/test_e2e.py::TestH100Cluster::test_endpoint_allocation -v
 
 # With coverage
-uv run pytest tests/ --cov=srtctl
+uv run pytest tests/ -n auto --cov=srtctl
 ```
 
 ## Test Structure

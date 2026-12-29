@@ -12,6 +12,7 @@ the entry gets deleted.
 from __future__ import annotations
 
 import ast
+import functools
 import re
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -181,8 +182,18 @@ RULES = [
 ]
 
 
+@functools.cache
+def _violations_by_rule() -> dict[Rule, set[Site]]:
+    """The sites each rule finds, from one parse of the source for all rules."""
+    found: dict[Rule, set[Site]] = {rule: set() for rule in RULES}
+    for rel, tree in _python_files():
+        for rule in RULES:
+            found[rule].update(rule.check(rel, tree))
+    return found
+
+
 def _violations(rule: Rule) -> set[Site]:
-    return {site for rel, tree in _python_files() for site in rule.check(rel, tree)}
+    return _violations_by_rule()[rule]
 
 
 @pytest.mark.parametrize("rule", RULES, ids=lambda r: r.check.__name__)

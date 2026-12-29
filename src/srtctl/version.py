@@ -14,14 +14,22 @@ from __future__ import annotations
 import contextlib
 import subprocess
 from dataclasses import asdict, dataclass
-from importlib import metadata
 from pathlib import Path
+
+# Keep the protocol constants here so --version needs no schema or runtime imports.
+# Recipes without a top-level schema key are pre-2.0. Only migrate still reads them.
+CURRENT_SCHEMA_VERSION = 2
+SUPPORTED_SCHEMA_VERSIONS: tuple[int, ...] = (CURRENT_SCHEMA_VERSION,)
+LOCKFILE_VERSION = 2
+RECORD_SCHEMA_VERSION = 1
 
 FALLBACK_VERSION = "0.0.0+unknown"
 
 
 def package_version() -> str:
     """Installed ``srtctl`` version, or the hatch-vcs file, or the fallback."""
+    from importlib import metadata
+
     with contextlib.suppress(metadata.PackageNotFoundError):
         return metadata.version("srtctl")
     with contextlib.suppress(ImportError):
@@ -70,10 +78,6 @@ class VersionInfo:
 
 
 def version_info() -> VersionInfo:
-    from srtctl.contract.failures import RECORD_SCHEMA_VERSION
-    from srtctl.core.lockfile import LOCKFILE_VERSION
-    from srtctl.core.schema import SUPPORTED_SCHEMA_VERSIONS
-
     return VersionInfo(
         version=package_version(),
         commit=source_commit(),

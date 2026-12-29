@@ -88,7 +88,7 @@ jobs:
         run: uv sync --dev
 
       - name: Run tests with coverage
-        run: uv run pytest tests/ --cov=srtctl --cov-report=xml --cov-report=term-missing
+        run: uv run pytest tests/ -n auto --cov=srtctl --cov-report=xml --cov-report=term-missing
 
       - name: Test the core install without extras
         run: uv run pytest -m packaging tests/test_install.py

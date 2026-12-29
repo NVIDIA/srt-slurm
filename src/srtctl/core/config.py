@@ -16,6 +16,7 @@ import logging
 import os
 import re
 from collections.abc import Callable, Mapping
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -27,7 +28,8 @@ from srtctl.ports import validate_port_bases
 
 from .lockfile import verify_lock_integrity
 from .roles import ROLE_NAMES
-from .schema import ClusterConfig, SrtConfig
+from .schema import ClusterConfig, SrtConfig, cached_schema
+from .yaml_io import named_yaml_stream, yaml_load
 
 logger = logging.getLogger(__name__)
 
@@ -57,29 +59,33 @@ def find_cluster_config_path() -> Path | None:
     return None
 
 
-def load_cluster_config() -> dict[str, Any] | None:
-    """
-    Load cluster configuration from srtslurm.yaml if it exists.
+@lru_cache(maxsize=8)
+def _validated_cluster_config(path: Path, raw_bytes: bytes) -> dict[str, Any]:
+    """Cache only successful parses and validations of the exact file contents."""
+    raw_config = yaml_load(named_yaml_stream(raw_bytes, str(path)))
+    schema = cached_schema(ClusterConfig)
+    validated = schema.load(raw_config)
+    logger.debug("Loaded cluster config from %s", path)
+    return schema.dump(validated)
 
-    Returns None if file doesn't exist (graceful degradation).
-    """
-    cluster_config_path = find_cluster_config_path()
-    if not cluster_config_path:
+
+def clear_cluster_config_cache() -> None:
+    """Forget all validated copies of srtslurm.yaml."""
+    _validated_cluster_config.cache_clear()
+
+
+def load_cluster_config() -> dict[str, Any] | None:
+    """Return an independent copy of the current cluster settings, if available."""
+    path = find_cluster_config_path()
+    if not path:
         return None
 
     try:
-        with open(cluster_config_path) as f:
-            raw_config = yaml.safe_load(f)
-
-        # Validate with marshmallow schema
-        schema = ClusterConfig.Schema()
-        validated = schema.load(raw_config)
-        logger.debug(f"Loaded cluster config from {cluster_config_path}")
-
-        # Dump back to dict for compatibility
-        return schema.dump(validated)
+        path = path.resolve()
+        # A same-size edit or atomic replacement can preserve the modification time.
+        return copy.deepcopy(_validated_cluster_config(path, path.read_bytes()))
     except Exception as e:  # noqa: BLE001
-        logger.warning(f"Failed to load or validate srtslurm.yaml: {e}")
+        logger.warning("Failed to load or validate %s: %s", path, e)
         return None
 
 
@@ -629,7 +635,7 @@ def resolve_override_yaml(
     # existing expansion logic (zip slicing, wildcard, etc.).
     raw_cm = load_yaml_with_comments(config_path)
     with open(config_path) as f:
-        raw_plain = yaml.safe_load(f)
+        raw_plain = yaml_load(f)
 
     base_cm: Any = raw_cm["base"]
 
@@ -682,7 +688,7 @@ def validate_config_file(path: Path | str) -> list[str]:
 
     try:
         with open(path) as f:
-            raw = yaml.safe_load(f)
+            raw = yaml_load(f)
     except yaml.YAMLError as e:
         return [f"{path}: YAML parse error: {e}"]
 
@@ -699,7 +705,7 @@ def validate_config_file(path: Path | str) -> list[str]:
             return [f"{path}: failed to expand overrides: {e}"]
 
         cluster_config = load_cluster_config()
-        schema = SrtConfig.Schema()
+        schema = cached_schema(SrtConfig)
         for suffix, config_dict in variants:
             try:
                 schema.load(resolve_config_with_defaults(config_dict, cluster_config))
@@ -1032,7 +1038,7 @@ def load_config(path: Path | str) -> SrtConfig:
 
     # Load raw user config
     with open(path) as f:
-        user_config = yaml.safe_load(f)
+        user_config = yaml_load(f)
     if user_config is None:
         raise ValueError(f"Invalid config in {path}: YAML file is empty")
     if not isinstance(user_config, dict):
@@ -1063,7 +1069,7 @@ def load_config(path: Path | str) -> SrtConfig:
 
     # Parse with marshmallow schema to get typed SrtConfig
     try:
-        schema = SrtConfig.Schema()
+        schema = cached_schema(SrtConfig)
         config = schema.load(resolved_config)
         assert isinstance(config, SrtConfig)
         logger.info(f"Loaded config: {config.name}")

@@ -28,23 +28,23 @@ import hashlib
 import logging
 import os
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import yaml
 
 from srtctl.core.fingerprint import load_fingerprint
+from srtctl.core.git_state import head_commit
 from srtctl.core.resource_snapshot import load_resource_snapshot
 from srtctl.core.supervisor import load_worker_restarts
+from srtctl.core.yaml_io import yaml_dump, yaml_load
+from srtctl.version import LOCKFILE_VERSION
 
 if TYPE_CHECKING:
     from srtctl.core.schema import SrtConfig
 
 logger = logging.getLogger(__name__)
-
-# Lockfile format version — bump when the structure changes
-_LOCKFILE_VERSION = 2
-LOCKFILE_VERSION = _LOCKFILE_VERSION  # public alias for srtctl.version
 
 # Comment inserted above the lock section
 _LOCK_COMMENT = """\
@@ -81,6 +81,15 @@ _SLURM_ENV_KEYS = [
 ]
 
 
+@lru_cache(maxsize=1)
+def _job_head(root: Path, job_id: str) -> tuple[Path, str]:
+    """Reuse the first successful lookup but retry transient failures at job end."""
+    head = head_commit(root, timeout=2)
+    if head is None:
+        raise LookupError(f"No HEAD available for {root}")
+    return head
+
+
 def collect_slurm_context() -> dict[str, Any]:
     """Collect SLURM job context from environment variables."""
     ctx: dict[str, Any] = {}
@@ -105,18 +114,13 @@ def collect_slurm_context() -> dict[str, Any]:
         ctx["srtctl_version"] = package_version()
 
     with contextlib.suppress(Exception):
-        import subprocess
-
-        result = subprocess.run(
-            ["git", "rev-parse", "HEAD"],
-            capture_output=True,
-            text=True,
-            timeout=2,
-            cwd=srtctl_root or None,
-            check=False,
-        )
-        if result.returncode == 0:
-            ctx["srtctl_commit"] = result.stdout.strip()
+        root = Path(srtctl_root).resolve() if srtctl_root else Path.cwd()
+        if not root.is_dir():
+            return ctx
+        job_id = ctx.get("job_id")
+        head = _job_head(root, job_id) if job_id else head_commit(root, timeout=2)
+        if head:
+            ctx["srtctl_commit"] = head[1]
 
     return ctx
 
@@ -195,7 +199,7 @@ def build_lock_section(
         resolved["log_dir"] = str(resolved_log_dir)
 
     lock: dict[str, Any] = {
-        "version": _LOCKFILE_VERSION,
+        "version": LOCKFILE_VERSION,
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "slurm": collect_slurm_context(),
         "resolved": resolved,
@@ -243,12 +247,12 @@ def write_lockfile(
             # default and cluster value baked in, so it resubmits, but it loses the
             # recipe's comments. `srtctl apply` always copies the recipe to config.yaml,
             # so only a hand-submitted job lands here.
-            from srtctl.core.schema import SrtConfig
+            from srtctl.core.schema import SrtConfig, cached_schema
 
             logger.warning("%s not found; the lockfile embeds the resolved config instead of the recipe", recipe_path)
-            config_dict = SrtConfig.Schema().dump(config)
+            config_dict = cached_schema(SrtConfig).dump(config)
             config_dict.pop("lock", None)
-            recipe_text = yaml.dump(config_dict, default_flow_style=False, sort_keys=False)
+            recipe_text = yaml_dump(config_dict, sort_keys=False)
 
         # Build the lock section
         fingerprints = collect_worker_fingerprints(log_dir) if log_dir else None
@@ -261,11 +265,10 @@ def write_lockfile(
         )
 
         # Compute integrity hash over the lock content (before adding the hash itself)
-        lock_content_yaml = yaml.dump(lock_data, default_flow_style=False, sort_keys=True)
-        lock_data["integrity"] = hashlib.sha256(lock_content_yaml.encode()).hexdigest()
+        lock_data["integrity"] = _lock_digest(lock_data)
 
         # Append lock section to recipe
-        lock_yaml = yaml.dump({"lock": lock_data}, default_flow_style=False, sort_keys=False)
+        lock_yaml = yaml_dump({"lock": lock_data}, sort_keys=False)
         lockfile_text = recipe_text.rstrip() + "\n" + _LOCK_COMMENT + lock_yaml
 
         lockfile_path = output_dir / "recipe.lock.yaml"
@@ -495,6 +498,12 @@ def _strip_lock_section(yaml_text: str) -> str:
     return "".join(result)
 
 
+def _lock_digest(data: dict[str, Any]) -> str:
+    # The v2 digest covers the Python emitter's exact bytes, including line wrapping.
+    content = yaml.safe_dump(data, default_flow_style=False, sort_keys=True)
+    return hashlib.sha256(content.encode()).hexdigest()
+
+
 def verify_lock_integrity(lock_data: dict[str, Any]) -> bool:
     """Verify that a lock section hasn't been tampered with.
 
@@ -509,10 +518,7 @@ def verify_lock_integrity(lock_data: dict[str, Any]) -> bool:
 
     # Recompute hash without the integrity field
     check_data = {k: v for k, v in lock_data.items() if k != "integrity"}
-    content_yaml = yaml.dump(check_data, default_flow_style=False, sort_keys=True)
-    computed_hash = hashlib.sha256(content_yaml.encode()).hexdigest()
-
-    return computed_hash == stored_hash
+    return _lock_digest(check_data) == stored_hash
 
 
 def load_lockfile_fingerprints(path: Path) -> dict[str, Any] | None:
@@ -546,7 +552,7 @@ def load_lockfile_fingerprints(path: Path) -> dict[str, Any] | None:
 def _load_fingerprints_from_lockfile(path: Path) -> dict[str, Any] | None:
     """Extract per-worker fingerprints from a lockfile YAML."""
     try:
-        data = yaml.safe_load(path.read_text())
+        data = yaml_load(path.read_text())
         if not isinstance(data, dict):
             return None
         # New format: lock.fingerprints
