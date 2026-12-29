@@ -5,9 +5,9 @@ request timing records. It needs no cluster, client export, or telemetry capture
 From the repository root:
 
 ```bash
-uv run srtctl dsight build examples/dsight/sglang \
+uv run --no-dev srtctl dsight build examples/dsight/sglang \
   --output /tmp/dsight-sglang --single-file --no-otel --iteration-timezone UTC
-uv run srtctl dsight query /tmp/dsight-sglang metrics \
+uv run --no-dev srtctl dsight query /tmp/dsight-sglang metrics \
   --name log_sglang_request_queue_duration_ms --points
 ```
 

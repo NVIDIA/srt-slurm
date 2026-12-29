@@ -278,21 +278,43 @@ def test_the_ready_marker_records_the_health_gate(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("env", "venv"),
-    [({"SLURM_JOB_ID": "123"}, ".venv-compute"), ({"SRTCTL_JOB_ID": "docker-1"}, ".venv")],
+    ("env", "venv", "existing", "sync_args"),
+    [
+        ({"SLURM_JOB_ID": "123"}, ".venv-compute", True, []),
+        ({"SRTCTL_JOB_ID": "docker-1"}, ".venv", False, ["--inexact"]),
+        ({"SRTCTL_JOB_ID": "docker-1"}, ".venv", True, ["--inexact"]),
+    ],
 )
-def test_job_script_picks_the_venv_for_the_launcher(recipe: Path, env: dict[str, str], venv: str) -> None:
+def test_job_script_picks_the_venv_for_the_launcher(
+    recipe: Path, tmp_path: Path, env: dict[str, str], venv: str, existing: bool, sync_args: list[str]
+) -> None:
+    interpreter = tmp_path / venv / "bin/python"
+    if existing:
+        interpreter.parent.mkdir(parents=True)
+        interpreter.symlink_to(sys.executable)
     body = submit.generate_minimal_sbatch_script(config=SrtConfig.from_yaml(recipe), config_path=recipe)
-    start = body.index('if [ -n "${SRTCTL_JOB_ID:-}" ]')
+    start = body.index("SWEEP_PYTHON=")
     block = body[start : body.index("\nfi\n", start) + 4]
+    sync = next(line for line in body.splitlines() if line.startswith("flock -x "))
     result = subprocess.run(
-        ["bash", "-c", block + 'echo "$UV_PROJECT_ENVIRONMENT"'],
-        env={"PATH": "/usr/bin:/bin", "SRTCTL_SOURCE": "/src", **env},
+        ["bash", "-c", block + 'flock() { printf "%s\\n" "$UV_PROJECT_ENVIRONMENT" "$@"; }\n' + sync],
+        env={"PATH": "/usr/bin:/bin", "SRTCTL_SOURCE": str(tmp_path), **env},
         capture_output=True,
         text=True,
         check=True,
     )
-    assert result.stdout.strip() == f"/src/{venv}"
+    python = str(interpreter) if existing and venv == ".venv" else "3.12"
+    assert result.stdout.splitlines() == [
+        str(tmp_path / venv),
+        "-x",
+        str(tmp_path / f"{venv}.lock"),
+        "uv",
+        "sync",
+        "--python",
+        python,
+        "--no-dev",
+        *sync_args,
+    ]
 
 
 _STUB_COORDINATOR = """\

@@ -10,14 +10,11 @@ import re
 from collections.abc import Iterator
 from itertools import groupby
 from pathlib import Path
+from types import ModuleType
 from typing import TYPE_CHECKING, Any
 
-import pyarrow as pa
-import pyarrow.compute as pc
-import pyarrow.parquet as pq
-import tomli as tomllib
-from pyarrow import ipc
-
+from srtctl._optional import MissingExtraError
+from srtctl._toml import tomllib
 from srtctl.analysis.metric_catalog import describe_metric
 
 from .engines import MetricDefinition, engine_metrics
@@ -25,6 +22,8 @@ from .point_buffer import PointBuffer
 from .sources import canonical_role
 
 if TYPE_CHECKING:
+    import pyarrow as pa
+
     from .importer import Importer
 
 ENGINE_METRICS = engine_metrics()
@@ -121,7 +120,23 @@ def capture_files(root: Path) -> list[Path]:
     return (final or [p for p in files if p.suffix == ".parquet"]) + [p for p in files if p.suffix == ".arrow"]
 
 
+def arrow_modules() -> tuple[ModuleType, ModuleType]:
+    """Load PyArrow only when a raw capture needs to be read."""
+    try:
+        import pyarrow as pa
+        import pyarrow.compute as pc
+    except ModuleNotFoundError as exc:
+        if exc.name != "pyarrow":
+            raise
+        raise MissingExtraError("Reading Parquet or Arrow metrics with PyArrow", "dsight") from exc
+    return pa, pc
+
+
 def batches(path: Path) -> Iterator[pa.RecordBatch]:
+    pa, _ = arrow_modules()
+    import pyarrow.parquet as pq
+    from pyarrow import ipc
+
     # Some historical captures use the .parquet extension for Arrow IPC files.
     with path.open("rb") as stream:
         magic = stream.read(6)
@@ -185,7 +200,7 @@ def _shape(encoded: str, upper: float | None, cache: dict) -> tuple[str, dict[st
     return name.removesuffix("_bucket") if histogram else name, labels, histogram
 
 
-def _inventory(batch: pa.RecordBatch, families: dict, parsed: dict) -> None:
+def _inventory(batch: pa.RecordBatch, families: dict, parsed: dict, pa: ModuleType, pc: ModuleType) -> None:
     """Catalog full-capture names with Arrow grouping, without expanding every row."""
     if not batch.num_rows:
         return
@@ -255,10 +270,12 @@ def read_metrics(run: Importer) -> list[dict[str, Any]]:
     if run.metrics_path and not root.exists():
         raise ValueError(f"Raw metrics path does not exist: {root}")
     files = capture_files(root)
-    if files and not any(p.name == "final.parquet" for p in files):
-        run.warnings.append(
-            "Raw metrics have no final.parquet; imported available shards/tail, completeness unverified."
-        )
+    if files:
+        pa, pc = arrow_modules()
+        if not any(p.name == "final.parquet" for p in files):
+            run.warnings.append(
+                "Raw metrics have no final.parquet; imported available shards/tail, completeness unverified."
+            )
     series_by_key: dict[tuple, dict[str, Any]] = {}
     families: dict[str, dict[str, Any]] = {}
     parsed: dict[str, tuple[str, dict[str, str], float | None]] = {}
@@ -270,7 +287,7 @@ def read_metrics(run: Importer) -> list[dict[str, Any]]:
             if not required.issubset(batch.schema.names):
                 raise ValueError(f"{path}: raw metrics require {sorted(required)}; UTC alignment cannot be inferred")
             run.audit["metric_rows_scanned"] += batch.num_rows
-            _inventory(batch, families, parsed)
+            _inventory(batch, families, parsed, pa, pc)
             mask = pc.call_function(
                 "and",
                 [

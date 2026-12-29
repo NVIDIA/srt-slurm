@@ -2964,9 +2964,9 @@ def main() -> None:
     """Run the CLI; on every exit path restore the console and reset the report to an inactive one."""
     # If no args at all, launch interactive mode
     if len(sys.argv) == 1:
-        from srtctl.cli.interactive import run_interactive
+        from srtctl._optional import interactive
 
-        sys.exit(run_interactive())
+        return interactive()
 
     setup_logging()
 

@@ -80,7 +80,7 @@ See [CLAUDE.md](CLAUDE.md) for development environment setup and coding conventi
 
 ```bash
 # Install in editable mode with dev dependencies
-uv pip install -e ".[dev]"
+uv sync --dev
 
 # Run lint + tests
 make check

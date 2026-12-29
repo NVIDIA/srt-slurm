@@ -117,7 +117,8 @@ def render_cli_reference(parser: argparse.ArgumentParser | None = None) -> str:
         (
             "Every `srtctl` subcommand and argument, generated from the parser itself. "
             "Workflows, examples, and what each command does are in the [CLI Guide](cli.md). "
-            "Running `srtctl` with no arguments starts the interactive mode."
+            "With the [interactive extra](installation.md#optional-features), "
+            "`srtctl-i` and `srtctl` with no arguments open the interactive menu."
         ),
         "",
         "```text",

@@ -10,10 +10,10 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
-import tomli
 import yaml
 from marshmallow import ValidationError
 
+from srtctl._toml import tomllib
 from srtctl.backends.tilert import TileRTBackend
 from srtctl.benchmarks.sa_bench import SABenchRunner
 from srtctl.cli.do_sweep import SweepOrchestrator
@@ -221,7 +221,7 @@ def test_multi_node_decode_launches_every_node_and_routes_the_first(tmp_path: Pa
     assert decode_specs == [f"10.0.0.11:{decodes[0].nixl_port}:{decodes[0].http_port}"]
     assert f"http://10.0.0.12:{decodes[1].http_port}/health" not in health
     with patch("srtctl.core.telemetry.get_hostname_ip", side_effect=lambda node, _: hosts[node]):
-        tachometer_config = tomli.loads(orchestrator.tachometer_config_text())
+        tachometer_config = tomllib.loads(orchestrator.tachometer_config_text())
     decode_targets = {
         endpoint["name"]: endpoint["url"]
         for endpoint in tachometer_config["endpoints"]

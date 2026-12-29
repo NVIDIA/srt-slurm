@@ -28,20 +28,24 @@ been preserved. Use a Bash shell with `uv` on `PATH`, Python 3.10 or newer, and
 a writable srt-slurm checkout that includes DSight. The run directory must be
 readable and the report's parent directory writable from that node.
 
+The build commands include `--extra dsight` so PyArrow can read Parquet and Arrow
+captures, including files discovered under `tachometer/local`. Omit it when no
+raw captures are present. Queries of existing reports use only the core install.
+
 Replace the quoted placeholders with your paths. Absolute paths work from any
 checkout; relative paths resolve from your current working directory.
 
 ```bash
 cd "<path_to_srt_slurm_checkout>"
-uv run --no-dev srtctl dsight build "<path_to_run_directory>" \
+uv run --no-dev --extra dsight srtctl dsight build "<path_to_run_directory>" \
   --output "<path_to_report_directory>"
 
 # Skip OTel processing, even when trace files exist:
-uv run --no-dev srtctl dsight build "<path_to_run_directory>" \
+uv run --no-dev --extra dsight srtctl dsight build "<path_to_run_directory>" \
   --output "<path_to_report_directory>" --no-otel
 
 # Optional existing profiles and a known timezone for iteration/batch logs:
-uv run --no-dev srtctl dsight build "<path_to_run_directory>" \
+uv run --no-dev --extra dsight srtctl dsight build "<path_to_run_directory>" \
   --output "<path_to_report_directory>" \
   --nsys-sqlite "<path_to_nsys_sqlite_exports>" \
   --iteration-timezone "<iteration_log_timezone>"
@@ -372,7 +376,7 @@ rows = trace.query("requests", start=29, end=34, min_ttft_ms=1000, limit=20)
 detail = trace.query("lifecycle", request_id=rows["items"][0]["id"])
 ```
 
-`srtctl-mcp` exposes the read-only **`query_trace`** tool with the same filters
+`srtctl-mcp` (with the [MCP extra](installation.md#optional-features)) exposes the read-only **`query_trace`** tool with the same filters
 and pagination. Its dataset path is local to the MCP server. It never builds
 a dashboard or starts a job. The browser uses the same normalized lifecycle
 model and controls the visible selection:

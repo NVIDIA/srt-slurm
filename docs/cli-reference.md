@@ -2,7 +2,7 @@
 
 <!-- GENERATED FILE. Do not edit by hand. Rendered from the argparse parser in src/srtctl/cli/submit.py by `srtctl schema-docs`; CI fails when this file is stale. -->
 
-Every `srtctl` subcommand and argument, generated from the parser itself. Workflows, examples, and what each command does are in the [CLI Guide](cli.md). Running `srtctl` with no arguments starts the interactive mode.
+Every `srtctl` subcommand and argument, generated from the parser itself. Workflows, examples, and what each command does are in the [CLI Guide](cli.md). With the [interactive extra](installation.md#optional-features), `srtctl-i` and `srtctl` with no arguments open the interactive menu.
 
 ```text
 Examples:

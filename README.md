@@ -15,23 +15,23 @@ uv sync --no-dev
 # compute nodes' architecture and writes srtslurm.yaml (account, partition, GPUs per node)
 make setup ARCH=aarch64  # or ARCH=x86_64
 
-uv run srtctl dry-run -f examples/sglang/dynamo-agg.yaml   # render without submitting
-uv run srtctl apply   -f examples/sglang/dynamo-agg.yaml   # submit
+uv run --no-dev srtctl dry-run -f examples/sglang/dynamo-agg.yaml   # render without submitting
+uv run --no-dev srtctl apply   -f examples/sglang/dynamo-agg.yaml   # submit
 ```
 
-[Installation](docs/installation.md) covers cluster-specific setup; [examples/](examples/README.md) has runnable recipes, one per frontend and topology.
+[Installation](docs/installation.md) covers cluster setup and [optional features](docs/installation.md#optional-features). [examples/](examples/README.md) has runnable recipes, one per frontend and topology.
 
 ## Let an agent drive it
 
 srtctl ships a skill that teaches Claude Code, Codex or Cursor how to set up a checkout, write `srtslurm.yaml`, author and validate recipes, submit them, and read the results. Install it into the checkout and hand the agent the checkout:
 
 ```bash
-uv run srtctl skill --target claude    # .claude/skills/srtctl/SKILL.md
-uv run srtctl skill --target codex     # .codex/skills/srtctl/SKILL.md
-uv run srtctl skill --target cursor    # .cursor/rules/srtctl.mdc
+uv run --no-dev srtctl skill --target claude    # .claude/skills/srtctl/SKILL.md
+uv run --no-dev srtctl skill --target codex     # .codex/skills/srtctl/SKILL.md
+uv run --no-dev srtctl skill --target cursor    # .cursor/rules/srtctl.mdc
 ```
 
-The `srtctl-mcp` server, the recipe JSON Schema for editors, and `llms.txt` are described in the [documentation home](docs/README.md#for-agents-and-editors).
+The optional `srtctl-mcp` server, the recipe JSON Schema for editors, and `llms.txt` are described in the [documentation home](docs/README.md#for-agents-and-editors).
 
 ## Where things are documented
 
