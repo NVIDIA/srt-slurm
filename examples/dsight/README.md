@@ -3,12 +3,12 @@
 From a checkout with DSight installed:
 
 ```bash
-uv run srtctl dsight build /path/to/run --output /path/to/report \
+uv run --no-dev --extra dsight srtctl dsight build /path/to/run --output /path/to/report \
   --nsys-sqlite /path/to/exported-profiles
 
 # Exact local evidence without opening the complete dataset in a browser:
-uv run srtctl dsight query /path/to/report profiles
-uv run srtctl dsight query /path/to/report nsys \
+uv run --no-dev srtctl dsight query /path/to/report profiles
+uv run --no-dev srtctl dsight query /path/to/report nsys \
   --profile 0 --from 10 --to 11 --limit 100
 
 # Serve the complete generated directory on your own machine:

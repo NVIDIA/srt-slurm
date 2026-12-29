@@ -59,10 +59,10 @@ explicit legacy JSON/gzip paths still work. Opening SQLite reads the catalog,
 without loading the event, sample or point tables into Python lists.
 
 ```bash
-uv run srtctl dsight query ./report summary
-uv run srtctl dsight query ./report profiles --worker decode-0
-uv run srtctl dsight query ./report nsys --profile 3 --from 600 --to 601 --limit 100
-uv run srtctl dsight query ./report/trace-data.sqlite metrics \
+uv run --no-dev srtctl dsight query ./report summary
+uv run --no-dev srtctl dsight query ./report profiles --worker decode-0
+uv run --no-dev srtctl dsight query ./report nsys --profile 3 --from 600 --to 601 --limit 100
+uv run --no-dev srtctl dsight query ./report/trace-data.sqlite metrics \
   --name "<recorded_metric_name>" --from 600 --to 601 --points
 ```
 
