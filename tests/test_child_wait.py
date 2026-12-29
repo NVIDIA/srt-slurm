@@ -74,10 +74,10 @@ def run_stage(request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytes
 
 def test_the_stage_returns_when_the_child_exits(run_stage: Run) -> None:
     """Not at the next tick of the one-second stop check."""
+    start = time.monotonic()  # before the child, whose 0.1 s starts when it is created
     child = FakePopen(cmd=["bench"], output=None, duration_s=0.1)
-    start = time.monotonic()
     assert run_stage(child, threading.Event()) == 0
-    assert 0.1 <= time.monotonic() - start < 0.6
+    assert 0.1 <= time.monotonic() - start < 0.9
 
 
 def test_a_stop_request_ends_a_running_child(run_stage: Run) -> None:

@@ -118,7 +118,7 @@ def _base_constant(kind: PortKind) -> str:
 def _files_by_name() -> dict[str, list[str]]:
     """Every name read or attribute used in the source files other than ports.py -> the files that use it.
 
-    One pass over the source for all kinds. It keeps the names, not the syntax trees (about 70 MB).
+    One pass over the source for all kinds. Caches only the names, not the syntax trees, to keep memory low.
     """
     source = Path(ports.__file__).parent
     files: defaultdict[str, list[str]] = defaultdict(list)

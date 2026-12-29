@@ -1365,7 +1365,7 @@ class TestDryRunServices:
     def test_decode_dram_egm_store_and_hicache_client_config(self, capsys, monkeypatch):
         """An EGM store on the decode nodes, and the HiCache client config the prefill role reads."""
         # Wide enough that rich keeps the service command and the env path on one line each.
-        monkeypatch.setenv("COLUMNS", "250")
+        monkeypatch.setattr(submit, "console", Console(width=250))
         mooncake = {"disaggregation-transfer-backend": "mooncake"}
         config = _make_config(
             {

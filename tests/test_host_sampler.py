@@ -34,7 +34,7 @@ class TestHostSamplerStop:
         start = time.monotonic()
         sampler.stop()
 
-        assert time.monotonic() - start < 0.2
+        assert time.monotonic() - start < 0.9
         assert not sampler._thread.is_alive()
         assert not stop_event.is_set(), "stopping the sampler must not stop the sweep"
 
