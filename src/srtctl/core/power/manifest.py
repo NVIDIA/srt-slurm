@@ -11,10 +11,10 @@ from typing import Any
 from srtctl import __version__ as PRODUCER_VERSION
 from srtctl.core.power.contract import (
     CLOCK_SOURCE,
+    MANIFEST_SCHEMA_VERSION,
     POWER_UNIT,
     PRODUCER,
     SAMPLES_SCHEMA_VERSION,
-    SCHEMA_VERSION,
     dedupe,
 )
 from srtctl.core.power.identity import WorkerIdentityProof
@@ -81,6 +81,7 @@ class WindowValidation:
     power_coverage_valid: bool
     reason_codes: tuple[str, ...] = ()
     per_device_max_sample_gap_seconds: dict[str, float] = field(default_factory=dict)
+    per_device_missing_interval_fraction: dict[str, float] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -90,6 +91,7 @@ class WindowValidation:
             "power_coverage_valid": self.power_coverage_valid,
             "reason_codes": list(self.reason_codes),
             "per_device_max_sample_gap_seconds": dict(self.per_device_max_sample_gap_seconds),
+            "per_device_missing_interval_fraction": dict(self.per_device_missing_interval_fraction),
         }
 
 
@@ -149,7 +151,7 @@ class PowerManifest:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "schema_version": SCHEMA_VERSION,
+            "schema_version": MANIFEST_SCHEMA_VERSION,
             "producer": PRODUCER,
             "producer_version": PRODUCER_VERSION,
             "producer_git_commit": self.producer_git_commit,

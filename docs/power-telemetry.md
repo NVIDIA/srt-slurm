@@ -358,6 +358,17 @@ seconds. For example, sampling every 2 seconds with a recorded 1-second cadence
 fails. A manifest without a finite positive `sample_interval_seconds` fails this
 rule too, alongside the manifest field check.
 
+In manifest version 2, each `window_validations` entry records
+`per_device_missing_interval_fraction` alongside `per_device_max_sample_gap_seconds`.
+Look up `<hostname>/<gpu_uuid>` to see the fraction for a passing or failing
+device. For example, `0.06` means six missing intervals out of a hundred.
+Extra samples and spans shorter than one cadence give `0.0`. A device without
+a usable bracket, a stable UUID or a valid cadence has no fraction.
+
+Use the updated validator for version 2 manifests. It recomputes the fractions
+and also accepts version 1 audits without the map. Older validators require
+the exact version 1 audit fields. Measurement-window files remain at version 1.
+
 The 3-second maximum gap and boundary checks still apply, but on short spans
 the loss rule is the stricter one. At a 1-second cadence one dropped sample
 passes only from 20 intervals, and one 3-second hole (two missing intervals)

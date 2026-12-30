@@ -333,6 +333,7 @@ class TestCoverageValidation:
         assert result.power_coverage_valid is valid
         assert (Reason.SAMPLE_LOSS_EXCEEDED in result.reason_codes) is not valid
         assert Reason.SAMPLE_GAP_EXCEEDED not in result.reason_codes
+        assert result.per_device_missing_interval_fraction == {"node-a/GPU-a0": missing_per_hundred / 100}
 
     def test_cadence_jitter_does_not_accumulate_as_missing_samples(self, logs):
         start, end = self._completed(logs, end=1100.0, duration=100.0)
@@ -384,6 +385,7 @@ class TestCoverageValidation:
         )
         result = _validate(logs, observed)[0]
         assert result.per_device_max_sample_gap_seconds["node-a/GPU-a0"] == pytest.approx(MAX_SAMPLE_GAP_SECONDS)
+        assert result.per_device_missing_interval_fraction == {"node-a/GPU-a0": 2 / window_seconds}
         assert Reason.SAMPLE_GAP_EXCEEDED not in result.reason_codes
         assert result.power_coverage_valid is valid
         assert (Reason.SAMPLE_LOSS_EXCEEDED in result.reason_codes) is not valid
@@ -417,6 +419,17 @@ class TestCoverageValidation:
         result = _validate(logs, sparse + healthy)[0]
         assert result.power_coverage_valid is valid
         assert (Reason.SAMPLE_LOSS_EXCEEDED in result.reason_codes) is not valid
+        assert result.per_device_missing_interval_fraction == {
+            "node-a/GPU-a0": sparse_missing_per_hundred / 100,
+            "node-b/GPU-b0": 0.0,
+        }
+
+    @pytest.mark.parametrize("duration", [0.5, 20.0])
+    def test_extra_samples_or_no_expected_intervals_have_zero_loss(self, logs, duration):
+        start, end = self._completed(logs, end=1000.0 + duration, duration=duration)
+        result = _validate(logs, _samples(start, end, step=0.5), sample_interval_seconds=1.0)[0]
+        assert result.power_coverage_valid is True
+        assert result.per_device_missing_interval_fraction == {"node-a/GPU-a0": 0.0}
 
     @pytest.mark.parametrize(("actual_cadence", "valid"), [(1.02, True), (1.06, False)])
     def test_monotone_cadence_drift_is_loss_only_past_the_threshold(self, logs, actual_cadence, valid):
@@ -437,6 +450,7 @@ class TestCoverageValidation:
         result = _validate(logs, _samples(start, end), sample_interval_seconds=None)[0]
         assert result.power_coverage_valid is False
         assert result.reason_codes == (Reason.SAMPLE_LOSS_EXCEEDED,)
+        assert result.per_device_missing_interval_fraction == {}
 
     def test_bracketed_window_with_small_gaps_is_valid(self, logs):
         start, end = self._completed(logs)
@@ -456,12 +470,14 @@ class TestCoverageValidation:
         assert rows[0].window_file is None
         assert Reason.MEASUREMENT_WINDOW_MISSING in rows[0].reason_codes
         assert rows[0].per_device_max_sample_gap_seconds == {}
+        assert rows[0].per_device_missing_interval_fraction == {}
 
     def test_device_without_bracketing_samples_is_invalid(self, logs):
         start, end = self._completed(logs)
         late = _samples(start + 5, end)
 
         rows = _validate(logs, late)
+        assert rows[0].per_device_missing_interval_fraction == {}
 
         assert rows[0].power_coverage_valid is False
         assert Reason.MEASUREMENT_WINDOW_NOT_BRACKETED in rows[0].reason_codes
