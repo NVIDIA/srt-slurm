@@ -406,7 +406,7 @@ def _apply_telemetry_default(
     expand_engine_config_defaults(as_written)
     try:
         with _quiet_logs():
-            SrtConfig.Schema().load(as_written)
+            cached_schema(SrtConfig).load(as_written)
     except Exception as exc:  # noqa: BLE001 - the caller's load reports the recipe's own error
         logger.debug("Power telemetry default off: the recipe as written does not load: %s", exc)
         return

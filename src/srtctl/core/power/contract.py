@@ -57,6 +57,11 @@ UTILIZATION_METRICS: tuple[UtilizationMetric, ...] = (
     UtilizationMetric(column="sm_active", metric=SM_ACTIVE_METRIC, unit="fraction", max_value=1.0),
 )
 
+# Directory names whose samples.csv is CPU power: "cpu" is the head-node
+# scraper's power/cpu/, "cpu_power" is the host-side collector's default
+# telemetry.cpu_power.storage_subdir. Anything else is the GPU leg.
+CPU_SAMPLES_DIRNAMES = ("cpu", "cpu_power")
+
 MANIFEST_FILENAME = "manifest.json"
 SAMPLES_FILENAME = "samples.csv"
 NVSWITCH_SAMPLES_FILENAME = "nvswitch_samples.csv"

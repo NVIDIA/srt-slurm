@@ -33,6 +33,7 @@ import yaml
 
 from srtctl.contract.failures import FailureCode, SrtFailure
 from srtctl.core.cluster_settings import ClusterSettings
+from srtctl.core.yaml_io import yaml_load
 
 logger = logging.getLogger(__name__)
 
@@ -130,7 +131,7 @@ def load_table(path: Path, *, must_exist: bool = False) -> tuple[TelemetryDefaul
 def _load_table(path_text: str, *_state: object) -> tuple[TelemetryDefaultRow, ...]:
     path = Path(path_text)
     try:
-        document = yaml.safe_load(path.read_text(encoding="utf-8"))
+        document = yaml_load(path.read_text(encoding="utf-8"))
     except OSError as exc:
         raise TelemetryDefaultsError(path, f"cannot be read: {exc}") from exc
     except UnicodeDecodeError as exc:
@@ -210,10 +211,10 @@ def _check_telemetry_block(path: Path, where: str, telemetry: Mapping[str, Any])
     """
     from marshmallow import ValidationError as MarshmallowValidationError
 
-    from srtctl.core.schema import TelemetryConfig, cpu_power_problems
+    from srtctl.core.schema import TelemetryConfig, cached_schema, cpu_power_problems
 
     try:
-        block = TelemetryConfig.Schema().load({**telemetry, "enabled": True})
+        block = cached_schema(TelemetryConfig).load({**telemetry, "enabled": True})
     except (MarshmallowValidationError, ValueError, TypeError) as exc:
         detail = exc.normalized_messages() if isinstance(exc, MarshmallowValidationError) else exc
         raise TelemetryDefaultsError(path, f"{where}: telemetry is not a valid telemetry block: {detail}") from exc
@@ -221,7 +222,7 @@ def _check_telemetry_block(path: Path, where: str, telemetry: Mapping[str, Any])
     if problems:
         raise TelemetryDefaultsError(path, f"{where}: {problems[0]}")
     # The energy report tells CPU samples from GPU samples by the directory name alone.
-    from srtctl.analysis.power_energy_report import CPU_SAMPLES_DIRNAMES
+    from srtctl.core.power.contract import CPU_SAMPLES_DIRNAMES
 
     cpu_dir = block.cpu_power.storage_subdir
     if Path(cpu_dir).name not in CPU_SAMPLES_DIRNAMES:

@@ -17,6 +17,8 @@ tests/test_power_default_persist.py covers how submit writes it into the job's r
 import copy
 import dataclasses
 import logging
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -27,7 +29,12 @@ import srtctl.core.config as core_config
 from srtctl.contract.failures import SrtFailure
 from srtctl.core import power_default as power_default_module
 from srtctl.core import setup_checks, telemetry_defaults
-from srtctl.core.config import cluster_config_from_raw, generate_override_configs, resolve_config_with_defaults
+from srtctl.core.config import (
+    cluster_config_from_raw,
+    cluster_wrote,
+    generate_override_configs,
+    resolve_config_with_defaults,
+)
 from srtctl.core.power_default import decide_power_default
 from srtctl.core.schema import (
     DEFAULT_DCGM_EXPORTER,
@@ -36,7 +43,7 @@ from srtctl.core.schema import (
     SrtConfig,
     power_telemetry_runs,
 )
-from srtctl.core.telemetry_defaults import TABLE_RELATIVE_PATH, TelemetryDefaultsError
+from srtctl.core.telemetry_defaults import TABLE_RELATIVE_PATH, TelemetryDefaultsError, table_path
 from srtctl.core.validation import preflight_config_variants
 from srtctl.services.implicit import DCGM_EXPORTER_SERVICE_NAME, effective_services
 
@@ -1309,3 +1316,47 @@ class TestDefaultReasonsField:
         """Other modules read SrtConfig through public names (``config.infra_dedicated_node``, ...)."""
         source = Path(power_default_module.__file__).read_text()
         assert "config._" not in source
+
+
+class TestClusterConfigCache:
+    """load_cluster_config caches by the resolved file and its bytes; what it records survives that."""
+
+    def test_symlinks_to_one_file_keep_their_own_directory(self, tmp_path, monkeypatch):
+        """Equal cache keys, different sites: a relative default_telemetry is read beside each symlink."""
+        shared = tmp_path / "shared.yaml"
+        shared.write_text("default_gpu_type: h100\ndefault_telemetry: site.yaml\n")
+        for site in ("a", "b", "a"):
+            directory = tmp_path / site
+            directory.mkdir(exist_ok=True)
+            link = directory / "srtslurm.yaml"
+            if not link.is_symlink():
+                link.symlink_to(shared)
+            monkeypatch.setenv("SRTSLURM_CONFIG", str(link))
+            cluster = core_config.load_cluster_config()
+            assert cluster is not None
+            assert table_path(cluster) == directory / "site.yaml"
+
+    def test_a_cached_load_keeps_the_written_keys_and_is_independent(self, tmp_path, monkeypatch):
+        text = "default_gpu_type: h100\ndefault_nvswitch_exporter: null\n"
+        first = _srtslurm_yaml(tmp_path, monkeypatch, text)
+        first["default_gpu_exporter"]["port"] = 1
+        second = core_config.load_cluster_config()
+        assert second is not None and second is not first
+        assert second["default_gpu_exporter"]["port"] != 1
+        assert cluster_wrote(second, "default_nvswitch_exporter")
+        assert not cluster_wrote(second, "default_gpu_exporter")
+
+
+def test_loading_the_table_does_not_import_the_energy_report():
+    """Every submit on a table GPU type validates the table; numpy would add its import time to each."""
+    code = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from srtctl.core.telemetry_defaults import load_table\n"
+        "assert load_table(Path(sys.argv[1]), must_exist=True)\n"
+        "loaded = {'numpy', 'srtctl.analysis.power_energy_report'} & set(sys.modules)\n"
+        "assert not loaded, sorted(loaded)\n"
+    )
+    table = Path(__file__).resolve().parent.parent / "configs" / "telemetry-defaults.yaml"
+    result = subprocess.run([sys.executable, "-c", code, str(table)], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr

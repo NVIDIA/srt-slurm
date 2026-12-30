@@ -541,7 +541,7 @@ def preflight_config_variants(
         )
         # Telemetry as the load decided it: a power telemetry default it turned off, or a GPU leg
         # it dropped, has no image to check (the resolved dict still holds the default as added).
-        decided_resolved = {**resolved, "telemetry": TelemetryConfig.Schema().dump(loaded.telemetry)}
+        decided_resolved = {**resolved, "telemetry": cached_schema(TelemetryConfig).dump(loaded.telemetry)}
         telemetry_issues = _preflight_telemetry(variant, decided_resolved, active_cluster_config)
         issues = [*model_issues, *container_issues, *topology_issues, *telemetry_issues]
         results.append(

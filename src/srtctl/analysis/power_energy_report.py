@@ -44,7 +44,7 @@ from typing import TYPE_CHECKING, Generic, TextIO, TypeVar
 import numpy as np
 
 from srtctl.core.cpu_power import UTILIZATION_COLUMNS as CPU_UTILIZATION_COLUMNS
-from srtctl.core.power.contract import MAX_SAMPLE_GAP_SECONDS, UTILIZATION_METRICS
+from srtctl.core.power.contract import CPU_SAMPLES_DIRNAMES, MAX_SAMPLE_GAP_SECONDS, UTILIZATION_METRICS
 from srtctl.core.power.cpu_rails import COMPONENT_RAIL_COLUMN_NAMES, DCGM_PRIMARY_FIELD_ID, legacy_rail_rank
 
 try:
@@ -70,11 +70,6 @@ RAPL_PACKAGE_WARNING = (
 )
 
 GPU_UTILIZATION_COLUMNS = tuple(metric.column for metric in UTILIZATION_METRICS)
-
-# Directory names whose samples.csv is CPU power: "cpu" is the head-node
-# scraper's power/cpu/, "cpu_power" is the host-side collector's default
-# telemetry.cpu_power.storage_subdir. Anything else is the GPU leg.
-CPU_SAMPLES_DIRNAMES = ("cpu", "cpu_power")
 
 _AIPERF_PHASE_RE = re.compile(r"Phase \w+ \(profiling\) (started|complete)")
 # Full NOTICE line: time-of-day stamp, then the phase event. "sending complete"

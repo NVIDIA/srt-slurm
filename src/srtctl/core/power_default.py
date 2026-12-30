@@ -27,8 +27,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import yaml
-
 from srtctl.contract.failures import FailureCode, SrtFailure
 from srtctl.core.config import cluster_port_bases, recipe_power_choice, telemetry_default_row
 from srtctl.core.schema import (
@@ -36,8 +34,10 @@ from srtctl.core.schema import (
     TELEMETRY_LEG_FIELDS,
     TELEMETRY_ORIGIN_DEFAULT,
     TelemetryConfig,
+    cached_schema,
     telemetry_default_error,
 )
+from srtctl.core.yaml_io import yaml_load
 
 if TYPE_CHECKING:
     from srtctl.core.schema import SrtConfig
@@ -262,13 +262,14 @@ def decided_telemetry_block(
     telemetry = config.telemetry
     if not decision.applied and not telemetry.enabled:
         return {**tuning, "enabled": False}
-    dumped = TelemetryConfig.Schema().dump(telemetry)
+    schema = cached_schema(TelemetryConfig)
+    dumped = schema.dump(telemetry)
     legs = {
         attr: None if dumped.get(attr) is None else _set_fields(dumped[attr]) for attr in TELEMETRY_LEG_FIELDS.values()
     }
     if not decision.applied:
         return {**tuning, **legs}
-    defaults = TelemetryConfig.Schema().dump(TelemetryConfig())
+    defaults = schema.dump(TelemetryConfig())
     block: dict[str, Any] = {key: value for key, value in dumped.items() if key in tuning or value != defaults.get(key)}
     block.update(legs)
     block["enabled"] = telemetry.enabled
@@ -360,7 +361,7 @@ def prepare_power_default(
     config, decision = decide_power_default(config, preflight=preflight)
     if recipe_text is None:
         return config, decision, None
-    raw = yaml.safe_load(recipe_text)
+    raw = yaml_load(recipe_text)
     chosen = recipe_power_choice(raw) if isinstance(raw, Mapping) else None
     if not filled:
         if chosen is None or chosen:

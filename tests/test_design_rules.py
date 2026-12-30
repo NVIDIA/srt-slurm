@@ -121,6 +121,7 @@ def launcher_name_branches(rel: str, tree: ast.Module) -> Iterator[Site]:
 _TELEMETRY_TABLE = SRC.parent.parent / "configs" / "telemetry-defaults.yaml"
 
 
+@functools.cache
 def _table_gpu_types() -> frozenset[str]:
     import yaml
 
