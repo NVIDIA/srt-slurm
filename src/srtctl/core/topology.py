@@ -62,6 +62,7 @@ class NodePortAllocator:
 
     bases: dict[str, int] = field(default_factory=dict)
     _next: dict[tuple[str, str | None], int] = field(default_factory=dict, repr=False)
+    _kinds: dict[str, PortKind] = field(default_factory=dict, repr=False)
 
     def next(self, kind: PortKind, node: str | None = None, size: int = 1) -> int:
         """Reserve ``size`` consecutive slots of ``kind`` and return the first port.
@@ -78,11 +79,29 @@ class NodePortAllocator:
         key = (kind.name, node if kind.per_node else None)
         ordinal = self._next.get(key, 0)
         self._next[key] = ordinal + size
+        self._kinds[kind.name] = kind
         port = self.bases.get(kind.name, kind.base) + ordinal * kind.stride
         last = port + (size - 1) * kind.stride
         if last > 65535:
             raise ValueError(f"{kind.name} port range exhausted at {port}..{last}")
         return port
+
+    def reserved_ranges(self) -> list[tuple[str, int, int]]:
+        """``(kind, first, last)`` for every kind handed out so far, inclusive.
+
+        A range runs from the kind's first port to the end of the last stride
+        reserved on any node, gaps included: an engine may bind anywhere in its
+        stride (SGLang scans upward from its HTTP port).
+        """
+        slots: dict[str, int] = {}
+        for (name, _node), count in self._next.items():
+            slots[name] = max(slots.get(name, 0), count)
+        ranges = []
+        for name, count in slots.items():
+            kind = self._kinds[name]
+            first = self.bases.get(name, kind.base)
+            ranges.append((name, first, first + count * kind.stride - 1))
+        return ranges
 
 
 @dataclass(frozen=True)

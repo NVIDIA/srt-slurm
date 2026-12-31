@@ -23,7 +23,6 @@ from srtctl.cli.submit import show_config_details
 from srtctl.core.runtime import Nodes, RuntimeContext
 from srtctl.core.schema import SrtConfig
 from srtctl.core.telemetry import ServiceMetricsTarget
-from srtctl.core.topology import Process
 from srtctl.services import ServiceConfig, get_service_kind
 
 RECIPE = {
@@ -220,12 +219,10 @@ def test_power_telemetry_owning_dcgm_replaces_the_implied_exporter(tmp_path: Pat
     )
     orchestrator = SweepOrchestrator(config=config, runtime=_runtime(tmp_path))
     assert ("dcgm-exporter", "node1") not in _targets(orchestrator), "no implied dcgm service when power owns one"
-    with patch.object(
-        SweepOrchestrator, "backend_processes", [Process("node1", frozenset({0}), 8081, 30000, "agg", 0, 0)]
-    ):
-        power = orchestrator._power_exporter_targets()
-    assert [(t.endpoint_name, t.url, t.gpu_metadata) for t in power] == [
-        ("dcgm_node1", "http://node1:9400/metrics", True)
+    # Every node the exporter runs on, pool nodes included: a services-only job has no engine worker.
+    assert [(t.endpoint_name, t.url, t.gpu_metadata) for t in orchestrator._power_exporter_targets()] == [
+        ("dcgm_node1", "http://node1:9400/metrics", True),
+        ("dcgm_node2", "http://node2:9400/metrics", True),
     ]
 
 

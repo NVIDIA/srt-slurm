@@ -516,10 +516,34 @@ class TestSubmitOverride:
 
 
 class TestSubmitSingleCompatibility:
-    def test_plain_config_submission_still_uses_config_yaml(self, tmp_path: Path) -> None:
-        """Non-override submissions keep using OUTPUT_DIR/config.yaml at runtime."""
+    def test_a_recipe_without_a_power_choice_runs_the_runtime_config(self, tmp_path: Path) -> None:
+        """config.yaml stays the recipe; the job runs config_resolved.yaml with the decided telemetry."""
         cfg = tmp_path / "plain.yaml"
         cfg.write_text(yaml.dump(MINIMAL_CONFIG, default_flow_style=False))
+
+        mock_result = MagicMock()
+        mock_result.stdout = "Submitted batch job 99999"
+
+        with (
+            patch("subprocess.run", return_value=mock_result),
+            patch("srtctl.cli.submit.get_srtslurm_setting", return_value=None),
+            patch("srtctl.cli.submit.create_job_record"),
+            patch("srtctl.cli.submit._assert_preflight_passed"),
+            patch("srtctl.cli.submit.validate_setup"),
+        ):
+            submit_single(config_path=cfg, output_dir=tmp_path)
+
+        job_dir = tmp_path / "99999"
+        assert yaml.safe_load((job_dir / "config.yaml").read_text()) == MINIMAL_CONFIG
+        runtime_config = yaml.safe_load((job_dir / "config_resolved.yaml").read_text())
+        assert runtime_config["telemetry"]["enabled"] is False
+        assert {key: value for key, value in runtime_config.items() if key != "telemetry"} == MINIMAL_CONFIG
+        assert 'do_sweep "${OUTPUT_DIR}/config_resolved.yaml"' in (job_dir / "sbatch_script.sh").read_text()
+
+    def test_plain_config_with_its_own_power_choice_uses_config_yaml(self, tmp_path: Path) -> None:
+        """A recipe that made its own power choice runs OUTPUT_DIR/config.yaml as written."""
+        cfg = tmp_path / "plain.yaml"
+        cfg.write_text(yaml.dump({**MINIMAL_CONFIG, "telemetry": {"enabled": False}}, default_flow_style=False))
 
         mock_result = MagicMock()
         mock_result.stdout = "Submitted batch job 99999"
@@ -541,6 +565,7 @@ class TestSubmitSingleCompatibility:
         assert copied_config["roles"]["decode"]["nodes"] == MINIMAL_CONFIG["roles"]["decode"]["nodes"]
         assert 'do_sweep "${OUTPUT_DIR}/config.yaml"' in sbatch_script
         assert not (job_dir / "config_base.yaml").exists()
+        assert not (job_dir / "config_resolved.yaml").exists()
 
 
 # =============================================================================

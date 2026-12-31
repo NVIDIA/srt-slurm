@@ -183,7 +183,13 @@ def test_container_reuse_reaches_every_containerized_stage(
     cluster = tmp_path / "srtslurm.yaml"
     if cluster_budget is not None:
         cluster.write_text(
-            yaml.safe_dump({"default_health_check": {"max_attempts": cluster_budget, "interval_seconds": 10}})
+            yaml.safe_dump(
+                {
+                    "default_health_check": {"max_attempts": cluster_budget, "interval_seconds": 10},
+                    # No power telemetry default: it would need bin/cpu-power-exporter (make setup) here.
+                    "default_telemetry": False,
+                }
+            )
         )
     monkeypatch.setenv("SRTSLURM_CONFIG", str(cluster))
     config = deepcopy(MINIMAL_CONFIG)

@@ -151,17 +151,21 @@ class NvSwitchPowerCollector(ScrapeCollector):
         # after a failed exporter launch, so that is the cause named here.
         started = self._endpoints is not None
         resolved = {endpoint.hostname for endpoint in self._endpoints or ()}
+        # A node that recorded no switch power is a warning, each with its own cause: the leg is
+        # on by default for every GPU type the default table lists, so an empty one must not pass
+        # unnoticed. The job itself is unaffected.
         for hostname, tally in sorted(self._tallies.items()):
             if not started:
-                logger.info(
+                logger.warning(
                     "NVSwitch power on %s: no rows, collection never started (see the exporter launch error above)",
                     hostname,
                 )
                 continue
             if hostname not in resolved:
-                logger.info("NVSwitch power on %s: no rows, its address did not resolve", hostname)
+                logger.warning("NVSwitch power on %s: no rows, its address did not resolve", hostname)
                 continue
-            logger.info(
+            logger.log(
+                logging.INFO if tally["rows"] else logging.WARNING,
                 "NVSwitch power on %s: %d rows, %d failed scrapes, %d scrapes without switch rows",
                 hostname,
                 tally["rows"],

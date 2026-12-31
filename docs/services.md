@@ -173,6 +173,10 @@ services:
     enabled: false                # drop it
 ```
 
+On a GPU type that gets the [power telemetry default](power-telemetry.md#power-telemetry-default),
+power telemetry launches the DCGM exporter itself, so a declared `dcgm-exporter` service fails the
+submit. Name the mirror image in `srtslurm.yaml` `default_gpu_exporter` instead.
+
 `external` uses an instance that already runs: nothing launches, and the workers and frontend get its
 address in `ETCD_ENDPOINTS` / `NATS_SERVER` (or `MOONCAKE_MASTER`) instead of the infra node's.
 
@@ -184,7 +188,8 @@ services:
 ```
 
 The power-telemetry path (`telemetry.enabled`) launches and owns its own DCGM exporter; the implied
-`dcgm-exporter` steps aside when it is on.
+`dcgm-exporter` steps aside when power telemetry runs. An `EVAL_ONLY=true` run skips power
+telemetry, so the implied `dcgm-exporter` stays.
 
 The v1 layout (`infra:` and `backend.mooncake_kv_store`) is documented in [legacy-v1.md](legacy-v1.md); `srtctl migrate` rewrites it into the entries above.
 

@@ -57,6 +57,11 @@ UTILIZATION_METRICS: tuple[UtilizationMetric, ...] = (
     UtilizationMetric(column="sm_active", metric=SM_ACTIVE_METRIC, unit="fraction", max_value=1.0),
 )
 
+# Directory names whose samples.csv is CPU power: "cpu" is the head-node
+# scraper's power/cpu/, "cpu_power" is the host-side collector's default
+# telemetry.cpu_power.storage_subdir. Anything else is the GPU leg.
+CPU_SAMPLES_DIRNAMES = ("cpu", "cpu_power")
+
 MANIFEST_FILENAME = "manifest.json"
 SAMPLES_FILENAME = "samples.csv"
 NVSWITCH_SAMPLES_FILENAME = "nvswitch_samples.csv"
@@ -148,6 +153,9 @@ class Reason:
 
     EXPORTER_STARTUP_TIMEOUT = "exporter_startup_timeout"
     EXPORTER_LAUNCH_FAILED = "exporter_launch_failed"
+    # The exporter image is a local path missing on the node running the telemetry stage;
+    # the exporter is not started (the power telemetry default with preflight off).
+    EXPORTER_IMAGE_MISSING = "exporter_image_missing"
     EXPORTER_EXITED = "exporter_exited"
     ENDPOINT_TIMEOUT = "endpoint_timeout"
     ENDPOINT_HTTP_ERROR = "endpoint_http_error"
@@ -216,6 +224,7 @@ OPERATIONAL_FAILURE_REASONS = (
 STARTUP_FAILURE_REASONS = (
     Reason.EXPORTER_STARTUP_TIMEOUT,
     Reason.EXPORTER_LAUNCH_FAILED,
+    Reason.EXPORTER_IMAGE_MISSING,
     Reason.ENDPOINT_RESOLUTION_FAILED,
 )
 
