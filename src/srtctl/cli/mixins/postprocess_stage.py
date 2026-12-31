@@ -27,7 +27,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 
-from srtctl.benchmarks.base import SCRIPTS_DIR
+from srtctl.benchmarks.base import SCRIPTS_DIR, get_runner_class
 from srtctl.core.config import load_cluster_config
 from srtctl.core.git_state import GIT_STATE_FILENAME
 from srtctl.core.launcher import setup_script_preamble
@@ -54,6 +54,11 @@ POSTPROCESS_UPLOAD_FAILED_EXIT = 11
 
 # Written to the log directory by release_idle_nodes(), so the release ships with the uploaded logs.
 ALLOCATION_RELEASE_FILENAME = "allocation-release.json"
+
+# Written to the log directory by _write_run_completeness(): whether the run produced everything it was asked for.
+RUN_COMPLETENESS_FILENAME = "run-completeness.json"
+# The fields sa-bench's rollup.py writes and run-completeness.json repeats for every benchmark type.
+COMPLETENESS_FIELDS = ("complete", "status", "requested_points", "completed_points", "missing_points")
 
 # Runs inside the upload container (plain python:3.11, srtctl is not installed there), so it
 # is stdlib plus an optional ``zstandard``. argv: <root> <out_dir> <json list of glob patterns>.
@@ -324,12 +329,14 @@ class PostProcessStageMixin:
         exit_code: int,
         reporter: "StatusReporter | None" = None,
         received_signal: str | None = None,
+        benchmark_requested: bool = True,
     ) -> None:
         """Run post-processing after benchmark completion.
 
         Handles:
         1. Copy config YAML into log directory (for S3 upload)
-        2. Rollup generation (benchmark-specific normalization)
+        2. Rollup generation (benchmark-specific normalization) and
+           ``run-completeness.json``, which marks partial results as such
         3. Benchmark result extraction (reads rollup or falls back to raw)
         4. Release of the idle nodes to Slurm (``release_idle_nodes``, opt-in),
            after the lockfile and energy report so they record the allocation
@@ -351,14 +358,20 @@ class PostProcessStageMixin:
                 provided, ``logs_url`` is PUT as soon as it's known (step 6);
                 when None, only the stash path is used.
             received_signal: Signal that started the shutdown (``ProcessRegistry.received_signal``),
-                or None; a signalled job skips the node release.
+                or None; a signalled job skips the node release and is never complete.
+            benchmark_requested: False for serve-only and eval-only jobs, which skip the
+                benchmark by design and so have no rollup or completeness to report.
         """
         # Copy config into log directory so it's included in S3 upload
         self._copy_config_to_logs()
 
         # Generate rollup first (benchmark-specific normalization). This writes
         # benchmark-rollup.json into the log dir; consumers pull it from S3.
-        self._generate_rollup()
+        if benchmark_requested:
+            # A signal can arrive after the benchmark set exit_code 0; the run was still cut short.
+            run_exit_code = exit_code or (1 if received_signal else 0)
+            rollup_current = self._generate_rollup(run_exit_code)
+            self._write_run_completeness(run_exit_code, received_signal, rollup_current=rollup_current)
 
         # Extract benchmark results for the lockfile path only. The dict is
         # intentionally NOT forwarded to the status API (see docstring).
@@ -576,22 +589,31 @@ class PostProcessStageMixin:
         except Exception as e:  # noqa: BLE001 - never fatal
             logger.warning("Incremental power report finalization failed: %s", e)
 
-    def _generate_rollup(self) -> None:
+    def _requested_concurrencies(self) -> list[int]:
+        """Points the benchmark was asked for; empty when the type has no per-point rollup."""
+        runner_class = get_runner_class(self.config.benchmark.type)
+        return runner_class().requested_concurrencies(self.config) if runner_class is not None else []
+
+    def _generate_rollup(self, exit_code: int = 0) -> bool:
         """Run benchmark-specific rollup script to generate benchmark-rollup.json.
 
         Each benchmark type can have a rollup.py script that normalizes its output
-        into a standardized format for historical tracking.
+        into a standardized format for historical tracking. Returns whether the script
+        succeeded, so a rollup left by an earlier attempt is not read as this run's.
         """
         benchmark_type = self.config.benchmark.type
         rollup_script = SCRIPTS_DIR / benchmark_type / "rollup.py"
 
         if not rollup_script.exists():
             logger.debug("No rollup script for %s", benchmark_type)
-            return
+            return False
 
         try:
+            command = ["python3", str(rollup_script), str(self.runtime.log_dir)]
+            if requested := self._requested_concurrencies():
+                command += [f"--concurrencies={'x'.join(map(str, requested))}", f"--exit-code={exit_code}"]
             result = subprocess.run(
-                ["python3", str(rollup_script), str(self.runtime.log_dir)],
+                command,
                 capture_output=True,
                 text=True,
                 timeout=30,
@@ -601,10 +623,58 @@ class PostProcessStageMixin:
                 logger.warning("Rollup failed: %s", result.stderr)
             elif result.stdout:
                 logger.info(result.stdout.strip())
+            return result.returncode == 0
         except subprocess.TimeoutExpired:
             logger.warning("Rollup script timed out")
         except Exception as e:  # noqa: BLE001
             logger.warning("Rollup error: %s", e)
+        return False
+
+    def _run_completeness(self, exit_code: int, *, rollup_current: bool) -> dict[str, Any]:
+        """The completeness fields for this run.
+
+        A benchmark with requested points repeats the fields of its rollup; without a readable
+        rollup nothing proves a point completed, so the run counts as failed. Any other
+        benchmark is judged by the exit code alone.
+        """
+        requested = self._requested_concurrencies()
+        if requested and rollup_current:
+            try:
+                rollup = json.loads((self.runtime.log_dir / "benchmark-rollup.json").read_text())
+                return {field: rollup[field] for field in COMPLETENESS_FIELDS}
+            except (OSError, ValueError, KeyError, TypeError) as e:
+                logger.warning("No completeness fields in benchmark-rollup.json: %r", e)
+        complete = exit_code == 0 and not requested
+        return {
+            "complete": complete,
+            "status": "complete" if complete else "failed",
+            "requested_points": len(set(requested)) or None,
+            "completed_points": None,
+            "missing_points": [],
+        }
+
+    def _write_run_completeness(self, exit_code: int, received_signal: str | None, *, rollup_current: bool) -> None:
+        """Write ``run-completeness.json``: whether this run's results can stand next to a full run's. Never raises."""
+        path = self.runtime.log_dir / RUN_COMPLETENESS_FILENAME
+        try:
+            completeness = self._run_completeness(exit_code, rollup_current=rollup_current)
+            record = {
+                "schema_version": 1,
+                "slurm_job_id": self.runtime.job_id,
+                "benchmark_type": self.config.benchmark.type,
+                "exit_code": exit_code,
+                "signal": received_signal,
+                **completeness,
+            }
+            # Replace, never truncate in place: a reader or a killed job must not see half a record.
+            staged = path.with_name(f".{path.name}.tmp")
+            staged.write_text(json.dumps(record, indent=2) + "\n")
+            staged.replace(path)
+        except Exception as e:  # noqa: BLE001 - cleanup path, never fatal
+            logger.warning("Failed to write %s: %s", path.name, e)
+            return
+        if not completeness["complete"]:
+            logger.warning("Run results are %s, not complete; see %s", completeness["status"], path)
 
     def _extract_benchmark_results(self) -> dict[str, Any] | None:
         """Read benchmark-rollup.json if it exists, otherwise fall back to raw output.

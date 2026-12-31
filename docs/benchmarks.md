@@ -24,6 +24,19 @@ A `schema: 2` recipe that sets a field its type does not use is rejected at load
 
 Types and defaults: [BenchmarkConfig](schema-reference.md#benchmarkconfig). `placement.node` is described under [placement](topology.md#placement); `colocate_with_frontend: false` reserves separate dedicated nodes for the frontend and the client.
 
+### Run completeness
+
+Post-processing writes `logs/run-completeness.json` for every benchmark run, successful or not. Keep a run out of comparisons unless `complete` is `true`; its partial results stay in the log directory for diagnosis.
+
+| Field | Meaning |
+| --- | --- |
+| `slurm_job_id`, `benchmark_type` | Which run this is. |
+| `exit_code` | Exit code of the run, telemetry checks included. A signalled run is never 0. |
+| `signal` | `SIGTERM` or `SIGINT` when a signal ended the job (`scancel`, time limit), else `null`. |
+| `complete`, `status`, `requested_points`, `completed_points`, `missing_points` | For `sa-bench`, the [rollup's fields](#rollup-completeness); if the rollup could not be generated, `status` is `failed` and `completed_points` is `null`. Other types have no requested points: `status` follows the exit code (`complete` or `failed`) and the counts are `null`. |
+
+Serve-only and `EVAL_ONLY=true` jobs run no benchmark and write no file. Neither does a job killed before post-processing, so treat a missing file as incomplete. For why a run failed, see [Failure records](failure-records.md).
+
 ### Available Benchmark Types
 
 The registered types, a one-line summary of each, and the keys each accepts are in [Benchmark types](schema-reference.md#benchmark-types). `manual` (the default) runs no client. MLPerf runs as a `custom` benchmark with a bundled script; see [mlperf](#mlperf).
@@ -171,6 +184,37 @@ On `/v1/chat/completions` the frontend renders the chat template itself, so SA-B
 When `reuse_http_connections` is enabled, each `benchmark_serving.py` process uses one keep-alive connection pool. Warmup and formal runs remain isolated in separate processes and therefore never share a pool. The option currently applies only to SA-Bench's Dynamo HTTP adapter.
 
 For offline Hugging Face models, mount the model cache in the benchmark container and set `HF_HUB_CACHE` and `HF_HUB_OFFLINE` in `benchmark.env`. The `glm_moe_dsa` custom tokenizer resolves a cached model ID to its local snapshot.
+
+#### Rollup completeness
+
+`logs/benchmark-rollup.json` lists every point that produced a result in `runs`, also when the job failed partway. These fields say whether the sweep is whole:
+
+| Field | Meaning |
+| --- | --- |
+| `complete` | `true` only when every requested point completed and the run exited 0. |
+| `status` | `complete`; `partial` when at least one point completed but others are missing or the run failed; `failed` when none completed. |
+| `requested_points` | Number of distinct levels in `concurrencies`. |
+| `completed_points` | Number of requested points with a readable result and at least one successful request. |
+| `missing_points` | The other points, each as `{"isl", "osl", "concurrency"}`. |
+
+A sweep over `[4, 8, 16, 32, 64]` that dies during the fourth point keeps its three rows and adds:
+
+```json
+{
+  "complete": false,
+  "status": "partial",
+  "requested_points": 5,
+  "completed_points": 3,
+  "missing_points": [
+    {"isl": 1024, "osl": 1024, "concurrency": 32},
+    {"isl": 1024, "osl": 1024, "concurrency": 64}
+  ]
+}
+```
+
+A run that measured every point and then failed, for example on `telemetry.required`, is `partial` with an empty `missing_points`. A point where only some requests failed still counts as completed; check its `completed_requests`.
+
+To rebuild a rollup by hand, run `rollup.py <log_dir>`. It reads the requested points from the job metadata, or from `--concurrencies 4x8x16`, and judges the points alone unless `--exit-code` is given. When the requested points are unknown (metadata from an older srtctl), the fields are omitted: treat a rollup without them as unknown, not as complete.
 
 #### Dataset caching
 

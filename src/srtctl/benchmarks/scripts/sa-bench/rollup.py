@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import argparse
 import csv
 import json
 from collections import Counter
@@ -293,17 +294,58 @@ def _build_csv_row(
     return {key: _format_csv_value(value) for key, value in row.items()}
 
 
-def main(log_dir: Path) -> None:
-    """Generate benchmark-rollup.json and benchmark-rollup.csv from sa-bench result files."""
+def _parse_concurrencies(value: Any) -> list[int]:
+    """Requested concurrencies from the recipe forms ("4x8x16" or [4, 8, 16]), duplicates collapsed.
+
+    bench.sh names each result file after its concurrency, so a repeated level is one point.
+    """
+    items = value.split("x") if isinstance(value, str) else (value or [])
+    return list(dict.fromkeys(int(item) for item in items))
+
+
+def _completeness(
+    requested: list[int], runs: list[dict[str, Any]], isl: Any, osl: Any, exit_code: int | None
+) -> dict[str, Any]:
+    """Compare the requested points with the completed ones.
+
+    A point with a result file but no successful request did not complete. A failed run
+    (non-zero ``exit_code``) is never complete, even with a result for every point.
+    """
+    completed = {run["concurrency"] for run in runs if run["completed_requests"] != 0}
+    missing = [concurrency for concurrency in requested if concurrency not in completed]
+    completed_points = len(requested) - len(missing)
+    if completed_points == 0:
+        status = "failed"
+    elif missing or exit_code:
+        status = "partial"
+    else:
+        status = "complete"
+    return {
+        "complete": status == "complete",
+        "status": status,
+        "requested_points": len(requested),
+        "completed_points": completed_points,
+        "missing_points": [{"isl": isl, "osl": osl, "concurrency": concurrency} for concurrency in missing],
+    }
+
+
+def main(log_dir: Path, concurrencies: list[int] | None = None, exit_code: int | None = None) -> None:
+    """Generate benchmark-rollup.json and benchmark-rollup.csv from sa-bench result files.
+
+    ``concurrencies`` is the requested sweep, read from the job metadata when omitted. When
+    neither names it, the rollup carries no completeness fields: nothing says what is missing.
+    """
+    metadata = _read_job_metadata(log_dir)
+    requested = concurrencies or _parse_concurrencies(((metadata or {}).get("benchmark") or {}).get("concurrencies"))
     result_files = sorted(log_dir.glob("sa-bench_*/results_*.json"))
     if not result_files:
         print("No sa-bench results found", file=sys.stderr)
-        return
+        if not requested:
+            return
 
     runs = []
     csv_rows = []
     config = {}
-    metadata = _read_job_metadata(log_dir)
     config_name = metadata.get("job_name") if metadata else None
     resources = metadata.get("resources") if metadata else None
     total_gpu_count, decode_gpu_count = _compute_gpu_counts(resources) if resources else (None, None)
@@ -316,8 +358,11 @@ def main(log_dir: Path) -> None:
     for result_file in result_files:
         try:
             data = json.loads(result_file.read_text())
-        except json.JSONDecodeError as exc:
+        except (OSError, ValueError) as exc:
             print(f"Failed to parse {result_file}: {exc}", file=sys.stderr)
+            continue
+        if not isinstance(data, dict):
+            print(f"Skipping {result_file}: not a JSON object", file=sys.stderr)
             continue
 
         if not config:
@@ -356,20 +401,24 @@ def main(log_dir: Path) -> None:
             )
         )
 
-    if not runs:
+    if not runs and not requested:
         print("No valid sa-bench results found", file=sys.stderr)
         return
 
     rollup = {
         "benchmark_type": "sa-bench",
         "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-        "config": config,
+        "config": config or {"model": None, "isl": isl, "osl": osl},
         "runs": runs,
     }
+    if requested:
+        rollup.update(_completeness(requested, runs, isl, osl, exit_code))
 
     json_path = log_dir / "benchmark-rollup.json"
     json_path.write_text(json.dumps(rollup, indent=2))
     print(f"Wrote {json_path}")
+    if not csv_rows:
+        return
 
     csv_rows.sort(key=lambda row: int(row["Concurrency"]) if row["Concurrency"] else -1)
     csv_path = log_dir / "benchmark-rollup.csv"
@@ -381,5 +430,13 @@ def main(log_dir: Path) -> None:
 
 
 if __name__ == "__main__":
-    log_dir = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("/logs")
-    main(log_dir)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("log_dir", nargs="?", type=Path, default=Path("/logs"))
+    parser.add_argument(
+        "--concurrencies",
+        type=_parse_concurrencies,
+        help="Requested sweep, e.g. 4x8x16 (default: benchmark.concurrencies in the job metadata)",
+    )
+    parser.add_argument("--exit-code", type=int, help="Exit code of the run; non-zero is never a complete sweep")
+    args = parser.parse_args()
+    main(args.log_dir, args.concurrencies, args.exit_code)

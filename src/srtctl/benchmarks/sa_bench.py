@@ -90,6 +90,9 @@ class SABenchRunner(BenchmarkRunner):
     def get_environment(self, config: SrtConfig, runtime: RuntimeContext) -> dict[str, str]:
         return dict(config.benchmark.env)
 
+    def requested_concurrencies(self, config: SrtConfig) -> list[int]:
+        return config.benchmark.get_concurrency_list()
+
     def validate_config(self, config: SrtConfig) -> list[str]:
         errors = []
         b = config.benchmark
