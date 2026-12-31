@@ -316,6 +316,8 @@ def mock_infrastructure(*, options: MockOptions, output_dir: Path):
     patch_targets: list[tuple[str, Any]] = [
         # srun process starters.
         _srun_target("srtctl.core.slurm"),
+        # No exporter answers here, so power telemetry would wait out its whole startup timeout.
+        ("srtctl.core.power.session.PowerTelemetrySession.start_and_wait_for_readiness", lambda *_a, **_k: True),
         _srun_target("srtctl.cli.do_sweep"),
         _srun_target("srtctl.cli.mixins.worker_stage"),
         _srun_target("srtctl.cli.mixins.frontend_stage"),
@@ -526,7 +528,7 @@ def run_mock_sweep(
     from srtctl.core.config import load_config
     from srtctl.core.event_log import EventLog
     from srtctl.core.failure_log import FailureLog
-    from srtctl.core.power_default import decide_power_default
+    from srtctl.core.power_default import RUNTIME_CONFIG_MARKER, decide_power_default
     from srtctl.core.runtime import RuntimeContext
 
     opts = options or MockOptions()
@@ -541,9 +543,11 @@ def run_mock_sweep(
 
     try:
         with mock_infrastructure(options=opts, output_dir=output_dir) as sink:
-            # A raw recipe run here (not the runtime config `srtctl apply` writes) gets the submit
-            # host's power telemetry default checks as apply would; a recipe's own block is returned as is.
-            config, _decision = decide_power_default(load_config(config_path), preflight=True)
+            config = load_config(config_path)
+            if not config_path.read_text().startswith(RUNTIME_CONFIG_MARKER):
+                # A raw recipe gets the submit host's power telemetry default checks as apply would.
+                # A runtime config had them at submit, with that submit's preflight setting.
+                config, _decision = decide_power_default(config, preflight=True)
             runtime = RuntimeContext.from_config(config, job_id=job_id)
             if runtime.log_spool_dir is not None:
                 # Keep the orchestrator node's local disk inside output_dir; the snapshots print it back as the real path.

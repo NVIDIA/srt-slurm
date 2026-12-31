@@ -440,7 +440,7 @@ container_mounts:
     <output>/logs: /logs
 use_bash_wrapper: False
 command: |
-    dcgm-exporter --collect-interval=100 --address :9401
+    dcgm-exporter --collect-interval=1000 --address :9401
 
 ## <unnamed>
 nodes: 3

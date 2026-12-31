@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from srtctl.contract.failures import FailureCode, SrtFailure
+from srtctl.contract.failures import FailureCode, RecipeInvalidError, SrtFailure
 from srtctl.core.config import cluster_port_bases, recipe_power_choice, telemetry_default_row
 from srtctl.core.schema import (
     TELEMETRY_DEFAULT_LEG_FIXES,
@@ -77,12 +77,16 @@ class PowerDefaultDecision:
     def cpu(self) -> bool:
         return "CPU" in self.legs
 
+    @property
+    def nvswitch(self) -> bool:
+        return "NVSwitch" in self.legs
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "applied": self.applied,
             "gpu": self.gpu,
             "cpu": self.cpu,
-            "nvswitch": "NVSwitch" in self.legs,
+            "nvswitch": self.nvswitch,
             "reasons": list(self.reasons),
         }
 
@@ -294,17 +298,62 @@ def runtime_config_text(
 
     A null in the block (a dropped leg) is written as a literal ``null``, not an empty value.
     ``source`` names the recipe in the error for one the comment-keeping reader cannot take.
+    A lockfile's ``lock:`` section stays last and as written: whatever follows it is dropped when
+    the job locks its config again.
     """
-    from srtctl.core.yaml_utils import EXPLICIT_NULL, dump_yaml_with_comments
+    from srtctl.core.lockfile import split_lock_section
+    from srtctl.core.yaml_utils import dump_yaml_with_comments
 
     # A runtime config submitted again already starts with the header.
-    document = _load_recipe_with_comments(recipe_text.removeprefix(RUNTIME_CONFIG_HEADER), source)
+    recipe, lock_section = split_lock_section(recipe_text.removeprefix(RUNTIME_CONFIG_HEADER))
+    document = _load_recipe_with_comments(recipe, source)
     recipe_telemetry = document.get("telemetry")
-    block = decided_telemetry_block(
-        recipe_telemetry if isinstance(recipe_telemetry, Mapping) else None, config, decision
-    )
-    document["telemetry"] = {key: EXPLICIT_NULL if value is None else value for key, value in block.items()}
-    return RUNTIME_CONFIG_HEADER + (dump_yaml_with_comments(document) or "")
+    if not isinstance(recipe_telemetry, Mapping):
+        recipe_telemetry = None
+    block = _writable(decided_telemetry_block(recipe_telemetry, config, decision))
+    if recipe_telemetry:
+        # In place, new keys first: a comment belongs to the key it follows, and the one after the
+        # block hangs on the block's last key.
+        for key in [key for key in recipe_telemetry if key not in block]:
+            del recipe_telemetry[key]
+        for key in reversed(block):
+            if key not in recipe_telemetry:
+                recipe_telemetry.insert(0, key, block[key])
+            elif recipe_telemetry[key] != block[key]:
+                recipe_telemetry[key] = block[key]
+    else:
+        document["telemetry"] = block
+    return RUNTIME_CONFIG_HEADER + (dump_yaml_with_comments(document) or "") + lock_section
+
+
+def _writable(value: Any) -> Any:
+    """``value`` as the runtime config spells it, so the job's YAML reader gets the same value back.
+
+    A null is written out, and a string that reader would take for something else ("off", "010")
+    is quoted; the comment-keeping dumper follows YAML 1.2, where those are plain strings.
+    """
+    from ruamel.yaml.scalarstring import DoubleQuotedScalarString
+
+    from srtctl.core.yaml_utils import EXPLICIT_NULL
+
+    if value is None:
+        return EXPLICIT_NULL
+    if isinstance(value, Mapping):
+        return {key: _writable(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_writable(item) for item in value]
+    if isinstance(value, str) and not _reads_as_itself(value):
+        return DoubleQuotedScalarString(value)
+    return value
+
+
+def _reads_as_itself(text: str) -> bool:
+    import yaml
+
+    try:
+        return yaml_load(text) == text
+    except yaml.YAMLError:
+        return True  # the dumper quotes what is not a plain scalar
 
 
 def _load_recipe_with_comments(recipe_text: str, source: Path | str | None) -> Any:
@@ -317,7 +366,6 @@ def _load_recipe_with_comments(recipe_text: str, source: Path | str | None) -> A
     from ruamel.yaml.error import MarkedYAMLError
     from ruamel.yaml.error import YAMLError as RuamelYAMLError
 
-    from srtctl.contract.failures import RecipeInvalidError
     from srtctl.core.yaml_utils import load_yaml_text_with_comments
 
     where = f"recipe {source}" if source is not None else "recipe"
@@ -371,4 +419,11 @@ def prepare_power_default(
         _row, reason = telemetry_default_row(raw, cluster_config)
         if reason is not None:
             decision = dataclasses.replace(decision, reasons=(reason,))
-    return config, decision, runtime_config_text(recipe_text, config, decision, source=source)
+    try:
+        return config, decision, runtime_config_text(recipe_text, config, decision, source=source)
+    except RecipeInvalidError as exc:
+        if filled:
+            raise
+        # The default adds nothing here, so a recipe only the comment-keeping reader rejects runs as written.
+        logger.warning("Submitting the recipe as written, without the power telemetry decision: %s", exc)
+        return config, decision, None

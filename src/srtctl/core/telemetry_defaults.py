@@ -211,14 +211,14 @@ def _check_telemetry_block(path: Path, where: str, telemetry: Mapping[str, Any])
     """
     from marshmallow import ValidationError as MarshmallowValidationError
 
-    from srtctl.core.schema import TelemetryConfig, cached_schema, cpu_power_problems
+    from srtctl.core.schema import TelemetryConfig, cached_schema, cpu_power_problems, telemetry_output_problems
 
     try:
         block = cached_schema(TelemetryConfig).load({**telemetry, "enabled": True})
     except (MarshmallowValidationError, ValueError, TypeError) as exc:
         detail = exc.normalized_messages() if isinstance(exc, MarshmallowValidationError) else exc
         raise TelemetryDefaultsError(path, f"{where}: telemetry is not a valid telemetry block: {detail}") from exc
-    problems = cpu_power_problems(block)
+    problems = [*cpu_power_problems(block), *telemetry_output_problems(block)]
     if problems:
         raise TelemetryDefaultsError(path, f"{where}: {problems[0]}")
     # The energy report tells CPU samples from GPU samples by the directory name alone.

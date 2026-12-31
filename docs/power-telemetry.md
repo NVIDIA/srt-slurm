@@ -84,7 +84,8 @@ telemetry:
 `default_gpu_exporter` block from `srtslurm.yaml`, so one recipe can measure
 power on clusters with different GPUs. A CPU power leg (`cpu_power_exporter` or
 `cpu_power`) runs alongside it and does not opt out. An inherited `command` replaces the
-built-in 100 ms DCGM command, so the exporter samples at whatever rate it sets. There is no `provider` key, and it does
+built-in 100 ms DCGM command, so the exporter samples at whatever rate it sets (the
+[power telemetry default](#power-telemetry-default) samples every `collect_interval_ms`, 1000 ms, instead). There is no `provider` key, and it does
 not require the top-level `container_image` or a `node_exporter`, because the
 collector runs inside srtctl. Config loading validates the block and rejects
 inconsistent values with actionable messages; in particular
@@ -219,6 +220,11 @@ unknown key or a bad value). The table is read only for a recipe that could take
 
 `telemetry: {enabled: false}` opts a recipe out.
 
+**Sampling.** Without a `command` in the exporter config, the default's GPU exporter samples as
+often as it is scraped: every `collect_interval_ms`, 1000 ms unless the recipe tunes it. Sampling
+every 100 ms, as a recipe that turns telemetry on itself does, cost about 2% decode ITL p50 on
+GB300. A recipe that wants denser power curves sets `telemetry.collect_interval_ms: 100`.
+
 **The recipe as written is checked first.** Before filling the block, srtctl loads the recipe
 as written (every cluster default, no telemetry default). A recipe that fails that way gets no
 default and fails exactly as it would without one, with the same error: for example
@@ -240,7 +246,9 @@ its fix:
 | Duplicate, zero or negative `benchmark.concurrencies` while the default brings a GPU exporter | list each value once, and only positive values |
 | The recipe's `telemetry.storage_subdir` is the Tachometer's `storage_subdir`, or the row's `cpu_power.storage_subdir` | set one of them to another directory |
 | The recipe sets `observability.tachometer.dcgm_exporter` while the default brings a GPU exporter | remove it; the Tachometer shares the default's GPU exporter |
-| A default exporter's port (GPU, CPU or NVSwitch) is taken on the worker nodes: by another exporter, a Tachometer exporter, a Dynamo system port, or a worker port as srtslurm.yaml `port_bases` lays them out | move the other port, or the exporter's (`default_gpu_exporter`, `default_nvswitch_exporter`, or a site table for the CPU exporter) |
+| The recipe declares a `dcgm-exporter` service while the default brings a GPU exporter: two would run on every worker node | remove the service and name its image in `default_gpu_exporter`, or in the recipe as `telemetry.dcgm_exporter` with `enabled: true` |
+| GPU power would be written to a directory named `cpu` or `cpu_power`, which the energy report reads as CPU power, or both CPU collectors would write one file | set `telemetry.storage_subdir` to another directory |
+| A default exporter's port (GPU, CPU or NVSwitch) is taken on the worker nodes: by another exporter, a Tachometer exporter, a declared exporter service, a Dynamo system port, or a worker port as srtslurm.yaml `port_bases` lays them out | move the other port, or the exporter's (`default_gpu_exporter`, `default_nvswitch_exporter`, or a site table for the CPU exporter) |
 | The cluster GPU or NVSwitch exporter is misconfigured (no image, a port outside 1..65535, an NVSwitch host `binary:` without `command`) | fix that `srtslurm.yaml` key |
 | `bin/cpu-power-exporter` is missing from the srtctl checkout, not executable, or built for another architecture | run `make setup ARCH=<compute_arch>` in that checkout |
 | A GPU or NVSwitch exporter image is a local path that does not exist on the submitting host (only while preflight is on, see below) | put the image there, name one that exists, or submit with `--no-preflight` |
@@ -273,10 +281,11 @@ findings, and any other problem above as that variant's rejection.
 **Preflight off.** With `srtctl apply --no-preflight`, or `preflight: false` in
 `srtslurm.yaml` (clusters whose images live only on the compute nodes), a local exporter image
 that is missing on the submitting host does not fail the submit. The telemetry stage checks the
-GPU exporter image on the node that launches it instead: if the local path does not exist
-there, it does not start the exporter, logs a warning, and records `exporter_image_missing` in
-the power manifest, without waiting out `startup_timeout_seconds`. `dry-run` and `--mock`
-decide as `apply` would with the same flags.
+exporter images on the node that launches them instead: if a local path does not exist
+there, it does not start that exporter and logs a warning. For the GPU exporter it also records
+`exporter_image_missing` in the power manifest, without waiting out `startup_timeout_seconds`.
+`--mock` runs what the submit decided. `dry-run` has no `--no-preflight`; it follows
+`preflight` in `srtslurm.yaml`.
 
 **The job runs the decision.** Whenever the recipe makes no power choice of its own
 (including when the default does not apply: a GPU type in no row, `default_telemetry: off`, no
@@ -316,7 +325,8 @@ a new runtime config: a leg the new host cannot run fails that submit as above. 
 dropped earlier stays dropped.
 
 The reader that keeps the recipe's comments rejects a mapping key written twice, so such a
-recipe fails at submit with an error naming the file and the key.
+recipe fails at submit with an error naming the file and the key when it gets the default. Where
+the default adds nothing, it is submitted as written, with a warning.
 
 `origin` is internal: `default` marks a block srtctl filled from the table. A block carrying it
 is never filled again, and is judged as above when it is loaded again (the job, a resubmitted
@@ -344,8 +354,9 @@ The collector, parser, manifest and validator do not know which GPU vendor they
 are measuring. The exporter config (`telemetry.dcgm_exporter`, or the cluster
 `default_gpu_exporter` it inherits) states it explicitly:
 
-- `kind: dcgm` (the default) is NVIDIA dcgm-exporter: the built-in 100 ms
-  `dcgm-exporter` command, the DCGM labels and metrics below, and tachometer's
+- `kind: dcgm` (the default) is NVIDIA dcgm-exporter: the built-in
+  `dcgm-exporter` command (100 ms sampling, or `collect_interval_ms` under the power
+  telemetry default), the DCGM labels and metrics below, and tachometer's
   `dcgm` filter with per-GPU worker labels (endpoint `dcgm_<node>`). Its labels
   are fixed (`gpu_labels` needs `kind: custom`); `gpu_metrics` may still override
   the DCGM metrics (another DCGM power field, say). Nothing is inferred from

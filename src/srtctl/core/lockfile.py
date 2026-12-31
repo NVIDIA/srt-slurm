@@ -558,6 +558,18 @@ def _strip_lock_section(yaml_text: str) -> str:
     return "".join(result)
 
 
+def split_lock_section(yaml_text: str) -> tuple[str, str]:
+    """A recipe's text and its trailing ``lock:`` section with the banner above it ("" when it has none).
+
+    Only a section that ends the file is split off; the pieces join back to ``yaml_text``.
+    """
+    recipe = _strip_lock_section(yaml_text)
+    section = yaml_text[len(recipe) :]
+    if not section or set(yaml_load(section) or {}) != {"lock"}:
+        return yaml_text, ""
+    return recipe, section
+
+
 def _lock_digest(data: dict[str, Any]) -> str:
     # The v2 digest covers the Python emitter's exact bytes, including line wrapping.
     content = yaml.safe_dump(data, default_flow_style=False, sort_keys=True)

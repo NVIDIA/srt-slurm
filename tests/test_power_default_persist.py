@@ -15,6 +15,7 @@ import json
 import re
 import shutil
 import subprocess
+import time
 from pathlib import Path
 from types import MappingProxyType
 from unittest.mock import MagicMock, patch
@@ -25,8 +26,10 @@ from rich.console import Console
 
 from srtctl.cli import submit
 from srtctl.contract.failures import SrtFailure
-from srtctl.core.config import load_config
+from srtctl.core.config import load_cluster_config, load_config
 from srtctl.core.lockfile import (
+    _LOCK_COMMENT,
+    _strip_lock_section,
     build_lock_section,
     compare_power_default,
     generate_reproduction_report,
@@ -38,6 +41,7 @@ from srtctl.core.power_default import RUNTIME_CONFIG_HEADER, PowerDefaultDecisio
 from srtctl.core.processes import ProcessRegistry
 from srtctl.core.schema import TelemetryExporterConfig
 from srtctl.core.telemetry_defaults import TABLE_RELATIVE_PATH
+from srtctl.mock import MockOptions, run_mock_sweep
 
 REPO_TABLE = Path(__file__).resolve().parents[1] / TABLE_RELATIVE_PATH
 SUBMIT_GPU_IMAGE = "nvcr.io#nvidia/k8s/dcgm-exporter:4.6.0-4.8.3-distroless"
@@ -775,3 +779,138 @@ class TestTheJobLogsAndLocksTheDecision:
         assert lock["lock"]["resolved"]["power_default"]["nvswitch"] is False
         assert lock["telemetry"]["nvswitch_exporter"] is None
         assert lock["telemetry"]["startup_timeout_seconds"] == 0.2  # the submit's block, not the hostile table's
+
+
+class TestStageFollowsTheDecision:
+    def _harness(self, tmp_path, **telemetry):
+        from tests.test_telemetry import _dcgm_power, _make_config, _power_harness, _sa_bench, _worker
+
+        harness = _power_harness(tmp_path, [_worker("node-a", range(4))])
+        harness.config = _make_config(telemetry=_dcgm_power(required=False, **telemetry), benchmark=_sa_bench())
+        return harness
+
+    def test_a_missing_nvswitch_image_is_not_launched(self, tmp_path, caplog):
+        exporter = TelemetryExporterConfig(container_image=str(tmp_path / "missing.sqsh"), port=9403)
+        harness = self._harness(tmp_path, nvswitch_exporter=exporter)
+        with (
+            patch("srtctl.cli.mixins.telemetry_stage.start_srun_process") as srun,
+            patch("srtctl.cli.mixins.telemetry_stage.NvSwitchPowerCollector.start") as start,
+        ):
+            harness.start_nvswitch_power_telemetry(ProcessRegistry(job_id="12345"))
+            harness.finalize_nvswitch_power_telemetry()
+        srun.assert_not_called()
+        start.assert_not_called()
+        assert "NVSwitch power exporter not started" in caplog.text
+
+    def test_an_eval_only_job_gives_the_tachometer_no_power_exporter_target(self, tmp_path, monkeypatch):
+        harness = self._harness(tmp_path)
+        assert [target.node for target in harness._power_exporter_targets()] == ["node-a"]
+        monkeypatch.setenv("EVAL_ONLY", "true")
+        assert harness._power_exporter_targets() == []
+
+
+class TestAMockRunsTheSubmitDecision:
+    """A runtime config was decided at submit; the mock runs it, whatever images this host holds."""
+
+    IMAGE_ON_THE_NODES = MappingProxyType({"container_image": "/nodes/only/dcgm.sqsh", "port": 9401})
+
+    def _files(self, tmp_path) -> dict:
+        (tmp_path / "model").mkdir()
+        (tmp_path / "image.sqsh").touch()
+        return {"path": str(tmp_path / "model"), "container": str(tmp_path / "image.sqsh"), "precision": "bf16"}
+
+    def _submit(self, host, tmp_path, **cluster) -> Path:
+        host.configure(cluster)
+        path = tmp_path / "recipe.yaml"
+        path.write_text(yaml.safe_dump(_recipe(model=self._files(tmp_path))))
+        (record,) = _apply(submit.submit_single, config_path=path, output_dir=tmp_path / "out", preflight_on=False)
+        return Path(record["runtime_config_path"])
+
+    def test_a_submit_with_preflight_off_can_be_mocked_without_waiting(self, host, tmp_path):
+        runtime = self._submit(host, tmp_path, default_gpu_exporter=dict(self.IMAGE_ON_THE_NODES))
+        options = MockOptions(child_duration_s=0.0, phase_pause_s=0.0)
+        started = time.monotonic()
+        assert run_mock_sweep(config_path=runtime, output_dir=tmp_path / "mock", job_id="1", options=options) == 0
+        assert time.monotonic() - started < 60
+
+    def test_a_mock_does_not_wait_for_exporters_nothing_runs(self, host, tmp_path):
+        runtime = self._submit(host, tmp_path)
+        assert load_config(runtime).telemetry.startup_timeout_seconds == 180
+        options = MockOptions(child_duration_s=0.0, phase_pause_s=0.0)
+        with patch("srtctl.core.power.session.PowerTelemetrySession._wait_for_readiness") as wait:
+            run_mock_sweep(config_path=runtime, output_dir=tmp_path / "mock", job_id="1", options=options)
+        wait.assert_not_called()
+
+    def test_a_render_with_preflight_off_writes_its_launch_plan(self, host, tmp_path):
+        host.configure({"default_gpu_exporter": dict(self.IMAGE_ON_THE_NODES)})
+        path = tmp_path / "recipe.yaml"
+        path.write_text(yaml.safe_dump(_recipe(model=self._files(tmp_path))))
+        _apply(submit.submit_single, config_path=path, render_dir=tmp_path / "render", preflight_on=False)
+        assert (tmp_path / "render" / "launch_plan.yaml").exists()
+
+
+class TestRuntimeConfigText:
+    """What the rewrite of the recipe keeps."""
+
+    def _text(self, host, tmp_path, recipe_text, cluster=None) -> str | None:
+        host.configure(cluster or {})
+        path = tmp_path / "recipe.yaml"
+        path.write_text(recipe_text)
+        return prepare_power_default(
+            recipe_text, load_config(path), preflight=False, cluster_config=load_cluster_config()
+        )[2]
+
+    def test_an_older_lockfile_keeps_the_block_when_it_is_locked_again(self, host, tmp_path):
+        """It has a lock: section and no telemetry: key; stripping the lock must not take the new block."""
+        recipe = yaml.safe_dump(_recipe(), sort_keys=False)
+        text = self._text(host, tmp_path, f"{recipe}{_LOCK_COMMENT}lock:\n  version: 1\n")
+        assert yaml.safe_load(text)["lock"] == {"version": 1}
+        assert text.count("Lock section") == 1 and text.index("telemetry:") < text.index("Lock section")
+        relocked = yaml.safe_load(_strip_lock_section(text))
+        assert relocked["telemetry"]["origin"] == "default" and "lock" not in relocked
+
+    def test_a_string_yaml_reads_as_a_boolean_stays_a_string(self, host, tmp_path):
+        text = self._text(host, tmp_path, yaml.safe_dump(_recipe(telemetry={"storage_subdir": "off"})))
+        assert yaml.safe_load(text)["telemetry"]["storage_subdir"] == "off"
+
+    def test_a_comment_after_the_telemetry_block_is_kept(self, host, tmp_path):
+        recipe = yaml.safe_dump(_recipe(), sort_keys=False)
+        text = self._text(
+            host, tmp_path, f"telemetry:\n  collect_interval_ms: 500  # mine\n\n# The deployment.\n{recipe}"
+        )
+        assert "# mine" in text and "# The deployment.\nschema: 2" in text
+        assert yaml.safe_load(text)["telemetry"]["collect_interval_ms"] == 500
+
+    def test_a_duplicate_key_is_no_new_error_with_the_default_off(self, host, tmp_path):
+        text = yaml.safe_dump(_recipe()) + "name: again\n"
+        assert self._text(host, tmp_path, text, {"default_telemetry": False}) is None
+
+
+class TestRenderKeepsTheUsersFiles:
+    def _render(self, host, tmp_path, config_path=None):
+        host.configure({})
+        path = config_path or tmp_path / "recipe.yaml"
+        if config_path is None:
+            path.write_text(yaml.safe_dump(_recipe()))
+        _apply(submit.submit_single, config_path=path, render_dir=tmp_path / "render")
+
+    def test_an_unmarked_file_at_the_runtime_config_name_fails_the_render(self, host, tmp_path):
+        mine = tmp_path / "render" / "config_resolved.yaml"
+        mine.parent.mkdir()
+        mine.write_text("mine: true\n")
+        with pytest.raises(SrtFailure, match="config_resolved.yaml.*was not written by srtctl"):
+            self._render(host, tmp_path)
+        assert mine.read_text() == "mine: true\n"
+        assert [entry.name for entry in mine.parent.iterdir()] == ["config_resolved.yaml"]
+
+    def test_the_source_recipe_is_not_overwritten(self, host, tmp_path):
+        self._render(host, tmp_path)
+        source = tmp_path / "render" / "config_resolved.yaml"
+        before = source.read_text()
+        with pytest.raises(SrtFailure, match="is the recipe being rendered"):
+            self._render(host, tmp_path, config_path=source)
+        assert source.read_text() == before
+
+    def test_an_earlier_render_is_replaced(self, host, tmp_path):
+        self._render(host, tmp_path)
+        self._render(host, tmp_path)

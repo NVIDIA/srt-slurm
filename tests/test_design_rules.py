@@ -133,7 +133,7 @@ def gpu_type_names(rel: str, tree: ast.Module) -> Iterator[Site]:
     # The names come from the shipped table, so this rule couples a data edit to the code: adding a
     # GPU type to configs/telemetry-defaults.yaml flags every existing string constant in src/srtctl
     # that equals it, in code the edit never touched. That is a true finding (Python names the GPU
-    # type); fix it with a table lookup, or record it in the baseline below.
+    # type); fix it with a table lookup.
     names = _table_gpu_types()
     for node in ast.walk(tree):
         if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.strip().lower() in names:

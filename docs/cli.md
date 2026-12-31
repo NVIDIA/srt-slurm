@@ -377,7 +377,8 @@ decided on the rendering host), the git-state snapshot of any mounted checkouts,
 allocation's `scontrol show hostnames` order, computed with the orchestrator's own
 node-carving rules; `null` for heterogeneous jobs), `frontend_port`, `served_model_name`,
 `benchmark_type`, and `power_default` (the power default decision). A re-render deletes
-the runtime configs an earlier render left in the directory, since the job copies every
+the runtime configs an earlier render left in the directory (never a file srtctl did not write: one
+at the runtime config's own name fails the render), since the job copies every
 `*.yaml` there; only `config_*.yaml` files that start with srtctl's
 `# Written by srtctl at submit.` line are deleted, so your own files there are kept. It also receives `launch_plan.yaml`: every process the job will launch,
 with its node, GPUs, command, environment, container paths and ports (see

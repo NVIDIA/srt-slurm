@@ -27,6 +27,7 @@ import yaml
 from marshmallow import ValidationError
 
 import srtctl.core.config as core_config
+from srtctl.cli.mixins.telemetry_stage import dcgm_exporter_command_template, resolve_exporter_command
 from srtctl.contract.failures import SrtFailure
 from srtctl.core import power_default as power_default_module
 from srtctl.core import setup_checks, telemetry_defaults
@@ -894,9 +895,10 @@ class TestMergedBlockThatCannotRunFails:
             ("process_exporter", 9405, "telemetry.cpu_power_exporter"),
             ("node_exporter", 9403, "telemetry.nvswitch_exporter"),
             ("process_exporter", 9403, "telemetry.nvswitch_exporter"),
+            ("node_exporter", 9401, "telemetry.dcgm_exporter"),
             ("process_exporter", 9401, "telemetry.dcgm_exporter"),
         ],
-        ids=["node-cpu", "process-cpu", "node-nvswitch", "process-nvswitch", "process-gpu"],
+        ids=["node-cpu", "process-cpu", "node-nvswitch", "process-nvswitch", "node-gpu", "process-gpu"],
     )
     def test_a_tachometer_exporter_on_a_default_legs_port_fails(self, exporter, port, leg):
         tachometer = {exporter: {"container_image": "x#exporter:1", "port": port}}
@@ -936,6 +938,77 @@ class TestMergedBlockThatCannotRunFails:
         with pytest.raises(ValidationError) as raised:
             SrtConfig.Schema().load(resolved)
         assert str(raised.value).count(f"cpu_power_exporter.port={system_port}") == 1
+
+    def test_a_gpu_exporter_on_a_dynamo_system_port_fails(self):
+        recipe = _recipe("gb300", roles={"agg": {"nodes": 1, "workers": 1, "gpus": 4}})
+        (system_port,) = _load(recipe, _cluster(default_telemetry=False))._dynamo_system_ports()
+        exporter = {"container_image": ROW_IMAGE, "port": system_port}
+        with pytest.raises(ValidationError) as raised:
+            _load(recipe, _cluster(default_gpu_exporter=exporter))
+        message = str(raised.value)
+        assert DEFAULT_ERROR in message and "default_gpu_exporter" in message
+        assert message.count(f"dcgm_exporter.port={system_port} collides with a Dynamo system port") == 1
+
+    def test_a_declared_dcgm_exporter_service_fails_naming_both_ways_out(self):
+        """The service would run beside the default's GPU exporter, both on port 9401."""
+        service = {"name": "dcgm-exporter", "type": "dcgm-exporter", "container": "mirror/dcgm-exporter:1"}
+        with pytest.raises(ValidationError) as raised:
+            _load(_recipe("gb300", services=[service]), _cluster())
+        message = str(raised.value)
+        assert DEFAULT_ERROR in message and "services[dcgm-exporter]" in message
+        assert "default_gpu_exporter" in message and "telemetry.dcgm_exporter" in message
+
+    @pytest.mark.parametrize(
+        ("recipe", "cluster"),
+        [
+            ({"services": [{"name": "dcgm-exporter", "type": "dcgm-exporter", "enabled": False}]}, {}),
+            ({"services": [{"name": "dcgm-exporter", "type": "dcgm-exporter"}]}, {"default_gpu_exporter": None}),
+            (
+                {
+                    "services": [{"name": "dcgm-exporter", "type": "dcgm-exporter"}],
+                    "telemetry": {"enabled": True, "dcgm_exporter": {"container_image": "x#dcgm:1", "port": 9400}},
+                },
+                {},
+            ),
+        ],
+        ids=["service-off", "no-default-gpu-leg", "recipe-own-telemetry"],
+    )
+    def test_a_dcgm_exporter_service_is_fine_without_a_second_exporter_from_the_default(self, recipe, cluster):
+        assert _load(_recipe("gb300") | recipe, _cluster(**cluster)).telemetry.enabled
+
+    @pytest.mark.parametrize("port", [9401, 9403, 9405])
+    def test_a_declared_exporter_service_on_a_default_legs_port_fails(self, port):
+        service = {"name": "node-exporter", "type": "node-exporter", "options": {"port": port}}
+        with pytest.raises(ValidationError) as raised:
+            _load(_recipe("gb300", services=[service]), _cluster())
+        assert DEFAULT_ERROR in str(raised.value)
+        assert f".port={port} collides with services[node-exporter]" in str(raised.value)
+
+    @pytest.mark.parametrize("subdir", ["cpu", "cpu_power", "runs/cpu"])
+    def test_a_gpu_directory_the_energy_report_reads_as_cpu_power_fails(self, subdir):
+        with pytest.raises(ValidationError) as raised:
+            _load(_recipe("gb300", telemetry={"storage_subdir": subdir}), _cluster())
+        assert DEFAULT_ERROR in str(raised.value)
+        assert "reads samples in a directory of that name as CPU power" in str(raised.value)
+
+    @pytest.mark.parametrize("subdir", ["power/cpu", "power/./cpu"])
+    def test_a_row_whose_two_cpu_collectors_share_a_file_is_rejected(self, subdir, tmp_path):
+        row = (
+            "- name: site\n  gpu_types: [gb300]\n  telemetry:\n    storage_subdir: power\n"
+            f"    cpu_power_exporter: {{port: 9405}}\n    cpu_power: {{enabled: true, storage_subdir: {subdir}}}\n"
+        )
+        with pytest.raises(TelemetryDefaultsError, match="both write power/cpu/samples.csv"):
+            _load(_recipe("gb300"), _cluster(default_telemetry=str(_table(tmp_path, row))))
+
+    def test_a_recipe_directory_that_joins_the_rows_cpu_collectors_fails(self, tmp_path):
+        row = (
+            "- name: site\n  gpu_types: [gb300]\n  telemetry:\n    storage_subdir: power\n"
+            "    cpu_power_exporter: {port: 9405}\n    cpu_power: {enabled: true, storage_subdir: watts/cpu}\n"
+        )
+        cluster = _cluster(default_telemetry=str(_table(tmp_path, row)))
+        assert _load(_recipe("gb300"), cluster).telemetry.enabled
+        with pytest.raises(ValidationError, match="both write watts/cpu/samples.csv"):
+            _load(_recipe("gb300", telemetry={"storage_subdir": "watts"}), cluster)
 
     def test_worker_ports_elsewhere_leave_the_exporters_alone(self, srtslurm):
         srtslurm(port_bases={"http": 12000})
@@ -1434,3 +1507,54 @@ def test_deciding_the_default_does_not_import_the_energy_report(tmp_path):
         env={**os.environ, "SRTSLURM_CONFIG": str(cluster)},
     )
     assert result.returncode == 0, result.stderr
+
+
+class TestReloadKeepsTheDecidedImages:
+    """containers: aliases resolve once, at submit; the job's srtslurm.yaml cannot swap a decided image."""
+
+    def test_an_alias_of_the_decided_image_is_not_applied_again(self):
+        decided = resolve_config_with_defaults(_recipe("gb300"), _cluster())
+        reloaded = resolve_config_with_defaults(decided, _cluster(containers={ROW_IMAGE: "/other/image.sqsh"}))
+        for leg in ("dcgm_exporter", "nvswitch_exporter"):
+            assert reloaded["telemetry"][leg]["container_image"] == ROW_IMAGE
+
+    def test_the_rest_of_the_recipe_still_resolves(self):
+        decided = resolve_config_with_defaults(_recipe("gb300"), _cluster())
+        reloaded = resolve_config_with_defaults(decided, _cluster(containers={"/image": "/node/image.sqsh"}))
+        assert reloaded["model"]["container"] == "/node/image.sqsh"
+
+    def test_an_alias_in_the_cluster_exporter_resolves_at_submit(self):
+        cluster = _cluster(
+            containers={"dcgm": "/images/dcgm.sqsh"}, default_gpu_exporter={"container_image": "dcgm", "port": 9401}
+        )
+        telemetry = resolve_config_with_defaults(_recipe("gb300"), cluster)["telemetry"]
+        assert telemetry["dcgm_exporter"]["container_image"] == "/images/dcgm.sqsh"
+
+
+class TestDefaultSampling:
+    """The default samples GPU power as often as it scrapes: 100 ms costs about 2% decode ITL on GB300."""
+
+    @pytest.mark.parametrize(
+        ("telemetry", "cluster", "interval"),
+        [
+            (None, {}, 1000),
+            (None, {"default_gpu_exporter": CLUSTER_GPU_EXPORTER}, 1000),
+            ({"collect_interval_ms": 100}, {}, 100),
+            ({"enabled": True, "cpu_power_exporter": None}, {}, 100),
+        ],
+        ids=["row", "cluster-exporter", "recipe-tuning", "recipe-own-block-as-on-main"],
+    )
+    def test_the_gpu_exporter_command(self, telemetry, cluster, interval):
+        config = _load(_recipe("gb300", telemetry=telemetry), _cluster(**cluster))
+        command = resolve_exporter_command(
+            config.telemetry.dcgm_exporter, dcgm_exporter_command_template(config.telemetry)
+        )
+        assert f"--collect-interval={interval} " in command
+
+    def test_a_command_in_the_cluster_exporter_wins(self):
+        exporter = {**CLUSTER_GPU_EXPORTER, "command": "dcgm-exporter --collect-interval=500 --address :{port}"}
+        config = _load(_recipe("gb300"), _cluster(default_gpu_exporter=exporter))
+        command = resolve_exporter_command(
+            config.telemetry.dcgm_exporter, dcgm_exporter_command_template(config.telemetry)
+        )
+        assert command == "dcgm-exporter --collect-interval=500 --address :19401"

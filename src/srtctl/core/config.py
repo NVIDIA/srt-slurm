@@ -381,7 +381,7 @@ def fill_telemetry_default(config: dict[str, Any], row: TelemetryDefaultRow, clu
 def _quiet_logs() -> Generator[None]:
     """Silence warnings while the recipe is loaded as written: the real load repeats them."""
     previous = logging.root.manager.disable
-    logging.disable(logging.WARNING)
+    logging.disable(max(previous, logging.WARNING))
     try:
         yield
     finally:
@@ -547,8 +547,14 @@ def resolve_config_with_defaults(
     # exporter images, mooncake_kv_store.container, services, ...).
     containers = cluster_config.get("containers")
     if containers:
-        for note in resolve_container_aliases(config, containers):
+        # A block that came in marked `origin: default` was decided at submit, aliases included; the
+        # srtslurm.yaml the job finds must not swap its images.
+        written = user_config.get("telemetry")
+        decided = isinstance(written, Mapping) and written.get("origin") == TELEMETRY_ORIGIN_DEFAULT
+        aliased = {key: value for key, value in config.items() if not (decided and key == "telemetry")}
+        for note in resolve_container_aliases(aliased, containers):
             logger.debug(note)
+        config.update(aliased)
 
     # Apply reporting defaults (if not specified in user config)
     if "reporting" not in config and cluster_config.get("reporting"):

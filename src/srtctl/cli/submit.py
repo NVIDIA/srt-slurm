@@ -1011,9 +1011,7 @@ def show_config_details(config: SrtConfig, power_default: PowerDefaultDecision |
 
         if config.telemetry.enabled:
             exporter = config.telemetry.dcgm_exporter
-            cpu_on = config.telemetry.cpu_power_exporter is not None or config.telemetry.cpu_power.enabled
-            legs = [name for name, on in (("GPU", exporter is not None), ("CPU", cpu_on)) if on]
-            details.add_row("telemetry", "power", " + ".join(legs))
+            details.add_row("telemetry", "power", " + ".join(config.telemetry_legs()))
             if exporter is not None:
                 details.add_row("telemetry", "provider", "dcgm-power")
             details.add_row("telemetry", "required", str(config.telemetry.required))
@@ -1477,6 +1475,20 @@ def _render_to_dir(
 
     console = _get_console()
 
+    runtime_config_path = render_dir / runtime_config_filename
+    if runtime_config_text is not None and os.path.lexists(runtime_config_path):
+        why = None
+        if runtime_config_path.exists() and runtime_config_path.samefile(source_config_path):
+            why = "is the recipe being rendered"
+        elif runtime_config_path.is_symlink() or not _is_rendered_runtime_config(runtime_config_path):
+            why = "was not written by srtctl render"
+        if why is not None:
+            from srtctl.contract.failures import InvocationError
+
+            raise InvocationError(
+                f"{runtime_config_path} {why}, and this render would overwrite it: "
+                "move it, or render to another directory"
+            )
     render_dir.mkdir(parents=True, exist_ok=True)
     staged_recipe = render_dir / "config.yaml"
     # The job copies every *.yaml here: a runtime config an earlier render left would ship too.
@@ -1490,7 +1502,7 @@ def _render_to_dir(
         if not runtime_config_text.startswith(RUNTIME_CONFIG_MARKER):
             # An override variant that made its own power choice: mark it as srtctl's as well.
             runtime_config_text = f"{RUNTIME_CONFIG_MARKER}\n{runtime_config_text}"
-        (render_dir / runtime_config_filename).write_text(runtime_config_text)
+        runtime_config_path.write_text(runtime_config_text)
     git_sources = git_snapshot_sources_from_extra_mounts(config)
     if git_sources:
         write_git_state_snapshot(render_dir / GIT_STATE_FILENAME, git_sources)

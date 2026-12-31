@@ -33,7 +33,7 @@ from srtctl.core.power.scrape_collector import ScrapeSettings
 from srtctl.core.power.session import PowerSessionSettings, PowerTelemetrySession
 from srtctl.core.power.topology import DeviceAssignment, build_expected_devices, build_pool_expected_devices
 from srtctl.core.processes import ManagedProcess, ProcessRegistry, list_step_ids
-from srtctl.core.schema import TelemetryExporterConfig
+from srtctl.core.schema import TelemetryConfig, TelemetryExporterConfig, power_telemetry_runs
 from srtctl.core.slurm import start_srun_process
 from srtctl.core.status import log_stream_interval, tachometer_outbox
 from srtctl.core.telemetry import (
@@ -72,6 +72,18 @@ def resolve_exporter_command(exporter_config: TelemetryExporterConfig, default_t
     if "{port}" in exporter_config.command:
         return exporter_config.command.format(port=exporter_config.port)
     return exporter_config.command
+
+
+def dcgm_exporter_command_template(telemetry: TelemetryConfig) -> str:
+    """The GPU exporter's command when its config names none.
+
+    A recipe that turned power on itself gets the dense 100 ms template. The power telemetry
+    default runs on jobs that never asked for it, so it samples only as often as it scrapes
+    (``DCGM_PROVEN_SAFE_INTERVAL_MS`` unless the recipe tunes ``collect_interval_ms``).
+    """
+    if telemetry.from_default:
+        return f"dcgm-exporter --collect-interval={telemetry.collect_interval_ms} --address :{{port}}"
+    return DCGM_EXPORTER_COMMAND_TEMPLATE
 
 
 def read_producer_commit() -> str | None:
@@ -209,7 +221,8 @@ class TelemetryStageMixin:
         mapping = exporter_config.power_mapping
         worker_nodes = self._telemetry_nodes()
         power_dir = self.runtime.log_dir / telemetry.storage_subdir
-        command = resolve_exporter_command(exporter_config, DCGM_EXPORTER_COMMAND_TEMPLATE)
+        command_template = dcgm_exporter_command_template(telemetry)
+        command = resolve_exporter_command(exporter_config, command_template)
 
         session = PowerTelemetrySession(
             settings=PowerSessionSettings(
@@ -268,7 +281,7 @@ class TelemetryStageMixin:
                 name="telemetry_dcgm_exporter",
                 nodelist=worker_nodes,
                 log_file=self.runtime.log_dir / "telemetry_dcgm_exporter.out",
-                default_command_template=DCGM_EXPORTER_COMMAND_TEMPLATE,
+                default_command_template=command_template,
                 use_bash_wrapper=False,  # distroless exporter images have no shell
                 critical=False,  # an exit is telemetry invalidity, not a sweep-critical failure
                 on_started=own,
@@ -398,6 +411,13 @@ class TelemetryStageMixin:
             ),
             nodes=worker_nodes,
         )
+        if not exporter_config.binary and local_container_file_missing(exporter_config.container_image):
+            logger.warning(
+                "NVSwitch power exporter not started: container image %r is a local path that does not exist on "
+                "this node",
+                exporter_config.container_image,
+            )
+            return None
         self._nvswitch_power_collector = collector
         try:
             self._start_exporter_container(
@@ -811,10 +831,9 @@ class TelemetryStageMixin:
         DCGM keeps the ``dcgm`` filter and per-GPU worker labels, other exporters pass through.
         """
         power = self.config.telemetry
-        if not (power.enabled and power.dcgm_exporter is not None):
+        if power.dcgm_exporter is None or not power_telemetry_runs(self.config):
             return []
         scrape = TACHOMETER_SCRAPE[power.dcgm_exporter.kind]
-        nodes = sorted({process.node for process in self.backend_processes})
         return [
             ServiceMetricsTarget(
                 service="dcgm-exporter",
@@ -824,7 +843,7 @@ class TelemetryStageMixin:
                 endpoint=scrape.endpoint,
                 gpu_metadata=scrape.gpu_metadata,
             )
-            for node in nodes
+            for node in self._telemetry_nodes()
         ]
 
     def start_tachometer(self) -> list[ManagedProcess]:

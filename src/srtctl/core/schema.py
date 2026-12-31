@@ -3415,6 +3415,36 @@ def _enabled_cpu_power_problems(telemetry: TelemetryConfig) -> list[str]:
     return problems
 
 
+def telemetry_output_problems(telemetry: TelemetryConfig) -> list[str]:
+    """Power legs whose samples would share a file, or be read by the energy report as another leg's."""
+    from srtctl.core.power.contract import CPU_SAMPLES_DIRNAMES
+
+    problems: list[str] = []
+    if telemetry.dcgm_exporter is not None and Path(telemetry.storage_subdir).name in CPU_SAMPLES_DIRNAMES:
+        problems.append(
+            f"telemetry.storage_subdir {telemetry.storage_subdir!r} holds GPU power, but the power energy report "
+            "reads samples in a directory of that name as CPU power"
+        )
+    # Path() drops "." parts, so two spellings of one directory compare equal.
+    scraped, collected = Path(telemetry.storage_subdir) / "cpu", Path(telemetry.cpu_power.storage_subdir)
+    if telemetry.cpu_power_exporter is not None and telemetry.cpu_power.enabled and scraped == collected:
+        problems.append(
+            f"telemetry.cpu_power_exporter and telemetry.cpu_power both write {scraped}/samples.csv; "
+            "the first writes below telemetry.storage_subdir, the second to telemetry.cpu_power.storage_subdir"
+        )
+    return problems
+
+
+def _exporter_port_collisions(
+    name: str, port: int, neighbours: Sequence[tuple[str, TelemetryExporterConfig | CpuPowerExporterConfig | None]]
+) -> list[str]:
+    return [
+        f"{name}.port={port} collides with {neighbour_name}.port; both run on every worker node"
+        for neighbour_name, neighbour in neighbours
+        if neighbour_name != name and neighbour is not None and neighbour.port == port
+    ]
+
+
 def _inert_cpu_power_problems(telemetry: TelemetryConfig) -> list[str]:
     """``telemetry.cpu_power`` settings that demand a leg which is not enabled."""
     cpu_power = telemetry.cpu_power
@@ -5011,10 +5041,16 @@ class SrtConfig:
             "remove observability.tachometer.dcgm_exporter from the recipe (the Tachometer then shares "
             "the default's GPU exporter; srtslurm.yaml default_gpu_exporter sets it for both)"
         )
+        declared_dcgm_fix = (
+            "remove that service and name its image in srtslurm.yaml default_gpu_exporter, or in the recipe as "
+            "telemetry.dcgm_exporter with telemetry.enabled: true"
+        )
         found: list[tuple[list[str], str]] = [
             ([*self._dcgm_power_tuning_problems(), *self._collector_budget_problems()], tuning_fix),
             (self._tachometer_storage_conflicts(), tachometer_dir_fix),
             (cpu_power_problems(telemetry), cpu_dir_fix),
+            (telemetry_output_problems(telemetry), "set telemetry.storage_subdir in the recipe to another directory"),
+            (self._declared_exporter_port_problems(), "set another options.port on that service"),
         ]
         if telemetry.dcgm_exporter is not None:
             found += [
@@ -5024,6 +5060,8 @@ class SrtConfig:
                 ),
                 (self._dcgm_exporter_shape_problems(), gpu_exporter_fix),
                 (self._tachometer_dcgm_conflicts(), tachometer_dcgm_fix),
+                (self._declared_dcgm_exporter_problems(), declared_dcgm_fix),
+                (self._gpu_exporter_port_problems(), f"move the other port, or {TELEMETRY_DEFAULT_LEG_FIXES['GPU']}"),
             ]
         found += [
             (self._cpu_power_exporter_problems(), f"move the other port, or {TELEMETRY_DEFAULT_LEG_FIXES['CPU']}"),
@@ -5267,20 +5305,65 @@ class SrtConfig:
             tachometer = self.observability.tachometer
             # Compare against the *resolved* exporters: with no explicit block the
             # tachometer still launches its built-in DCGM/node exporters (#358).
-            neighbours += [
-                ("observability.tachometer.dcgm_exporter", tachometer.resolved_dcgm_exporter),
-                ("observability.tachometer.node_exporter", tachometer.resolved_node_exporter),
-            ]
-        problems = [
-            f"{name}.port={port} collides with {neighbour_name}.port; both run on every worker node"
-            for neighbour_name, neighbour_exporter in neighbours
-            if neighbour_name != name and neighbour_exporter is not None and neighbour_exporter.port == port
+            neighbours.append(("observability.tachometer.dcgm_exporter", tachometer.resolved_dcgm_exporter))
+        return [
+            *_exporter_port_collisions(name, port, neighbours),
+            *self._shared_worker_port_problems(name, port),
         ]
+
+    def _gpu_exporter_port_problems(self) -> list[str]:
+        """What a default-filled GPU exporter's port shares; the other legs report their own clashes with it.
+
+        The Tachometer's DCGM exporter is not one: it steps aside for power telemetry's.
+        """
+        exporter = self.telemetry.dcgm_exporter
+        return [] if exporter is None else self._shared_worker_port_problems("telemetry.dcgm_exporter", exporter.port)
+
+    def _shared_worker_port_problems(self, name: str, port: int) -> list[str]:
+        """Clashes with the Tachometer's node exporter and the Dynamo system ports, for any leg."""
+        problems: list[str] = []
+        if self.observability.tachometer_enabled:
+            node_exporter = self.observability.tachometer.resolved_node_exporter
+            problems += _exporter_port_collisions(
+                name, port, [("observability.tachometer.node_exporter", node_exporter)]
+            )
         if port in self._dynamo_system_ports():
             problems.append(
                 f"{name}.port={port} collides with a Dynamo system port assigned to a backend process on a worker node"
             )
         return problems
+
+    def _declared_exporter_services(self) -> list[ServiceConfig]:
+        """Declared exporter services that this job launches (``services:`` entries, not the implied ones)."""
+        from srtctl.services.registry import get_service_kind
+
+        return [
+            service
+            for service in self.services
+            if service.enabled and not service.external and get_service_kind(service.type).telemetry
+        ]
+
+    def _declared_dcgm_exporter_problems(self) -> list[str]:
+        """A declared dcgm-exporter service beside a default-filled GPU exporter: two on every worker node."""
+        return [
+            f"services[{service.name}] launches its own DCGM exporter beside the default's GPU exporter"
+            for service in self._declared_exporter_services()
+            if service.type == "dcgm-exporter"
+        ]
+
+    def _declared_exporter_port_problems(self) -> list[str]:
+        """Any other declared exporter service on the port of a default-filled leg."""
+        from srtctl.services.registry import get_service_kind
+
+        legs = [(attr, getattr(self.telemetry, attr)) for attr in TELEMETRY_LEG_FIELDS.values()]
+        return [
+            f"telemetry.{attr}.port={exporter.port} collides with services[{service.name}] on the same port"
+            for service in self._declared_exporter_services()
+            if service.type != "dcgm-exporter"
+            for attr, exporter in legs
+            if exporter is not None
+            and exporter.port in {metric.port for metric in get_service_kind(service.type).metrics(service)}
+        ]
 
     def _validate_cpu_power(self) -> None:
         """Validate the host-side CPU power collector leg (``telemetry.cpu_power``)."""
