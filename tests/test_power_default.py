@@ -17,6 +17,7 @@ tests/test_power_default_persist.py covers how submit writes it into the job's r
 import copy
 import dataclasses
 import logging
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -1143,6 +1144,63 @@ class TestGpuLegDropped:
             _load(_recipe("gb300", telemetry=block), _cluster(default_gpu_exporter=exporter))
 
 
+class TestRequiredNeedsGpuPower:
+    """``required`` is enforced on GPU power only, so without that leg it would silently mean nothing."""
+
+    @pytest.mark.parametrize(
+        ("overrides", "cluster", "reason"),
+        [
+            ({"benchmark": {"type": "sglang-bench"}}, {}, "benchmark.type"),
+            ({"benchmark": {"type": "custom", "command": "true"}}, {}, "benchmark.concurrencies"),
+            (
+                {"services": [{"name": "etcd", "type": "etcd", "placement": {"node": "dedicated"}}]},
+                {},
+                "discovery plane",
+            ),
+            (
+                {},
+                {"default_gpu_exporter": {"container_image": "", "binary": "configs/dcgm-exporter", "port": 9401}},
+                "host binary",
+            ),
+            ({}, {"default_gpu_exporter": None}, "default_gpu_exporter: null"),
+        ],
+        ids=["benchmark-type", "no-concurrencies", "dedicated-infra", "host-binary", "cluster-null"],
+    )
+    def test_required_without_a_gpu_leg_fails_naming_why(self, overrides, cluster, reason, caplog):
+        recipe = _recipe("gb300", telemetry={"required": True}) | overrides
+        with caplog.at_level(logging.WARNING), pytest.raises(ValidationError) as raised:
+            _load(recipe, _cluster(**cluster))
+        message = str(raised.value)
+        assert DEFAULT_ERROR in message and "telemetry.required" in message and reason in message
+        assert "set telemetry.required: false" in message
+        # It fails, so nothing says the job carries on without the leg.
+        assert GPU_SKIP_WARNING not in caplog.text
+
+    @pytest.mark.parametrize("telemetry", [None, {"required": False}], ids=["unset", "false"])
+    def test_without_required_the_other_legs_still_run(self, telemetry):
+        recipe = _recipe("gb300", telemetry=telemetry, benchmark={"type": "sglang-bench"})
+        assert _load(recipe, _cluster()).telemetry_legs() == ["CPU", "NVSwitch"]
+
+    def test_required_fails_when_no_leg_is_left(self, tmp_path):
+        """The default would otherwise turn itself off, taking the recipe's demand with it."""
+        row = "- name: site\n  gpu_types: [gb300]\n  telemetry:\n    startup_timeout_seconds: 180\n"
+        cluster = _cluster(default_telemetry=str(_table(tmp_path, row)))
+        with pytest.raises(ValidationError, match="telemetry.required"):
+            _load(_recipe("gb300", telemetry={"required": True}, benchmark={"type": "sglang-bench"}), cluster)
+
+    def test_the_error_lists_the_other_problems_too(self):
+        telemetry = {"required": True, "collect_interval_ms": 0}
+        with pytest.raises(ValidationError) as raised:
+            _load(_recipe("gb300", telemetry=telemetry, benchmark={"type": "sglang-bench"}), _cluster())
+        message = str(raised.value)
+        assert "telemetry.required" in message and "telemetry.collect_interval_ms must be positive" in message
+
+    def test_enabled_false_wins_over_required(self):
+        telemetry = {"enabled": False, "required": True}
+        recipe = _recipe("gb300", telemetry=telemetry, benchmark={"type": "sglang-bench"})
+        assert not _load(recipe, _cluster()).telemetry.enabled
+
+
 class TestEvalOnly:
     """Review finding: EVAL_ONLY runs lost the Tachometer DCGM exporter to a power stage that never starts."""
 
@@ -1347,16 +1405,32 @@ class TestClusterConfigCache:
         assert not cluster_wrote(second, "default_gpu_exporter")
 
 
-def test_loading_the_table_does_not_import_the_energy_report():
-    """Every submit on a table GPU type validates the table; numpy would add its import time to each."""
+def test_deciding_the_default_does_not_import_the_energy_report(tmp_path):
+    """Every submit on a table GPU type takes this path; numpy would add its import time to each."""
+    checkout = _checkout(tmp_path / "site", cpu_power_exporter=True)
+    (checkout / TABLE_RELATIVE_PATH).write_text(REPO_TABLE.read_text())
+    cluster = tmp_path / "srtslurm.yaml"
+    cluster.write_text(f"srtctl_root: {checkout}\n")
+    recipe = tmp_path / "recipe.yaml"
+    recipe.write_text(yaml.safe_dump(_recipe("gb300")))
     code = (
         "import sys\n"
         "from pathlib import Path\n"
-        "from srtctl.core.telemetry_defaults import load_table\n"
-        "assert load_table(Path(sys.argv[1]), must_exist=True)\n"
+        "from srtctl.core.config import load_cluster_config, load_config\n"
+        "from srtctl.core.power_default import prepare_power_default\n"
+        "recipe = Path(sys.argv[1])\n"
+        "_config, decision, _text = prepare_power_default(\n"
+        "    recipe.read_text(), load_config(recipe), preflight=False, cluster_config=load_cluster_config()\n"
+        ")\n"
+        "assert decision.applied and decision.gpu, decision\n"
         "loaded = {'numpy', 'srtctl.analysis.power_energy_report'} & set(sys.modules)\n"
         "assert not loaded, sorted(loaded)\n"
     )
-    table = Path(__file__).resolve().parent.parent / "configs" / "telemetry-defaults.yaml"
-    result = subprocess.run([sys.executable, "-c", code, str(table)], capture_output=True, text=True, check=False)
+    result = subprocess.run(
+        [sys.executable, "-c", code, str(recipe)],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={**os.environ, "SRTSLURM_CONFIG": str(cluster)},
+    )
     assert result.returncode == 0, result.stderr

@@ -5043,7 +5043,9 @@ class SrtConfig:
         (``_telemetry_default_gpu_shape_blockers``) that leg alone is dropped with a warning; with
         no CPU power to run either, the block is turned off, NVSwitch included. Anything else that
         stops the merged block (``_telemetry_default_problems``) raises, naming the fix: the
-        submitter can correct it and keep the telemetry. The checks below then pass.
+        submitter can correct it and keep the telemetry. So does ``required: true`` without a GPU
+        leg, dropped here or turned off by the cluster: ``required`` is enforced on GPU power only,
+        so the job would run without what it demands. The checks below then pass.
         ``decide_power_default`` (core/power_default.py) adds the submit host's checks. A recipe's
         own block (no ``origin``) is never touched.
         """
@@ -5052,11 +5054,23 @@ class SrtConfig:
             return
         reasons: list[str] = []
         unsupported = self._telemetry_default_gpu_shape_blockers()
-        if unsupported:
+        required_problems: list[tuple[str, str]] = []
+        if telemetry.required and (unsupported or telemetry.dcgm_exporter is None):
+            why = "; ".join(unsupported) or "srtslurm.yaml default_gpu_exporter: null turns it off"
+            required_problems.append(
+                (
+                    f"telemetry.required is true but GPU power, the leg it applies to, cannot run: {why}",
+                    "change that so GPU power can run, or set telemetry.required: false in the recipe to run without it",
+                )
+            )
+        elif unsupported:
             logger.warning("Power telemetry default: GPU power skipped: %s", "; ".join(unsupported))
             reasons += [f"GPU power skipped: {reason}" for reason in unsupported]
+        if unsupported:
             self._replace_telemetry(**{TELEMETRY_LEG_FIELDS["GPU"]: None})
         telemetry = self.telemetry
+        if required_problems:
+            raise ValidationError(telemetry_default_error([*required_problems, *self._telemetry_default_problems()]))
         if telemetry.dcgm_exporter is None and telemetry.cpu_power_exporter is None and not telemetry.cpu_power.enabled:
             # NVSwitch power rides on a GPU or CPU leg (_validate_telemetry), so it goes too.
             logger.warning("Power telemetry default skipped: neither GPU nor CPU power can run")

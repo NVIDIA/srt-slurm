@@ -236,6 +236,7 @@ its fix:
 | Problem | Fix the message names |
 |---|---|
 | A bad value in a recipe tuning key (`collect_interval_ms: 0`, a timeout, `storage_subdir`, the collector join budget), which was never checked while telemetry was off | set a valid value in the recipe's `telemetry` block |
+| `required: true` where GPU power cannot run: one of the cases below, or a cluster `default_gpu_exporter: null`. `required` is enforced on GPU power only, so the job would run without what it demands | change that so GPU power can run, or set `required: false` |
 | Duplicate, zero or negative `benchmark.concurrencies` while the default brings a GPU exporter | list each value once, and only positive values |
 | The recipe's `telemetry.storage_subdir` is the Tachometer's `storage_subdir`, or the row's `cpu_power.storage_subdir` | set one of them to another directory |
 | The recipe sets `observability.tachometer.dcgm_exporter` while the default brings a GPU exporter | remove it; the Tachometer shares the default's GPU exporter |
@@ -249,7 +250,8 @@ Only a run that must use that configuration as is should set `telemetry.enabled:
 the message says such a run collects no power data.
 
 *Only GPU power is dropped, with a warning*, when the recipe or cluster shape cannot support it
-and no change to the telemetry block would bring it back. CPU and NVSwitch power still run:
+and no change to the telemetry block would bring it back. CPU and NVSwitch power still run
+(with `required: true` the submit fails instead):
 
 - an unsupported `benchmark.type` (GPU power needs `sa-bench`, `agentic`, `agentx`, `custom` or
   `manual`);
