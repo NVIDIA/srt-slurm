@@ -103,3 +103,47 @@ go_gc_duration_seconds_count 100"#;
 
     println!("Metric names: {:?}", metric_names);
 }
+
+#[test]
+fn test_histogram_label_sets_stay_separate() {
+    let text = r#"# TYPE latency_seconds histogram
+latency_seconds_bucket{engine="0",le="1"} 2
+latency_seconds_bucket{engine="0",le="+Inf"} 4
+latency_seconds_sum{engine="0"} 5
+latency_seconds_count{engine="0"} 4
+latency_seconds_bucket{engine="1",le="1"} 10
+latency_seconds_bucket{engine="1",le="+Inf"} 20
+latency_seconds_sum{engine="1"} 70
+latency_seconds_count{engine="1"} 20"#;
+
+    let rows = parse::parse_prometheus_text(text, "http://localhost:9090").unwrap();
+
+    for (engine, sum, count) in [("0", 5.0, 4.0), ("1", 70.0, 20.0)] {
+        let label = format!("engine=\"{engine}\"");
+        let buckets: Vec<_> = rows
+            .iter()
+            .filter(|r| r.metric_name.contains(&label))
+            .collect();
+        assert_eq!(buckets.len(), 2);
+        for bucket in buckets {
+            assert_eq!(bucket.histogram_sum, Some(sum), "{}", bucket.metric_name);
+            assert_eq!(
+                bucket.histogram_count,
+                Some(count),
+                "{}",
+                bucket.metric_name
+            );
+            let lower = if bucket.histogram_bucket_upper.is_some() {
+                0.0
+            } else {
+                1.0
+            };
+            assert_eq!(
+                bucket.histogram_bucket_lower,
+                Some(lower),
+                "{}",
+                bucket.metric_name
+            );
+        }
+    }
+}
