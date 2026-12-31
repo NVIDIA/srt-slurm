@@ -462,7 +462,8 @@ def _gather_job_info(job_id: str, outputs_dir: Path, sq: dict | None) -> dict:
 def _job_sort_key(j: dict) -> tuple:
     slurm_order = {"RUNNING": 0, "PENDING": 1, "COMPLETING": 2}.get(j["slurm_state"], 3)
     done_order = {"completed": 0, "finalizing": 1, "failed": 2}.get(j["stage_id"], 3)
-    return (slurm_order, done_order, -int(j["job_id"]))
+    # squeue prints array tasks as 123_4 or 123_[5-9] and het components as 123+1.
+    return (slurm_order, done_order, -int(re.split(r"[_+]", j["job_id"])[0]))
 
 
 def _gather_all(outputs_dir: Path, include_all: bool, seen_job_ids: set[str]) -> list[dict]:
