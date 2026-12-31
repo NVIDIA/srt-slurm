@@ -172,6 +172,9 @@ pub fn samples_to_rows_with_filter(
         }
     }
 
+    // Row indices of each histogram's buckets, one group per label set
+    let mut bucket_groups: HashMap<String, Vec<usize>> = HashMap::new();
+
     // Second pass: create rows, skip sum/count metrics
     for sample in processed_samples {
         // Apply filter to get final metric name and extras
@@ -179,6 +182,9 @@ pub fn samples_to_rows_with_filter(
 
         match sample.metric_type {
             MetricType::HistogramBucket => {
+                let key = make_histogram_key(&sample.metric_name, &sample.labels);
+                bucket_groups.entry(key).or_default().push(rows.len());
+
                 // Histogram bucket: one row with bucket bounds
                 let inf_str = "+Inf".to_string();
                 let le_str = sample.labels.get("le").unwrap_or(&inf_str);
@@ -219,7 +225,7 @@ pub fn samples_to_rows_with_filter(
     }
 
     // Post-process histogram buckets to set lower bounds and attach sum/count to all buckets
-    fix_histogram_bucket_bounds_and_stats(&mut rows, histogram_stats);
+    fix_histogram_bucket_bounds_and_stats(&mut rows, bucket_groups, &histogram_stats);
 
     rows
 }
@@ -246,12 +252,18 @@ pub fn samples_to_rows(samples: Vec<ParsedSample>, scraper_endpoint: &str) -> Ve
         }
     }
 
+    // Row indices of each histogram's buckets, one group per label set
+    let mut bucket_groups: HashMap<String, Vec<usize>> = HashMap::new();
+
     // Second pass: create rows, skip sum/count metrics
     for sample in samples {
         let (metric_name, extras) = format_sample_as_metric_name(&sample);
 
         match sample.metric_type {
             MetricType::HistogramBucket => {
+                let key = make_histogram_key(&sample.metric_name, &sample.labels);
+                bucket_groups.entry(key).or_default().push(rows.len());
+
                 let inf_str = "+Inf".to_string();
                 let le_str = sample.labels.get("le").unwrap_or(&inf_str);
                 let upper_bound = if le_str == "+Inf" {
@@ -290,7 +302,7 @@ pub fn samples_to_rows(samples: Vec<ParsedSample>, scraper_endpoint: &str) -> Ve
     }
 
     // Post-process histogram buckets to set lower bounds and attach sum/count to all buckets
-    fix_histogram_bucket_bounds_and_stats(&mut rows, histogram_stats);
+    fix_histogram_bucket_bounds_and_stats(&mut rows, bucket_groups, &histogram_stats);
 
     rows
 }
@@ -524,32 +536,11 @@ fn make_histogram_key(metric_name: &str, labels: &HashMap<String, String>) -> St
 
 fn fix_histogram_bucket_bounds_and_stats(
     rows: &mut [Row],
-    histogram_stats: HashMap<String, (Option<f64>, Option<f64>)>,
+    bucket_groups: HashMap<String, Vec<usize>>,
+    histogram_stats: &HashMap<String, (Option<f64>, Option<f64>)>,
 ) {
-    // Group histogram buckets by metric name and set lower bounds
-    use std::collections::BTreeMap;
-
-    let mut bucket_groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-
-    // Collect indices of histogram bucket rows
-    for (i, row) in rows.iter().enumerate() {
-        if row.histogram_bucket_upper.is_some()
-            || (row.histogram_bucket_upper.is_none() && row.metric_name.contains("_bucket"))
-        {
-            // Extract base metric name without the le parameter for grouping
-            // e.g., "test_hist_bucket{le=\"0.1\"}" -> "test_hist_bucket"
-            let base_name = if let Some(brace_pos) = row.metric_name.find('{') {
-                row.metric_name[..brace_pos].to_string()
-            } else {
-                row.metric_name.clone()
-            };
-
-            bucket_groups.entry(base_name).or_default().push(i);
-        }
-    }
-
     // Set lower bounds for each group and attach sum/count to all buckets
-    for (base_name, indices) in bucket_groups.iter_mut() {
+    for (key, mut indices) in bucket_groups {
         indices.sort_by(|&i, &j| {
             let upper_i = rows[i].histogram_bucket_upper.unwrap_or(f64::INFINITY);
             let upper_j = rows[j].histogram_bucket_upper.unwrap_or(f64::INFINITY);
@@ -563,13 +554,6 @@ fn fix_histogram_bucket_bounds_and_stats(
                     .unwrap_or(std::cmp::Ordering::Equal),
             }
         });
-
-        // Extract labels from metric name to create key (use first bucket's name)
-        let key = if !indices.is_empty() {
-            extract_histogram_key_from_metric_name(&rows[indices[0]].metric_name, base_name)
-        } else {
-            base_name.to_string()
-        };
 
         let stats = histogram_stats.get(&key);
 
@@ -588,47 +572,6 @@ fn fix_histogram_bucket_bounds_and_stats(
             }
         }
     }
-}
-
-/// Extract histogram key from a metric name like "test_hist_bucket{method=\"GET\"}"
-fn extract_histogram_key_from_metric_name(metric_name: &str, base_name: &str) -> String {
-    // Remove "_bucket" suffix from base_name to get the original metric name
-    let original_metric_name = base_name.strip_suffix("_bucket").unwrap_or(base_name);
-
-    // If no labels, just return the metric name
-    if !metric_name.contains('{') {
-        return original_metric_name.to_string();
-    }
-
-    // Parse labels from the metric name
-    if let Some(brace_start) = metric_name.find('{') {
-        if let Some(brace_end) = metric_name.rfind('}') {
-            let labels_str = &metric_name[brace_start + 1..brace_end];
-            let mut label_pairs: Vec<(String, String)> = Vec::new();
-
-            for label_pair in labels_str.split(',') {
-                let parts: Vec<&str> = label_pair.splitn(2, '=').collect();
-                if parts.len() == 2 {
-                    let key = parts[0].trim();
-                    let value = parts[1].trim().trim_matches('"');
-                    // Skip 'le' label
-                    if key != "le" && key != "quantile" {
-                        label_pairs.push((key.to_string(), value.to_string()));
-                    }
-                }
-            }
-
-            label_pairs.sort();
-
-            if label_pairs.is_empty() {
-                return original_metric_name.to_string();
-            } else {
-                return format!("{}:{:?}", original_metric_name, label_pairs);
-            }
-        }
-    }
-
-    original_metric_name.to_string()
 }
 
 #[cfg(test)]
