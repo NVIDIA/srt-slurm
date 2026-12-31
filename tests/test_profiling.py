@@ -45,6 +45,39 @@ profiling__stop_profile_on_worker "worker.example:7500" 9090
     assert f"http://worker.example:7500{stop_path}" in result.stderr
 
 
+def test_stop_all_profiling_stops_every_server_at_once():
+    """Each stop blocks until that server's trace is written; one server's wait must not delay the next."""
+    helper = SCRIPTS_DIR / "lib" / "profiling.sh"
+    shell = r"""
+source "$1"
+SRTCTL_PROFILE_CONTROL_PREFIX=""
+PROFILE_PREFILL_ENDPOINTS="p0:6100,p0:6132"
+PROFILE_DECODE_ENDPOINTS="d0:6100"
+curl() {
+    local url
+    for url in "$@"; do [[ "${url}" == http://* ]] && break; done
+    printf 'BEGIN %s\n' "${url}" >&2
+    sleep 1
+    printf 'END %s\n' "${url}" >&2
+}
+profiling_init_from_env
+profiling__started=1
+stop_all_profiling
+echo "RETURNED" >&2
+"""
+    result = subprocess.run(
+        ["bash", "-c", shell, "bash", str(helper)], check=True, capture_output=True, text=True, timeout=30
+    )
+
+    events = [line for line in result.stderr.splitlines() if line.startswith(("BEGIN", "END", "RETURNED"))]
+    urls = {f"http://{hostport}/stop_profile" for hostport in ("p0:6100", "p0:6132", "d0:6100")}
+    assert {line.split()[1] for line in events if line.startswith("BEGIN")} == urls
+    assert {line.split()[1] for line in events if line.startswith("END")} == urls
+    # Every stop is in flight before the first one finishes, and the function waits for all of them.
+    assert all(line.startswith("BEGIN") for line in events[:3])
+    assert events[-1] == "RETURNED"
+
+
 def test_profiling_shell_refuses_an_unset_control_prefix():
     helper = SCRIPTS_DIR / "lib" / "profiling.sh"
     shell = r"""

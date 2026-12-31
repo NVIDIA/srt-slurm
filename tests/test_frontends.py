@@ -66,6 +66,33 @@ class TestGetFrontend:
             get_frontend("invalid")
 
 
+# metrics/endpoint: ports for (agg leader, agg follower, port follower, prefill leader, DP-rank server),
+# the processes built in ``TestFrontendRegistry.test_worker_port_contract``.
+WORKER_PORT_CONTRACT = [
+    ("atomesh", "/metrics", (6100, None, None, 6100, 6164), (6100, None, None, 6100, 6164), [], 7500),
+    ("dynamo", "/metrics", (7500, 7501, 7501, 7502, 7503), (7500, None, None, 7502, None), [], 7500),
+    ("dynamo-direct", "/metrics", (6100, None, 6132, 6100, 6164), (6100, None, None, 6100, None), [], 7500),
+    ("infera", "/metrics", (6100, None, None, 6100, None), (6100, None, None, 6100, None), [], 6100),
+    ("llm-d", "/metrics", (6100, None, 6132, 6100, 6164), (6100, None, 6132, 6100, 6164), [], 7500),
+    ("sgl-router", "/metrics", (6100, None, None, 6100, 6164), (6100, None, None, 6100, 6164), [], 7500),
+    ("sglang", "/metrics", (8000, None, None, None, None), (8000, None, None, 8000, None), ["n0"], 7500),
+    ("sglang-router", "/metrics", (6100, None, None, 6100, 6164), (6100, None, None, 6100, 6164), [], 7500),
+    ("smg", "/metrics", (6100, None, None, 6100, 6164), (6100, None, None, 6100, 6164), [], 7500),
+    # TileRT Router is given only leaders, so it scrapes and advertises only leaders.
+    ("tilert-router", "/metrics", (6100, None, None, 6100, None), (6100, None, None, 6100, None), [], 7500),
+    (
+        "trtllm_serve",
+        "/prometheus/metrics",
+        (None, None, 6132, 6100, 6164),
+        (8000, None, None, 6100, None),
+        ["n0"],
+        6100,
+    ),
+    ("vllm", "/metrics", (8000, None, None, None, None), (8000, None, None, 8000, None), ["n0"], 7500),
+    ("vllm-router", "/metrics", (6100, None, 6132, 6100, 6164), (6100, None, 6132, 6100, 6164), [], 7500),
+]
+
+
 class TestFrontendRegistry:
     """frontend.type resolves through the registry and nowhere else."""
 
@@ -116,17 +143,7 @@ class TestFrontendRegistry:
         assert frontend.expands_node_local_dp is expands
 
     @pytest.mark.parametrize(
-        ("frontend_type", "metrics_path", "metrics", "endpoint", "direct_nodes", "ready"),
-        [
-            # metrics/endpoint: ports for (agg leader, agg follower, routed decode pool, prefill leader)
-            ("dynamo", "/metrics", (7500, 7501, 7501, 7502), (7500, None, None, 7502), [], 7500),
-            ("infera", "/metrics", (6100, None, None, 6100), (6100, None, None, 6100), [], 6100),
-            ("vllm", "/metrics", (8000, None, None, None), (8000, None, None, 8000), ["n0"], 7500),
-            ("sglang", "/metrics", (8000, None, None, None), (8000, None, None, 8000), ["n0"], 7500),
-            ("sglang-router", "/metrics", (6100, None, None, 6100), (6100, None, None, 6100), [], 7500),
-            ("vllm-router", "/metrics", (6100, None, 6132, 6100), (6100, None, 6132, 6100), [], 7500),
-            ("trtllm_serve", "/prometheus/metrics", (None, None, 6132, 6100), (8000, None, None, 6100), ["n0"], 6100),
-        ],
+        ("frontend_type", "metrics_path", "metrics", "endpoint", "direct_nodes", "ready"), WORKER_PORT_CONTRACT
     )
     def test_worker_port_contract(self, frontend_type, metrics_path, metrics, endpoint, direct_nodes, ready):
         """Telemetry, the benchmark env, and sequential start read these instead of comparing names."""
@@ -134,9 +151,15 @@ class TestFrontendRegistry:
 
         agg_leader = Process("n0", frozenset({0}), 7500, 6100, "agg", 0, node_rank=0)
         agg_follower = Process("n1", frozenset({0}), 7501, 0, "agg", 0, node_rank=1)
-        routed_pool = Process("n1", frozenset({0}), 7501, 6132, "decode", 0, node_rank=1)
+        # A non-leader node with an HTTP port of its own and no DP rank. vLLM Router routes it as a
+        # node-local pool; to the other static routers it is a follower of a multi-node worker
+        # (the second node of a TileRT multi-node decode worker), not a server of its own.
+        port_follower = Process("n1", frozenset({0}), 7501, 6132, "decode", 0, node_rank=1)
         prefill_leader = Process("n2", frozenset({0}), 7502, 6100, "prefill", 0, node_rank=0)
-        processes = [agg_leader, agg_follower, routed_pool, prefill_leader]
+        # DP rank 1 of a vLLM data-parallel-external-lb prefill: a `vllm serve` of its own, whose
+        # node_rank carries the DP rank.
+        rank_server = Process("n2", frozenset({1}), 7503, 6164, "prefill", 0, node_rank=1, dp_rank=1)
+        processes = [agg_leader, agg_follower, port_follower, prefill_leader, rank_server]
         runtime = SimpleNamespace(frontend_port=8000, network_interface=None)
         config = SimpleNamespace(dynamo=SimpleNamespace(sidecar=False))
 
@@ -147,6 +170,10 @@ class TestFrontendRegistry:
         assert frontend.direct_endpoint_nodes(processes) == direct_nodes
         assert frontend.worker_ready_port(agg_leader) == ready
         assert isinstance(frontend.profiling_control_is_leader_only(config), bool)
+
+    def test_worker_port_contract_covers_every_frontend(self):
+        """A new frontend type answers the port contract for every process shape, including DP-rank servers."""
+        assert sorted(row[0] for row in WORKER_PORT_CONTRACT) == sorted(set(list_frontend_types()) - {"none"})
 
     def test_dynamo_sidecar_moves_the_endpoint_to_the_engine_port(self):
         from srtctl.core.topology import Process

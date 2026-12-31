@@ -51,7 +51,7 @@ processes:
     command:
     - bash -lc echo "Configure a workload for the selected model"
     env:
-      AIPERF_SERVER_METRICS_URLS: http://<ip:node0>:6100/metrics,http://<ip:node1>:6100/metrics
+      AIPERF_SERVER_METRICS_URLS: http://<ip:node0>:6100/metrics,http://<ip:node0>:6132/metrics,http://<ip:node0>:6164/metrics,http://<ip:node0>:6196/metrics,http://<ip:node1>:6100/metrics
       PYTHONHASHSEED: '0'
       SRTCTL_FRONTEND_TYPE: atomesh
       SRT_DECODE_ENDPOINTS: <ip:node1>:6100
@@ -59,8 +59,8 @@ processes:
       SRT_FRONTEND_HOST: <ip:node0>
       SRT_FRONTEND_PORT: '8000'
       SRT_GPUS_PER_NODE: '8'
-      SRT_PREFILL_ENDPOINTS: <ip:node0>:6100
-      SRT_PREFILL_IPS: <ip:node0>
+      SRT_PREFILL_ENDPOINTS: <ip:node0>:6100,<ip:node0>:6132,<ip:node0>:6164,<ip:node0>:6196
+      SRT_PREFILL_IPS: <ip:node0>,<ip:node0>,<ip:node0>,<ip:node0>
       SRT_SERVICE_DCGM_EXPORTER_IPS: <ip:node0>,<ip:node1>
       SRT_SERVICE_DCGM_EXPORTER_NODES: node0,node1
       SRT_SERVICE_DCGM_EXPORTER_NODE_COUNT: '2'
@@ -91,10 +91,16 @@ processes:
       - dsv41flash:/model
     ports:
       env:AIPERF_SERVER_METRICS_URLS[0]: <ip:node0>:6100 -> prefill/0/0/dp0 flag:--port (http)
-      env:AIPERF_SERVER_METRICS_URLS[1]: <ip:node1>:6100 -> decode/0/0 flag:--port (http)
+      env:AIPERF_SERVER_METRICS_URLS[1]: <ip:node0>:6132 -> prefill/0/0/dp1 flag:--port (http)
+      env:AIPERF_SERVER_METRICS_URLS[2]: <ip:node0>:6164 -> prefill/0/0/dp2 flag:--port (http)
+      env:AIPERF_SERVER_METRICS_URLS[3]: <ip:node0>:6196 -> prefill/0/0/dp3 flag:--port (http)
+      env:AIPERF_SERVER_METRICS_URLS[4]: <ip:node1>:6100 -> decode/0/0 flag:--port (http)
       env:SRT_DECODE_ENDPOINTS: <ip:node1>:6100 -> decode/0/0 flag:--port (http)
       env:SRT_FRONTEND_PORT: 8000 (frontend_public)
-      env:SRT_PREFILL_ENDPOINTS: <ip:node0>:6100 -> prefill/0/0/dp0 flag:--port (http)
+      env:SRT_PREFILL_ENDPOINTS[0]: <ip:node0>:6100 -> prefill/0/0/dp0 flag:--port (http)
+      env:SRT_PREFILL_ENDPOINTS[1]: <ip:node0>:6132 -> prefill/0/0/dp1 flag:--port (http)
+      env:SRT_PREFILL_ENDPOINTS[2]: <ip:node0>:6164 -> prefill/0/0/dp2 flag:--port (http)
+      env:SRT_PREFILL_ENDPOINTS[3]: <ip:node0>:6196 -> prefill/0/0/dp3 flag:--port (http)
   decode/0/0:
     command:
     - vllm serve /model

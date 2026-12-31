@@ -220,15 +220,15 @@ stop_all_profiling() {
     IFS=',' read -r -a decode_endpoints <<< "${PROFILE_DECODE_ENDPOINTS}"
     IFS=',' read -r -a agg_endpoints <<< "${PROFILE_AGG_ENDPOINTS}"
 
-    local ep
-    for ep in "${prefill_endpoints[@]}"; do
-        profiling__stop_profile_on_worker "${ep}" "${WORKER_PORT}"
+    # A stop request returns once that server has written its trace, so stop every server at once.
+    local ep pid
+    local -a stop_pids=()
+    for ep in "${prefill_endpoints[@]}" "${decode_endpoints[@]}" "${agg_endpoints[@]}"; do
+        profiling__stop_profile_on_worker "${ep}" "${WORKER_PORT}" &
+        stop_pids+=("$!")
     done
-    for ep in "${decode_endpoints[@]}"; do
-        profiling__stop_profile_on_worker "${ep}" "${WORKER_PORT}"
-    done
-    for ep in "${agg_endpoints[@]}"; do
-        profiling__stop_profile_on_worker "${ep}" "${WORKER_PORT}"
+    for pid in "${stop_pids[@]}"; do
+        wait "${pid}"
     done
 
     profiling__started=0

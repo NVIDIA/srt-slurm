@@ -202,6 +202,9 @@ def test_mooncake_prefill_dp_runs_one_server_and_bootstrap_port_per_rank() -> No
     assert prefill_args == [[f"http://n0:{p.http_port}", str(p.bootstrap_port)] for p in prefills]
     assert len({p.http_port for p in prefills}) == 4
     assert command.count("--decode") == 1
+    # Every rank server is scraped and addressed on its own port, not only DP rank 0.
+    assert [frontend.worker_metrics_port(p, _runtime()) for p in prefills] == [p.http_port for p in prefills]
+    assert [frontend.worker_endpoint_port(p, config, _runtime()) for p in prefills] == [p.http_port for p in prefills]
 
 
 def test_internal_lb_prefill_dp_keeps_one_bootstrap_port() -> None:
@@ -214,7 +217,10 @@ def test_internal_lb_prefill_dp_keeps_one_bootstrap_port() -> None:
     processes = backend.endpoints_to_processes(
         endpoints, port_allocator=NodePortAllocator(bases={"bootstrap": 7300}), frontend_type="atomesh"
     )
-    assert [p.bootstrap_port for p in processes if p.endpoint_mode == "prefill"] == [7300]
+    prefills = [p for p in processes if p.endpoint_mode == "prefill"]
+    assert [p.bootstrap_port for p in prefills] == [7300]
+    frontend = AtomeshFrontend()
+    assert [frontend.worker_metrics_port(p, _runtime()) for p in prefills] == [prefills[0].http_port]
 
 
 @pytest.mark.parametrize(

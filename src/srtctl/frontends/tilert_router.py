@@ -97,6 +97,17 @@ class TileRTRouterFrontend(StaticRouterFrontend):
             return process.http_port
         return None
 
+    def worker_endpoint_port(self, process: Process, config: Any, runtime: RuntimeContext) -> int | None:
+        """Leaders only, like ``worker_metrics_port``: the router is given, and health-checks, only each leader.
+
+        ``collect_workers`` resolves addresses through the job's TileRT backend, whose leader rule
+        drops the extra rank servers of a vLLM external-LB prefill, so advertising them here would
+        name servers the router never sends to.
+        """
+        if process.is_leader and process.http_port > 0:
+            return process.http_port
+        return None
+
     def worker_bootstrap_port(self, backend: Any, process: Process) -> int | None:
         return process.nixl_port if process.endpoint_mode == "decode" else None
 

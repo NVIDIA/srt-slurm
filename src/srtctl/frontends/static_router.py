@@ -87,18 +87,28 @@ class StaticRouterFrontend(Frontend):
         return "allocated"
 
     def worker_metrics_port(self, process: Process, runtime: RuntimeContext) -> int | None:
-        """A native server's leader rank binds the HTTP server that carries /metrics; followers serve nothing.
+        """``/metrics`` is on each server's HTTP port (see ``_own_server_port``).
 
-        A gRPC-mode leader with an HTTP sidecar serves it there instead.
+        A gRPC-mode leader with an HTTP sidecar serves it on the sidecar instead.
         """
         if process.grpc_http_port is not None:
             return process.grpc_http_port
-        if process.is_leader and process.http_port > 0:
-            return process.http_port
-        return None
+        return self._own_server_port(process)
 
     def worker_endpoint_port(self, process: Process, config: Any, runtime: RuntimeContext) -> int | None:
-        if process.is_leader and process.http_port > 0:
+        return self._own_server_port(process)
+
+    @staticmethod
+    def _own_server_port(process: Process) -> int | None:
+        """HTTP port of a process that runs an API server of its own, else ``None``.
+
+        Two kinds of process do: an endpoint leader, and a DP rank with an allocated HTTP port
+        (vLLM ``data-parallel-external-lb`` runs one server per rank; ``node_rank`` holds the
+        DP rank there, so ``is_leader`` is false for ranks 1..N). A follower node of a
+        multi-node server has no ``dp_rank`` and gets ``None`` even when it binds an HTTP
+        port, as a TileRT multi-node decode follower does.
+        """
+        if process.http_port > 0 and (process.is_leader or process.dp_rank is not None):
             return process.http_port
         return None
 
