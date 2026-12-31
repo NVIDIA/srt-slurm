@@ -57,7 +57,7 @@ processes:
     - --gpu-memory-utilization 0.5
     - --grpc-port 19000
     - --host 0.0.0.0
-    - '--kv-events-config {"publisher": "zmq", "topic": "kv-events", "enable_kv_cache_events": true, "endpoint": "tcp://<ip:node0>:3000"}'
+    - '--kv-events-config {"publisher": "zmq", "topic": "kv-events", "enable_kv_cache_events": true, "endpoint": "tcp://*:3000"}'
     - '--kv-transfer-config {"kv_connector": "NixlConnector", "kv_role": "kv_both"}'
     - --max-model-len 4096
     - --port 6100
@@ -106,7 +106,7 @@ processes:
       env:VLLM_NIXL_SIDE_CHANNEL_PORT: 5400 (serves, nixl)
       env:VLLM_PORT: 20000 (serves, vllm_scan)
       flag:--grpc-port: 19000 (serves, sidecar_grpc)
-      flag:--kv-events-config.endpoint: <ip:node0>:3000 -> agg-sidecar/0/0 env:DYN_VLLM_KV_EVENT_PORT (kv_events)
+      flag:--kv-events-config.endpoint: 3000 (serves, kv_events)
       flag:--port: 6100 (serves, http)
   benchmark/0/0:
     command:

@@ -3993,6 +3993,39 @@ class TestVLLMDataParallelMode:
             "endpoint": "tcp://*:5550",
         }
 
+    @pytest.mark.parametrize("mode", ["agg", "prefill"])
+    def test_vllm_sidecar_command_binds_kv_events_publisher(self, mode):
+        """The Dynamo sidecar path binds vLLM's KV-event publisher, as the plain path does.
+
+        vLLM's ZmqEventPublisher binds only wildcard endpoints and connects to explicit hosts, and
+        the sidecar connects to the endpoint the engine reports. With the worker's own IP in the
+        endpoint, both ends connect and no KV event is ever delivered.
+        """
+        import shlex
+        from unittest.mock import MagicMock, patch
+
+        from srtctl.backends import VLLMBackend
+        from srtctl.core.schema import DynamoConfig
+        from srtctl.core.topology import Endpoint
+
+        backend = VLLMBackend(roles={mode: RoleConfig(kv_events=True)})
+        endpoint = Endpoint(mode, 0, ("node0",), frozenset({0}))
+        processes = backend.endpoints_to_processes([endpoint], frontend_type="dynamo", dynamo_sidecar=True)
+        assert processes[0].kv_events_port is not None
+        runtime = MagicMock(model_path=Path("/model"), is_hf_model=False, worker_model_arg="/model", frontend_port=9000)
+        runtime.dynamo = DynamoConfig(sidecar=True)
+
+        with patch("srtctl.core.slurm.get_hostname_ip", return_value="10.0.0.7"):
+            command = backend.build_worker_command(
+                process=processes[0], endpoint_processes=processes, runtime=runtime, frontend_type="dynamo"
+            )
+
+        engine = shlex.split(
+            next(line.removesuffix(" &") for line in command[2].splitlines() if line.startswith("vllm-rs serve "))
+        )
+        kv_cfg = json.loads(engine[engine.index("--kv-events-config") + 1])
+        assert kv_cfg["endpoint"] == f"tcp://*:{processes[0].kv_events_port}"
+
     def test_tp_mode_command_includes_multinode_flags(self):
         """Test standard TP mode includes multi-node coordination flags."""
         from pathlib import Path

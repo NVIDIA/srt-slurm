@@ -1960,7 +1960,12 @@ class VLLMBackend(Backend):
 
         kv_cfg = self.get_kv_events_config_for_mode(mode)
         if kv_cfg and process.kv_events_port is not None:
-            kv_cfg["endpoint"] = f"tcp://{process_ip}:{process.kv_events_port}"
+            # Bind, so the sidecar can connect: vLLM's ZmqEventPublisher binds only wildcard
+            # endpoints and connects to explicit hosts (kv_events.py _is_bind_endpoint), and the
+            # sidecar connects to the endpoint GetKvEventSources reports, mapping `*` to the
+            # engine's gRPC host (dynamo-vllm zmq_connect_endpoint). With tcp://{process_ip}:port
+            # both ends connect and no KV event is ever delivered.
+            kv_cfg["endpoint"] = f"tcp://*:{process.kv_events_port}"
             command.extend(["--kv-events-config", json.dumps(kv_cfg)])
 
         command.extend(_config_to_cli_args(config))
