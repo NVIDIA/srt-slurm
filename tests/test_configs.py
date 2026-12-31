@@ -278,6 +278,9 @@ class TestDynamoConfig:
             # Sentinel short-circuits repeat installs; touched on success.
             assert 'touch "$DYN_LOCK_DIR/.srtctl_dynamo_install.complete"' in cmd
             assert '200>"$DYN_LOCK_DIR/.srtctl_dynamo_install.lock"' in cmd
+            # A task that waited behind a failed install reports one clear error.
+            assert "container python3 unavailable" in cmd
+            assert cmd.index("container python3 unavailable") < cmd.index('.srtctl_dynamo_install.complete" ]')
 
     def test_hash_install_command(self):
         """Hash config generates a cache-aware source-install command.

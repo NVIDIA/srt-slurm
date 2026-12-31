@@ -11,14 +11,25 @@ import fcntl
 import importlib.metadata
 import os
 import platform
+import re
+import shutil
 import subprocess
 import sys
+import tempfile
+import time
 from collections.abc import Mapping
 from pathlib import Path
 
 DEFAULT_INDEX_URL = "https://pypi.org/simple"
 DEFAULT_EXTRA_INDEX_URL = "https://pypi.nvidia.com"
 DEFAULT_PYTHON_VERSION = "3.12"
+# The dependency closure of each version/arch/CPython lives under <wheel dir>/deps/<key>/, so it is
+# visible in the container through the existing wheel-dir mount (/srtctl-wheels).
+DEPS_SUBDIR = "deps"
+# Written last, only once the closure download succeeded: its presence marks a complete closure.
+CLOSURE_LOCK_NAME = "requirements.lock"
+INSTALL_ATTEMPTS = 3
+INSTALL_BACKOFF_SECONDS = 10.0
 Env = Mapping[str, str]
 
 
@@ -134,6 +145,131 @@ def build_download_command(
     ]
 
 
+def python_tag(python_version: str) -> str:
+    """CPython tag for a ``major.minor`` version: ``3.12`` -> ``cp312``."""
+    major, minor, *_ = python_version.split(".")
+    return f"cp{major}{minor}"
+
+
+def closure_key(version: str, arch: str, python_version: str) -> str:
+    return f"{version}-{arch}-{python_tag(python_version)}"
+
+
+def closure_dir(wheel_dir: Path, version: str, arch: str, python_version: str) -> Path:
+    """Directory holding the staged dependency closure for one version, arch and CPython."""
+    return wheel_dir / DEPS_SUBDIR / closure_key(version, arch, python_version)
+
+
+def build_closure_download_command(
+    *,
+    wheels: list[Path],
+    dest: Path,
+    arch: str,
+    python_version: str,
+    index_url: str,
+    extra_index_url: str,
+) -> list[str]:
+    """pip download of the staged wheels plus every dependency, for the compute platform."""
+    return [
+        sys.executable,
+        "-m",
+        "pip",
+        "download",
+        "--pre",
+        "--only-binary=:all:",
+        "--implementation",
+        "cp",
+        "--python-version",
+        python_version,
+        *platform_args_for_arch(arch),
+        "--index-url",
+        index_url,
+        "--extra-index-url",
+        extra_index_url,
+        "--dest",
+        str(dest),
+        *(str(wheel) for wheel in wheels),
+    ]
+
+
+_WHEEL_NAME_RE = re.compile(r"^(?P<name>[^-]+)-(?P<version>[^-]+)-")
+
+
+def _canonical_name(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def closure_lock_lines(dest: Path) -> list[str]:
+    """``name==version`` for every wheel in a downloaded closure, sorted by name."""
+    pins: dict[str, str] = {}
+    for wheel in dest.glob("*.whl"):
+        match = _WHEEL_NAME_RE.match(wheel.name)
+        if match is not None:
+            pins[_canonical_name(match["name"])] = match["version"]
+    return [f"{name}=={pins[name]}" for name in sorted(pins)]
+
+
+def stage_dependency_closure(
+    *,
+    wheels: list[Path],
+    target: Path,
+    arch: str,
+    python_version: str,
+    index_url: str,
+    extra_index_url: str,
+) -> bool:
+    """Download the full dependency closure of the staged wheels into ``target``.
+
+    The closure is downloaded into a temporary sibling directory and renamed into place
+    only after ``pip download`` succeeded and the lock file was written, so a partial
+    download is never mistaken for a complete closure. Returns False, with a warning,
+    when the download fails: workers then resolve dependencies online, as before.
+    The caller holds the per-version/arch prefetch lock.
+    """
+    target.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f".{target.name}.", dir=target.parent))
+    try:
+        print(f"Staging ai-dynamo dependency closure for {arch} / CPython {python_version}: {target}")
+        try:
+            subprocess.run(
+                build_closure_download_command(
+                    wheels=wheels,
+                    dest=staging,
+                    arch=arch,
+                    python_version=python_version,
+                    index_url=index_url,
+                    extra_index_url=extra_index_url,
+                ),
+                check=True,
+            )
+        except (subprocess.CalledProcessError, OSError) as exc:
+            print(
+                f"WARNING: could not stage the ai-dynamo dependency closure ({exc}); "
+                "workers will resolve dependencies from the package indexes at startup",
+                file=sys.stderr,
+            )
+            return False
+
+        lines = closure_lock_lines(staging)
+        if not lines:
+            print(
+                f"WARNING: pip download left no wheels in {staging}; "
+                "workers will resolve dependencies from the package indexes at startup",
+                file=sys.stderr,
+            )
+            return False
+        (staging / CLOSURE_LOCK_NAME).write_text(
+            f"# ai-dynamo dependency closure for {target.name}, resolved by pip download\n" + "\n".join(lines) + "\n"
+        )
+        if target.exists():
+            shutil.rmtree(target)
+        staging.rename(target)
+        print(f"Staged {len(lines)} wheels; resolved versions in {target / CLOSURE_LOCK_NAME}")
+        return True
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+
 def _find_one(wheel_dirs: list[Path], pattern: str) -> Path | None:
     for wheel_dir in wheel_dirs:
         if not wheel_dir.is_dir():
@@ -169,10 +305,17 @@ def prefetch(env: Env | None = None) -> None:
     def wheels_are_ready() -> bool:
         return wheel_path.exists() and _runtime_wheel_exists(wheel_dir, version, arch, runtime_pattern)
 
-    if wheels_are_ready():
-        print(f"ai-dynamo wheels already staged for {arch}: {wheel_dir}")
+    deps_dir = closure_dir(wheel_dir, version, arch, python_version)
+
+    def closure_is_ready() -> bool:
+        return (deps_dir / CLOSURE_LOCK_NAME).is_file()
+
+    if wheels_are_ready() and closure_is_ready():
+        print(f"ai-dynamo wheels and dependency closure already staged for {arch}: {wheel_dir}")
         return
 
+    index_url = runtime_env.get("DYNAMO_INDEX_URL", DEFAULT_INDEX_URL)
+    extra_index_url = runtime_env.get("DYNAMO_EXTRA_INDEX_URL", DEFAULT_EXTRA_INDEX_URL)
     with lock_path.open("w") as lock_file:
         fcntl.flock(lock_file, fcntl.LOCK_EX)
         if not wheels_are_ready():
@@ -183,16 +326,27 @@ def prefetch(env: Env | None = None) -> None:
                     wheel_dir=wheel_dir,
                     arch=arch,
                     python_version=python_version,
-                    index_url=runtime_env.get("DYNAMO_INDEX_URL", DEFAULT_INDEX_URL),
-                    extra_index_url=runtime_env.get("DYNAMO_EXTRA_INDEX_URL", DEFAULT_EXTRA_INDEX_URL),
+                    index_url=index_url,
+                    extra_index_url=extra_index_url,
                 ),
                 check=True,
             )
 
-    if not wheel_path.exists():
-        raise SystemExit(f"ERROR: expected {wheel_path} after download")
-    if not _runtime_wheel_exists(wheel_dir, version, arch, runtime_pattern):
-        raise SystemExit(f"ERROR: expected {runtime_pattern} in {wheel_dir} after download")
+        if not wheel_path.exists():
+            raise SystemExit(f"ERROR: expected {wheel_path} after download")
+        runtime_wheel = next(wheel_dir.glob(runtime_pattern), None)
+        if runtime_wheel is None:
+            raise SystemExit(f"ERROR: expected {runtime_pattern} in {wheel_dir} after download")
+
+        if not closure_is_ready():
+            stage_dependency_closure(
+                wheels=[runtime_wheel, wheel_path],
+                target=deps_dir,
+                arch=arch,
+                python_version=python_version,
+                index_url=index_url,
+                extra_index_url=extra_index_url,
+            )
 
 
 def _already_installed(version: str) -> bool:
@@ -242,27 +396,82 @@ def install(env: Env | None = None) -> None:
         if wheel_dir.is_dir():
             find_links_args.extend(["--find-links", str(wheel_dir)])
 
-    # Install the exact staged artifacts and resolve their dependencies from the package indexes.
-    print(f"Installing ai-dynamo-runtime and ai-dynamo {version} from local wheels with dependencies")
-    subprocess.run(
+    # The container's own interpreter decides which closure fits, not the prefetch default.
+    python_version = f"{sys.version_info.major}.{sys.version_info.minor}"
+    deps_dir = _find_closure(wheel_dirs, version, arch, python_version)
+    index_url = runtime_env.get("DYNAMO_INDEX_URL", DEFAULT_INDEX_URL)
+    if deps_dir is not None:
+        # Offline: every dependency comes from the closure staged at prefetch. The lock file is a
+        # record of that resolution, not a constraint: requirements the container already satisfies
+        # are kept, exactly as the online resolver would keep them.
+        print(f"Installing ai-dynamo-runtime and ai-dynamo {version} offline from staged dependency closure {deps_dir}")
+        source_args = ["--no-index", *find_links_args, "--find-links", str(deps_dir)]
+    else:
+        searched = " ".join(str(path / DEPS_SUBDIR / closure_key(version, arch, python_version)) for path in wheel_dirs)
+        print(
+            f"WARNING: no staged ai-dynamo dependency closure found (looked for {searched}); "
+            f"falling back to online dependency resolution from {index_url}",
+            file=sys.stderr,
+        )
+        source_args = [
+            "--index-url",
+            index_url,
+            "--extra-index-url",
+            runtime_env.get("DYNAMO_EXTRA_INDEX_URL", DEFAULT_EXTRA_INDEX_URL),
+            *find_links_args,
+        ]
+
+    run_pip_with_retries(
         [
             sys.executable,
             "-m",
             "pip",
             "install",
             "--pre",
-            "--index-url",
-            runtime_env.get("DYNAMO_INDEX_URL", DEFAULT_INDEX_URL),
-            "--extra-index-url",
-            runtime_env.get("DYNAMO_EXTRA_INDEX_URL", DEFAULT_EXTRA_INDEX_URL),
-            *find_links_args,
+            "--no-cache-dir",
+            *source_args,
             str(runtime_wheel),
             str(dynamo_wheel),
-        ],
-        check=True,
+        ]
     )
 
     importlib.import_module("dynamo.llm")
+
+
+def _find_closure(wheel_dirs: list[Path], version: str, arch: str, python_version: str) -> Path | None:
+    for wheel_dir in wheel_dirs:
+        candidate = closure_dir(wheel_dir, version, arch, python_version)
+        if (candidate / CLOSURE_LOCK_NAME).is_file():
+            return candidate
+    return None
+
+
+def run_pip_with_retries(
+    command: list[str],
+    *,
+    attempts: int = INSTALL_ATTEMPTS,
+    backoff_seconds: float = INSTALL_BACKOFF_SECONDS,
+) -> None:
+    """Run a pip install, retrying the whole install with a fresh ``TMPDIR`` per attempt.
+
+    pip's own ``--retries`` covers only network requests. This also retries failures in
+    the local unpack/install steps, such as a wheel vanishing from pip's temporary
+    directory. Each attempt gets its own empty temporary directory, removed afterwards.
+    """
+    for attempt in range(1, attempts + 1):
+        tmp_dir = tempfile.mkdtemp(prefix=f"srtctl-dynamo-pip-{attempt}-")
+        try:
+            subprocess.run(command, check=True, env={**os.environ, "TMPDIR": tmp_dir})
+            return
+        except (subprocess.CalledProcessError, OSError) as exc:
+            print(f"ERROR: ai-dynamo pip install attempt {attempt}/{attempts} failed: {exc}", file=sys.stderr)
+            if attempt == attempts:
+                raise SystemExit(f"ERROR: ai-dynamo pip install failed after {attempts} attempts") from exc
+            delay = backoff_seconds * 2 ** (attempt - 1)
+            print(f"Retrying ai-dynamo pip install in {delay:g}s", file=sys.stderr)
+            time.sleep(delay)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def main() -> None:
