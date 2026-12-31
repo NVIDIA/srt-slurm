@@ -145,11 +145,15 @@ class TestCopy:
         spool.start()
         try:
             _write(Path(redirect_output(str(spool.log_dir / "w.out")) or ""), "live\n")
+            copy = spool.log_dir / "w.out"
             for _ in range(500):
-                if (spool.log_dir / "w.out").exists():
+                # The copy appears before its bytes do: the thread can copy the local file while it is still
+                # empty, and _copy creates the copy before writing to it. Wait for the text, not the file.
+                if copy.exists() and copy.read_text() == "live\n":
                     break
                 spool._stop.wait(0.01)
-            assert (spool.log_dir / "w.out").read_text() == "live\n"
+            assert copy.exists(), "the copy thread never created w.out"
+            assert copy.read_text() == "live\n"
         finally:
             spool.close()
 
