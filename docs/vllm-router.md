@@ -141,7 +141,7 @@ roles:
 ```
 
 Router has one global `--intra-node-data-parallel-size`, so srtctl uses it only
-when every logical endpoint has one advertised base URL. Multi-node hybrid-LB
+when each unpinned endpoint has one advertised base URL. Multi-node hybrid-LB
 endpoints remain unexpanded node-local pools because each later pool starts at
 a nonzero global DP rank. Do not set the option manually unless it exactly
 matches the allocated topology.
@@ -153,8 +153,9 @@ server's own DP load balancer picks the rank, and that rank returns its own
 engine ID, host and side-channel port in `kv_transfer_params`
 (vllm-project/vllm `1bafc737` `vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_scheduler.py`),
 which Router forwards to decode unchanged
-(vllm-project/router `305549cf2f` `src/routers/http/vllm_pd_router.rs`). With
-any other connector such a topology is rejected.
+(vllm-project/router `305549cf2f` `src/routers/http/vllm_pd_router.rs`). Mooncake can
+instead pin external prefill servers as described below. Other mismatched
+pools are rejected.
 
 ### Mooncake
 
@@ -181,7 +182,16 @@ engine:
 
 Both `prefill` and `decode` must run the connector, and `frontend.args.kv-connector` is either unset or exactly `mooncake` (case-sensitive). A role's own `kv-transfer-config` replaces the preset. The effective config selects the Router mode and bootstrap port, including a raw `MooncakeConnector` config without the shorthand or a `MultiConnector` wrapping Mooncake with `SimpleCPUOffloadConnector`. Replacing Mooncake on only one role is rejected; replacing it on both removes Mooncake routing. The connector's per-worker ZMQ side channel binds a port the kernel picks.
 
-Mooncake requires `frontend.type: vllm-router`, a prefill/decode topology, and enabled health checks (`health_check: null` is rejected). Prefill must use `data-parallel-size: 1`; multiple independent prefill workers and cross-node TP/PP are supported, but prefill DP pools are not yet supported. Prefill restart must be `never`: the Router caches engine IDs at startup and cannot refresh them after a worker relaunch. These rules fail at config load, before a job is submitted.
+Mooncake requires a prefill/decode topology and enabled health checks (`health_check: null` is rejected). Prefill restart must be `never`: the Router caches engine IDs at startup and cannot refresh them after a worker relaunch. These rules fail at config load, before a job is submitted.
+
+For prefill DP greater than one, set `roles.prefill.args.data-parallel-external-lb: true`
+and keep decode internally balanced. Each prefill rank runs a separate API
+and bootstrap server. Use a Router image that supports pinned URLs
+(vllm-project/router `f691b131`, `src/routers/http/dp_utils.rs`).
+srtctl advertises each API as `--prefill URL@0 PORT` because its bootstrap
+server exposes only local rank zero. Health checks use the original URL.
+Only decode expands into multiple ranks. See the alternative frontend in the
+[DEP4/DEP8 example](../examples/vllm/atomesh-mooncake-dsv41flash-pdep4-ddep8.yaml).
 
 Upstream behavior: vllm-project/router db02f358 (v0.1.16) `src/routers/http/vllm_pd_router.rs`, vllm-project/vllm 96710245 `vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py`. `examples/vllm/vllm-router-mooncake-disagg.yaml` is the reference recipe.
 

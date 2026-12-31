@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from srtctl.core.health import WorkerHealthResult, probe_http_ok
@@ -55,8 +56,8 @@ def _connector_pairs_dp_ranks(config: Any) -> bool:
 
 
 def node_local_data_parallel_size(config: Any, backend_processes: list[Process]) -> int:
-    """Return Router's single DP expansion factor for all advertised URLs."""
-    routable = [process for process in backend_processes if process.http_port > 0]
+    """Return the common DP expansion for URLs not pinned to a single rank."""
+    routable = [process for process in backend_processes if process.http_port > 0 and process.dp_rank is None]
     process_count_by_endpoint: dict[tuple[str, int], int] = {}
     for process in routable:
         endpoint = (process.endpoint_mode, process.endpoint_index)
@@ -93,11 +94,12 @@ class VLLMRouterFrontend(StaticRouterFrontend):
     process_name: ClassVar[str] = "vllm_router"
 
     def validate(self, config: Any) -> None:
-        """Router expands each advertised URL by one node-local DP factor, so the vLLM topology must be uniform.
+        """Router expands unpinned URLs by one shared node-local DP factor.
 
         Every routable worker must be an independently addressable ``vllm serve``
         (``per_node`` DP), its GPU count must equal DP*TP*PP*PCP, and every pool
-        must derive the same ``--intra-node-data-parallel-size``, unless both
+        must derive the same ``--intra-node-data-parallel-size``, unless
+        the prefill API is pinned to a single Mooncake rank or both
         roles run a connector whose prefill returns its DP rank's transfer
         target, in which case differing pools route with no expansion.
         """
@@ -142,6 +144,10 @@ class VLLMRouterFrontend(StaticRouterFrontend):
                 )
 
             local_gpu_count = min(gpu_count, resources.gpus_per_node)
+            if backend.mooncake_rank_servers(mode):
+                # Each pinned API must own a complete replica on one node.
+                backend._get_local_dp_size(mode, local_gpu_count)
+                continue
             if replica_size <= local_gpu_count and gpu_count > resources.gpus_per_node:
                 has_multinode_pools = True
             if replica_size > local_gpu_count:
@@ -248,6 +254,11 @@ class VLLMRouterFrontend(StaticRouterFrontend):
         connector the P/D pair runs and ``--vllm-discovery-address`` binds the ZMQ
         endpoint workers register with; it listens on every interface of the router node.
         """
+        if backend.mooncake_rank_servers("prefill"):
+            # Router expands unpinned URLs globally. Each rank server exposes only
+            # local rank 0 at /query, irrespective of its global --data-parallel-rank.
+            # Keep the original HTTP URLs intact for direct readiness probes.
+            workers = [replace(w, url=f"{w.url}@0") if w.mode == "prefill" else w for w in workers]
         command = super().build_router_command(workers, host, port, backend)
         if not self.discovers_workers(backend):
             return command
@@ -384,7 +395,9 @@ class VLLMRouterFrontend(StaticRouterFrontend):
             return logical_prefill, logical_decode, worker_desc
         expansion = node_local_data_parallel_size(config, processes)
         n_prefill = sum(
-            expansion for process in processes if process.endpoint_mode == "prefill" and process.http_port > 0
+            (1 if process.dp_rank is not None else expansion)
+            for process in processes
+            if process.endpoint_mode == "prefill" and process.http_port > 0
         )
         n_decode = sum(
             expansion for process in processes if process.endpoint_mode in {"decode", "agg"} and process.http_port > 0

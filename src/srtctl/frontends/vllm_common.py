@@ -6,16 +6,12 @@
 from typing import Any
 
 
-def validate_mooncake_workers(config: Any, *, rank_server_prefill_dp: bool = False) -> None:
+def validate_mooncake_workers(config: Any) -> None:
     """A router caching bootstrap engine IDs needs matching, stable P/D workers.
 
-    ``rank_server_prefill_dp`` admits a prefill DP pool served as one vLLM server per
-    DP rank (``data-parallel-external-lb``). Each rank then runs its own Mooncake
-    bootstrap server, whose ``/query`` maps its only engine to rank 0, so a router
-    that knows nothing of vLLM DP ranks still pairs every decode with the engine
-    that ran its prefill. Behind one internal-LB API server the router would have to
-    pin the rank (``X-data-parallel-rank``) and learn the DP size, which no supported
-    router does for vLLM yet.
+    Each external-LB prefill rank has its own API and Mooncake bootstrap
+    server. Its ``/query`` exposes one engine at local rank zero. A shared
+    prefill API would require matching each request to its bootstrap rank.
     """
     backend = config.backend
     if config.topology.num_agg:
@@ -30,12 +26,10 @@ def validate_mooncake_workers(config: Any, *, rank_server_prefill_dp: bool = Fal
         raise ValueError(
             "the Mooncake connector requires prefill restart: never; the Router caches engine IDs at startup"
         )
-    if backend.parallel_size("prefill", "data-parallel-size") > 1:
-        if not rank_server_prefill_dp:
-            raise ValueError("the Mooncake connector currently requires prefill data-parallel-size: 1")
-        if not backend.is_external_lb("prefill"):
-            raise ValueError(
-                "the Mooncake connector requires prefill data-parallel-size: 1 or "
-                "roles.prefill.args.data-parallel-external-lb: true (one vLLM server and bootstrap port per DP "
-                "rank); one internal-LB prefill server needs a router that pins vLLM DP ranks"
-            )
+    if backend.parallel_size("prefill", "data-parallel-size") > 1 and not backend.is_external_lb("prefill"):
+        raise ValueError(
+            "the Mooncake connector requires prefill data-parallel-size: 1 or "
+            "roles.prefill.args.data-parallel-external-lb: true (one API and bootstrap port per rank)"
+        )
+    if backend.is_external_lb("decode"):
+        raise ValueError("Mooncake requires decode internal load balancing")

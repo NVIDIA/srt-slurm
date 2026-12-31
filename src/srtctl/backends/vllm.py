@@ -909,6 +909,10 @@ class VLLMBackend(Backend):
         dp_size = self._get_dp_size(mode)
         return dp_size is not None and int(dp_size) > 1
 
+    def mooncake_rank_servers(self, mode: WorkerMode) -> bool:
+        """Each external-LB Mooncake prefill runs its own API and bootstrap server."""
+        return mode == "prefill" and self.is_external_lb(mode) and self.bootstrap_connector(mode) is not None
+
     def is_external_lb(self, mode: WorkerMode) -> bool:
         """Whether ``data-parallel-external-lb`` exposes each DP rank as a separate HTTP server."""
         return self.is_dp_mode(mode) and any(
@@ -1143,7 +1147,9 @@ class VLLMBackend(Backend):
                 bootstrap_ports=False,
             )
         elif self.dp_launch_mode == "per_node":
-            processes = self._dp_per_node_endpoints_to_processes(endpoints, allocator, sidecar_grpc=dynamo_sidecar)
+            processes = self._dp_per_node_endpoints_to_processes(
+                endpoints, allocator, sidecar_grpc=dynamo_sidecar, allow_rank_servers=frontend.expands_node_local_dp
+            )
         else:
             processes = self._dp_per_gpu_endpoints_to_processes(endpoints, allocator, sidecar_grpc=dynamo_sidecar)
         processes = self._with_bootstrap_ports(processes, allocator)
@@ -1269,8 +1275,9 @@ class VLLMBackend(Backend):
         allocator: NodePortAllocator,
         *,
         sidecar_grpc: bool,
+        allow_rank_servers: bool = False,
     ) -> list[Process]:
-        """Convert DP endpoints to one process per node.
+        """Convert DP endpoints to one process per node or per external Mooncake rank.
 
         ``--data-parallel-size-local`` is GPUs-on-node / (TP x PP x PCP), not the GPU
         count. Start ranks advance by that local DP size.
@@ -1279,6 +1286,13 @@ class VLLMBackend(Backend):
 
         processes: list[Process] = []
         for endpoint in endpoints:
+            if allow_rank_servers and self.mooncake_rank_servers(endpoint.mode):
+                processes.extend(
+                    self._dp_per_gpu_endpoints_to_processes(
+                        [endpoint], allocator, sidecar_grpc=sidecar_grpc, every_rank_serves=True
+                    )
+                )
+                continue
             if not self.is_dp_mode(endpoint.mode):
                 processes.extend(
                     endpoints_to_processes(
@@ -1469,7 +1483,7 @@ class VLLMBackend(Backend):
             )
 
             # Behind a router, an external-LB rank is a `vllm serve` of its own (endpoints_to_processes).
-            is_rank_server = self.is_external_lb(mode) and not binds_public_port and not frontend.expands_node_local_dp
+            is_rank_server = self.is_external_lb(mode) and not binds_public_port and process.dp_rank is not None
 
             if frontend.expands_node_local_dp and is_dp_mode and self.dp_launch_mode != "per_node":
                 raise ValueError(
