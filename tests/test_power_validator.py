@@ -756,6 +756,27 @@ class TestEvidenceReconciliation:
         assert report.ok is False
         assert any("window_validations does not match" in failure for failure in report.failures)
 
+    def test_retained_v1_window_audit_still_validates(self, package):
+        def as_v1(m):
+            m["schema_version"] = 1
+            del m["window_validations"][0]["per_device_missing_interval_fraction"]
+
+        assert self._damaged(package, as_v1).ok
+
+    @pytest.mark.parametrize("omit", [False, True])
+    def test_missing_or_inaccurate_interval_fractions_are_rejected(self, package, omit):
+        def forge(m):
+            row = m["window_validations"][0]
+            if omit:
+                del row["per_device_missing_interval_fraction"]
+            else:
+                fractions = row["per_device_missing_interval_fraction"]
+                fractions[next(iter(fractions))] = 0.01
+
+        report = self._damaged(package, forge)
+        assert report.ok is False
+        assert any("window_validations does not match" in failure for failure in report.failures)
+
     def test_integer_window_validity_is_rejected(self, package):
         def forge(m):
             m["window_validations"][0]["power_coverage_valid"] = 1

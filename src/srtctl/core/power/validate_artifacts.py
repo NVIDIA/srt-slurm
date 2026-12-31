@@ -26,11 +26,12 @@ from srtctl.core.power.contract import (
     CLOCK_SOURCE,
     FATAL_LIFECYCLE_REASONS,
     MANIFEST_FILENAME,
+    MANIFEST_SCHEMA_VERSION,
+    MANIFEST_SCHEMA_VERSION_V1,
     MAX_SAMPLE_GAP_SECONDS,
     POWER_UNIT,
     PRODUCER,
     SAMPLES_FILENAME,
-    SCHEMA_VERSION,
     STARTUP_FAILURE_REASONS,
     Reason,
     is_finite_number,
@@ -259,7 +260,7 @@ def _check_samples_digest(manifest: dict[str, Any], samples_path: Path) -> list[
 
 
 def _check_wire_contract(manifest: dict[str, Any]) -> list[str]:
-    """Reject a manifest whose own v1 wire and lifecycle metadata is invalid.
+    """Reject a manifest whose own wire and lifecycle metadata is invalid.
 
     The stored ``publication_valid`` verdict is type-checked here and compared
     with recomputation in :func:`_check_stored_evidence`.
@@ -267,8 +268,9 @@ def _check_wire_contract(manifest: dict[str, Any]) -> list[str]:
     failures: list[str] = []
 
     schema_version = manifest.get("schema_version")
-    if not isinstance(schema_version, int) or isinstance(schema_version, bool) or schema_version != SCHEMA_VERSION:
-        failures.append(f"schema_version is {schema_version!r}, expected {SCHEMA_VERSION!r}")
+    supported = (MANIFEST_SCHEMA_VERSION_V1, MANIFEST_SCHEMA_VERSION)
+    if not isinstance(schema_version, int) or isinstance(schema_version, bool) or schema_version not in supported:
+        failures.append(f"schema_version is {schema_version!r}, expected one of {supported}")
 
     for key, expected in (
         ("producer", PRODUCER),
@@ -408,9 +410,12 @@ def _check_stored_evidence(
         failures.append("observed_devices is empty")
     if not _same_json_evidence(manifest.get("observed_devices"), [device.to_dict() for device in observed]):
         failures.append("observed_devices does not match the devices derived from samples.csv")
-    if not _same_json_evidence(
-        manifest.get("window_validations"), [validation.to_dict() for validation in validations]
-    ):
+    window_audits = [validation.to_dict() for validation in validations]
+    if manifest.get("schema_version") == MANIFEST_SCHEMA_VERSION_V1:
+        # Retained v1 audits recorded the loss verdict but not the per-device fractions.
+        for audit in window_audits:
+            del audit["per_device_missing_interval_fraction"]
+    if not _same_json_evidence(manifest.get("window_validations"), window_audits):
         failures.append("window_validations does not match the recomputed window audit")
     if not _same_json_evidence(manifest.get("artifact_errors"), [error.to_dict() for error in artifact_errors]):
         failures.append("artifact_errors does not match the recomputed artifact scan")

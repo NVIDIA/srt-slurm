@@ -290,11 +290,12 @@ def _validate_one(
         reasons.extend(_check_result(window, result_root))
 
     gaps: dict[str, float] = {}
+    losses: dict[str, float] = {}
     if not reasons:
         if window.end_unix is None:
             reasons.append(Reason.MEASUREMENT_WINDOW_MALFORMED)
         else:
-            gaps, coverage_reasons = _check_coverage(
+            gaps, losses, coverage_reasons = _check_coverage(
                 window.start_unix, window.end_unix, expected_device_keys, observed_devices, sample_interval_seconds
             )
             reasons.extend(coverage_reasons)
@@ -306,6 +307,7 @@ def _validate_one(
         power_coverage_valid=not reasons,
         reason_codes=dedupe(reasons),
         per_device_max_sample_gap_seconds=gaps,
+        per_device_missing_interval_fraction=losses,
     )
 
 
@@ -350,10 +352,11 @@ def _check_coverage(
     expected_device_keys: set[DeviceKey],
     observed_devices: Sequence[ObservedDevice],
     sample_interval_seconds: float | None,
-) -> tuple[dict[str, float], list[str]]:
+) -> tuple[dict[str, float], dict[str, float], list[str]]:
     """Every expected device must bracket the window with small enough gaps."""
     by_key = {device.key: device for device in observed_devices}
     gaps: dict[str, float] = {}
+    losses: dict[str, float] = {}
     reasons: list[str] = []
 
     for key in sorted(expected_device_keys):
@@ -370,25 +373,31 @@ def _check_coverage(
             reasons.append(Reason.MEASUREMENT_WINDOW_NOT_BRACKETED)
             continue
         largest = max((later - earlier for earlier, later in itertools.pairwise(sequence)), default=0.0)
-        gaps[f"{device.hostname}/{device.gpu_uuids[0]}"] = largest
+        device_id = f"{device.hostname}/{device.gpu_uuids[0]}"
+        gaps[device_id] = largest
         if largest > MAX_SAMPLE_GAP_SECONDS:
             reasons.append(Reason.SAMPLE_GAP_EXCEEDED)
-        if not _sample_loss_within_policy(sequence, sample_interval_seconds):
+        fraction = _missing_interval_fraction(sequence, sample_interval_seconds)
+        if fraction is not None:
+            losses[device_id] = fraction
+        if fraction is None or fraction > MAX_MISSING_SAMPLE_WINDOW_FRACTION:
             reasons.append(Reason.SAMPLE_LOSS_EXCEEDED)
 
-    return gaps, reasons
+    return gaps, losses, reasons
 
 
-def _sample_loss_within_policy(sequence: Sequence[float], sample_interval_seconds: float | None) -> bool:
-    """Compare counts and elapsed time over the same nearest-bracket span; an unknown cadence fails closed."""
+def _missing_interval_fraction(sequence: Sequence[float], sample_interval_seconds: float | None) -> float | None:
+    """Return the loss over the nearest-bracket span, or None if the cadence cannot establish coverage."""
     if not is_finite_number(sample_interval_seconds) or sample_interval_seconds <= 0:
-        return False
+        return None
     expected = (sequence[-1] - sequence[0]) / sample_interval_seconds
     if not math.isfinite(expected):
-        return False
+        return None
     expected_intervals = math.floor(expected)
-    missing_intervals = expected_intervals - (len(sequence) - 1)
-    return missing_intervals <= expected_intervals * MAX_MISSING_SAMPLE_WINDOW_FRACTION
+    if expected_intervals == 0:
+        return 0.0
+    missing_intervals = max(0, expected_intervals - (len(sequence) - 1))
+    return missing_intervals / expected_intervals
 
 
 def _bracketing_sequence(times: Sequence[float], start: float, end: float) -> list[float] | None:

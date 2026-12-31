@@ -17,9 +17,11 @@ from typing import Any, TypeGuard, cast
 from srtctl.core.power.cpu_rails import COMPONENT_RAIL_COLUMN_NAMES
 from srtctl.core.power.cpu_rails import RAIL_COLUMN_NAMES as CPU_RAIL_COLUMN_NAMES
 
+# The standalone measurement-window writer keeps its own copy of SCHEMA_VERSION.
 SCHEMA_VERSION = 1
-# The samples CSV is versioned independently: SCHEMA_VERSION is shared with
-# manifest.json and with measurement-window files whose writer keeps its own copy.
+# Manifest v2 adds a required per-device loss map to each window audit.
+MANIFEST_SCHEMA_VERSION_V1 = 1
+MANIFEST_SCHEMA_VERSION = 2
 SAMPLES_SCHEMA_VERSION_V1 = 1
 SAMPLES_SCHEMA_VERSION_V2 = 2
 SAMPLES_SCHEMA_VERSION = 3

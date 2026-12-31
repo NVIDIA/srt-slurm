@@ -15,6 +15,7 @@ import srtctl.core.power.parser as power_parser
 from srtctl.core.power.contract import (
     GPU_UTIL_METRIC,
     MANIFEST_FILENAME,
+    MANIFEST_SCHEMA_VERSION,
     SAMPLES_FILENAME,
     SAMPLES_HEADER,
     SAMPLES_HEADER_V1,
@@ -821,11 +822,11 @@ class TestManifest:
     def test_starting_manifest_shape(self, tmp_path):
         payload = self._manifest().to_dict()
 
-        assert payload["schema_version"] == SCHEMA_VERSION
+        assert payload["schema_version"] == MANIFEST_SCHEMA_VERSION
         assert payload["producer"] == "srt-slurm.dcgm-power"
         assert payload["source_metric"] == "DCGM_FI_DEV_POWER_USAGE"
         assert payload["unit"] == "W"
-        assert payload["schema_version"] == 1
+        assert payload["schema_version"] == 2
         assert payload["samples_schema_version"] == SAMPLES_SCHEMA_VERSION
         assert payload["utilization_metrics"] == [
             {"column": "gpu_util_pct", "source_metric": "DCGM_FI_DEV_GPU_UTIL", "unit": "percent"},

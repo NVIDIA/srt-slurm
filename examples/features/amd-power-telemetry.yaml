@@ -36,6 +36,8 @@ roles:
 telemetry:
   enabled: true
   # Record samples without failing the benchmark for missing measurement windows.
+  # In power/manifest.json, check window_validations[].per_device_missing_interval_fraction
+  # to see which GPUs lost more than 5% of their sampling intervals.
   required: false
   # This block can instead be default_gpu_exporter in srtslurm.yaml.
   dcgm_exporter:
