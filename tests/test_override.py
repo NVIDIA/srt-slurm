@@ -16,7 +16,7 @@ from ruamel.yaml.comments import CommentedMap
 
 from srtctl.cli.submit import is_override_config, parse_config_arg, resolve_override_cmd, submit_override, submit_single
 from srtctl.core.config import deep_merge, expand_zip_override, generate_override_configs, resolve_override_yaml
-from srtctl.core.yaml_utils import comment_aware_merge
+from srtctl.core.yaml_utils import comment_aware_merge, dump_yaml_with_comments
 
 # =============================================================================
 # TestDeepMerge
@@ -666,6 +666,30 @@ class TestResolveOverrideYaml:
         for _, cm in variants:
             keys = list(cm.keys())
             assert keys.index("alpha") < keys.index("beta")
+
+    def test_zip_override_null_deletes_the_base_key(self, tmp_path: Path) -> None:
+        """A null in a zip section deletes the key, as the deep-merge rules say."""
+        src = textwrap.dedent("""\
+            base:
+              name: base
+              extra: keep-me-not
+              args:
+                cuda-graph-max-bs: 256  # base value
+                mem-fraction-static: 0.8
+            zip_override_graph:
+              extra: null
+              args:
+                cuda-graph-max-bs: [null, 512]
+        """)
+        path = tmp_path / "zip_null.yaml"
+        path.write_text(src)
+        resolved = [yaml.safe_load(dump_yaml_with_comments(cm) or "") for _, cm in resolve_override_yaml(path)]
+        assert [variant["args"] for variant in resolved] == [
+            {"mem-fraction-static": 0.8},
+            {"cuda-graph-max-bs": 512, "mem-fraction-static": 0.8},
+        ]
+        assert all("extra" not in variant for variant in resolved)
+        assert resolved == [config for _, config in generate_override_configs(yaml.safe_load(src))]
 
     def test_resolve_override_cmd_writes_files(self, tmp_path: Path) -> None:
         """resolve_override_cmd writes one file per variant."""

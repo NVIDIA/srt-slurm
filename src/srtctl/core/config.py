@@ -602,6 +602,15 @@ def _expand_override_variants(
     return configs
 
 
+def _drop_keys_missing_from(result: CommentedMap, resolved: Mapping[str, Any]) -> None:
+    """Delete every key of ``result``, at any depth, that ``resolved`` does not have."""
+    for key in list(result):
+        if key not in resolved:
+            del result[key]
+        elif isinstance(result[key], CommentedMap) and isinstance(resolved[key], Mapping):
+            _drop_keys_missing_from(result[key], resolved[key])
+
+
 def resolve_override_yaml(
     config_path: Path,
     selector: str | None = None,
@@ -661,6 +670,8 @@ def resolve_override_yaml(
                 # other case: merge the plain resolved dict into the base CommentedMap
                 # so at least base field order and comments are preserved.
                 result_cm = comment_aware_merge(base_cm, merged_plain)
+                # merged_plain has no trace of a key a `null` deleted, so the merge keeps it from base.
+                _drop_keys_missing_from(result_cm, merged_plain)
 
         # The file-level `schema` key lives beside `base`; each resolved variant
         # is a standalone recipe, so it declares the version itself.
