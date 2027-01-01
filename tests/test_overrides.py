@@ -11,6 +11,7 @@ import pytest
 import yaml
 
 from srtctl.cli import submit as submit_cli
+from srtctl.core.config import generate_override_configs
 from srtctl.core.overrides import (
     Override,
     apply_override,
@@ -144,6 +145,23 @@ def test_override_file_semantics_write_to_base_and_every_variant() -> None:
     assert doc["override_small"]["resources"]["agg_workers"] == 8, "a variant must not shadow --set"
     assert doc["zip_override_ctx"]["resources"]["agg_workers"] == [8], "zip groups get a broadcast list"
     assert "health_check" not in doc["base"]
+
+
+def test_list_index_on_override_file_reaches_every_variant() -> None:
+    doc = {
+        "base": {"name": "b", "benchmark": {"concurrencies": [4, 8]}},
+        "override_small": {"resources": {"agg_workers": 1}},
+        "override_wide": {"benchmark": {"concurrencies": [16, 32]}},
+        "zip_override_ctx": {"name": ["x", "y"], "resources": {"agg_workers": [3, 4]}},
+    }
+    applied = apply_overrides_to_recipe(doc, parse_overrides(["benchmark.concurrencies[0]=64"], []))
+    assert applied == ["--set benchmark.concurrencies[0]=64"]
+    assert doc["base"]["benchmark"]["concurrencies"] == [64, 8]
+    assert doc["override_wide"]["benchmark"]["concurrencies"] == [64, 32], "a variant's own list must not shadow --set"
+    assert "benchmark" not in doc["override_small"], "a variant without the list inherits base's"
+    assert "benchmark" not in doc["zip_override_ctx"]
+    variants = generate_override_configs(doc)
+    assert [config["benchmark"]["concurrencies"] for _, config in variants] == [[64, 8], [64, 32], [64, 8], [64, 8]]
 
 
 def test_overrides_preserve_comments_on_round_trip_documents() -> None:
