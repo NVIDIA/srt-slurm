@@ -14,7 +14,8 @@ observability expansion, sweep expansion, and schema validation, so an explicit
 ``--set`` always wins and ``{placeholder}`` values still expand. On override
 files (``base`` plus ``override_*`` / ``zip_override_*``) a ``--set`` is written
 into ``base`` and into every variant so no variant can shadow it; a ``--unset``
-removes the key from all of them.
+removes the key from all of them. A ``[N]`` path only reaches the variants that
+set that list themselves; the others inherit the edited list from ``base``.
 """
 
 from __future__ import annotations
@@ -199,6 +200,19 @@ def apply_override(doc: MutableMapping[str, Any], override: Override) -> bool:
     return True
 
 
+def _inherits_indexed_list(section: MutableMapping[str, Any], path: Sequence[Segment]) -> bool:
+    """``path`` indexes a list (``[N]``) that the variant ``section`` does not set, so it takes base's list."""
+    first_index = next((i for i, segment in enumerate(path) if isinstance(segment, int)), None)
+    if first_index is None:
+        return False
+    container: Any = section
+    for segment in path[:first_index]:
+        if not isinstance(container, MutableMapping) or segment not in container:
+            return True
+        container = container[segment]
+    return False
+
+
 def apply_overrides_to_recipe(doc: MutableMapping[str, Any], overrides: Sequence[Override]) -> list[str]:
     """Apply overrides to a plain, sweep, or override-format recipe document.
 
@@ -216,6 +230,9 @@ def apply_overrides_to_recipe(doc: MutableMapping[str, Any], overrides: Sequence
             changed = apply_override(doc["base"], override)
             for key, section in doc.items():
                 if not isinstance(key, str) or not isinstance(section, MutableMapping):
+                    continue
+                if _inherits_indexed_list(section, override.path):
+                    # Base's list, already edited above, is the one this variant runs with.
                     continue
                 if key.startswith("zip_override_"):
                     # A one-element list broadcasts to every zipped variant, whatever the value.
